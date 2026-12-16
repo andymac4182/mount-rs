@@ -58,6 +58,13 @@ file locks, atomic rename and fsync. It is an explicit choice with a
 Existing SQLite configurations keep their original journal policy.
 WAL had faster GETs than this journal on the mixed workload.
 
+The figures above cover specific builds. Subsequent
+[allocation measurements](#allocation-costs-with-1000-separate-drives)
+and [cache contention tests](#cache-memory-when-many-readers-miss-together)
+track memory per drive, pending copies and throughput separately.
+A resident cache count alone missed more than 1 GiB of process
+memory in the 32-reader test.
+
 ### SQLite comparisons
 
 The first [six WAL comparisons](#original-defaults-versus-wal)
@@ -2659,6 +2666,49 @@ the additional writers' median rate fell 1%.
 For capacity planning also allow for larger caches, longer directory
 listings, many handles per drive, bodies in flight, the operating
 system and any other services on the host.
+
+#### Cache memory when many readers miss together
+
+The cache accounts for resident blocks. Under contention,
+successful reads and puts can finish faster than their copies
+can enter the cache index. The
+[stalled index test](benchmarks/mixed-drives-20261214/README.md#limiting-memory-while-the-cache-index-is-busy)
+showed 64 MiB of waiting payloads with a 768 KiB cache. After the
+fix the same puts left at most 768 KiB waiting. We verified each
+write through the empty cache and directly in the backing store.
+
+This also mattered [without stalling the index](benchmarks/mixed-drives-20261214/README.md#memory-under-sustained-cache-misses).
+With 32 threads reading random 64-byte slices of 1 KiB blocks
+on one in-memory drive, median process peak RSS fell from 1,205
+to 26 MiB. Median throughput rose from 2.85 to 3.12 million
+reads/s. At 100% hits the shorter comparison lost 10% and the
+longer comparison gained 6%. Both used a local in-memory store.
+
+For a drive configured with byte and entry limits, allow for
+both resident data and an optional waiting queue. The queue
+holds up to the same byte limit and at most the smaller of
+64 entries or the configured entry limit. A full queue skips
+the cache insertion. Successful writes have already reached
+the backing store at that point. These limits exclude callers'
+buffers, outstanding provider operations, indexing overhead
+and evicted blocks still in use by readers.
+
+The [HTTP results](benchmarks/mixed-drives-20261214/README.md#long-http-runs-with-and-without-the-queue-limit)
+were mixed. The bounded cache lowered median sampled peak server
+RSS from 488 to 411 MiB in four long pairs with 1,000 journal
+drives. Median throughput dropped from 35,557 to 25,371/s and
+p99 rose from 163 to 389 ms. With volatile providers the shorter
+1,000-drive test lost 8% in throughput. When both journal servers
+[ran together on 500 drives each](benchmarks/mixed-drives-20261214/README.md#running-both-journal-servers-at-the-same-time)
+their rates tracked one another closely. The median difference
+within a pair was +0.28%. Use the queue limit for predictable
+memory under contention. There was no consistent HTTP speedup.
+
+With the [block cache disabled](benchmarks/mixed-drives-20261214/README.md#trading-cache-capacity-for-memory-on-the-http-server),
+all six 1,000-drive trials stayed below 221 MiB sampled server
+RSS at 216 cycles per drive. That setting sends every block
+read to storage. Include tail latency and provider costs when
+choosing a cache size.
 
 #### In-memory block stores
 

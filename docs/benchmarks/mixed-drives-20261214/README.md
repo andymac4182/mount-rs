@@ -1253,6 +1253,350 @@ during measurement relies on the seeded data, access pattern
 and cache population on writes. Setup and cold reads still
 require backing I/O.
 
+#### Repeating the cache test with 1,000 drives
+
+We used the [same four capacities](journal-alloc-requests-cases.csv)
+with instrumented D for 36 cycles per drive. Each run included
+36,000 GETs. The 100 drives with 128 KiB files each needed two
+blocks per GET. All other drives needed one. The 16 trials verified
+1,728,000 operations, 16,000 reopens and 96,000 denials.
+
+| Entries | Backing reads | Backing MiB | Calls/op | Bytes/op | Peak live MiB | Peak RSS MiB | GET p99 (ms) | Ops/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 39,600 | 660.94 | 79.37 | 60,670 | 136.60 | 328 | 14.38 | 31,718 |
+| 12 | 6,934 | 433.38 | 82.45 | 66,151 | 314.65 | 443 | 16.64 | 25,013 |
+| 16 | 2,266 | 141.62 | 80.82 | 62,587 | 342.93 | 554 | 18.37 | 34,887 |
+| 18 | 0 | 0 | 80.57 | 61,372 | 385.99 | 479 | 16.14 | 20,857 |
+
+Both peaks are medians of per-run samples. The server allocated
+less data per operation with 16 entries than with 12 in all four
+pairs. It also retained more data in all four. At the end of the
+timed section the median live totals were 291.5 and 241.6 MiB
+respectively. Increasing to 18 entries eliminated backing reads
+in the timed interval but lost three throughput comparisons
+against 12. The client checked every GET. This instrumented
+series measures allocator traffic. We also ran longer trials
+without counters to check throughput.
+
+#### Trading cache capacity for memory on the HTTP server
+
+For the [release comparison](journal-alloc-capacity-cases.csv)
+we rotated five configurations so each occupied each position
+once. We kept the private journals, 1,000 drives, 64 KiB chunks,
+64 KiB reuse interval, eight paths and payload mix. Each drive
+completed 216 cycles. Each cache slot allowed 64 KiB of block
+data. Zero disables the block cache entirely. The 25 trials checked
+16.2 million operations, 25,000 reopens and 150,000 denials.
+
+The table shows medians, including the first 12 seconds with
+all clients active, the slowest run by overall rate and the
+number of rounds beating D at 12 entries. The sampled peak is
+the highest server RSS observed in one-second samples or at
+the end. The sampling can miss short peaks.
+
+| Build | Entries | Ops/s | Active ops/s | Slowest ops/s | p99 ms | GET p99 ms | Peak RSS MiB | Faster rounds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| D (`path12`) | 12 | 38,911 | 37,760 | 23,918 | 97 | 13.94 | 389 | — |
+| `reserve12` | 12 | 26,690 | 25,927 | 14,883 | 189 | 14.72 | 375 | 1/5 |
+| `reserve0` | 0 | 27,923 | 39,595 | 22,843 | 302 | 15.21 | 204 | 3/5 |
+| `reserve16` | 16 | 22,016 | 31,349 | 16,119 | 312 | 14.83 | 470 | 2/5 |
+| `reserve18` | 18 | 22,892 | 26,635 | 18,810 | 347 | 15.34 | 548 | 1/5 |
+
+`reserve` bounds pending cache fills as described below. With
+the cache off, every sampled server peak stayed below 221 MiB.
+This saved memory but the overall p99 reached 302 ms at the
+median. A larger cache eliminated more reads in the instrumented
+test and failed to produce a consistent speedup here.
+
+A scan of disk usage and removal of 2.4 GiB of temporary debug
+builds overlapped round four. We kept those results and
+[repeated all five runs in order](journal-alloc-cleancache-cases.csv).
+The repeat checked another 3.24 million operations, 5,000
+reopens and 30,000 denials. Substituting the repeat changes
+the median for D to 24,070/s. The bounded 12-entry cache still
+achieved 26,690/s and won two of five comparisons. Counting
+all six rounds gives 31,490/s for D and 26,632/s for the bounded
+cache. A regression on the HTTP workload remained possible.
+
+[Host samples](journal-alloc-capacity-host.csv) covered 27 of
+the 30 runs. We sampled at roughly four-second intervals across
+setup, timed requests and verification. The first three trials
+lack enough samples. Median host disk traffic was 455 MiB/s for
+the ten runs below 25,000 operations/s and 757 MiB/s for the
+eleven above 35,000/s. The host compressed a median 114 MiB/s
+of memory in the lower group and zero in the higher group.
+These counters include other processes. They establish neither
+the source of the pressure nor its effect on any one trial.
+
+### Limiting memory while the cache index is busy
+
+These tests use the same release sources as D, built from
+`811804ff` with the [request allocation changes](#reducing-allocation-traffic-during-requests).
+The server variants differ in the cache. See the earlier
+[three-server comparison](#rechecking-the-smaller-cache-against-the-original)
+for the baseline against the original SQLite defaults.
+
+The cache already had limits on resident entries and bytes. A
+separate queue held successful puts and read fills while another
+thread was updating the index. That queue could grow past both
+limits. A delete or clear could also wait while new arrivals
+continued to join the drain.
+
+We [held the index](journal-cache-pending.csv) on one in-memory
+drive while one or 32 threads issued puts. Each thread waited
+for a common start and used its own runtime. After all puts
+completed we counted the entries in the queue, released the index
+and timed an explicit cache clear. We read each block both through
+the cache and directly from the backing store to check its bytes.
+No network or disk sync was involved. This deliberately stalled
+a private index and measures the worst backlog for these writes.
+It does not establish how often this happens in the HTTP server.
+
+The initial fix (`bounded`) bypasses the queue on an uncontended
+insertion. Under contention, pending copies have a separate budget
+of at most the configured bytes and the smaller of 64 entries or
+the configured entry limit. Excess arrivals skip the cache after
+a successful backing operation. Queue storage is allocated on
+first contention. In-flight requests, readers holding an evicted
+block and entries awaiting reclamation also use memory.
+
+| Writers | Puts | Bytes/put | Entries | KiB limit | Queued before / after | Payload KiB before / after | Clear µs before / after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,024 | 4,096 | 12 | 768 | 1,024 / 12 | 4,096 / 48 | 762 / 18 |
+| 32 | 4,096 | 4,096 | 12 | 768 | 4,096 / 12 | 16,384 / 48 | 7,999 / 24 |
+| 32 | 1,024 | 65,536 | 12 | 768 | 1,024 / 12 | 65,536 / 768 | 2,279 / 26 |
+| 32 | 1,024 | 65,536 | 96 | 768 | 1,024 / 12 | 65,536 / 768 | 2,089 / 27 |
+| 32 | 4,096 | 0 | 12 | 768 | 4,096 / 12 | 0 / 0 | 8,367 / 27 |
+| 32 | 4,096 | 4,096 | 1,024 | 8,192 | 4,096 / 64 | 16,384 / 256 | 9,402 / 121 |
+
+The 96-entry case repeated the same bytes for every put. The
+others used distinct payloads except for the empty blocks. The
+byte limit still applies when many puts share one immutable ID,
+and the entry limit still applies to empty blocks. Across eight
+alternating pairs we checked 245,760 successful puts. Payload
+counts exclude IDs and allocator overhead. Times are medians.
+
+The selected version (`reserve`) returns the bytes to the
+queue budget once per batch. It limits how many entries a thread
+files after a turn even if other threads keep refilling a small
+queue. During a clear or delete it processes at most the queue's
+capacity before invalidating the relevant generations. Every
+queued and direct insertion must still match the generation from
+before its backing operation.
+
+A [second set of eight pairs](journal-cache-pending-recheck.csv)
+verified another 245,760 writes. The queue and payload counts
+matched every row above. For 32 writers issuing distinct 64 KiB
+blocks, median clear time fell from 1,954 to 30 µs, and the
+time to complete all writes fell from 21.29 to 20.40 ms. The
+8 MiB, 1,024-entry case took 10.12 ms for writes, up from 9.64.
+
+#### Memory under sustained cache misses
+
+We also [measured the processes](journal-alloc-backlog-contention.csv)
+without pausing the index. Each had a 12-entry, 768 KiB cache on
+one in-memory drive. All three builds ran in all six orders.
+We collected the maximum resident set size in bytes from macOS
+`/usr/bin/time -l` for each process, including the driver, backing
+storage and latency samples. Threads started together and checked
+64 bytes per operation. Each process completed 1,048,576 reads.
+
+The first two cases used initially cold caches, with independent
+random choices among 4,096 blocks or threads cycling over the same
+32 blocks. Each block held 1 KiB. The last case used one resident
+block. The following medians compare D (`path`) with `reserve`.
+
+| Threads | Access | Peak RSS MiB | Million reads/s | p99 µs | Faster pairs |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 8 | Random | 1,156.0 / 25.6 | 2.758 / 3.080 | 22.60 / 22.36 | 6/6 |
+| 8 | Cyclic | 656.0 / 19.3 | 1.843 / 1.875 | 47.71 / 47.06 | 5/6 |
+| 8 | Resident | 18.9 / 18.8 | 14.692 / 14.142 | 0.94 / 0.98 | 1/6 |
+| 32 | Random | 1,204.8 / 25.6 | 2.854 / 3.119 | 35.54 / 34.69 | 6/6 |
+| 32 | Cyclic | 694.4 / 19.4 | 1.733 / 1.883 | 202.35 / 197.63 | 6/6 |
+| 32 | Resident | 19.0 / 18.9 | 12.355 / 11.135 | 1.44 / 1.56 | 2/6 |
+
+The resident entry count stayed at or below the limit in all
+108 processes, including those whose RSS exceeded 1 GiB. The
+bounded queue lowered peak RSS in 24 of 24 cold comparisons.
+At 32 threads, random access still needed about 1.046 million
+backing reads per run. Cyclic reads reached the backing store
+a median 604,477 times, down from 648,967.
+
+The all-hit case lost about 10% at 32 threads. We repeated
+[just that access pattern](journal-alloc-warmer-contention.csv)
+with 4,194,304 reads per process and eight pairs per thread count.
+Median rates in millions/s changed from 9.695 to 9.687 at one
+thread, 12.975 to 14.263 at eight and 10.918 to 11.540 at 32.
+The selected build won five of eight pairs at 32 threads. No
+all-hit trial needed a backing read. The longer runs did not
+confirm a consistent throughput penalty. The new queue affects
+cache admission, so its benefit depends on encountering misses
+or writes while another thread is updating the index.
+
+The repository includes a 32-reader version of the random
+workload. Run the diagnostic on its own when measuring memory.
+
+```sh
+./scripts/cargo-shared test --locked --release -p mount-rs-chunked --lib \
+  cache::miss_profile::profile_small_cache_with_32_readers -- --exact --ignored --nocapture
+```
+
+Exclude the compiler and Cargo when reporting the test process's
+peak RSS. The earlier table used a separate timing executable.
+
+In three runs of the repository diagnostic the 32-reader test
+peaked at 26.31, 26.28 and 26.20 MiB. All 1,048,576 reads in
+each process returned the expected bytes. The final hit and
+miss counters, however, fell short of the actual number of reads
+by 13, 14 and 12. A reader can retain a reference while eviction
+collects the old entry's hit count and then add its hit too late.
+Use completed reads to calculate the rate. This discrepancy
+concerns statistics, separate from cache memory and readback.
+
+#### Long HTTP runs with and without the queue limit
+
+We kept the 12-entry profile and used the diagnostic client to
+[count completions each second](journal-alloc-backfill-deep-seconds.csv).
+In [four pairs](journal-alloc-backfill-deep.csv), each run had
+1,000 drives with 432 cycles each. We reversed the order in
+pairs 2 and 3. All 10,368,000 operations, 8,000 reopens and
+48,000 cross-drive denials passed.
+
+| Pair | Ops/s D / bounded | p99 ms D / bounded | Sampled peak RSS MiB D / bounded |
+| --- | ---: | ---: | ---: |
+| 1 | 41,872 / 26,193 | 61 / 412 | 469 / 422 |
+| 2 | 21,368 / 24,549 | 353 / 366 | 508 / 380 |
+| 3 | 29,241 / 20,953 | 250 / 422 | 585 / 401 |
+| 4 | 42,193 / 34,922 | 76 / 192 | 452 / 546 |
+| Median | 35,557 / 25,371 | 163 / 389 | 488 / 411 |
+
+The bounded version lost three of four pairs by throughput and
+all four by p99. Active throughput over the first twelve seconds
+fell from 32,915 to 24,160/s at the median. In the first bounded
+trial, the rate exceeded 33,000/s in each of the first 22 seconds,
+then fell to 9,895/s in the next second. The following counts
+include all timed completions except where indicated.
+
+* D spent 53 of 164 whole seconds below 25,000/s. Its median
+  rate in the other seconds was 40,136/s. The bounded build
+  spent 100 of 199 whole seconds below that threshold and
+  delivered 39,727/s at the median in the other seconds.
+* Of 196,668 requests taking at least 100 ms on D, 129,685
+  were PUTs, 66,939 were DELETEs and 44 were GETs. On the
+  bounded build those counts were 203,535, 90,795 and 51.
+  Median GET p99 was 16.06 ms on D and 15.52 ms with the bound.
+* The [host samples](journal-alloc-backfill-deep-host.csv)
+  include 166 MiB of swap-out during the second bounded run
+  and 156 MiB of swap-in during the third. Both builds experienced
+  intervals of low disk throughput. These sequential runs do
+  not distinguish a change in the cache from variation in host
+  conditions. We kept both the slower and faster intervals.
+
+#### HTTP comparison with volatile storage
+
+To take disk sync out of the comparison, we used the same
+release binaries and set both providers to memory on every
+drive. The [volatile runs](journal-alloc-volatile-pending.csv)
+kept the fixed chunks, cache entries and rotating paths. We
+bounded the run lengths because immutable blocks in the volatile
+store persist for the life of the server. The drives still
+received different payloads every cycle.
+
+| Drives | Cycles | Ops/s D / bounded | p99 ms D / bounded | End RSS MiB D / bounded | Server CPU s D / bounded | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 432 | 72,844 / 70,275 | 0.98 / 1.06 | 283 / 283 | 2.96 / 2.96 | 2/8 |
+| 1,000 | 18 | 69,162 / 63,639 | 46.11 / 53.53 | 837 / 758 | 6.10 / 6.13 | 2/8 |
+
+The table reports medians. We reversed the order in pairs
+2, 3, 6 and 7. CPU time and RSS include server startup, client
+setup and the first verification. The 1,000-drive medians imply
+an 8% throughput drop. These short runs share a host with the
+load generator. Server CPU time moved by less than 1%.
+
+We verified 1,527,552 operations and 99,072 isolation checks.
+The second verification read the final paths on each of the
+16,512 mounted drives through fresh connections to the **same
+process**. Volatile stores cannot verify persistence on restart.
+Only the journal measurements above count towards durable
+throughput.
+
+#### Running both journal servers at the same time
+
+To control for periods when the host slows down, we ran two
+journal servers together, each on **500 independent drives**,
+with disjoint temporary directories. Both used the same
+12-entry configuration. The two clients began setup after
+both servers were ready. We reversed process launch order in
+rounds 2, 3, 6 and 7. This changes the number of worker pools,
+processes and drives per server. It is a diagnostic comparison
+and cannot establish single-server capacity.
+
+The [eight pairs](journal-alloc-duet-queue.csv) verified 10,368,000
+operations, 8,000 cold reopens and 48,000 denials. Each client
+ran 432 cycles per drive. We estimated the start of each timed
+interval by adding setup and warmup to the launch timestamp.
+This omits client process startup. The maximum estimated gap
+was 180 ms and every pair overlapped for at least 98% of each
+timed interval.
+
+| Pair | D ops/s | Bounded ops/s | Change |
+| ---: | ---: | ---: | ---: |
+| 1 | 20,593 | 20,970 | +1.83% |
+| 2 | 9,178 | 9,188 | +0.11% |
+| 3 | 12,613 | 12,668 | +0.44% |
+| 4 | 20,120 | 19,961 | −0.79% |
+| 5 | 15,880 | 15,873 | −0.05% |
+| 6 | 13,640 | 13,736 | +0.70% |
+| 7 | 11,601 | 11,597 | −0.03% |
+| 8 | 15,793 | 15,876 | +0.52% |
+
+Median throughput changed from 14,717 to 14,804/s per server.
+The median within-pair change was +0.28% overall and +0.64%
+in the first 12 seconds. Median p99 went from 290 to 293 ms.
+PUT p99 increased from 368 to 401 ms. The bounded build won
+five throughput comparisons and three p99 comparisons.
+
+Using [per-second counts](journal-alloc-duet-queue-seconds.csv),
+we omitted second zero and any second either client did not
+complete in full. Of 357 matched seconds, D fell below 10,000
+operations in 154 and the bounded build in 156. They did so
+together in 152 seconds. Pearson correlation across the 357
+pairs of counts was 0.988. Both servers slowed at nearly the
+same time, consistent with a shared bottleneck. The comparison
+cannot rule out a cost on a less saturated host or on a single
+server with all 1,000 drives.
+
+#### Writers sharing a bounded block cache
+
+We repeated the [one-drive HTTP tests with the cache enabled](journal-alloc-writers-cachequeue.csv)
+on both servers. Both used paired checkpoints, 64 KiB page
+reuse and 12 entries with a 768 KiB budget. Pairs alternated
+which server went first. Both processes in each pair received
+the same sequence of payloads. Each writer used its own file
+except in the four-reader rows, where all writers replaced
+the same file and each reader checked complete versions.
+All 100 timed runs completed. The client verified 135,168 PUTs,
+64,621 concurrent GETs and 1,464 final files after cold reopen.
+
+| Writers | Readers | PUT KiB | Chunk KiB | Pairs | PUT/s D / bounded | PUT p99 ms D / bounded | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 128 | 16 | 6 | 2,146 / 2,221 | 0.96 / 0.68 | 4/6 |
+| 32 | 0 | 128 | 16 | 8 | 5,177 / 5,272 | 11.24 / 12.64 | 4/8 |
+| 32 | 4 | 128 | 16 | 8 | 2,287 / 2,242 | 20.63 / 21.02 | 2/8 |
+| 1 | 0 | 128 | 64 | 6 | 2,344 / 2,569 | 0.62 / 0.54 | 4/6 |
+| 32 | 0 | 128 | 64 | 8 | 7,352 / 7,310 | 11.67 / 9.98 | 3/8 |
+| 32 | 4 | 128 | 64 | 8 | 2,970 / 3,159 | 21.05 / 12.10 | 6/8 |
+| 32 | 0 | 4 | 64 | 6 | 10,710 / 10,237 | 6.62 / 7.53 | 2/6 |
+
+With four readers and 64 KiB chunks, median GET throughput
+increased from 4,839 to 4,978/s and GET p99 decreased from 1.90
+to 1.84 ms. With 16 KiB chunks the rate fell from 5,212 to
+5,065/s and GET p99 increased from 1.49 to 1.51 ms. The smaller
+4 KiB PUTs without readers lost 4.4% and p99 increased in
+five of six pairs. The reason to bound the queue is the
+measured backlog and memory use during sustained admissions.
+The results do not support a general throughput claim.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)

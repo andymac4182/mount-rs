@@ -6,7 +6,7 @@ use mount_rs_core::turn_gate::TurnGate;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Byte and entry bounds both apply. Zero for either bound disables caching.
 /// Writes are acknowledged by the backing store before entering the cache;
@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Each instance is scoped to exactly one backing provider/volume. All users
 /// reclaiming its blocks must call this wrapper's delete, not bypass it.
 /// Immutable blocks cannot be externally overwritten under an existing ID.
-/// Concurrent misses for one block share a fill when the result fits the cache.
-/// Cancellation releases fill ownership; failures are retried by waiting callers.
+/// Concurrent misses for one block can share a fill when the table has a
+/// slot and the cache admits the result. Cancellation releases fill ownership.
+/// Waiters retry if the leader fails or the index skips the insertion.
 /// Oversized blocks are not retained and therefore cannot share completed data.
 /// Cache misses can overlap immutable puts and flushes. Puts and flushes go
 /// straight to the backing store, as they do uncached: a flush covers every
@@ -28,8 +29,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// share the cache index: a hit records its recency in the entry itself, so
 /// concurrent hits never exclude each other. The LRU order is re-linked lazily
 /// by the writers that need it (insertion and eviction).
+///
+/// Blocks waiting for the cache index have their own bound. At most
+/// one batch of puts, up to the configured entry and byte limits,
+/// can be queued in addition to resident data. When full, skip caching
+/// the new copy. Backing store reads and writes still complete.
 /// Use one wrapper per volume, shared by Arc.
-/// This is RAM caching, not a persistent disk cache.
+/// The cache contents live only in memory.
 pub struct CachedBlockStore<B: ?Sized> {
     backing: Arc<B>,
     max_bytes: usize,
@@ -561,23 +567,23 @@ impl State {
         retired
     }
 }
-/// The index and the entries waiting to be filed in it.
-///
-/// Nothing waits for the index. One thread at a time has its turn, taken
-/// with a single compare-and-swap. A put or a completed miss queues its
-/// entry and tries for the turn; if another thread has it, that thread files
-/// the entry before it leaves (it looks at the queue again after giving the
-/// turn up, so an entry queued at the last moment is not stranded). Lookups
-/// and statistics read `Front` and never take the turn. A delete or a clear
-/// needs the index changed before it returns, so it alone waits for the
-/// turn, yielding until the thread that has it (which files a bounded number
-/// of entries) gives it up.
+
+/// A put or completed miss tries the index once, then queues its copy
+/// if space permits. Lookups and statistics read `Front` directly.
+/// Only deletes and clears wait for the index. Limit how many waiting
+/// entries a thread files after releasing its turn.
 const SETTLE_LIMIT: usize = 4;
+
+struct PendingFills {
+    entries: crossbeam_queue::ArrayQueue<(BlockId, Arc<Vec<u8>>, u64)>,
+    bytes: AtomicUsize,
+}
 
 struct Index {
     busy: std::sync::atomic::AtomicBool,
     state: std::cell::UnsafeCell<State>,
-    arriving: crossbeam_queue::SegQueue<(BlockId, Arc<Vec<u8>>, u64)>,
+    // Only contended drives need storage for entries awaiting the index.
+    arriving: std::sync::OnceLock<PendingFills>,
     max_bytes: usize,
     max_entries: usize,
 }
@@ -623,10 +629,15 @@ impl Index {
     /// what the caller should free once it has given the turn up.
     fn file_arrivals(&self, state: &mut State, limit: usize) -> (usize, Vec<Arc<Vec<u8>>>) {
         let mut retired = Vec::new();
+        let Some(pending) = self.arriving.get() else {
+            return (0, retired);
+        };
         let mut filed = 0;
-        while filed < limit
-            && let Some((id, bytes, generation)) = self.arriving.pop()
+        let mut consumed = 0;
+        while filed < limit.min(pending.entries.capacity())
+            && let Some((id, bytes, generation)) = pending.entries.pop()
         {
+            consumed += bytes.len();
             // The stripe is only written inside the turn, which this is.
             if state.front.generation(&id) == generation {
                 retired.extend(state.insert(id, bytes, self.max_bytes, self.max_entries));
@@ -637,39 +648,84 @@ impl Index {
             }
             filed += 1;
         }
+        // Keep reservations until the end of the batch. Otherwise
+        // more arrivals can replace those bytes while we still hold
+        // all the earlier evictions in the same list.
+        if consumed != 0 {
+            pending.bytes.fetch_sub(consumed, Ordering::Relaxed);
+        }
         (filed, retired)
     }
 
-    /// Files queued entries unless another thread has the turn, in which
-    /// case that thread does it.
-    ///
-    /// One call files at most `SETTLE_LIMIT` entries, so a thread is not
-    /// kept filing for as long as others keep queueing. Entries it leaves
-    /// behind are filed by the next arrival, which is why they are there.
+    /// Drain up to `SETTLE_LIMIT` entries across all turns, including
+    /// when the queue holds fewer entries than that and refills between
+    /// turns. Another arrival, delete or clear can pick up the rest.
     fn settle(&self) {
-        while !self.arriving.is_empty() {
+        let mut remaining = SETTLE_LIMIT;
+        while remaining != 0 && self.has_pending() {
             let Some(mut state) = self.try_turn() else {
                 return;
             };
-            let (filed, retired) = self.file_arrivals(&mut state, SETTLE_LIMIT);
+            let (filed, retired) = self.file_arrivals(&mut state, remaining);
             drop(state);
             drop(retired);
-            if filed == SETTLE_LIMIT {
+            if filed == 0 {
                 return;
             }
+            remaining -= filed;
         }
     }
 
     /// `generation` is the block's delete generation as it was before the
     /// backing call that produced `bytes` began.
     fn insert(&self, id: BlockId, bytes: Arc<Vec<u8>>, generation: u64) {
-        self.arriving.push((id, bytes, generation));
+        if !self.has_pending()
+            && let Some(mut state) = self.try_turn()
+        {
+            // Avoid a queue and a second eviction list on the common
+            // path. Check the delete generation under the same turn
+            // as the insertion.
+            if state.front.generation(&id) == generation {
+                let retired = state.insert(id, bytes, self.max_bytes, self.max_entries);
+                drop(state);
+                drop(retired);
+            }
+        } else {
+            let pending = self.arriving.get_or_init(|| PendingFills {
+                entries: crossbeam_queue::ArrayQueue::new(
+                    self.max_entries.min(super::MAX_WRITE_PUTS),
+                ),
+                bytes: AtomicUsize::new(0),
+            });
+            let len = bytes.len();
+            // The queue publishes its contents. Only the numeric bound
+            // depends on this counter. Release the reservation on a full
+            // queue, even if another producer won the last slot.
+            if pending
+                .bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                    n.checked_add(len).filter(|total| *total <= self.max_bytes)
+                })
+                .is_ok()
+                && pending.entries.push((id, bytes, generation)).is_err()
+            {
+                pending.bytes.fetch_sub(len, Ordering::Relaxed);
+            }
+        }
         self.settle();
     }
 
-    /// Runs `work` on the index with every queued entry filed first. The
-    /// turn may be taken by a put or a miss filing entries; that is a few
-    /// insertions, so this yields until it is free.
+    #[inline]
+    fn has_pending(&self) -> bool {
+        self.arriving
+            .get()
+            .is_some_and(|pending| !pending.entries.is_empty())
+    }
+
+    /// File at most one full queue before the exclusive action so
+    /// sustained arrivals cannot delay a delete or clear indefinitely.
+    /// A concurrent arrival that remains queued must still pass the
+    /// generation check when it is filed.
     fn exclusive<R>(&self, work: impl FnOnce(&mut State) -> R) -> R {
         let mut state = loop {
             if let Some(state) = self.try_turn() {
@@ -704,7 +760,7 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
                     front: Arc::clone(&front),
                     ..State::default()
                 }),
-                arriving: crossbeam_queue::SegQueue::new(),
+                arriving: std::sync::OnceLock::new(),
                 max_bytes,
                 max_entries,
             }),
@@ -782,8 +838,8 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
         // Serve a range directly from the backing buffer, then move that
         // buffer into the cache. Waiters borrow the same data on their turn.
         let result = read(Cow::Borrowed(&bytes));
-        // Never waits, like a put. The fill's turn is still held, so the
-        // misses sharing it look for the block only after it is queued.
+        // Give waiters a chance to use the entry before dropping the
+        // fill's turn. A saturated index can skip the cache copy.
         // A provider may have overallocated its Vec. The cache accounts
         // by length, so it must not retain any spare capacity.
         let cached = Arc::new(bytes.into_boxed_slice().into_vec());
@@ -815,8 +871,7 @@ impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
         let id = self.backing.put(bytes).await?;
         // Allocate/copy before taking the shared cache-state lock.
         if self.cacheable(bytes) {
-            // Never waits: if another thread is in the index, it files this
-            // entry on its way out.
+            // A busy index can skip the cache copy at capacity.
             self.index.insert(
                 id.clone(),
                 Arc::new(bytes.to_vec()),
@@ -931,6 +986,111 @@ mod tests {
         assert_eq!(disabled.get(&id).await.unwrap(), b"uncached");
         assert!(disabled.fills.slots.get().is_none());
         assert_eq!(Fills::new(usize::MAX).size, FILL_SLOTS);
+    }
+
+    #[test]
+    fn a_stalled_index_bounds_queued_bytes_and_entries_without_losing_puts() {
+        use futures_lite::future::block_on;
+
+        for (limit, entries, expected) in [
+            (12, 32, 3),
+            (4096, 2, 2),
+            (4096, 4096, crate::MAX_WRITE_PUTS),
+        ] {
+            let store = MemoryBlockStore::new();
+            let cache = CachedBlockStore::new(store.clone(), limit, entries);
+            let first = block_on(cache.put(b"live")).unwrap();
+            assert!(cache.index.arriving.get().is_none());
+            let hold = cache.index.try_turn().unwrap();
+            let ids = {
+                let barrier = std::sync::Barrier::new(8);
+                let cache = &cache;
+                std::thread::scope(|writers| {
+                    let mut jobs = Vec::new();
+                    for t in 0..8u32 {
+                        let barrier = &barrier;
+                        jobs.push(writers.spawn(move || {
+                            barrier.wait();
+                            (0..16)
+                                .map(|i| {
+                                    let bytes = (t * 16 + i).to_le_bytes();
+                                    let id = block_on(cache.put(&bytes)).unwrap();
+                                    (id, bytes)
+                                })
+                                .collect::<Vec<_>>()
+                        }));
+                    }
+                    jobs.into_iter()
+                        .flat_map(|j| j.join().unwrap())
+                        .collect::<Vec<_>>()
+                })
+            };
+            let pending = cache.index.arriving.get().unwrap();
+            assert_eq!(pending.entries.len(), expected);
+            assert_eq!(pending.bytes.load(Ordering::Relaxed), expected * 4);
+            drop(hold);
+            // Clear accounts for every queued entry and invalidates
+            // the prior generation. Every put still reached the store.
+            block_on(cache.clear());
+            assert_eq!(block_on(cache.stats()).resident_entries, 0);
+            assert!(pending.entries.is_empty());
+            assert_eq!(pending.bytes.load(Ordering::Relaxed), 0);
+            for (id, bytes) in ids {
+                assert_eq!(block_on(store.get(&id)).unwrap(), bytes);
+                assert_eq!(block_on(cache.get(&id)).unwrap(), bytes);
+            }
+            assert_eq!(block_on(cache.get(&first)).unwrap(), b"live");
+        }
+    }
+
+    #[test]
+    fn draining_a_batch_releases_only_its_bytes_and_rechecks_the_rest() {
+        let count = SETTLE_LIMIT * 3;
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), count * 4, count);
+        let index = &cache.index;
+        let hold = index.try_turn().unwrap();
+        for key in 0..count {
+            let id = BlockId(key.to_string());
+            let stamp = cache.front.generation(&id);
+            index.insert(id, Arc::new(vec![1; 4]), stamp);
+        }
+        drop(hold);
+        index.settle();
+        let pending = index.arriving.get().unwrap();
+        let left = count - SETTLE_LIMIT;
+        assert_eq!(pending.entries.len(), left);
+        assert_eq!(pending.bytes.load(Ordering::Relaxed), left * 4);
+        assert_eq!(cache.front.stats().resident_entries, SETTLE_LIMIT);
+
+        // A clear invalidates both the entries already filed and the
+        // remainder of the queue, including copies in other stripes.
+        index.try_turn().unwrap().invalidate_all();
+        index.exclusive(|state| assert!(state.entries.is_empty()));
+        assert!(!index.has_pending());
+        assert_eq!(pending.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn queued_entries_still_obey_invalidations_and_return_their_reservations() {
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), 8, 3);
+        let id = cache.put(b"x").await.unwrap();
+        let index = &cache.index;
+        let old = cache.front.generation(&id);
+        let mut turn = index.try_turn().unwrap();
+        for _ in 0..4 {
+            index.insert(id.clone(), Arc::new(Vec::new()), old);
+        }
+        let queue = index.arriving.get().unwrap();
+        assert_eq!(queue.entries.len(), 3);
+        assert_eq!(queue.bytes.load(Ordering::Relaxed), 0);
+        turn.invalidate(&id);
+        drop(turn);
+        index.settle();
+        assert!(!index.has_pending());
+        assert!(cache.front.hit(&id, false, <[u8]>::len).is_none());
+        index.insert(id.clone(), Arc::new(vec![1; 4]), old);
+        assert!(cache.front.hit(&id, false, <[u8]>::len).is_none());
+        assert_eq!(cache.get(&id).await.unwrap(), b"x");
     }
 
     #[tokio::test]
@@ -1826,48 +1986,73 @@ mod miss_profile {
     use super::*;
     use mount_rs_memory::MemoryBlockStore;
 
-    /// Diagnostic: eight threads reading blocks that are almost never
-    /// cached, each from its own random sequence.
     #[test]
-    #[ignore = "diagnostic; prints timings"]
+    #[ignore = "diagnostic, prints timings"]
     fn profile_concurrent_misses() {
-        let cache = Arc::new(CachedBlockStore::new(MemoryBlockStore::new(), 1 << 20, 64));
-        let ids: Vec<BlockId> = (0..4096_u32)
-            .map(|index| {
-                futures_lite::future::block_on(cache.put(&index.to_le_bytes().repeat(256))).unwrap()
-            })
+        profile_misses(8, 200_000, 1 << 20, 64);
+    }
+
+    #[test]
+    #[ignore = "diagnostic, run alone to measure peak process memory"]
+    fn profile_small_cache_with_32_readers() {
+        profile_misses(32, 32_768, 768 * 1024, 12);
+    }
+
+    // Per-thread deterministic reads from a much larger working set.
+    // Keep setup, thread creation and sorting outside the timed interval.
+    fn profile_misses(threads: usize, rounds: usize, bytes: usize, entries: usize) {
+        use futures_lite::future::block_on;
+        use std::time::Instant;
+
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), bytes, entries);
+        let ids: Vec<_> = (0..4096_u64)
+            .map(|i| block_on(cache.put(&i.to_le_bytes().repeat(128))).unwrap())
             .collect();
-        let ids = Arc::new(ids);
-        let started = std::time::Instant::now();
-        let threads: Vec<_> = (0..8_u64)
-            .map(|thread| {
-                let (cache, ids) = (cache.clone(), ids.clone());
-                std::thread::spawn(move || {
-                    let mut times = Vec::with_capacity(200_000);
+        block_on(cache.clear());
+
+        let ready = std::sync::Barrier::new(threads + 1);
+        let go = std::sync::Barrier::new(threads + 1);
+        let (mut times, elapsed) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for thread in 0..threads {
+                let (cache, ids, ready, go) = (&cache, &ids, &ready, &go);
+                workers.push(scope.spawn(move || {
+                    let mut times = Vec::with_capacity(rounds);
                     let mut buffer = [0_u8; 64];
-                    let mut random = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(thread + 1);
-                    for _ in 0..200_000 {
-                        random ^= random << 13;
-                        random ^= random >> 7;
-                        random ^= random << 17;
-                        let id = &ids[random as usize % ids.len()];
-                        let began = std::time::Instant::now();
-                        futures_lite::future::block_on(cache.read_into(id, 0, &mut buffer))
-                            .unwrap();
-                        times.push(began.elapsed());
+                    ready.wait();
+                    go.wait();
+                    for step in 0..rounds {
+                        let start = Instant::now();
+                        let mut x = (thread * rounds + step) as u64;
+                        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        let index = (x ^ (x >> 31)) as usize % ids.len();
+                        block_on(cache.read_into(&ids[index], 128, &mut buffer)).unwrap();
+                        let expected = (index as u64).to_le_bytes();
+                        assert!(buffer.chunks_exact(8).all(|word| word == expected));
+                        times.push(start.elapsed().as_nanos() as u64);
                     }
-                    times
-                })
-            })
-            .collect();
-        let mut times: Vec<_> = threads
-            .into_iter()
-            .flat_map(|thread| thread.join().unwrap())
-            .collect();
-        let elapsed = started.elapsed();
+                    (times, Instant::now())
+                }));
+            }
+            ready.wait();
+            let start = Instant::now();
+            go.wait();
+            let mut times = Vec::with_capacity(threads * rounds);
+            let mut end = start;
+            for worker in workers {
+                let (costs, finished) = worker.join().unwrap();
+                times.extend(costs);
+                end = end.max(finished);
+            }
+            (times, end - start)
+        });
         times.sort_unstable();
-        let at = |fraction: f64| times[((times.len() - 1) as f64 * fraction) as usize];
-        let stats = futures_lite::future::block_on(cache.stats());
+        let at = |fraction: f64| {
+            std::time::Duration::from_nanos(times[((times.len() - 1) as f64 * fraction) as usize])
+        };
+        let stats = block_on(cache.stats());
         eprintln!(
             "MISSES {:.0} reads/s p50 {:?} p99 {:?} p99.9 {:?} max {:?}, hits {} misses {} resident {}",
             times.len() as f64 / elapsed.as_secs_f64(),
@@ -1879,6 +2064,8 @@ mod miss_profile {
             stats.misses,
             stats.resident_entries
         );
-        assert!(stats.resident_entries <= 64);
+        assert!(stats.resident_entries <= entries);
+        assert!(stats.resident_bytes <= bytes);
+        assert_eq!(stats.backing_gets_failed, 0);
     }
 }
