@@ -2483,6 +2483,120 @@ final live bytes in four pairs and lower peak live bytes in one.
 RSS was higher in all four instrumented pairs. In the release runs,
 it was higher in two of six pairs. Sampling can miss a short peak.
 
+### Preparing immutable blocks during another commit
+
+The `safeowner` release at `c72b1bad` validates the lease before
+preparing a replacement. This can stall a second writer behind the
+first metadata commit. To isolate it, we suspended a directory
+creation inside its metadata provider. A second request could not
+issue its first block PUT even with a confirmed lease.
+
+The `overlap` experiment skipped the preparation check in
+`write_file_atomic` only for an exclusive, non-delegated owner with
+a trusted cached lease. We left batch admission, revision checks
+and the provider commit unchanged. The second writer could start
+its PUT while the first was parked. Without a cached deadline it
+still waited. Both changes became visible when the first commit resumed.
+If another owner acquired the lease instead, neither change
+published.
+
+The [first writer series](journal-alloc-writers-overlap.csv) and
+[repeat](journal-alloc-writers-againoverlap.csv) used the same
+release binaries and no block cache. A [third series](journal-alloc-writers-cacheoverlap.csv)
+used 12 entries and 768 KiB. Across all 372 runs the client checked
+544,768 PUTs, 160,734 GETs and 7,192 files after restart. The
+table covers 32 writers with one path each, 128 KiB PUTs and the
+paired journal. Rates and latencies are medians. The final two
+columns count pairs where `overlap` did better.
+
+| Cache KiB | Chunk KiB | Reuse KiB | Pairs | PUT/s before → experiment | PUT p99 ms before → experiment | Faster | Lower p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 16 | 64 | 16 | 4,758 → 4,736 | 14.39 → 13.60 | 10 | 10 |
+| 0 | 16 | 2,048 | 16 | 5,415 → 6,031 | 18.52 → 13.02 | 10 | 9 |
+| 0 | 64 | 64 | 16 | 7,454 → 6,782 | 8.99 → 11.67 | 4 | 4 |
+| 0 | 64 | 2,048 | 16 | 8,910 → 8,504 | 7.48 → 7.65 | 8 | 8 |
+| 768 | 16 | 64 | 8 | 5,143 → 5,300 | 14.92 → 12.16 | 4 | 7 |
+| 768 | 64 | 64 | 8 | 8,832 → 8,660 | 6.28 → 6.76 | 3 | 3 |
+
+The [six mixed pairs](journal-alloc-overlap-mixed.csv) used
+1,000 separate drives, one client per drive and 36 cycles. They
+verified 1,296,000 operations, 12,000 reopens and 72,000 denials.
+Median throughput went from 30,912 to 34,157 operations/s and p99
+from 118.63 to 95.03 ms. The median changes within pairs were
++4.9% and −5.0%. Throughput rose in four pairs, including a pair
+that ran at 21,156 and 42,955 operations/s. During the first two
+seconds the median rates were 33,794 and 34,084, with three wins.
+
+There was little opportunity to overlap writes within a drive
+in that mix. We kept the existing lock. On the 32-writer workload
+with 64 KiB chunks and 64 KiB reuse the experiment regressed
+both throughput and p99 in each uncached series and with the
+cache enabled.
+
+### Which allocations coincide at the peak
+
+To check the higher peaks seen during the lease change, we repeated
+the [mixed workload](journal-alloc-surges-mixed.csv) in four rounds
+with a new process and 1,000 private drives per run. Each executable
+occupied every position once. All used the same client. We checked
+1,728,000 requests, 16,000 reopens and 96,000 isolation denials.
+
+The four instrumented servers were `db6467e0` (`nativepeakold`),
+`c72b1bad` (`nativepeaklease`) and two independent experiments
+on the latter. `nativepeakoverlap` narrowed the lease check as
+described above. `nativepeakheaders` dropped the HTTP request URI
+and released unconditional request headers after routing. It saved
+the declared PUT length and kept headers for range requests and
+conditional operations.
+
+We requested samples every 10 ms instead of 100 ms. The [6,194
+snapshots](journal-alloc-surges-mixed-live.csv) had a median interval
+of 12.01 ms excluding the final partial intervals. For each run we
+took the [size breakdown at its highest total](journal-alloc-surges-mixed-peaks.csv).
+All 34 buckets at that instant sum to the observed peak. Each
+[sample range](journal-alloc-surges-mixed-ranges.csv) also gives the
+time-weighted mean, the p95 across samples and the peaks we would
+have observed by retaining every tenth sample at ten different
+offsets, always including the endpoints. The [size totals](journal-alloc-surges-mixed-sizes.csv)
+match the initial and final snapshots and the [allocation counters](journal-alloc-surges-mixed-counts.csv).
+The counter thread excluded its own storage and wrote the breakdown
+after the last sample.
+
+| Median | Before lease change | Current lease | Overlap | Release headers early |
+| --- | ---: | ---: | ---: | ---: |
+| Allocation calls/op | 81.95 | 80.21 | 80.21 | 79.99 |
+| Requested bytes/op | 61,735 | 60,470 | 60,531 | 55,605 |
+| Initial live MiB | 201.6 | 200.7 | 200.7 | 200.9 |
+| Time-weighted live MiB | 270.3 | 271.4 | 274.0 | 263.1 |
+| p95 live MiB | 282.8 | 289.8 | 298.5 | 282.9 |
+| Sampled peak live MiB | 295.9 | 297.2 | 303.1 | 284.2 |
+| Final live MiB | 237.6 | 237.1 | 237.2 | 238.7 |
+| Sampled peak server RSS MiB | 363.5 | 384.3 | 377.7 | 367.7 |
+| Instrumented operations/s | 30,518 | 30,940 | 25,043 | 16,280 |
+
+The current lease reduced allocation calls, requested bytes and
+final live memory in every pair. Its sampled peak live memory rose
+twice and fell twice, while its peak RSS rose three times. The
+difference in median live peaks narrowed from 18.0 MiB in the
+earlier session to 1.3 MiB here. Run order, sampling and the timing
+of simultaneous requests can affect these peaks. The data do not
+isolate a single cause for the difference between sessions.
+
+At the peak, the current build had a median 89.8 MiB in exact
+64 KiB allocations and 30.9 MiB in exact 128 KiB allocations.
+Releasing headers early lowered those figures to 87.5 and 22.2
+MiB. It also raised memory in exact 256 KiB allocations from
+0.25 to 3.25 MiB. The size of an allocation alone cannot identify
+its owner. These columns are separate medians and need not add up.
+
+The early release reduced requested bytes by 8.0% and lowered
+sampled peak live bytes in every pair. Final live memory increased
+in all four. Instrumented throughput fell in every pair, by a median
+23.8% within pairs. The counter measures Rust allocator calls in
+the server, including reallocations at the new size. It changes
+timing and does not measure allocator overhead, kernel buffers
+or all native-library allocations.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)
