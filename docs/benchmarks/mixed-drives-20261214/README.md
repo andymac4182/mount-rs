@@ -2363,6 +2363,126 @@ experimental combination out of the server.
   [worker events](journal-alloc-workers-long-journal.csv) and
   [host samples](journal-alloc-workers-long-host.csv).
 
+### Lease checks during slow storage operations
+
+We reproduced an unexpected owner change with a single candidate,
+an isolated Redis registry and a SQLite-backed split drive. This used
+the [cluster failover fixture](../../../crates/mount-rs-cluster/tests/failover.rs)
+with a 2 s lease, a 100 ms poll interval, a 1.5 s route TTL and
+failback disabled. The route check stopped waiting after 500 ms.
+The owner heartbeat allowed 1 s for its own renewal.
+
+In a temporary test we waited for the route to be published, then held
+`BEGIN IMMEDIATE` on a separate connection to `meta.db` for 775 ms
+and rolled it back without changing any rows. We sampled the published
+route and the supervisor's events 4 s after the helper exited.
+[All eight runs](lease-delay.csv) used separate directories. The lock
+and helper times are elapsed milliseconds since the initial route check.
+
+| Build | Trials | Lease losses | Open attempts per trial | Initial → final fence |
+| --- | ---: | ---: | ---: | ---: |
+| `batchonly` at `db6467e0` | 3 | 3 | 6 | 1 → 2 |
+| `safeowner` | 5 | 0 | 1 | 1 → 1 |
+
+The SQLite worker could finish a renewal after the route check
+stopped waiting. The worker changed the stored expiry. The next
+check still held the old expiry, so an exact comparison failed even
+though there was no competing writer. The same change of fence had
+appeared in CI with failback disabled. The CI trace did not establish
+what caused that occurrence.
+
+The new code keeps one provider operation under the drive's lease
+lock. A later caller can finish an interrupted renewal or recovery.
+Before trusting a delayed result, it checks the returned token with
+storage again. The heartbeat timeout still fails the drive closed.
+Shutdown keeps the lease lock through release.
+
+The [chunked filesystem tests](../../../filesystems/mount-rs-chunked/src/lib.rs)
+use a manual clock to interrupt a check before renewal, after its
+commit, after reacquisition and after loading the revision. They
+repeat cancellation and verify that a real successor fences out the
+old owner. A second test races a check with release and retries an
+interrupted shutdown.
+
+#### Mixed requests with the lease fix
+
+We compared the two release builds on the same 1,000-drive
+workload with setting C. The client, journal, cache and storage
+settings were unchanged. In each of [six pairs](journal-alloc-renewal-mixed.csv)
+the client made 36 cycles per drive. The order was balanced.
+We checked 1,296,000 timed requests, 12,000 reopens and 72,000
+cross-drive denials. Every client completed at least 80 requests
+in the first two seconds of every run.
+
+| Median across runs | Before | After |
+| --- | ---: | ---: |
+| Mixed operations/s | 46,131 | 46,268 |
+| First two seconds, operations/s | 45,875 | 46,098 |
+| Overall p99 ms | 54.16 | 47.65 |
+| PUT p99 ms | 57.97 | 51.27 |
+| GET p99 ms | 11.87 | 11.04 |
+| DELETE p99 ms | 46.80 | 46.04 |
+| Sampled peak server RSS MiB | 349.9 | 347.6 |
+
+The fix raised throughput in three of six pairs. It lowered p99 in
+four, with a median change of −6.0% within pairs. Neither variant
+had a competing writer or injected delay during these runs. Use the
+[original comparison](#rechecking-the-smaller-cache-against-the-original)
+for the gain over the original server defaults.
+
+#### Writer timing and memory during lease checks
+
+We repeated the [writer comparison](journal-alloc-writers-owner.csv)
+with [the same binaries](journal-alloc-writers-againowner.csv) after
+the first series showed a higher tail latency for 16 KiB chunks.
+The two series covered 409,600 PUTs, 98,335 verified reads and
+5,728 files checked after reopening. Each column below is a median
+over both series. Each row uses 32 writers sending 128 KiB per PUT,
+the journal with paired checkpoints and no RAM block cache.
+The shared-file cases include four readers. The last two columns
+count pairs in which the new release did better.
+
+| Path | Chunk KiB | Reuse KiB | Pairs | PUT/s before → after | PUT p99 ms before → after | Faster | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Own | 16 | 64 | 16 | 5,771 → 5,650 | 10.13 → 10.40 | 6 | 3 |
+| Own | 16 | 2,048 | 16 | 7,881 → 7,813 | 8.99 → 8.92 | 5 | 8 |
+| Own | 64 | 64 | 16 | 9,090 → 8,999 | 6.00 → 5.85 | 6 | 9 |
+| Own | 64 | 2,048 | 16 | 9,802 → 9,829 | 6.24 → 6.19 | 10 | 7 |
+| Own | 4 | 2,048 | 12 | 4,246 → 4,231 | 15.33 → 15.24 | 2 | 7 |
+| Shared | 16 | 64 | 12 | 2,198 → 2,215 | 15.89 → 15.54 | 6 | 6 |
+| Shared | 64 | 64 | 12 | 3,174 → 3,189 | 11.25 → 11.12 | 6 | 9 |
+
+For the first row p99 went from 10.93 to 14.20 ms in the first
+series and from 9.22 to 9.46 ms in the repeat. The median change
+within pairs across the series was +6.6%. With 4 KiB chunks, the
+median throughput change within pairs was −1.4%. The reliability
+fix does not provide a consistent increase in write throughput.
+
+The lease check now shares the lease object, including the owner
+name. A provider renewal allocates one future that can outlive the
+request. Recovery allocates its larger state only on a stale-token
+error. The [instrumented comparison](journal-alloc-gatealloc-mixed.csv)
+used the same 1,000 private drives and mix as the release comparison.
+It checked 864,000 operations, 8,000 reopens and 48,000 denials in
+four pairs.
+
+| Median | Before | After |
+| --- | ---: | ---: |
+| Allocation calls/op | 81.98 | 80.23 |
+| Requested bytes/op | 61,663 | 60,369 |
+| Initial live MiB | 201.6 | 200.7 |
+| Peak live MiB sampled every 100 ms | 277.5 | 295.5 |
+| Final live MiB | 237.7 | 236.9 |
+| Sampled peak server RSS MiB | 359.4 | 373.2 |
+
+The [counters](journal-alloc-gatealloc-mixed-counts.csv) and
+[size buckets](journal-alloc-gatealloc-mixed-sizes.csv) show fewer
+calls and fewer bytes requested in all four pairs. The
+[live samples](journal-alloc-gatealloc-mixed-live.csv) show lower
+final live bytes in four pairs and lower peak live bytes in one.
+RSS was higher in all four instrumented pairs. In the release runs,
+it was higher in two of six pairs. Sampling can miss a short peak.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)

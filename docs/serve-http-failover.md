@@ -106,6 +106,14 @@ router and public listener, and only then publishes the route, carrying the
 fence the lease returned. Every `poll_interval_ms` it checks that the lease
 is still held with that fence.
 
+A route check can stop waiting before the storage worker finishes.
+The worker may already have changed the expiry, which is part of the
+token the provider compares. The drive keeps at most one renewal
+in flight. The next caller that needs a renewal finishes that operation
+and validates the returned token again with storage. A late reply alone
+cannot extend the read window or authorize a write.
+Shutdown serializes its final refresh and release against route checks.
+
 - The lease is lost, or was re-acquired under a new fence, or a route with a
   higher fence is found in Redis: go to RELEASING.
 - Redis is unreachable: keep the lease and keep serving requests that arrive
@@ -272,14 +280,18 @@ whichever statement of the open it came from. Such an open is retried after
 `poll_interval_ms` like any other, without the back-off of `open_failed`,
 and is logged as `lease_held`. No test provokes one.
 
-**Choosing `lease_ttl_ms`.** The owner renews every eighth of the lease and
-gives each renewal as long again; a renewal that takes longer fails the
-drive closed, and the node releases it and becomes a standby again. On
-TiDB a renewal is one pessimistic transaction of four round trips to one
-`tidb-server`, so `lease_ttl_ms / 8` is the longest stall of TiDB (a
-`tidb-server` restart behind a load balancer, a TiKV leader election) that
-an owner rides out without giving its drive up, and `lease_ttl_ms` itself
-is how long a crashed owner's drive stays unavailable.
+**Choosing `lease_ttl_ms`.** With the default read lease window, the
+owner sends a heartbeat every eighth of the lease, capped at 30 s.
+An explicit `read_lease_cache_window_ms` sets the interval to half the
+configured window. Zero disables the heartbeat. The heartbeat normally
+allows one interval for renewal. On shorter leases it allows at least
+1 s, capped at half the lease. A heartbeat that times out fails the
+drive closed. The node releases it and becomes a standby again.
+
+On TiDB a renewal is one pessimistic transaction of four round trips
+to one `tidb-server`. Allow time for a server restart or leader election
+when choosing this timeout. After a crash, a standby may have to wait
+up to `lease_ttl_ms` for the old lease to expire.
 
 - The default, 240 s, rides out a 30 s stall and recovers from a crash in
   about four minutes. Keep it unless that recovery time is too long.

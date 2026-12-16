@@ -1534,6 +1534,10 @@ enum ReuseWorker {
     Stopped,
 }
 
+// A cancelled operation may already have changed the expiry at the
+// provider. Keep that one reply under the same gate as publication.
+type PendingRenewal = Option<futures_util::future::BoxFuture<'static, Result<WriterLease>>>;
+
 struct ChunkedInner<M, B>
 where
     M: MetadataStore,
@@ -1552,7 +1556,7 @@ where
     state: StateCell,
     /// Replaced only under `lease_gate`; read without any lock.
     lease: arc_swap::ArcSwapOption<WriterLease>,
-    lease_gate: AsyncGate,
+    lease_gate: mount_rs_core::turn_gate::TurnLock<PendingRenewal>,
     lease_renewed: AtomicBool,
     /// What the lock-free paths may trust about `lease`. Written only while
     /// `lease` is updated.
@@ -1770,7 +1774,7 @@ where
                     closed: false,
                 }),
                 lease: arc_swap::ArcSwapOption::empty(),
-                lease_gate: AsyncGate::new(),
+                lease_gate: Default::default(),
                 lease_renewed: AtomicBool::new(false),
                 lease_trust: LeaseTrust::default(),
                 preparing_mutations: Arc::new(AtomicUsize::new(0)),
@@ -2328,7 +2332,7 @@ where
                             closed: false,
                         }),
                         lease: arc_swap::ArcSwapOption::empty(),
-                        lease_gate: AsyncGate::new(),
+                        lease_gate: Default::default(),
                         lease_renewed: AtomicBool::new(false),
                         lease_trust: LeaseTrust::default(),
                         preparing_mutations: Arc::new(AtomicUsize::new(0)),
@@ -2416,7 +2420,7 @@ where
                     closed: false,
                 }),
                 lease: arc_swap::ArcSwapOption::from_pointee(lease.clone()),
-                lease_gate: AsyncGate::new(),
+                lease_gate: Default::default(),
                 lease_renewed: AtomicBool::new(false),
                 lease_trust: LeaseTrust::default(),
                 preparing_mutations: Arc::new(AtomicUsize::new(0)),
@@ -2463,16 +2467,23 @@ where
                     return;
                 };
                 let filesystem = Self { inner };
-                let _lease_gate = filesystem.inner.lease_gate.lock().await;
+                let mut pending = filesystem.inner.lease_gate.lock().await;
                 match filesystem.lock_state() {
                     Ok(state) if state.failure.is_none() && !state.closed => {}
                     _ => return,
                 }
-                match tokio::time::timeout(renewal_limit, filesystem.renew_lease_inner(true)).await
+                match tokio::time::timeout(
+                    renewal_limit,
+                    filesystem.renew_lease_inner(&mut pending, true),
+                )
+                .await
                 {
                     Ok(Ok(_)) => {}
                     Ok(Err(_)) => return,
                     Err(_) => {
+                        // The owner's own deadline is final. Never replay
+                        // a timed-out heartbeat during shutdown.
+                        *pending = None;
                         filesystem.fail_closed(
                             FsError::new(ErrorCode::Estale)
                                 .with_syscall("lease-renew-timeout")
@@ -2627,8 +2638,12 @@ where
         // last operation was slow. `renew_lease` safely reacquires the next
         // fence when our lease expired without another owner publishing a
         // revision; a fenced instance still fails closed.
-        let refresh = if !already_closed && self.current_lease().is_some() {
-            self.validate_lease().await
+        // A route check can run outside the operation and lifecycle
+        // gates. Keep the lease gate through release so no check replaces
+        // the exact token between the final refresh and its release.
+        let mut pending = self.inner.lease_gate.lock().await;
+        let refresh = if !already_closed && self.inner.lease.load().is_some() {
+            self.renew_lease_inner(&mut pending, true).await.map(|_| ())
         } else {
             Ok(())
         };
@@ -2648,7 +2663,7 @@ where
         match self.inner.metadata.release_writer(&lease).await {
             Ok(()) => {
                 self.cache_lease_deadline(None);
-                self.set_lease(None);
+                self.inner.lease.store(None);
                 refresh
             }
             Err(error) => Err(self.fail_closed(with_context(error, "lease-release", None))),
@@ -2823,12 +2838,16 @@ where
             .map_err(|_| FsError::new(ErrorCode::Eio).with_message("chunked state lock poisoned"))
     }
 
-    fn current_lease(&self) -> Option<WriterLease> {
-        self.inner.lease.load().as_deref().cloned()
+    fn current_lease(&self) -> Option<Arc<WriterLease>> {
+        self.inner.lease.load_full()
     }
 
-    fn set_lease(&self, lease: Option<WriterLease>) {
-        self.inner.lease.store(lease.map(Arc::new));
+    fn confirm_lease(&self, lease: WriterLease) -> Arc<WriterLease> {
+        let lease = Arc::new(lease);
+        self.inner.lease.store(Some(Arc::clone(&lease)));
+        self.inner.lease_renewed.store(true, Ordering::Release);
+        self.cache_lease_deadline(Some(&lease));
+        lease
     }
 
     fn snapshot(&self) -> Result<(Namespace, u64)> {
@@ -3550,9 +3569,9 @@ where
         Ok(())
     }
 
-    async fn renew_lease(&self) -> Result<WriterLease> {
-        let _lease_gate = self.inner.lease_gate.lock().await;
-        self.renew_lease_inner(false).await
+    async fn renew_lease(&self) -> Result<Arc<WriterLease>> {
+        let mut pending = self.inner.lease_gate.lock().await;
+        self.renew_lease_inner(&mut pending, false).await
     }
 
     /// Publish (or revoke) the instant up to which `lease_is_cached` may
@@ -3571,9 +3590,9 @@ where
         }
     }
 
-    /// Exactly the cached-lease predicate of `renew_lease_inner(false)`, as
-    /// one atomic load. It must stay equivalent to that predicate: a
-    /// serialized renewal in flight does not shorten the lease it replaces.
+    /// The cached lease deadline checked by `renew_lease_inner`, as
+    /// one atomic load. A renewal in flight does not shorten the
+    /// previous deadline. Only a confirmed renewal extends it.
     fn lease_is_cached(&self) -> bool {
         self.inner
             .lease_trust
@@ -3776,12 +3795,21 @@ where
         if self.inner.options.concurrent_writes {
             return self.refresh_concurrent_namespace().await;
         }
-        let _lease_gate = self.inner.lease_gate.lock().await;
-        self.renew_lease_inner(true).await.map(|_| ())
+        let mut pending = self.inner.lease_gate.lock().await;
+        self.renew_lease_inner(&mut pending, true).await.map(|_| ())
     }
 
-    async fn renew_lease_inner(&self, force: bool) -> Result<WriterLease> {
-        let current = self
+    async fn renew_lease_inner(
+        &self,
+        pending: &mut PendingRenewal,
+        force: bool,
+    ) -> Result<Arc<WriterLease>> {
+        // A cancelled release leaves the token for a shutdown retry.
+        // It no longer grants permission to extend the lease.
+        if self.inner.state.locked_reads.load(Ordering::Acquire) && self.lock_state()?.closed {
+            return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
+        }
+        let mut current = self
             .current_lease()
             .ok_or_else(|| FsError::new(ErrorCode::Ebadf).with_message("writer lease released"))?;
         // A provider renewal is a serialized metadata transaction. Avoid
@@ -3794,42 +3822,74 @@ where
         let margin_ms = u64::try_from(margin.as_millis()).unwrap_or(u64::MAX);
         let now = u64::try_from(now_ms()).unwrap_or(0);
         if !force
+            && pending.is_none()
             && self.inner.lease_renewed.load(Ordering::Acquire)
             && current.expires_at_ms > now.saturating_add(margin_ms)
         {
             return Ok(current);
         }
-        let renewed = match self
-            .inner
-            .metadata
-            .renew_writer(&current, self.inner.options.lease_ttl)
-            .await
-        {
-            Ok(renewed) => renewed,
-            Err(error) if error.code == ErrorCode::Estale => {
-                return self.reacquire_expired_lease(current).await;
+        loop {
+            let resuming = pending.is_some();
+            let renewal = pending.get_or_insert_with(|| {
+                // Only the slow path needs an owned future. The provider
+                // and token must outlive the caller, without the future
+                // holding an owning reference back to this filesystem.
+                let metadata = Arc::clone(&self.inner.metadata);
+                let lease = Arc::clone(&current);
+                let ttl = self.inner.options.lease_ttl;
+                let inner = Arc::downgrade(&self.inner);
+                Box::pin(async move {
+                    match metadata.renew_writer(&lease, ttl).await {
+                        Ok(renewed) => Ok(renewed),
+                        Err(error) if error.code == ErrorCode::Estale => {
+                            // Keep the larger recovery state out of the
+                            // ordinary renewal allocation.
+                            Box::pin(Self::reacquire_expired_lease(
+                                &metadata,
+                                inner,
+                                lease.fence,
+                                ttl,
+                            ))
+                            .await
+                        }
+                        Err(error) => Err(with_context(error, "lease-renew", None)),
+                    }
+                })
+            });
+            let result = renewal.await;
+            *pending = None;
+            let renewed = result.map_err(|error| self.fail_closed(error))?;
+            if !resuming {
+                return Ok(self.confirm_lease(renewed));
             }
-            Err(error) => {
-                return Err(self.fail_closed(with_context(error, "lease-renew", None)));
-            }
-        };
-        self.set_lease(Some(renewed.clone()));
-        self.inner.lease_renewed.store(true, Ordering::Release);
-        self.cache_lease_deadline(Some(&renewed));
-        Ok(renewed)
+            // A reply left by a cancelled caller could already be stale.
+            // Carry its exact expiry into a fresh validation. Never extend
+            // read trust or authorize a publication from that reply.
+            current = Arc::new(renewed);
+            self.inner.lease.store(Some(Arc::clone(&current)));
+        }
     }
 
     /// Recover only an expired lease that no other writer has fenced past.
     /// The provider's revision and fencing token are the recovery boundary:
     /// if either changed, this instance cannot safely continue using its
     /// in-memory namespace and is failed closed.
-    async fn reacquire_expired_lease(&self, current: WriterLease) -> Result<WriterLease> {
-        let acquired = match self
-            .inner
-            .metadata
-            .acquire_writer(&self.inner.options.owner, self.inner.options.lease_ttl)
-            .await
-        {
+    async fn reacquire_expired_lease(
+        metadata: &M,
+        inner: std::sync::Weak<ChunkedInner<M, B>>,
+        previous_fence: u64,
+        ttl: Duration,
+    ) -> Result<WriterLease> {
+        // The gate owns this future if the caller is cancelled. Only take
+        // strong references for synchronous access to local state.
+        let filesystem = || {
+            inner
+                .upgrade()
+                .map(|inner| Self { inner })
+                .ok_or_else(|| FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"))
+        };
+        let owner = filesystem()?.inner.options.owner.clone();
+        let acquired = match metadata.acquire_writer(&owner, ttl).await {
             Ok(acquired) => acquired,
             Err(error) => {
                 let error = if error.code == ErrorCode::Eagain {
@@ -3839,71 +3899,60 @@ where
                 } else {
                     with_context(error, "lease-acquire", None)
                 };
-                return Err(self.fail_closed(error));
+                return Err(error);
             }
         };
 
-        let fence_decision = classify_reacquired_fence(current.fence, acquired.fence);
+        let fence_decision = classify_reacquired_fence(previous_fence, acquired.fence);
         if fence_decision == ReacquiredFence::Overflow {
-            let _ = self.inner.metadata.release_writer(&acquired).await;
-            return Err(self.fail_closed(
-                FsError::new(ErrorCode::Eoverflow)
-                    .with_syscall("lease-acquire")
-                    .with_message("writer lease fence overflow"),
-            ));
+            let _ = metadata.release_writer(&acquired).await;
+            return Err(FsError::new(ErrorCode::Eoverflow)
+                .with_syscall("lease-acquire")
+                .with_message("writer lease fence overflow"));
         }
-        if fence_decision != ReacquiredFence::Next || acquired.owner != self.inner.options.owner {
-            let _ = self.inner.metadata.release_writer(&acquired).await;
-            return Err(self.fail_closed(
-                FsError::new(ErrorCode::Estale)
-                    .with_syscall("lease-acquire")
-                    .with_message("writer lease was fenced by another owner"),
-            ));
+        if fence_decision != ReacquiredFence::Next || acquired.owner != owner {
+            let _ = metadata.release_writer(&acquired).await;
+            return Err(FsError::new(ErrorCode::Estale)
+                .with_syscall("lease-acquire")
+                .with_message("writer lease was fenced by another owner"));
         }
 
-        let loaded = match self.inner.metadata.load().await {
+        let loaded = match metadata.load().await {
             Ok(loaded) => loaded,
             Err(error) => {
-                let _ = self.inner.metadata.release_writer(&acquired).await;
-                return Err(self.fail_closed(with_context(error, "metadata-load", None)));
+                let _ = metadata.release_writer(&acquired).await;
+                return Err(with_context(error, "metadata-load", None));
             }
         };
         if let Err(error) = loaded.validate() {
-            let _ = self.inner.metadata.release_writer(&acquired).await;
-            return Err(self.fail_closed(with_context(error, "metadata-validate", None)));
+            let _ = metadata.release_writer(&acquired).await;
+            return Err(with_context(error, "metadata-validate", None));
         }
-        let state_result = match self.lock_state() {
-            Ok(state) => {
-                if let Some(error) = &state.failure {
-                    Err(error.clone())
-                } else if state.closed {
-                    Err(FsError::new(ErrorCode::Ebadf)
-                        .with_syscall("lease-acquire")
-                        .with_message("filesystem is closed"))
-                } else {
-                    Ok(state.persisted_revision)
-                }
+        let state_result = filesystem().and_then(|fs| {
+            let state = fs.lock_state()?;
+            if let Some(error) = &state.failure {
+                Err(error.clone())
+            } else if state.closed {
+                Err(FsError::new(ErrorCode::Ebadf)
+                    .with_syscall("lease-acquire")
+                    .with_message("filesystem is closed"))
+            } else {
+                Ok(state.persisted_revision)
             }
-            Err(error) => Err(error),
-        };
+        });
         let local_revision = match state_result {
             Ok(revision) => revision,
             Err(error) => {
-                let _ = self.inner.metadata.release_writer(&acquired).await;
-                return Err(self.fail_closed(error));
+                let _ = metadata.release_writer(&acquired).await;
+                return Err(error);
             }
         };
         if loaded.revision != local_revision {
-            let _ = self.inner.metadata.release_writer(&acquired).await;
-            return Err(self.fail_closed(
-                FsError::new(ErrorCode::Eagain)
-                    .with_syscall("lease-acquire")
-                    .with_message("metadata changed while the writer lease was expired"),
-            ));
+            let _ = metadata.release_writer(&acquired).await;
+            return Err(FsError::new(ErrorCode::Eagain)
+                .with_syscall("lease-acquire")
+                .with_message("metadata changed while the writer lease was expired"));
         }
-        self.set_lease(Some(acquired.clone()));
-        self.inner.lease_renewed.store(true, Ordering::Release);
-        self.cache_lease_deadline(Some(&acquired));
         Ok(acquired)
     }
 
@@ -4182,8 +4231,8 @@ where
         // lease gate from validation through commit so the idle-owner
         // heartbeat cannot renew (and so replace) the token in between, which
         // would fail a healthy owner closed with a stale fence.
-        let _lease_gate = self.inner.lease_gate.lock().await;
-        let lease = self.renew_lease_inner(false).await?;
+        let mut pending = self.inner.lease_gate.lock().await;
+        let lease = self.renew_lease_inner(&mut pending, false).await?;
         let mut publication = PublicationGuard::new(&self.inner.state);
         let candidate = namespace.clone();
         let revision = match self
@@ -10715,6 +10764,15 @@ mod tests {
     }
 
     impl LeaseCountingMetadataStore {
+        fn new(inner: MemoryMetadataStore) -> Self {
+            Self {
+                inner,
+                active_renewals: Arc::default(),
+                max_active_renewals: Arc::default(),
+                renewals: Arc::default(),
+            }
+        }
+
         fn record_max_active(&self, active: usize) {
             let mut observed = self.max_active_renewals.load(Ordering::SeqCst);
             while active > observed {
@@ -10738,11 +10796,15 @@ mod tests {
         }
 
         async fn load(&self) -> Result<LoadedMetadata> {
-            self.inner.load().await
+            let loaded = self.inner.load().await?;
+            cooperative_yield().await;
+            Ok(loaded)
         }
 
         async fn acquire_writer(&self, owner: &str, ttl: Duration) -> Result<WriterLease> {
-            self.inner.acquire_writer(owner, ttl).await
+            let lease = self.inner.acquire_writer(owner, ttl).await?;
+            cooperative_yield().await;
+            Ok(lease)
         }
 
         async fn renew_writer(&self, lease: &WriterLease, ttl: Duration) -> Result<WriterLease> {
@@ -10751,11 +10813,15 @@ mod tests {
             self.renewals.fetch_add(1, Ordering::SeqCst);
             cooperative_yield().await;
             let result = self.inner.renew_writer(lease, ttl).await;
+            // Model a worker that has committed but has yet to deliver
+            // the new expiry to the requesting task.
+            cooperative_yield().await;
             self.active_renewals.fetch_sub(1, Ordering::SeqCst);
             result
         }
 
         async fn release_writer(&self, lease: &WriterLease) -> Result<()> {
+            cooperative_yield().await;
             self.inner.release_writer(lease).await
         }
 
@@ -11015,12 +11081,7 @@ mod tests {
 
     #[test]
     fn exclusive_writeback_sync_uses_one_forced_provider_lease_check() {
-        let metadata = LeaseCountingMetadataStore {
-            inner: MemoryMetadataStore::new(),
-            active_renewals: Arc::new(AtomicUsize::new(0)),
-            max_active_renewals: Arc::new(AtomicUsize::new(0)),
-            renewals: Arc::new(AtomicUsize::new(0)),
-        };
+        let metadata = LeaseCountingMetadataStore::new(MemoryMetadataStore::new());
         let fs = block_on(ChunkedFs::open(
             metadata.clone(),
             MemoryBlockStore::new(),
@@ -11198,8 +11259,8 @@ mod tests {
         assert!(metadata.publishing.load(Ordering::SeqCst));
         // The idle-owner heartbeat: a forced renewal under the lease gate.
         let mut heartbeat = Box::pin(async {
-            let _lease_gate = fs.inner.lease_gate.lock().await;
-            fs.renew_lease_inner(true).await
+            let mut pending = fs.inner.lease_gate.lock().await;
+            fs.renew_lease_inner(&mut pending, true).await
         });
         assert!(
             matches!(
@@ -12039,14 +12100,141 @@ mod tests {
     }
 
     #[test]
+    fn a_fence_check_cannot_renew_the_token_being_released() {
+        for cancel in [false, true] {
+            let clock = Arc::new(ManualClock::new(10));
+            let store =
+                LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(clock.clone()));
+            let fs = block_on(ChunkedFs::open(
+                store.clone(),
+                MemoryBlockStore::new(),
+                options("releasing"),
+            ))
+            .unwrap();
+            let mut context = Context::from_waker(Waker::noop());
+            let mut shutdown = Box::pin(fs.shutdown());
+            // Closing the state precedes the yield in release_writer.
+            for _ in 0..10 {
+                assert!(shutdown.as_mut().poll(&mut context).is_pending());
+                if fs.lock_state().unwrap().closed {
+                    break;
+                }
+            }
+            assert!(fs.lock_state().unwrap().closed);
+            let before = store.renewals.load(Ordering::SeqCst);
+            assert!(clock.advance_ms(250));
+            let mut check = Box::pin(fs.checked_owner_fence());
+            if cancel {
+                drop(shutdown);
+                assert!(block_on(check).is_err());
+                block_on(fs.shutdown()).unwrap();
+            } else {
+                // Give an unguarded check enough polls to finish a renewal.
+                let mut finished = false;
+                for _ in 0..4 {
+                    if let Poll::Ready(reply) = check.as_mut().poll(&mut context) {
+                        assert!(reply.is_err());
+                        finished = true;
+                        break;
+                    }
+                }
+                block_on(shutdown).unwrap();
+                if !finished {
+                    assert!(block_on(check).is_err());
+                }
+            }
+            assert_eq!(store.renewals.load(Ordering::SeqCst), before);
+            let next =
+                block_on(store.inner.acquire_writer("next", Duration::from_secs(10))).unwrap();
+            block_on(store.inner.release_writer(&next)).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancelling_a_fence_check_after_provider_commit_preserves_the_lease() {
+        // Poll before the provider call, after it commits, after a
+        // replacement lease is acquired, and after loading its revision.
+        for (polls, expired) in [(1, false), (2, false), (3, true), (4, true)] {
+            for successor in [false, true] {
+                let clock = Arc::new(ManualClock::new(10));
+                let store =
+                    LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(clock.clone()));
+                let fs = block_on(ChunkedFs::open(
+                    store.clone(),
+                    MemoryBlockStore::new(),
+                    options("primary"),
+                ))
+                .unwrap();
+                let old = fs.current_lease().unwrap();
+                assert!(clock.advance_ms(if expired { 10_000 } else { 250 }));
+                let mut context = Context::from_waker(Waker::noop());
+                let mut check = Box::pin(fs.checked_owner_fence());
+                for _ in 0..polls {
+                    assert!(check.as_mut().poll(&mut context).is_pending());
+                }
+                drop(check);
+                let fence = old.fence + u64::from(expired);
+                if polls >= 2 {
+                    assert_eq!(
+                        block_on(store.inner.renew_writer(&old, Duration::from_secs(10)))
+                            .unwrap_err()
+                            .code,
+                        ErrorCode::Estale
+                    );
+                }
+                if expired {
+                    assert_eq!(
+                        block_on(store.inner.acquire_writer("other", Duration::from_secs(10)))
+                            .unwrap_err()
+                            .code,
+                        ErrorCode::Eagain
+                    );
+                }
+                if successor {
+                    assert!(clock.advance_ms(10_001));
+                    let next = block_on(
+                        store
+                            .inner
+                            .acquire_writer("successor", Duration::from_secs(10)),
+                    )
+                    .unwrap();
+                    assert_eq!(next.fence, fence + 1);
+                    let error = block_on(fs.checked_owner_fence()).unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Estale);
+                    assert!(block_on(fs.write_file("/blocked", b"lost")).is_err());
+                    block_on(store.inner.release_writer(&next)).unwrap();
+                } else {
+                    assert!(clock.advance_ms(250));
+                    // A second cancelled check must not lose the first
+                    // operation or issue overlapping provider requests.
+                    let mut second = Box::pin(fs.checked_owner_fence());
+                    assert!(second.as_mut().poll(&mut context).is_pending());
+                    drop(second);
+                    assert_eq!(block_on(fs.checked_owner_fence()).unwrap(), fence);
+                    assert_eq!(store.max_active_renewals.load(Ordering::SeqCst), 1);
+                    assert_eq!(
+                        fs.current_lease().unwrap().expires_at_ms,
+                        old.expires_at_ms + if expired { 10_250 } else { 500 }
+                    );
+                    block_on(fs.write_file("/after", b"held")).unwrap();
+                    block_on(fs.shutdown()).unwrap();
+                    let next = block_on(
+                        store
+                            .inner
+                            .acquire_writer("successor", Duration::from_secs(10)),
+                    )
+                    .unwrap();
+                    assert_eq!(next.fence, fence + 1);
+                    block_on(store.inner.release_writer(&next)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn concurrent_operation_lease_renewals_share_one_serialized_provider_call() {
         const PARTICIPANTS: usize = 16;
-        let metadata = LeaseCountingMetadataStore {
-            inner: MemoryMetadataStore::new(),
-            active_renewals: Arc::new(AtomicUsize::new(0)),
-            max_active_renewals: Arc::new(AtomicUsize::new(0)),
-            renewals: Arc::new(AtomicUsize::new(0)),
-        };
+        let metadata = LeaseCountingMetadataStore::new(MemoryMetadataStore::new());
         let filesystem = block_on(ChunkedFs::open(
             metadata.clone(),
             MemoryBlockStore::new(),
