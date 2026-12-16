@@ -8,6 +8,11 @@ the machine with the server. IOPS counts completed application operations.
 Each process uses temporary storage. The results exclude client setup,
 post-run checks and shutdown from timed throughput.
 
+[Further allocation checks](allocation-checks.md) compare
+the Rust counters with the macOS allocator and process RSS.
+They also cover [refilling a queue during a write batch](allocation-checks.md#bounding-a-write-batch-while-the-queue-refills)
+under 32 writers.
+
 ## Paired checkpoints for small drives
 
 ### Original defaults, SQLite WAL and paired checkpoints

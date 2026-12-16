@@ -2774,6 +2774,14 @@ With 32 writers sharing a file and four readers, no block cache
 and 64 KiB chunks, the experiment raised median PUT p99 from
 16.97 to 19.81 ms across twelve pairs.
 
+A [16-run follow-up](benchmarks/mixed-drives-20261214/allocation-checks.md#buffer-allocation-and-resident-memory)
+sampled live Rust bytes, the macOS allocator and process RSS
+during the same requests. Combining the earlier header change
+with a limit on HTTP/1 socket reads reduced requested bytes
+from 60,472 to 50,022 per operation. Peak live Rust memory fell
+from 299 to 271 MiB. Median peak RSS rose from 393 to 455 MiB.
+We kept the existing HTTP/1 reader.
+
 #### Do fewer allocations improve write latency?
 
 [Release builds with allocation counting disabled](benchmarks/mixed-drives-20261214/README.md#checking-the-write-path-without-allocation-counters)
