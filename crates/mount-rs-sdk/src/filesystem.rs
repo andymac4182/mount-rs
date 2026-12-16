@@ -584,23 +584,23 @@ async fn complete_migration_after_teardown(
 }
 
 fn validate_concurrent_split_options(options: &SplitOptions) -> Result<()> {
-    if matches!(&options.metadata, StoreConfig::LocalJournal { .. })
-        || matches!(&options.blocks, StoreConfig::LocalJournal { .. })
-    {
-        if options.metadata != options.blocks
+    let local_journal = matches!(&options.metadata, StoreConfig::LocalJournal { .. })
+        || matches!(&options.blocks, StoreConfig::LocalJournal { .. });
+    if local_journal
+        && (options.metadata != options.blocks
             || options.concurrent_writes
             || options.writeback
             || options.delegated
-            || options.inode_updates
-        {
-            return Err(FsError::new(ErrorCode::Einval)
-                .with_message("a local journal requires a matching pair and synchronous, single-owner publication"));
-        }
-        #[cfg(unix)]
-        if options.chunk_size_bytes > mount_rs_journal::MAX_BLOCK_BYTES {
-            return Err(FsError::new(ErrorCode::Einval)
-                .with_message("local journal chunks cannot exceed 16 MiB"));
-        }
+            || options.inode_updates)
+    {
+        return Err(FsError::new(ErrorCode::Einval).with_message(
+            "a local journal requires a matching pair and synchronous, single-owner publication",
+        ));
+    }
+    #[cfg(unix)]
+    if local_journal && options.chunk_size_bytes > mount_rs_journal::MAX_BLOCK_BYTES {
+        return Err(FsError::new(ErrorCode::Einval)
+            .with_message("local journal chunks cannot exceed 16 MiB"));
     }
     if options.inode_updates
         && (!options.concurrent_writes || options.delegated || options.writeback)

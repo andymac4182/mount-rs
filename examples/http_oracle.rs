@@ -32,7 +32,7 @@ impl FixedMtimeDriver {
         Self { inner }
     }
 
-    fn fix_stats(&self, path: &str, mut stats: Stats) -> Stats {
+    fn fix_stats(&self, path: &str, stats: Stats) -> Stats {
         // The S3 gateway uses the upload-directory mtime to reap abandoned
         // multipart uploads. Keep that one private directory timestamp live
         // in the parity fixture; public objects and staged part files still
@@ -45,11 +45,66 @@ impl FixedMtimeDriver {
         if private_multipart_directory {
             return stats;
         }
-        stats.atime_ms = FIXED_MTIME_MS;
-        stats.mtime_ms = FIXED_MTIME_MS;
-        stats.ctime_ms = FIXED_MTIME_MS;
-        stats.birthtime_ms = FIXED_MTIME_MS;
-        stats
+        fixed_times(stats)
+    }
+}
+
+fn fixed_times(mut stats: Stats) -> Stats {
+    stats.atime_ms = FIXED_MTIME_MS;
+    stats.mtime_ms = FIXED_MTIME_MS;
+    stats.ctime_ms = FIXED_MTIME_MS;
+    stats.birthtime_ms = FIXED_MTIME_MS;
+    stats
+}
+
+// The gateway checks each opened part against the ETag from its path.
+// Keep the same clock on both sides, including pinned read versions.
+struct FixedMtimeHandle(Arc<dyn FileHandle>);
+
+#[async_trait]
+impl FileHandle for FixedMtimeHandle {
+    fn fd(&self) -> Option<u64> {
+        self.0.fd()
+    }
+
+    async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> mount_rs_core::Result<usize> {
+        self.0.read(buffer, position).await
+    }
+
+    async fn write(&self, buffer: &[u8], position: Option<u64>) -> mount_rs_core::Result<usize> {
+        self.0.write(buffer, position).await
+    }
+
+    fn write_requires_completion(&self) -> bool {
+        self.0.write_requires_completion()
+    }
+
+    async fn stat(&self) -> mount_rs_core::Result<Stats> {
+        self.0.stat().await.map(fixed_times)
+    }
+
+    async fn pin_read_version(&self) -> mount_rs_core::Result<Option<Stats>> {
+        Ok(self.0.pin_read_version().await?.map(fixed_times))
+    }
+
+    async fn content_tag(&self) -> mount_rs_core::Result<Option<String>> {
+        self.0.content_tag().await
+    }
+
+    async fn truncate(&self, length: u64) -> mount_rs_core::Result<()> {
+        self.0.truncate(length).await
+    }
+
+    async fn sync(&self) -> mount_rs_core::Result<()> {
+        self.0.sync().await
+    }
+
+    async fn datasync(&self) -> mount_rs_core::Result<()> {
+        self.0.datasync().await
+    }
+
+    async fn close(&self) -> mount_rs_core::Result<()> {
+        self.0.close().await
     }
 }
 
@@ -85,7 +140,8 @@ impl FsDriver for FixedMtimeDriver {
         flags: &str,
         mode: u32,
     ) -> mount_rs_core::Result<Arc<dyn FileHandle>> {
-        self.inner.open(path, flags, mode).await
+        let handle = self.inner.open(path, flags, mode).await?;
+        Ok(Arc::new(FixedMtimeHandle(handle)))
     }
 
     async fn mkdir(
@@ -151,4 +207,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     s3.close().await?;
     webdav.close().await?;
     Ok(())
+}
+
+#[tokio::test]
+async fn staged_part_keeps_its_path_metadata_on_the_pinned_handle() -> mount_rs_core::Result<()> {
+    let driver = FixedMtimeDriver::new(MemoryFs::empty());
+    let path = "/part-1";
+    let writer = driver.open(path, "w", 0o600).await?;
+    writer.write(b"first", None).await?;
+    let original = driver.stat(path).await?;
+    assert_eq!(original.mtime_ms, FIXED_MTIME_MS);
+
+    let reader = driver.open(path, "r", 0).await?;
+    assert_eq!(reader.stat().await?, original);
+    assert_eq!(reader.pin_read_version().await?.unwrap(), original);
+    writer.write(b"second", Some(0)).await?;
+    writer.close().await?;
+
+    assert_ne!(driver.stat(path).await?.size, original.size);
+    assert_eq!(reader.stat().await?, original);
+    let mut bytes = [0; 6];
+    assert_eq!(reader.read(&mut bytes, None).await?, 5);
+    assert_eq!(&bytes[..5], b"first");
+    reader.close().await
 }
