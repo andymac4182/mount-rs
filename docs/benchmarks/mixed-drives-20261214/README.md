@@ -2182,6 +2182,187 @@ and took 7.2% longer at p99. Across the two series, including
 single-writer trials, we checked 270,336 PUTs, 119,244 reads
 and 2,928 files after restart.
 
+### Allocations and errors when a write spans many blocks
+
+The [in-memory measurements](journal-alloc-puts.csv) cover 12
+file and chunk size combinations. In each of 12 rounds we ran six
+release test processes in an order balanced for position and
+adjacent pairs. Each process warmed two files' worth of data
+at the same path, then counted allocations and reallocations
+in one replacement after a read, one unlink after a read and
+one creation. For timing, counting was off. Each process took
+the median of seven batches, checking the final contents.
+
+The control here is the experimental `scopedlate` build above.
+The only change in `manyputs` is how it collects block results.
+It polls the provider futures in one reusable list and stores
+each completed extent in its original slot until the batch
+finishes. It keeps the limits of 64 blocks and 8 MiB in flight,
+with at least one block allowed. A single chunk skips the list.
+
+| Replacement | Chunk KiB | Blocks | Calls before / after | Bytes before / after | Median µs before / after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 64 | 1 | 47 / 47 | 5,910 / 5,910 | 11.61 / 11.42 |
+| 128 KiB | 64 | 2 | 57 / 55 | 7,041 / 6,577 | 249.07 / 247.97 |
+| 128 KiB | 16 | 8 | 100 / 97 | 11,667 / 9,619 | 251.80 / 251.32 |
+| 120 KiB | 4 | 30 | 256 / 251 | 29,525 / 21,125 | 251.06 / 248.23 |
+| 124 KiB | 4 | 31 | 298 / 258 | 34,112 / 21,648 | 262.23 / 255.72 |
+| 128 KiB | 4 | 32 | 306 / 265 | 34,843 / 22,171 | 266.61 / 263.61 |
+| 256 KiB | 4 | 64 | 564 / 489 | 64,379 / 38,907 | 532.96 / 523.22 |
+| 8 MiB | 4 | 2,048 | 16,658 / 14,382 | 1,675,387 / 1,076,539 | 17,141.98 / 16,790.47 |
+
+At 32 blocks the saving was 36% of requested bytes. The
+median paired time fell only 1.2%. Even the unchanged single
+chunk path showed variation of this size. Using an iterator
+with the old join (`iterputs`) saved just one allocation
+and 3,584 bytes at 32 blocks. The other controls isolate the
+pending timestamp change (`noextent`) and removing one shared
+acknowledgment flag (`closed` and `readyputs`, without and with
+the new batch respectively). The latter saved another 72 bytes
+per replacement. None of these fixture times include HTTP or
+disk waits.
+
+#### When the first block never finishes
+
+In the pinned `futures-util` 0.3.34, `try_join_all` switches to
+`FuturesOrdered` above 30 entries. A later error may then wait
+behind an unfinished earlier result. This threshold counts
+blocks in one write, independently of the number of clients.
+
+We [held the first put open](journal-alloc-puts-errors.csv) and
+returned `ENOSPC` from either the second or last put in the first
+batch at 11 sizes from 2 to 128 chunks. At two chunks these two
+positions coincide. The store confirmed that the error occurred
+in every case. We polled up to 256 times with a no-op waker and
+counted pending calls before and after dropping the write.
+
+| Implementation | Error on first poll | Still pending at poll 256 | Pending calls after drop |
+| --- | ---: | ---: | ---: |
+| Original join (`holdprior`) | 8/22 | 14/22 | 0 |
+| Iterator and original join (`holditerated`) | 8/22 | 14/22 | 0 |
+| Reusable list (`holdproposed`) | 22/22 | 0/22 | 0 |
+
+The control used the `01b4e585` write path. Both ordered joins
+stalled at every size above 30. With the reusable list, observing
+an error released the earlier future immediately. Already
+submitted storage jobs may still complete. The filesystem
+publishes the replacement only after all required blocks succeed.
+
+#### Changing only block batching on the HTTP server
+
+We compared two uninstrumented release servers. `starterinit`
+matches `bdc8e894`. `batchonly` adds just the reusable list and its
+regression test. In the [136 trials without a block cache](journal-alloc-writers-chunkputs.csv)
+and [100 with a 768 KiB, 12-entry cache](journal-alloc-writers-cacheputs.csv),
+each pair used the same client, upload bytes and journal options.
+We reversed the order in half the pairs. Writers replaced separate
+files except for the shared rows, which used one file with four
+additional readers. The upload size was 128 KiB except where shown.
+
+| Writers | Cache | Chunk / reuse KiB | PUT/s before / after | PUT p99 ms before / after | Higher rate | Lower p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Off | 64 / 64 | 2,684 / 2,699 | 0.460 / 0.435 | 5/6 | 4/6 |
+| 32 | Off | 64 / 64 | 9,087 / 9,190 | 5.690 / 5.580 | 5/8 | 5/8 |
+| 32 | Off | 16 / 64 | 5,791 / 5,726 | 10.085 / 10.805 | 2/8 | 2/8 |
+| 32 | Off | 16 / 2,048 | 8,003 / 8,173 | 8.825 / 8.230 | 5/8 | 6/8 |
+| 32 | Off | 4 / 2,048 | 3,596 / 3,846 | 16.795 / 15.765 | 5/6 | 5/6 |
+| 32 shared | Off | 64 / 64 | 3,157 / 3,186 | 11.080 / 11.275 | 5/6 | 1/6 |
+| 1 | On | 64 / 64 | 2,669 / 2,663 | 0.450 / 0.440 | 2/6 | 3/6 |
+| 32 | On | 64 / 64 | 8,937 / 9,019 | 6.225 / 5.655 | 5/8 | 6/8 |
+| 32 | On | 16 / 64 | 5,652 / 5,663 | 10.510 / 10.440 | 5/8 | 2/8 |
+| 32 shared | On | 64 / 64 | 3,595 / 3,603 | 9.915 / 9.910 | 4/8 | 4/8 |
+| 32, 4 KiB PUT | On | 64 / 64 | 11,057 / 10,974 | 6.385 / 6.520 | 2/6 | 2/6 |
+
+These trials verified 339,968 PUTs, 107,703 reads and 4,328
+files after reopen. The clearest rate gain was 6.9% at 32
+blocks per upload. The usual 64 KiB chunks give two blocks
+and about a 1% gain with 32 independent writers. At 16 KiB
+with frequent reuse and no cache, p99 increased 7.1%. The
+smaller allocation footprint and prompt errors are the main
+benefits of the change.
+
+For [six mixed pairs](journal-alloc-singleputs-mixed.csv) with
+the same two builds we used setting C and 36 cycles per drive.
+Median throughput was 46,088 before and 46,021 ops/s after.
+Three pairs improved, with a median paired change of +0.12%.
+Median p99 went from 52.76 to 49.14 ms, improving in four
+pairs. The sampled server peak was 341 versus 343 MiB. Across
+all twelve trials, every client received at least 61 replies
+within the first two seconds and none finished that soon.
+These runs verified 1,296,000 mixed operations, 12,000 drive
+reopens and 72,000 cross-drive denials.
+
+### Where writes wait during slow seconds
+
+We repeated the `mainline` and `finalwork` comparison with
+timestamps in the journal. Here `waitbase` and `waitfast` label
+those two diagnostic builds. Both used 1,000 clients, a separate
+authenticated drive per client, setting C and 216 cycles. We
+ran four pairs in each workload, reversing the order for the
+middle two pairs. Sync calls and the storage format stayed the
+same. These trials predate the change to block batching.
+
+| Extra writers | Build | Mixed ops/s | Active ops/s | Mixed p99 ms | PUT p99 ms | GET p99 ms | Extra PUT/s | Peak RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | Control | 32,238 | 34,347 | 227.46 | 284.88 | 17.68 | 1,462 | 432 |
+| 32 | Experiment | 33,828 | 30,863 | 131.30 | 208.68 | 16.62 | 1,444 | 464 |
+| 0 | Control | 41,999 | 42,125 | 69.75 | 78.04 | 18.51 | — | 394 |
+| 0 | Experiment | 33,628 | 39,238 | 256.66 | 376.69 | 14.82 | — | 460 |
+
+The figures are medians across runs. RSS is the highest server
+sample per run. The [busy drive runs](journal-alloc-workers-busy.csv)
+used a 16 MiB block file limit and a two-second active interval.
+The [separate drive runs](journal-alloc-workers-long.csv) used
+2 MiB and twelve seconds. Extra PUTs on the first drive are
+excluded from mixed ops/s. The two workloads also ran at
+different times, so the difference between them cannot isolate
+the cost of the extra writers. The 16 trials verified 10,368,000
+mixed operations, 55,296 extra PUTs, 16,000 reopens and 96,000
+cross-drive denials.
+
+We ranked complete seconds by mixed requests completed, skipping
+the first and last complete seconds of each run. The table
+compares the bottom and top quarters within each trial, rounded
+down to whole seconds. Each cell is the median of four trial
+values. Wait runs from submission to a worker queue until the
+job starts. It excludes earlier admission and the time taken to
+form a batch. Sync measures time inside the file sync call. Each
+event is counted in the second in which its timer stopped.
+Wait and sync are means over events. One job can cover multiple
+blocks, and the metadata pool also serves jobs other than
+publication.
+
+| Extra writers | Build | Quarter | Ops/s | Block wait ms | Metadata wait ms | Block sync µs | Metadata sync µs |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 32 | Control | Slow | 18,877 | 39.33 | 82.76 | 688 | 361 |
+| 32 | Control | Fast | 45,443 | 0.10 | 26.30 | 66 | 50 |
+| 32 | Experiment | Slow | 19,904 | 4.92 | 65.00 | 387 | 213 |
+| 32 | Experiment | Fast | 45,022 | 0.08 | 28.01 | 65 | 49 |
+| 0 | Control | Slow | 36,474 | 3.48 | 24.69 | 101 | 67 |
+| 0 | Control | Fast | 46,541 | 0.12 | 25.58 | 65 | 49 |
+| 0 | Experiment | Slow | 12,176 | 60.93 | 81.47 | 853 | 444 |
+| 0 | Experiment | Fast | 45,581 | 0.24 | 27.85 | 69 | 52 |
+
+With extra writers, the slow group had longer mean syncs for
+both types of file in all eight trials. In the first control
+run the longest sync in each pool reached 372 ms in the same
+second. Block writes into the file took 14 µs on average in
+the control's slow group versus 11 µs in the fast group.
+These timings include scheduling delays. The host counters
+cover other processes too.
+
+Without extra writers, the experiment improved GET p99 in
+all four pairs, but lost throughput and raised PUT p99 in
+three. Its median paired rate fell 17.5%. We left the
+experimental combination out of the server.
+
+* With extra writers, see [client seconds](journal-alloc-workers-busy-seconds.csv),
+  [worker events](journal-alloc-workers-busy-journal.csv) and
+  [host samples](journal-alloc-workers-busy-host.csv).
+* With one client per drive, see [client seconds](journal-alloc-workers-long-seconds.csv),
+  [worker events](journal-alloc-workers-long-journal.csv) and
+  [host samples](journal-alloc-workers-long-host.csv).
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)

@@ -6703,19 +6703,74 @@ async fn store_fixed_chunks<'a, B: BlockStore + ?Sized>(
     let mut batch = Vec::with_capacity(capacity);
     let mut file_offset = start;
     while chunks.peek().is_some() {
-        batch.clear();
         for chunk in chunks.by_ref().take(in_flight) {
-            batch.push(store_fixed_chunk(blocks, path, file_offset, chunk));
-            // At the end of a sparse file a short final chunk can fit
-            // even when advancing by another full chunk would overflow.
+            // Advance by the actual length. A short final chunk can fit at
+            // the maximum file offset even if a full one would overflow.
+            let offset = file_offset;
             file_offset = file_offset
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
+            if chunk.iter().any(|byte| *byte != 0) {
+                batch.push(ChunkPut::Pending {
+                    file_offset: offset,
+                    length: chunk.len() as u64,
+                    put: blocks.put(chunk),
+                });
+            }
         }
-        let stored = futures_util::future::try_join_all(batch.drain(..)).await?;
-        extents.extend(stored.into_iter().flatten());
+        // Reuse one bounded list across batches. Completed calls leave
+        // their result in place so out-of-order replies keep file order.
+        // Propagate a failed put even when an earlier one is still pending.
+        std::future::poll_fn(|cx| {
+            let mut done = true;
+            for entry in &mut batch {
+                if entry.poll(cx, path)?.is_pending() {
+                    done = false;
+                }
+            }
+            if done {
+                Poll::Ready(Ok::<_, FsError>(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await?;
+        extents.extend(batch.drain(..).map(|item| match item {
+            ChunkPut::Done(extent) => extent,
+            ChunkPut::Pending { .. } => unreachable!("batch waited for every block"),
+        }));
     }
     Ok(extents)
+}
+
+enum ChunkPut<'a> {
+    Pending {
+        file_offset: u64,
+        length: u64,
+        put: futures_util::future::BoxFuture<'a, Result<mount_rs_core::storage::BlockId>>,
+    },
+    Done(BlockExtent),
+}
+
+impl ChunkPut<'_> {
+    fn poll(&mut self, cx: &mut Context<'_>, path: &str) -> Poll<Result<()>> {
+        if let Self::Pending {
+            file_offset,
+            length,
+            put,
+        } = self
+        {
+            let block = std::task::ready!(put.as_mut().poll(cx))
+                .map_err(|error| with_context(error, "block-put", Some(path)))?;
+            *self = Self::Done(BlockExtent {
+                file_offset: *file_offset,
+                block,
+                block_offset: 0,
+                length: *length,
+            });
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 async fn store_fixed_chunk<B: BlockStore + ?Sized>(
@@ -9356,6 +9411,118 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(overflow.code, ErrorCode::Efbig);
+    }
+
+    #[test]
+    fn out_of_order_chunk_completions_preserve_offsets_and_drop_waiters_on_error() {
+        use mount_rs_core::storage::BlockId;
+        struct Reordered {
+            inner: MemoryBlockStore,
+            active: AtomicUsize,
+            finished: Mutex<Vec<u8>>,
+        }
+        struct Ticket<'a>(&'a AtomicUsize);
+        impl Drop for Ticket<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        #[async_trait]
+        impl BlockStore for Reordered {
+            fn durable(&self) -> bool {
+                false
+            }
+            async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
+                self.active.fetch_add(1, Ordering::SeqCst);
+                let _ticket = Ticket(&self.active);
+                match bytes[0] {
+                    1 => cooperative_yield().await,
+                    0xfe => std::future::pending::<()>().await,
+                    0xfd | 0xff => {
+                        if bytes[0] == 0xfd {
+                            cooperative_yield().await;
+                        }
+                        return Err(FsError::new(ErrorCode::Enospc));
+                    }
+                    _ => {}
+                }
+                self.finished.lock().unwrap().push(bytes[0]);
+                self.inner.put(bytes).await
+            }
+            async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
+                self.inner.get(id).await
+            }
+            async fn flush(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, id: &BlockId) -> Result<()> {
+                self.inner.delete(id).await
+            }
+        }
+        let store = Reordered {
+            inner: MemoryBlockStore::new(),
+            active: AtomicUsize::new(0),
+            finished: Mutex::new(Vec::new()),
+        };
+        let mut input = vec![0; (MAX_WRITE_PUTS + 2) * 4];
+        input[0] = 1;
+        input[8] = 2;
+        input[MAX_WRITE_PUTS * 4] = 3;
+        input.push(4);
+        let extents = block_on(store_fixed_chunks(&store, "/f", 32, 4, input.chunks(4))).unwrap();
+        assert_eq!(*store.finished.lock().unwrap(), [2, 1, 3, 4]);
+        assert_eq!(extents.len(), 4);
+        for (extent, at) in extents
+            .iter()
+            .zip([0, 8, MAX_WRITE_PUTS * 4, input.len() - 1])
+        {
+            assert_eq!(extent.file_offset, 32 + at as u64);
+            let expected = &input[at..(at + 4).min(input.len())];
+            assert_eq!(extent.length, expected.len() as u64);
+            assert_eq!(block_on(store.get(&extent.block)).unwrap(), expected);
+        }
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        // In a large ordered join, the first pending result can hide
+        // an error that another provider future has already returned.
+        for count in [2, 30, 31, 32, MAX_WRITE_PUTS, MAX_WRITE_PUTS + 1] {
+            for bad in [1, count.min(MAX_WRITE_PUTS) - 1] {
+                let mut data = vec![3; count];
+                data[0] = 0xfe;
+                data[bad] = 0xff;
+                let mut write = Box::pin(store_fixed_chunks(&store, "/f", 0, 1, data.chunks(1)));
+                let Poll::Ready(Err(error)) = write.as_mut().poll(&mut cx) else {
+                    panic!("expected immediate failure with {count} chunks, error at {bad}");
+                };
+                assert_eq!(error.code, ErrorCode::Enospc);
+                assert_eq!(store.active.load(Ordering::SeqCst), 0);
+            }
+        }
+        // A wake from a later block should expose the error immediately
+        // even if the earlier future has not woken the caller again.
+        let mut delayed = [3; MAX_WRITE_PUTS];
+        delayed[0] = 0xfe;
+        delayed[MAX_WRITE_PUTS - 1] = 0xfd;
+        let mut write = Box::pin(store_fixed_chunks(&store, "/f", 0, 1, delayed.chunks(1)));
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(store.active.load(Ordering::SeqCst), 2);
+        let Poll::Ready(Err(error)) = write.as_mut().poll(&mut cx) else {
+            panic!("expected delayed failure")
+        };
+        assert_eq!(error.code, ErrorCode::Enospc);
+        assert_eq!(store.active.load(Ordering::SeqCst), 0);
+
+        let mut waiting = Box::pin(store_fixed_chunks(
+            &store,
+            "/f",
+            0,
+            1,
+            [0xfe, 0xfe].chunks(1),
+        ));
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(store.active.load(Ordering::SeqCst), 2);
+        drop(waiting);
+        assert_eq!(store.active.load(Ordering::SeqCst), 0);
     }
 
     #[test]

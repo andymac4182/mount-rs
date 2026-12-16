@@ -2784,6 +2784,24 @@ the batch edit reduced the cost of deleting the last closed link
 from 2,083 allocations to 30. Both versions used strict access
 times and verified the preceding read.
 
+#### When block batching affects a PUT
+
+A [held-write test](benchmarks/mixed-drives-20261214/README.md#when-the-first-block-never-finishes)
+found that an error from a later block could wait indefinitely
+behind the first one with the previous ordered join. The change
+in behavior started at 31 blocks per request, even for a single
+writer. The new batch preserves file order for completed extents
+and reports a failed put as soon as it observes the error.
+
+For 128 KiB in 32 blocks, [allocation measurements](benchmarks/mixed-drives-20261214/README.md#allocations-and-errors-when-a-write-spans-many-blocks)
+showed a drop from 34,843 to 22,171 requested bytes. In the
+[32-writer HTTP comparison](benchmarks/mixed-drives-20261214/README.md#changing-only-block-batching-on-the-http-server)
+that case gained 6.9% in median PUT/s. With 64 KiB chunks
+there are only two blocks. At that size the gain was about
+1%. The [worker traces](benchmarks/mixed-drives-20261214/README.md#where-writes-wait-during-slow-seconds)
+show how queue delays and slow syncs can dominate the time
+clients spend waiting.
+
 #### In-memory block stores
 
 With 1,000 small in-memory drives, shutdown spent most of its time
