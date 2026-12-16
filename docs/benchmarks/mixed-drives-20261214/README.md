@@ -2597,6 +2597,205 @@ the server, including reallocations at the new size. It changes
 timing and does not measure allocator overhead, kernel buffers
 or all native-library allocations.
 
+### Testing early release of HTTP request storage
+
+A URI or a short header can retain a much larger receive buffer.
+In this experiment we let the built-in file handler keep just
+the declared PUT length after routing and authorization. It
+released the URI and header map before awaiting the body, a
+permit or the driver. Requests with a range, `If-Match` or
+`If-None-Match` kept their headers for the existing checks.
+`If-Range` still accompanied the range. Custom handlers kept
+the original request.
+
+We compared the release binaries without allocation counters in
+[six alternating pairs](journal-alloc-releaseheaders-mixed.csv).
+Both served 1,000 separate drives for 36 cycles with the 768 KiB
+block cache and 64 KiB reuse interval. The same client verified
+1,296,000 operations, 12,000 reopens and 72,000 isolation denials.
+The table shows medians and how often the experiment improved
+the result in the same round.
+
+| Measure | Before (`safeowner`) | Early release (`freeheaders`) | Improved pairs |
+| --- | ---: | ---: | ---: |
+| Sampled peak server RSS MiB | 359.38 | 332.86 | 6/6 |
+| Final server RSS MiB | 359.38 | 332.73 | 6/6 |
+| Completed operations/s | 44,918 | 44,753 | 4/6 |
+| p99 ms | 55.37 | 51.84 | 4/6 |
+| PUT p99 ms | 59.47 | 58.40 | 3/6 |
+| GET p99 ms | 12.51 | 10.73 | 3/6 |
+| DELETE p99 ms | 54.49 | 49.81 | 4/6 |
+
+Each short run yielded just two to five RSS observations. The
+difference in median sampled peaks was 26.5 MiB. The median of
+the six percentage changes was −9.8%. The third control run
+slowed to 23,084 operations/s with p99 of 426 ms. We kept it in
+the table. The two median rates differed by less than 0.4%.
+
+The regression test shares a 64 KiB allocation between the
+URI, one small header and an upload that immediately returns
+EOF. The old handler still referenced the allocation on the
+first body poll. Only the body did so with early release, and
+the declared length of three bytes still caused a 400 response.
+The `earlyheaders` build includes that test and an explanatory
+comment. Its executable source is otherwise the same as
+`freeheaders`.
+
+The [longer comparison](journal-alloc-releaseheaders-long.csv)
+ran 216 cycles per client with the same storage settings. The
+eight runs checked 5,184,000 operations, 8,000 reopens and 48,000
+isolation denials. Every client made progress during the
+twelve-second active interval.
+
+| Measure | Before | Early release | Improved pairs |
+| --- | ---: | ---: | ---: |
+| Sampled peak server RSS MiB | 375.73 | 368.95 | 3/4 |
+| Completed operations/s | 37,967 | 39,895 | 2/4 |
+| Active operations/s | 41,516 | 40,272 | 1/4 |
+| p99 ms | 89.20 | 66.00 | 3/4 |
+| PUT p99 ms | 116.70 | 74.85 | 2/4 |
+| GET p99 ms | 17.27 | 14.51 | 3/4 |
+| DELETE p99 ms | 96.60 | 66.50 | 3/4 |
+
+The two throughput medians hide the spread. Within pairs the
+median change in completed operations/s was −0.05% and the
+median change during the active interval was −2.93%. The
+[34 short-run samples](journal-alloc-releaseheaders-mixed-rss.csv)
+and [126 long-run samples](journal-alloc-releaseheaders-long-rss.csv)
+show how server RSS changed. The final readings are in the
+main result tables. In the first long pair the experimental
+server grew from 326 to 433 MiB while the control finished at
+356 MiB. Median growth from the first observation to the final
+reading was 28.6 MiB before and 56.6 MiB after early release.
+The lower initial RSS therefore did not always last.
+
+#### Live allocations over 216 cycles
+
+The [instrumented repeat](journal-alloc-headerage-long.csv)
+covered another 5,184,000 timed requests, 8,000 reopens and
+48,000 isolation denials. It used the same two builds with the
+10 ms allocator probe as the earlier short experiment. The
+[allocation counters](journal-alloc-headerage-long-counts.csv)
+and [size groups](journal-alloc-headerage-long-sizes.csv)
+cover the server between setup and verification. We checked
+[14,169 samples](journal-alloc-headerage-long-live.csv) against
+the sum across all 34 buckets at each instant. The [peak
+breakdown](journal-alloc-headerage-long-peaks.csv) uses the
+highest total for each run. The [summary](journal-alloc-headerage-long-ranges.csv)
+also includes the time-weighted mean.
+
+| Median | Before | Early release | Lower in |
+| --- | ---: | ---: | ---: |
+| Requested bytes/op | 60,566 | 53,479 | 4/4 |
+| Allocation calls/op | 84.66 | 84.45 | 4/4 |
+| Time-weighted live MiB | 271.62 | 257.67 | 4/4 |
+| Sampled peak live MiB | 300.84 | 269.19 | 4/4 |
+| Final live MiB | 236.21 | 239.07 | 0/4 |
+| Sampled peak server RSS MiB | 399.54 | 403.75 | 3/4 |
+
+At the peak, exact 128 KiB allocations fell from 31.5 to
+20.4 MiB. Final live bytes rose in all four pairs. The first
+two runs of the experimental server had very similar live peaks
+of 261.7 and 262.9 MiB but sampled peak RSS of 330.4 and
+455.3 MiB. Rust's requested sizes alone cannot explain that
+difference. Throughput with the probe also differed from the
+uninstrumented test, so the release rates above are the ones
+to use for comparison.
+
+#### Concurrent writes after releasing headers
+
+The [first set of writer runs](journal-alloc-writers-headers.csv)
+and [repeat](journal-alloc-writers-againheaders.csv) disabled the
+block cache. We also ran [the cached comparison](journal-alloc-writers-cacheheaders.csv)
+and [its repeat](journal-alloc-writers-cacheagainheaders.csv).
+All four used the same two binaries as the longer mixed test.
+Across the 472 runs we checked 679,936 PUTs, 227,315 GETs and
+8,656 files after restart. The following medians cover 32
+writers on one drive, 128 KiB bodies and a 64 KiB reuse interval.
+The one-path cases also have four readers. The last two columns
+count wins by the early release build.
+
+| Cache KiB | Paths | Chunk KiB | Pairs | PUT/s before → after | PUT p99 ms before → after | Faster | Lower p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 32 | 16 | 16 | 5,471 → 5,535 | 10.63 → 10.46 | 9 | 7 |
+| 0 | 32 | 64 | 16 | 8,669 → 8,758 | 6.24 → 6.30 | 9 | 9 |
+| 0 | 1 | 16 | 12 | 1,981 → 2,046 | 24.28 → 23.58 | 6 | 7 |
+| 0 | 1 | 64 | 12 | 2,743 → 2,641 | 16.97 → 19.81 | 6 | 4 |
+| 768 | 32 | 16 | 16 | 5,234 → 5,305 | 13.12 → 13.54 | 8 | 8 |
+| 768 | 32 | 64 | 16 | 8,249 → 8,150 | 7.25 → 8.39 | 8 | 7 |
+| 768 | 1 | 16 | 16 | 2,271 → 2,351 | 22.24 → 21.81 | 9 | 7 |
+| 768 | 1 | 64 | 16 | 3,247 → 3,295 | 17.93 → 12.05 | 11 | 9 |
+
+With no block cache and 64 KiB chunks, median PUT p99 for
+the shared path increased in both series. Across pairs the
+median increase was 32.8%. With the cache the median change
+on this workload was −29.0%. A single writer with the cache
+lost throughput in ten of twelve 16 KiB pairs and nine of
+twelve 64 KiB pairs. Conversely, 32 writers uploading just
+4 KiB each on separate paths without a cache improved from
+9,372 to 10,220 PUT/s and median p99 fell from 10.53 to
+7.44 ms. Given the losses under contention and with a
+single writer we kept early release as an experiment.
+
+### Recovering a write queue when a worker never starts
+
+Under sustained load a caller can finish one metadata batch and
+hand the remaining work to a Tokio task. The queue stays claimed
+during that handoff. The old task created its cleanup guard on
+its first poll. If the runtime stopped before then, subsequent
+writes and unlinks on the same filesystem could wait forever
+because the queue still had a designated worker.
+
+The regression test claims the queue, parks a follower trying to
+unlink a file and hands the work to a current-thread runtime.
+It drops that runtime before the task gets polled. The original
+implementation left the worker flag set. With the fix, the
+handoff itself owns cleanup until the task starts. The follower
+receives `EIO`, the queue is empty, the metadata revision is
+unchanged and retrying the unlink advances it exactly once.
+A running worker still uses the existing cancellation path.
+No additional task or timer runs on an idle drive.
+
+The [writer comparison](journal-alloc-writers-briefhandoff.csv)
+and [repeat](journal-alloc-writers-briefagainhandoff.csv) isolate
+the handoff change (`safeowner` and `afterhandoff`).
+Both used 32 writers, 128 KiB PUTs, the paired journal with a
+64 KiB reuse interval and no block cache. The single-path tests
+also ran four readers. Each case had twelve alternating pairs.
+All 147,456 writes, 101,165 reads and 1,584 files reopened after
+restart were verified. These are medians. The last two columns
+count wins for the change.
+
+| Paths | Chunk KiB | Pairs | PUT/s before → after | PUT p99 ms before → after | Faster | Lower p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 16 | 12 | 5,433 → 5,406 | 12.27 → 12.98 | 5 | 5 |
+| 32 | 64 | 12 | 8,331 → 8,014 | 8.60 → 8.79 | 5 | 6 |
+| 1 | 16 | 12 | 1,910 → 1,955 | 25.16 → 25.66 | 8 | 5 |
+| 1 | 64 | 12 | 2,846 → 2,631 | 19.34 → 21.73 | 4 | 2 |
+
+The 64 KiB shared-file p99 was higher in ten of twelve pairs.
+To see whether the background path ran at all, we counted
+admissions, batches, handoffs and first polls in [32 separate
+diagnostic runs](journal-alloc-handoffs-both.csv). Both versions
+used the same counters. These runs checked 49,152 writes plus
+1,088 warmups, 32,872 GETs and 528 files after restart. Each
+reader also writes a warmup file before the timed work begins.
+
+| Paths | Version | Admitted | Batches | Largest batch | Handed off | Started |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Before | 8,480 | 8,480 | 1 | 0 | 0 |
+| 1 | After | 8,480 | 8,480 | 1 | 0 | 0 |
+| 32 | Before | 16,640 | 2,462 | 32 | 602 | 602 |
+| 32 | After | 16,640 | 2,437 | 32 | 602 | 602 |
+
+HTTP serializes publication to a single path. No shared-path
+probe entered the new handoff code. This rules out time spent
+inside the handoff in those probes. The counters cannot identify
+what changed the tail latency of the uninstrumented executables.
+On separate paths all sixteen probes handed work to another task
+and every scheduled worker ran. We retained the fix for the
+reproducible shutdown stall and make no speed claim for it.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)

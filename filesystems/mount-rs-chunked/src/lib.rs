@@ -1418,13 +1418,30 @@ impl<'a> MutationRunnerGuard<'a> {
 
 impl Drop for MutationRunnerGuard<'_> {
     fn drop(&mut self) {
-        if !self.active {
-            return;
+        if self.active {
+            self.queue.cancel_runner();
         }
+    }
+}
+
+// The new task can be dropped before its first poll. Keep ownership
+// here until the task enters run_mutation_batches and takes its guard.
+struct MutationHandoff<M: MetadataStore, B: BlockStore>(Option<ChunkedFs<M, B>>);
+
+impl<M: MetadataStore, B: BlockStore> Drop for MutationHandoff<M, B> {
+    fn drop(&mut self) {
+        if let Some(fs) = &self.0 {
+            fs.inner.mutations.cancel_runner();
+        }
+    }
+}
+
+impl MutationQueue {
+    fn cancel_runner(&self) {
         // Release before draining: a producer that pushes after the drain
         // then finds the role free instead of stranding its request.
-        self.queue.running.store(false, Ordering::SeqCst);
-        let pending = self.queue.drain();
+        self.running.store(false, Ordering::SeqCst);
+        let pending = self.drain();
         let error = FsError::new(ErrorCode::Eio).with_message("mutation batch runner canceled");
         for request in pending {
             mutation_reply(request, Err(error.clone()));
@@ -4367,7 +4384,11 @@ where
 
     /// The runner role, already claimed, carried on by a task of its own.
     fn detached_mutation_runner(self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(async move { self.run_mutation_batches(true).await })
+        let mut handoff = MutationHandoff(Some(self));
+        Box::pin(async move {
+            let fs = handoff.0.take().expect("mutation runner handed off once");
+            fs.run_mutation_batches(true).await
+        })
     }
 
     async fn run_mutation_batches(&self, detached: bool) {
@@ -12340,6 +12361,52 @@ mod tests {
             assert_eq!(namespace.nodes[&inode].stats.size, 7);
         }
         block_on(filesystem.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn a_detached_runner_dropped_before_its_first_poll_releases_the_queue() {
+        let metadata = MemoryMetadataStore::new();
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            MemoryBlockStore::new(),
+            options("runner-handoff"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"old")).unwrap();
+        let revision = block_on(metadata.load()).unwrap().revision;
+
+        // The previous runner has claimed the role and will hand it
+        // off. The caller waiting to unlink is a follower.
+        let queue = &fs.inner.mutations;
+        assert!(queue.claim());
+        let mut pending = Box::pin(fs.unlink("/file"));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(queue.len.load(Ordering::Acquire), 1);
+
+        // A current-thread runtime will never poll this task. Shutting
+        // it down exercises the gap between spawn and the first poll.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let task = rt.spawn(fs.clone().detached_mutation_runner());
+        drop(rt);
+        assert!(task.is_finished());
+        assert!(
+            !queue.running.load(Ordering::SeqCst),
+            "detached runner stranded its role"
+        );
+        assert!(queue.pending.is_empty());
+        assert_eq!(queue.len.load(Ordering::Acquire), 0);
+        let Poll::Ready(Err(error)) = pending.as_mut().poll(&mut cx) else {
+            panic!("waiting mutation did not receive a cancellation");
+        };
+        assert_eq!(error.code, ErrorCode::Eio);
+        drop(pending);
+        assert_eq!(block_on(metadata.load()).unwrap().revision, revision);
+        block_on(fs.unlink("/file")).unwrap();
+        assert_eq!(block_on(metadata.load()).unwrap().revision, revision + 1);
+        block_on(fs.shutdown()).unwrap();
     }
 
     #[test]

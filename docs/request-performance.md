@@ -124,6 +124,7 @@ truncated reads and a cancelled QUIC write that the server had already committed
 
 | Path | Work avoided or failure handled | Regression check |
 | --- | --- | --- |
+| [Write queue handoff](benchmarks/mixed-drives-20261214/README.md#recovering-a-write-queue-when-a-worker-never-starts) | A background worker can be dropped before it runs. The handoff releases the queue and reports cancellation to waiting callers. | Stop the runtime before the first poll. Check that the waiting unlink fails, the revision stays unchanged and the next unlink succeeds. |
 | [Drive ownership](benchmarks/mixed-drives-20261214/README.md#lease-checks-during-slow-storage-operations) | An interrupted renewal keeps its exact provider reply for a fresh validation. Lease checks and release share one lock. | Cancel checks during renewal and reacquisition. Race shutdown with route checks. Verify a new owner can still fence out an old one. |
 | [Local journals](../providers/mount-rs-journal/src/lib.rs) | Shared workers sync each drive's block writes and journal only the changed inodes. Checkpoints bound replay. An optional scan recycles unreferenced pages. | Interrupt writes to new and reused pages. Check leases, volume IDs, readback after recovery and the live blocks held by open handles and unfinished uploads. |
 | [HTTP uploads and listings](../transports/mount-rs-http/src/server.rs) | A small buffered write to a temporary sibling no longer reserves a second 8 MiB buffer. Large transport frames are split across writes. A listing stops encoding as soon as the JSON byte limit would be exceeded. | Check retained capacity, declared lengths, escaped names and an encoder that must never run after overflow. |
@@ -2764,6 +2765,14 @@ Use a separate uninstrumented run to assess throughput.
 show why counting calls alone can mislead. Replacing an 8 MiB
 file in 2,048 blocks saved 6,160 allocator calls and 820 KB,
 yet improved elapsed time by only 1.4%.
+
+[Releasing the HTTP header buffer earlier](benchmarks/mixed-drives-20261214/README.md#testing-early-release-of-http-request-storage)
+saved 8% of requested bytes in a separate experiment. Sampled
+peak RSS fell from 359 to 333 MiB on 36 cycles per client and
+from 376 to 369 MiB on 216 cycles. We kept the existing handler.
+With 32 writers sharing a file and four readers, no block cache
+and 64 KiB chunks, the experiment raised median PUT p99 from
+16.97 to 19.81 ms across twelve pairs.
 
 #### Do fewer allocations improve write latency?
 
