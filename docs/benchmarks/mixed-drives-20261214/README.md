@@ -1450,8 +1450,9 @@ each process returned the expected bytes. The final hit and
 miss counters, however, fell short of the actual number of reads
 by 13, 14 and 12. A reader can retain a reference while eviction
 collects the old entry's hit count and then add its hit too late.
-Use completed reads to calculate the rate. This discrepancy
-concerns statistics, separate from cache memory and readback.
+We used completed reads to calculate the rate. The later
+[counter fix](#counting-reads-during-eviction) also checks the
+total in each diagnostic.
 
 #### Long HTTP runs with and without the queue limit
 
@@ -1596,6 +1597,104 @@ to 1.84 ms. With 16 KiB chunks the rate fell from 5,212 to
 five of six pairs. The reason to bound the queue is the
 measured backlog and memory use during sustained admissions.
 The results do not support a general throughput claim.
+
+#### Counting reads during eviction
+
+The cache used to collect an entry's hits just before removing
+it. A reader holding that entry could increment the counter
+afterwards. In a regression test on the previous implementation
+all 32,768 reads returned the right bytes, but the cache
+recorded only 32,582 lookups.
+
+We moved the counters to the cache. Threads spread writes
+over eight sets of counters, each aligned to 128 bytes. A hit
+records recency on the block and increments the thread's
+counter. The cache keeps totals across replacement, deletion
+and clearing. A miss that later shares a fill counts as one
+miss. Reading statistics adds up eight sets of counters without
+scanning every slot. During activity the fields can be sampled
+at different instants. Read after the workers finish to reconcile
+totals.
+
+The trade-off is 1 KiB of counters per cache, including
+padding. Across 1,000 caches that is 0.98 MiB before subtracting
+the six previous cache counters and one 8-byte counter per
+resident block. The allocation containing the counters also has
+stricter alignment. This estimate covers the counters alone.
+
+In [six rounds with six builds](journal-alloc-account-contention.csv)
+we compared the previous code (`reserve`), one cache-wide hit
+counter (`directhit`), eight hit counters (`lanes`), and four,
+eight or sixteen sets of all six read counters (`smallstats`,
+`allstats`, `widestats`). Each build read and checked 50,331,648
+slices. The previous counters missed 26,490 lookups. All five
+alternatives recorded every lookup.
+
+One shared hit counter reduced median throughput on the 32-block
+cycle with room for 128 blocks from 30.96 to 12.22 million
+reads/s at 32 threads. Keeping one shared set of miss counters
+with eight hit counters cost throughput on the 4,096-block
+random workload, from 3.25 to 2.23 million/s. We chose eight
+sets of all read counters. Sixteen were faster on some
+32-thread tests but used twice the space and lost throughput
+in the eight-thread resident cycle.
+
+For a [second comparison](journal-alloc-recount-contention.csv)
+we kept just the previous and selected builds. Each pair ran
+1,048,576 reads per process with the same cache, backing store
+and timing method as the sustained miss comparison above. All
+reads copied and checked 64 bytes from offset 128 in a 1 KiB
+block. The one-block case started warm. For the cycles and
+random reads we cleared the cache after loading the backing
+store. We balanced which version ran first. The rates are
+medians of eight runs in millions of reads/s. The final column
+counts pairs with a higher rate on the new build.
+
+| Threads | Blocks and pattern | Entries | Before | After | Faster pairs |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | 4,096 random | 12 | 0.648 | 0.669 | 4 |
+| 1 | 32 cycle | 12 | 0.750 | 0.755 | 5 |
+| 1 | 32 cycle | 128 | 9.67 | 9.71 | 5 |
+| 1 | 1 warm | 12 | 9.86 | 9.91 | 6 |
+| 8 | 4,096 random | 12 | 2.98 | 3.13 | 6 |
+| 8 | 32 cycle | 12 | 1.80 | 1.91 | 8 |
+| 8 | 32 cycle | 128 | 27.61 | 39.34 | 8 |
+| 8 | 1 warm | 12 | 13.29 | 37.91 | 8 |
+| 32 | 4,096 random | 12 | 3.04 | 3.33 | 6 |
+| 32 | 32 cycle | 12 | 1.85 | 1.84 | 4 |
+| 32 | 32 cycle | 128 | 30.79 | 39.72 | 8 |
+| 32 | 1 warm | 12 | 11.63 | 35.75 | 8 |
+
+The new build reconciled 100,663,296 reads exactly. The old
+one missed 33,545. With 32 readers the median p99 for the warm
+block dropped from 1.50 to 0.73 µs. With continual evictions on
+the 32-block cycle it rose from 201 to 204 µs. Peak process RSS
+on the 32-thread random workload was 25.63 and 25.78 MiB.
+
+In a [third comparison](journal-alloc-resident-contention.csv)
+we quadrupled the length of the two mostly resident cases
+to 4,194,304 reads per process. The new counters recorded
+201,326,592 out of 201,326,592 reads. At 32 threads the warm
+block improved from 11.98 to 41.52 million/s and the cycle
+from 35.47 to 43.86 million/s, both faster in eight of eight
+pairs. At one thread the cycle ran at 9.64 and 9.62 million/s.
+Expect the largest gains when many readers share hot blocks.
+
+To exercise the same four patterns in the checkout, run the
+diagnostics one at a time. These tests check byte contents,
+counts, provider errors and capacity. The timed comparisons
+above used separate executables with the same load and a
+two-thread Tokio runtime. A test binary has a different memory
+footprint, and the longer cases retain more latency samples.
+
+```sh
+./scripts/cargo-shared test --release --locked -p mount-rs-chunked --lib \
+  cache::miss_profile -- --ignored --nocapture --test-threads=1
+```
+
+The rates in these tests are in-memory block reads on a single
+drive. The mixed HTTP tests time complete file operations and
+check persistence on separate drives.
 
 ### Testing the release settings
 

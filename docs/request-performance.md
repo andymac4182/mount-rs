@@ -2710,6 +2710,26 @@ RSS at 216 cycles per drive. That setting sends every block
 read to storage. Include tail latency and provider costs when
 choosing a cache size.
 
+#### Accurate cache statistics during eviction
+
+A reader can still hold a block when a writer evicts it.
+Previously the writer collected a final hit count while the
+reader could still update it. We now keep the counters for the
+life of the cache, spreading updates across eight groups per
+cache. They occupy 1 KiB in total. Each cached block sheds
+one 8-byte counter. Sampling the counters takes the same work
+at any cache capacity. Wait for requests to finish before
+checking exact totals.
+
+In the [repeat comparison](benchmarks/mixed-drives-20261214/README.md#counting-reads-during-eviction),
+the old counters missed 33,545 of 100,663,296 lookups. The new
+ones recorded all of them. With 32 readers repeatedly accessing
+one warm block, median throughput rose from 11.63 to 35.75
+million reads/s and p99 fell from 1.50 to 0.73 µs. When the
+same readers cycled over 32 blocks with space for 12, throughput
+was about 1.85 million/s either way. The tests used one
+in-memory store.
+
 #### In-memory block stores
 
 With 1,000 small in-memory drives, shutdown spent most of its time

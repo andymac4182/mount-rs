@@ -60,7 +60,9 @@ impl<B: ?Sized> Clone for CachedBlockStore<B> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlockCacheStats {
+    /// Reads served on the first lookup, even if the entry is later evicted.
     pub hits: u64,
+    /// First lookups that missed, including those served by a concurrent fill.
     pub misses: u64,
     pub evictions: u64,
     pub resident_bytes: usize,
@@ -202,17 +204,12 @@ struct Hot {
     /// Epoch of the latest hit. Written at most once per epoch, so repeated
     /// hits on a hot block share its cache line without bouncing it.
     used: AtomicU64,
-    /// Hits since this entry was cached; folded into the totals on removal.
-    hits: AtomicU64,
 }
 
 impl Hot {
-    fn touch(&self, epoch: u64, count_hit: bool) {
+    fn touch(&self, epoch: u64) {
         if self.used.load(Ordering::Relaxed) != epoch {
             self.used.store(epoch, Ordering::Relaxed);
-        }
-        if count_hit {
-            self.hits.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -242,10 +239,34 @@ fn tail_hash(id: &BlockId) -> u64 {
     hash ^ (hash >> 29)
 }
 
+// Space eight sets of counters 128 bytes apart to avoid false sharing (1 KiB total).
+// A thread chooses its lane once for all caches. Threads can share a
+// lane, and a task may switch lanes when it resumes on a different thread.
+const READ_LANES: usize = 8;
+
+#[derive(Default)]
+#[repr(align(128))]
+struct ReadLane {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    backing_gets_completed: AtomicU64,
+    backing_gets_failed: AtomicU64,
+    backing_read_bytes: AtomicU64,
+    backing_get_nanoseconds: AtomicU64,
+}
+
+fn read_lane() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static LANE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % READ_LANES;
+    }
+    LANE.try_with(|lane| *lane).unwrap_or(0)
+}
+
 /// Cached blocks, findable without the index lock: a fixed table of atomic
 /// slots probed from the block id's hash. A hit loads one slot, compares the
-/// id and copies out of the block it guards; it takes no lock and no
-/// reference count, so hits on different cores share nothing they write.
+/// id and copies out of the block it guards. Readers can share the
+/// same block without waiting for the index.
 ///
 /// Every cached block is published here, so a lookup that finds nothing in
 /// its probe window is a miss and never consults the index. The index keeps
@@ -279,16 +300,13 @@ struct Front {
     /// had answered. So once a delete has returned, the cache holds nothing
     /// that was read or written before the backing store deleted the block.
     deletes: Box<[AtomicU64]>,
-    misses: AtomicU64,
+    // Keep the counters alive across replacements. A reader can retain
+    // the old block even after a writer has removed it from the table.
+    lanes: [ReadLane; READ_LANES],
     /// Written by the index after each turn.
-    retired_hits: AtomicU64,
     evictions: AtomicU64,
     resident_bytes: AtomicU64,
     resident_entries: AtomicU64,
-    backing_gets_completed: AtomicU64,
-    backing_gets_failed: AtomicU64,
-    backing_read_bytes: AtomicU64,
-    backing_get_nanoseconds: AtomicU64,
 }
 
 impl Default for Front {
@@ -310,42 +328,39 @@ impl Front {
                 .collect(),
             epoch: AtomicU64::new(0),
             deletes: (0..DELETE_STRIPES).map(|_| AtomicU64::new(0)).collect(),
-            misses: AtomicU64::new(0),
-            retired_hits: AtomicU64::new(0),
+            lanes: Default::default(),
             evictions: AtomicU64::new(0),
             resident_bytes: AtomicU64::new(0),
             resident_entries: AtomicU64::new(0),
-            backing_gets_completed: AtomicU64::new(0),
-            backing_gets_failed: AtomicU64::new(0),
-            backing_read_bytes: AtomicU64::new(0),
-            backing_get_nanoseconds: AtomicU64::new(0),
         }
     }
 
     fn stats(&self) -> BlockCacheStats {
-        // Retired hits first: an entry retired during the scan is then left
-        // out for this reading, not counted twice.
-        let retired_hits = self.retired_hits.load(Ordering::Relaxed);
-        let resident_hits: u64 = self
-            .slots
-            .iter()
-            .filter_map(|slot| {
-                slot.load()
-                    .as_deref()
-                    .map(|hot| hot.hits.load(Ordering::Relaxed))
-            })
-            .sum();
-        BlockCacheStats {
-            hits: retired_hits.saturating_add(resident_hits),
-            misses: self.misses.load(Ordering::Relaxed),
+        let mut stats = BlockCacheStats {
             evictions: self.evictions.load(Ordering::Relaxed),
             resident_bytes: self.resident_bytes.load(Ordering::Relaxed) as usize,
             resident_entries: self.resident_entries.load(Ordering::Relaxed) as usize,
-            backing_gets_completed: self.backing_gets_completed.load(Ordering::Relaxed),
-            backing_gets_failed: self.backing_gets_failed.load(Ordering::Relaxed),
-            backing_read_bytes: self.backing_read_bytes.load(Ordering::Relaxed),
-            backing_get_nanoseconds: self.backing_get_nanoseconds.load(Ordering::Relaxed),
+            ..BlockCacheStats::default()
+        };
+        for lane in &self.lanes {
+            stats.hits = stats.hits.saturating_add(lane.hits.load(Ordering::Relaxed));
+            stats.misses = stats
+                .misses
+                .saturating_add(lane.misses.load(Ordering::Relaxed));
+            stats.backing_gets_completed = stats
+                .backing_gets_completed
+                .saturating_add(lane.backing_gets_completed.load(Ordering::Relaxed));
+            stats.backing_gets_failed = stats
+                .backing_gets_failed
+                .saturating_add(lane.backing_gets_failed.load(Ordering::Relaxed));
+            stats.backing_read_bytes = stats
+                .backing_read_bytes
+                .saturating_add(lane.backing_read_bytes.load(Ordering::Relaxed));
+            stats.backing_get_nanoseconds = stats
+                .backing_get_nanoseconds
+                .saturating_add(lane.backing_get_nanoseconds.load(Ordering::Relaxed));
         }
+        stats
     }
 
     fn window(&self, id: &BlockId) -> impl Iterator<Item = &arc_swap::ArcSwapOption<Hot>> {
@@ -378,7 +393,10 @@ impl Front {
             if let Some(hot) = hot.as_deref()
                 && hot.id == *id
             {
-                hot.touch(self.epoch.load(Ordering::Relaxed) | 1, count_hit);
+                hot.touch(self.epoch.load(Ordering::Relaxed) | 1);
+                if count_hit {
+                    self.lanes[read_lane()].hits.fetch_add(1, Ordering::Relaxed);
+                }
                 return Some(read(&hot.bytes));
             }
         }
@@ -430,19 +448,13 @@ struct State {
     recency: Recency,
     front: Arc<Front>,
     /// Advances by two on each insertion, so the odd value a hit records is
-    /// always newer than every link made before it. Hits only read it:
-    /// nothing every hit writes is shared between blocks.
+    /// always newer than every link made before it. Hits only read it.
     sequence: AtomicU64,
-    /// Hits of retired entries, evictions and residency; the rest of the
-    /// statistics are counted in `front`.
+    /// Evictions and residency are maintained under the index turn.
     stats: BlockCacheStats,
 }
 impl State {
     fn retire(&mut self, entry: Entry) -> Arc<Vec<u8>> {
-        self.stats.hits = self
-            .stats
-            .hits
-            .saturating_add(entry.hot.hits.load(Ordering::Relaxed));
         self.front.retract(&entry.hot);
         self.stats.resident_bytes -= entry.hot.bytes.len();
         self.stats.resident_entries -= 1;
@@ -492,7 +504,6 @@ impl State {
     /// Makes this turn's totals visible to `Front::stats`.
     fn publish_counts(&self) {
         let front = &self.front;
-        front.retired_hits.store(self.stats.hits, Ordering::Relaxed);
         front
             .evictions
             .store(self.stats.evictions, Ordering::Relaxed);
@@ -560,7 +571,6 @@ impl State {
             id: id.clone(),
             bytes,
             used: AtomicU64::new(sequence),
-            hits: AtomicU64::new(0),
         });
         self.front.publish(&hot);
         self.entries.insert(id, Entry { hot, linked });
@@ -771,6 +781,9 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
     fn cacheable(&self, bytes: &[u8]) -> bool {
         self.max_entries != 0 && self.max_bytes != 0 && bytes.len() <= self.max_bytes
     }
+    /// Samples the counters without stopping readers. Fields can change
+    /// during a snapshot. Read after operations finish for exact totals.
+    /// Clearing the cache retains the cumulative counts.
     pub async fn stats(&self) -> BlockCacheStats {
         self.front.stats()
     }
@@ -780,7 +793,9 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
     fn lookup<R>(&self, id: &BlockId, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let result = self.front.hit(id, true, read);
         if result.is_none() {
-            self.front.misses.fetch_add(1, Ordering::Relaxed);
+            self.front.lanes[read_lane()]
+                .misses
+                .fetch_add(1, Ordering::Relaxed);
         }
         result
     }
@@ -814,16 +829,14 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
         let started = std::time::Instant::now();
         let result = self.backing.get(id).await;
         let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let front = &self.front;
-        front.backing_gets_completed.fetch_add(1, Ordering::Relaxed);
-        front
-            .backing_get_nanoseconds
+        let lane = &self.front.lanes[read_lane()];
+        lane.backing_gets_completed.fetch_add(1, Ordering::Relaxed);
+        lane.backing_get_nanoseconds
             .fetch_add(elapsed, Ordering::Relaxed);
         let bytes = result.inspect_err(|_| {
-            front.backing_gets_failed.fetch_add(1, Ordering::Relaxed);
+            lane.backing_gets_failed.fetch_add(1, Ordering::Relaxed);
         })?;
-        front
-            .backing_read_bytes
+        lane.backing_read_bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if !self.cacheable(&bytes) {
             return read(Cow::Owned(bytes));
@@ -1091,6 +1104,43 @@ mod tests {
         index.insert(id.clone(), Arc::new(vec![1; 4]), old);
         assert!(cache.front.hit(&id, false, <[u8]>::len).is_none());
         assert_eq!(cache.get(&id).await.unwrap(), b"x");
+    }
+
+    #[test]
+    fn racing_readers_and_evictions_count_each_lookup_once() {
+        use futures_lite::future::block_on;
+
+        let store = MemoryBlockStore::new();
+        let ids: Vec<_> = (0..16u8)
+            .map(|k| block_on(store.put(&[k; 8])).unwrap())
+            .collect();
+        let cache = CachedBlockStore::new(store, 32, 4);
+        const READERS: usize = 8;
+        const READS: usize = 4096;
+        let start = std::sync::Barrier::new(READERS);
+        std::thread::scope(|threads| {
+            for _ in 0..READERS {
+                let (cache, ids, start) = (&cache, &ids, &start);
+                threads.spawn(move || {
+                    let mut out = [0; 8];
+                    start.wait();
+                    for n in 0..READS {
+                        let index = n % ids.len();
+                        block_on(cache.read_into(&ids[index], 0, &mut out)).unwrap();
+                        assert_eq!(out, [index as u8; 8]);
+                    }
+                });
+            }
+        });
+        let before = block_on(cache.stats());
+        assert!(before.evictions > 0);
+        assert_eq!(before.hits + before.misses, (READERS * READS) as u64);
+        assert!(before.backing_gets_completed <= before.misses);
+        assert_eq!(before.backing_read_bytes, before.backing_gets_completed * 8);
+        block_on(cache.clear());
+        let after = block_on(cache.stats());
+        assert_eq!((after.hits, after.misses), (before.hits, before.misses));
+        assert_eq!(after.resident_entries, 0);
     }
 
     #[tokio::test]
@@ -1986,29 +2036,75 @@ mod miss_profile {
     use super::*;
     use mount_rs_memory::MemoryBlockStore;
 
+    const RANDOM_BLOCKS: u64 = 4096;
+
     #[test]
     #[ignore = "diagnostic, prints timings"]
     fn profile_concurrent_misses() {
-        profile_misses(8, 200_000, 1 << 20, 64);
+        profile_reads(8, 200_000, 1 << 20, 64, Reads::Random);
     }
 
     #[test]
     #[ignore = "diagnostic, run alone to measure peak process memory"]
     fn profile_small_cache_with_32_readers() {
-        profile_misses(32, 32_768, 768 * 1024, 12);
+        profile_reads(32, 32_768, 768 * 1024, 12, Reads::Random);
     }
 
-    // Per-thread deterministic reads from a much larger working set.
+    #[test]
+    #[ignore = "diagnostic, run alone to measure shared cache hits"]
+    fn profile_one_block_with_32_readers() {
+        profile_reads(32, 131_072, 768 * 1024, 12, Reads::Cycle(1));
+    }
+
+    #[test]
+    #[ignore = "diagnostic, run alone to measure concurrent evictions"]
+    fn profile_cycling_with_32_readers() {
+        profile_reads(32, 32_768, 768 * 1024, 12, Reads::Cycle(32));
+    }
+
+    #[test]
+    #[ignore = "diagnostic, run alone to measure concurrent cache hits"]
+    fn profile_resident_cycle_with_32_readers() {
+        profile_reads(32, 131_072, 768 * 1024, 128, Reads::Cycle(32));
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reads {
+        Random,
+        Cycle(u64),
+    }
+
+    impl Reads {
+        fn index(self, thread: usize, rounds: usize, step: usize) -> usize {
+            match self {
+                Self::Cycle(count) => step % count as usize,
+                Self::Random => {
+                    let mut x = (thread * rounds + step) as u64;
+                    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (x ^ (x >> 31)) as usize % RANDOM_BLOCKS as usize
+                }
+            }
+        }
+    }
+
     // Keep setup, thread creation and sorting outside the timed interval.
-    fn profile_misses(threads: usize, rounds: usize, bytes: usize, entries: usize) {
+    fn profile_reads(threads: usize, rounds: usize, bytes: usize, entries: usize, reads: Reads) {
         use futures_lite::future::block_on;
         use std::time::Instant;
 
         let cache = CachedBlockStore::new(MemoryBlockStore::new(), bytes, entries);
-        let ids: Vec<_> = (0..4096_u64)
+        let (count, label) = match reads {
+            Reads::Random => (RANDOM_BLOCKS, "MISSES"),
+            Reads::Cycle(n) => (n, "CYCLE"),
+        };
+        let ids: Vec<_> = (0..count)
             .map(|i| block_on(cache.put(&i.to_le_bytes().repeat(128))).unwrap())
             .collect();
-        block_on(cache.clear());
+        if count > 1 {
+            block_on(cache.clear());
+        }
 
         let ready = std::sync::Barrier::new(threads + 1);
         let go = std::sync::Barrier::new(threads + 1);
@@ -2023,11 +2119,7 @@ mod miss_profile {
                     go.wait();
                     for step in 0..rounds {
                         let start = Instant::now();
-                        let mut x = (thread * rounds + step) as u64;
-                        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                        let index = (x ^ (x >> 31)) as usize % ids.len();
+                        let index = reads.index(thread, rounds, step);
                         block_on(cache.read_into(&ids[index], 128, &mut buffer)).unwrap();
                         let expected = (index as u64).to_le_bytes();
                         assert!(buffer.chunks_exact(8).all(|word| word == expected));
@@ -2054,7 +2146,7 @@ mod miss_profile {
         };
         let stats = block_on(cache.stats());
         eprintln!(
-            "MISSES {:.0} reads/s p50 {:?} p99 {:?} p99.9 {:?} max {:?}, hits {} misses {} resident {}",
+            "{label} {:.0} reads/s p50 {:?} p99 {:?} p99.9 {:?} max {:?}, hits {} misses {} resident {}",
             times.len() as f64 / elapsed.as_secs_f64(),
             at(0.5),
             at(0.99),
@@ -2067,5 +2159,9 @@ mod miss_profile {
         assert!(stats.resident_entries <= entries);
         assert!(stats.resident_bytes <= bytes);
         assert_eq!(stats.backing_gets_failed, 0);
+        assert_eq!(stats.hits + stats.misses, (threads * rounds) as u64);
+        if count == 1 {
+            assert_eq!(stats.misses, 0);
+        }
     }
 }
