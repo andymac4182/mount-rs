@@ -442,3 +442,46 @@ The sustained trial did not reproduce a consistent default slowdown
 or establish a speedup. Choose expiry based on idle memory demand
 and the cost of a cold read. Keep the default for drives that
 benefit from holding blocks across gaps in activity.
+
+## Checking ownership preferences without sorting
+
+Fail-back is opt-in. A drive owner used to collect, sort and
+deduplicate all the candidates ranked ahead of it at each poll.
+It needs only the name of the first one. A single pass over the
+candidate names now identifies the winner with the same weight and
+tie break. The owner remembers one name while another node leads.
+The same node has to lead through the whole preference interval.
+A different winner starts a new interval.
+
+The [eight paired trials](journal-alloc-ranking.csv) isolate
+`FailoverMachine::owner` in release builds with the same allocation
+counter. The control uses the code in `186fd2f6`. Each trial set up
+1,000 independent machines with an eight-byte node ID apiece.
+Each machine owned a different volume, ranked last among the
+candidates for that volume, and saw a stable membership list.
+The lease was held. The first pass and 64 subsequent passes were
+counted separately. Each pass advanced the supplied clock by one
+second, well below the configured 3,600-second preference interval.
+The counter wraps the Rust system allocator, counts each allocation
+or resize and charges the full requested size. The time includes
+the counter. Setup, Redis calls, storage and HTTP were outside the
+measurement. The 16 runs cover 3,120,000 decisions.
+
+### Per decision
+
+| Candidates | Phase | Calls before | Calls after | Bytes before | Bytes after | Median ns before | Median ns after |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | First | 1 | 1 | 64 | 8 | 73.1 | 78.9 |
+| 2 | Repeat | 1 | 0 | 64 | 0 | 67.9 | 65.6 |
+| 8 | First | 2 | 1 | 192 | 8 | 266.8 | 174.7 |
+| 8 | Repeat | 2 | 0 | 192 | 0 | 259.8 | 168.2 |
+| 64 | First | 5 | 1 | 1,984 | 8 | 1,700.7 | 1,107.8 |
+| 64 | Repeat | 5 | 0 | 1,984 | 0 | 1,702.6 | 1,085.4 |
+
+For eight candidates each 64-pass repeat phase previously made
+128,000 allocation requests for 12,288,000 bytes. All eight repeat
+phases finished with no allocations after the change. Two-candidate
+first observations took slightly longer. A preferred owner with
+nobody ahead of it already avoided the temporary list allocation.
+Other cluster work, including retrieving the candidate list, still
+allocates.

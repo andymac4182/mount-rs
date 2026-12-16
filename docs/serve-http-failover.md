@@ -576,9 +576,11 @@ therefore tends to leave the drives on the nodes restarted first.
 candidate has ranked first for `fail_back_after_seconds` without
 interruption, the owner checks the candidate list again before
 releasing the drive. This check also runs when the hand-back becomes
-due between regular candidate announcements. A failed read or the
-owner returning to first place restarts the count. The storage lease
-still decides who can acquire the drive after the decision.
+due between regular candidate announcements. A failed read, the
+owner returning to first place or a change of the first-ranked node
+restarts the count. A newly preferred candidate gets its own full
+interval. The storage lease still decides who can acquire the drive
+after the decision.
 
 The owner releases the drive as on a clean stop and does not try to take
 it back for one route TTL (15 s). A hand-back succeeds when the node it was meant

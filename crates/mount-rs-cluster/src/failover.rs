@@ -134,8 +134,8 @@ pub struct FailoverMachine {
     /// the volume.
     unviable_until: Option<Instant>,
     owner_since: Option<Instant>,
-    /// As owner: since when another live candidate has ranked first.
-    elsewhere_since: Option<Instant>,
+    /// As owner, who has continuously ranked ahead of us and since when.
+    preference: Option<(String, Instant)>,
     /// The current wait before a hand-back; doubles when one is not taken.
     fail_back_after: Option<Duration>,
     /// The node the volume was handed back to, until that node publishes
@@ -159,7 +159,7 @@ impl FailoverMachine {
             failures: 0,
             unviable_until: None,
             owner_since: None,
-            elsewhere_since: None,
+            preference: None,
             fail_back_after: timings.fail_back_after,
             handed_back_to: None,
         })
@@ -237,7 +237,7 @@ impl FailoverMachine {
                 self.owner_since = Some(now);
                 self.absent_since = None;
                 self.not_before = None;
-                self.elsewhere_since = None;
+                self.preference = None;
                 self.lease_retry = self.timings.poll;
                 if self.handed_back_to.take().is_some() {
                     // The node the volume was handed back to never
@@ -264,9 +264,10 @@ impl FailoverMachine {
     /// The next owner decision could release to a preferred candidate.
     /// Recheck membership before acting on a cached ranking.
     pub(crate) fn fail_back_due(&self, now: Instant) -> bool {
-        self.elsewhere_since
+        self.preference
+            .as_ref()
             .zip(self.fail_back_after)
-            .is_some_and(|(since, after)| now.saturating_duration_since(since) >= after)
+            .is_some_and(|((_, since), after)| now.saturating_duration_since(*since) >= after)
     }
 
     /// One owner poll. `live` is as for `standby`.
@@ -283,21 +284,38 @@ impl FailoverMachine {
         if self.fail_back_after.is_none() {
             return OwnerAction::Keep;
         }
-        match live {
-            // The preference must hold without interruption, and an
-            // unreadable candidate set is an interruption.
-            None => self.elsewhere_since = None,
-            Some(live) if self.rank(live) == 0 => self.elsewhere_since = None,
-            Some(live) => {
-                self.elsewhere_since.get_or_insert(now);
-                if self.fail_back_due(now) {
-                    let nodes = live.iter().map(String::as_str);
-                    self.handed_back_to = placement::ranking(&self.volume, nodes)
-                        .first()
-                        .map(|preferred| (*preferred).to_owned());
-                    return OwnerAction::Release(ReleaseReason::FailBack);
-                }
+        // Only the winner matters here. Include this node even if its
+        // announcement is absent. Resolve ties as placement::ranking does.
+        let preferred = live.and_then(|nodes| {
+            nodes
+                .iter()
+                .map(String::as_str)
+                .chain([self.node.as_str()])
+                .max_by_key(|name| {
+                    (
+                        placement::weight(&self.volume, name),
+                        std::cmp::Reverse(*name),
+                    )
+                })
+                .filter(|name| *name != self.node)
+        });
+        match preferred {
+            None => self.preference = None,
+            Some(node)
+                if self
+                    .preference
+                    .as_ref()
+                    .is_none_or(|(previous, _)| previous != node) =>
+            {
+                // A different winner starts its own interval. Repeated
+                // observations of the same one need no new allocation.
+                self.preference = Some((node.to_owned(), now));
             }
+            Some(_) if self.fail_back_due(now) => {
+                self.handed_back_to = self.preference.take().map(|(node, _)| node);
+                return OwnerAction::Release(ReleaseReason::FailBack);
+            }
+            Some(_) => {}
         }
         OwnerAction::Keep
     }
@@ -305,7 +323,7 @@ impl FailoverMachine {
     /// The volume has been released for `reason`.
     pub fn released(&mut self, now: Instant, reason: ReleaseReason) {
         self.owner_since = None;
-        self.elsewhere_since = None;
+        self.preference = None;
         self.absent_since = None;
         match reason {
             ReleaseReason::Shutdown => {}
@@ -557,6 +575,40 @@ mod tests {
             owner.standby(now + SECOND, RouteView::Absent, Some(&[])),
             StandbyAction::Open
         );
+    }
+
+    #[test]
+    fn fail_back_tracks_the_same_preferred_node_through_the_whole_interval() {
+        let ranking = placement::ranking("volume", ["node-a", "node-b", "node-c"]);
+        let (best, next, here) = (ranking[0], ranking[1], ranking[2]);
+        let mut owner = machine(
+            here,
+            FailoverTimings {
+                fail_back_after: Some(SECOND * 30),
+                ..timings()
+            },
+        );
+        let start = Instant::now();
+        owner.opened(start, OpenOutcome::Acquired);
+        let mut poll = |seconds, nodes: &[&str]| {
+            owner.owner(
+                start + SECOND * seconds,
+                OwnerView::Held,
+                Some(&live(nodes)),
+            )
+        };
+        assert_eq!(poll(0, &[here, next]), OwnerAction::Keep);
+        // A new preferred candidate appeared at the decision deadline.
+        assert_eq!(poll(30, &[next, here, best]), OwnerAction::Keep);
+        assert_eq!(poll(59, &[best, next]), OwnerAction::Keep);
+        // When it withdraws, the previous candidate needs a new interval.
+        assert_eq!(poll(60, &[next, next, here]), OwnerAction::Keep);
+        assert_eq!(poll(89, &[here, next]), OwnerAction::Keep);
+        assert_eq!(
+            poll(90, &[next]),
+            OwnerAction::Release(ReleaseReason::FailBack)
+        );
+        assert_eq!(owner.handed_back_to.as_deref(), Some(next));
     }
 
     #[test]
