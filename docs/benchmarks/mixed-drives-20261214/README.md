@@ -2039,6 +2039,8 @@ building and discarding a second set of counters, bringing
 this to five calls and 3,376 bytes. Across 1,000 drives the
 difference is 3,000 calls and 2.20 MiB in allocation traffic
 at setup. The active cache has the same size in both cases.
+The server now initializes the state directly, sharing the
+configured lookup table with the cache index from the start.
 The other two builds used the earlier counter layout and saved
 1,152 bytes per cache.
 

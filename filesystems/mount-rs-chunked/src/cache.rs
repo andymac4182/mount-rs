@@ -309,12 +309,6 @@ struct Front {
     resident_entries: AtomicU64,
 }
 
-impl Default for Front {
-    fn default() -> Self {
-        Self::new(16)
-    }
-}
-
 impl Front {
     fn new(max_entries: usize) -> Self {
         // Four slots per entry keep nearly every probe window short of full.
@@ -439,7 +433,6 @@ impl Front {
     }
 }
 
-#[derive(Default)]
 struct State {
     entries: BTreeMap<BlockId, Entry>,
     /// Eviction order by (epoch of last known use, link sequence). A key may
@@ -454,6 +447,18 @@ struct State {
     stats: BlockCacheStats,
 }
 impl State {
+    // Reuse the lookup table allocated for this drive. A default State
+    // would also allocate a temporary table and discard it immediately.
+    fn new(front: Arc<Front>) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            recency: Recency::new(),
+            front,
+            sequence: AtomicU64::new(0),
+            stats: BlockCacheStats::default(),
+        }
+    }
+
     fn retire(&mut self, entry: Entry) -> Arc<Vec<u8>> {
         self.front.retract(&entry.hot);
         self.stats.resident_bytes -= entry.hot.bytes.len();
@@ -766,10 +771,7 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
             max_entries,
             index: Arc::new(Index {
                 busy: std::sync::atomic::AtomicBool::new(false),
-                state: std::cell::UnsafeCell::new(State {
-                    front: Arc::clone(&front),
-                    ..State::default()
-                }),
+                state: std::cell::UnsafeCell::new(State::new(Arc::clone(&front))),
                 arriving: std::sync::OnceLock::new(),
                 max_bytes,
                 max_entries,
@@ -1203,12 +1205,30 @@ mod tests {
         assert_eq!((stats.misses, stats.resident_entries), (1, 2));
     }
 
+    #[test]
+    fn a_cache_starts_empty_and_shares_its_configured_front_only_with_its_index() {
+        let store = Arc::new(mount_rs_memory::MemoryBlockStore::new());
+        for capacity in [0, 12, 128] {
+            let cache = CachedBlockStore::from_shared(Arc::clone(&store), 1024, capacity);
+            let other = CachedBlockStore::from_shared(Arc::clone(&store), 1024, capacity);
+            assert!(!Arc::ptr_eq(&cache.front, &other.front));
+            assert!(Arc::ptr_eq(&cache.front, &cache.clone().front));
+            assert_eq!(cache.front.stats(), BlockCacheStats::default());
+            cache.index.exclusive(|state| {
+                assert!(Arc::ptr_eq(&state.front, &cache.front));
+                assert!(state.entries.is_empty());
+                assert_eq!(state.sequence.load(Ordering::Relaxed), 0);
+                assert_eq!(state.stats, BlockCacheStats::default());
+            });
+        }
+    }
+
     #[tokio::test]
     async fn eviction_and_replacement_return_payloads_for_unlocked_reclamation() {
         let backing = mount_rs_memory::MemoryBlockStore::new();
         let first = backing.put(b"first").await.unwrap();
         let second = backing.put(b"second").await.unwrap();
-        let mut state = State::default();
+        let mut state = State::new(Arc::new(Front::new(16)));
         let bytes = Arc::new(vec![1; 8]);
         let weak = Arc::downgrade(&bytes);
         assert!(state.insert(first.clone(), bytes, 16, 1).is_empty());
