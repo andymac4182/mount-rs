@@ -504,8 +504,11 @@ crashed; failover does not change them, it only makes a successor appear.
 
 A failover candidate opens no drive before it has read the registry. At
 startup it waits up to 15 s for every drive to make its first decision, then
-prints the usual `http listening` line. A drive it could take is being served
-by then. A drive whose lease is held elsewhere leaves the server running as
+prints the usual `http listening` line. A new owner waits for its first
+confirmed route publication within that same budget. If the registry is
+slow, the owner keeps its lease and retries. After the deadline the local
+listener can be ready while the route is still unavailable to peers.
+A drive whose lease is held elsewhere leaves the server running as
 a standby for it; the server does **not** exit with
 `EAGAIN ... acquire writer` as a server without failover does. A drive that
 cannot be opened for another reason is retried with back-off and reported,

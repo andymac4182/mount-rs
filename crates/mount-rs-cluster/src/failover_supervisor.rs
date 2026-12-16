@@ -136,6 +136,38 @@ struct Shared {
     filesystem: ArcSwapOption<Filesystem>,
 }
 
+impl Shared {
+    fn new(volume: String) -> Self {
+        Self {
+            volume,
+            status: watch::channel(DriveStatus::Standby).0,
+            settled: watch::channel(false).0,
+            filesystem: ArcSwapOption::empty(),
+        }
+    }
+
+    // Only the drive's worker calls this, after its first registry poll
+    // or a change of ownership. Advertising may have timed out even
+    // while the lease and local listener are healthy. Let the worker
+    // retry before reporting that a new owner has published its route.
+    fn settle(&self) {
+        if *self.settled.borrow() {
+            return;
+        }
+        if matches!(
+            *self.status.borrow(),
+            DriveStatus::Standby
+                | DriveStatus::Stopped
+                | DriveStatus::Owner {
+                    published: true,
+                    ..
+                }
+        ) {
+            self.settled.send_replace(true);
+        }
+    }
+}
+
 /// Owns the failover task of every candidate volume of one server.
 ///
 /// Call [`Self::shutdown`] before the process exits: it releases every
@@ -192,12 +224,7 @@ impl FailoverSupervisor {
         for drive in drives {
             let machine =
                 FailoverMachine::new(drive.volume.clone(), options.node.clone(), options.timings)?;
-            let state = Arc::new(Shared {
-                volume: drive.volume.clone(),
-                status: watch::channel(DriveStatus::Standby).0,
-                settled: watch::channel(false).0,
-                filesystem: ArcSwapOption::empty(),
-            });
+            let state = Arc::new(Shared::new(drive.volume.clone()));
             shared.push(state.clone());
             workers.push(Worker {
                 drive,
@@ -239,7 +266,8 @@ impl FailoverSupervisor {
 
     /// Wait until every drive has made its first decision: it is published
     /// here, or it is a standby that has read the registry. Returns false
-    /// if that took longer than `wait`.
+    /// if that took longer than `wait`. This is a startup barrier. A later
+    /// route outage changes the owner's status without resetting it.
     pub async fn settled(&self, wait: Duration) -> bool {
         let all = async {
             for drive in &self.drives {
@@ -315,9 +343,6 @@ struct Owned {
 impl Worker {
     fn event(&self, event: FailoverEvent) {
         (self.options.events)(&event);
-    }
-    fn settle(&self) {
-        self.shared.settled.send_replace(true);
     }
     fn status(&self, status: DriveStatus) {
         self.shared.status.send_replace(status);
@@ -424,7 +449,7 @@ impl Worker {
                 }
             }
             self.status(DriveStatus::Standby);
-            self.settle();
+            self.shared.settle();
         }
         if self.announced {
             let _ = self
@@ -433,7 +458,7 @@ impl Worker {
                 .await;
         }
         self.status(DriveStatus::Stopped);
-        self.settle();
+        self.shared.settle();
     }
 
     /// Poll as a standby until the machine asks for an open (true) or the
@@ -464,7 +489,7 @@ impl Worker {
             if action == StandbyAction::Open && !self.cancel.is_cancelled() {
                 return true;
             }
-            self.settle();
+            self.shared.settle();
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return false,
@@ -632,7 +657,7 @@ impl Worker {
             {
                 return reason;
             }
-            self.settle();
+            self.shared.settle();
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return ReleaseReason::Shutdown,
@@ -696,4 +721,30 @@ impl Worker {
             reason,
         });
     }
+}
+
+#[test]
+fn first_publication_must_be_confirmed_before_an_owner_settles() {
+    let drive = Shared::new("drive".into());
+    let report = |published| {
+        drive.status.send_replace(DriveStatus::Owner {
+            fence: 1,
+            published,
+        });
+        drive.settle();
+    };
+    let mut settled = drive.settled.subscribe();
+    report(false);
+    assert!(!*settled.borrow());
+    report(true);
+    assert!(*settled.borrow_and_update());
+    report(false);
+    report(true);
+    assert!(!settled.has_changed().unwrap());
+    assert!(*settled.borrow());
+
+    // A standby has no route of its own to publish.
+    let standby = Shared::new("other".into());
+    standby.settle();
+    assert!(*standby.settled.borrow());
 }
