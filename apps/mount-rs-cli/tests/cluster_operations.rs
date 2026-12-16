@@ -137,12 +137,18 @@ impl Files {
             command.env(REDIS_ENV, redis);
         }
         let server = Server::spawn(&mut command, node);
-        // Written before the drives are opened, so it is there by now.
-        let metrics = server
-            .stderr()
-            .iter()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|record| record["event"] == "http_metrics_listening")
+        // Readiness and the metrics announcement travel through separate
+        // pipes. The stdout reader can run before the stderr collector.
+        let mut announcement = None;
+        wait_until("the metrics listener announcement", LIMIT, || {
+            announcement = server
+                .stderr()
+                .iter()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|record| record["event"] == "http_metrics_listening");
+            announcement.is_some()
+        });
+        let metrics = announcement
             .and_then(|record| record["address"].as_str()?.parse().ok())
             .expect("the metrics listener's address on stderr");
         Node {
