@@ -161,3 +161,99 @@ throughput and lower PUT p99. Median GET throughput still fell
 from 5,216 to 5,039/s. These builds predate the worker handoff
 repair. A benefit on the cached drive alone cannot establish
 how a release with that repair behaves.
+
+## Repeating the queue comparison with the worker repair
+
+Both builds now include the handoff fix. The [uncached runs](journal-alloc-writers-sentqueue.csv)
+and [cached runs](journal-alloc-writers-cachesentqueue.csv)
+compare `afterhandoff` with `sentqueue`. The latter limits the
+batch size, borrows the preparation counter and sends the
+acknowledgement with the reply. The client verified 339,968 PUTs,
+114,553 overlapping GETs and 4,328 files on reopen across all
+236 runs. The table selects the same 32-writer cases as above.
+
+| Cache KiB | Paths | Chunk KiB | Pairs | PUT/s before → after | PUT p99 ms before → after | Faster | Lower p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 32 | 16 | 8 | 5,497 → 5,241 | 13.52 → 13.15 | 3 | 4 |
+| 0 | 32 | 64 | 8 | 7,553 → 7,871 | 13.09 → 10.77 | 6 | 7 |
+| 0 | 1 | 16 | 6 | 1,970 → 2,031 | 24.56 → 26.13 | 3 | 3 |
+| 0 | 1 | 64 | 6 | 2,824 → 3,126 | 22.00 → 12.68 | 6 | 6 |
+| 768 | 32 | 16 | 8 | 5,060 → 5,047 | 15.96 → 14.21 | 3 | 5 |
+| 768 | 32 | 64 | 8 | 8,468 → 8,305 | 8.10 → 8.86 | 4 | 4 |
+| 768 | 1 | 16 | 8 | 2,195 → 2,110 | 26.60 → 28.22 | 4 | 4 |
+| 768 | 1 | 64 | 8 | 3,043 → 2,773 | 16.13 → 22.69 | 2 | 2 |
+
+With the cache off, separate paths and 64 KiB chunks, the
+candidate had higher throughput in six of eight pairs and
+lower p99 in seven. Increasing the reuse threshold from 64 KiB
+to 2 MiB reversed that pattern. Only two pairs had higher
+throughput and three had lower p99. The one-path result also
+changed direction across sessions. With the cache enabled it
+improved throughput in two of eight pairs and p99 in two.
+
+The [six paired trials with 1,000 private drives](journal-alloc-sentqueue-mixed.csv)
+verified 1,296,000 operations, 12,000 reopens and 72,000 cross-drive
+denials. The release servers measured 36,240 and 40,854 operations/s,
+with p99 of 70.52 and 69.06 ms. The ratio of those two medians
+overstates the typical change. Within pairs, the median difference
+was +2.53% for throughput (five wins), −13.05% for p99 (four lower)
+and +4.35% for sampled peak RSS (five higher). The median sampled
+peaks were 334.44 and 351.27 MiB. This run gave no evidence of a
+reduction in server RSS.
+
+## Calibrating the one-file writer test
+
+To estimate repeatability, we ran the [same binary from two
+paths](journal-alloc-writers-control.csv). Both copies and the
+original executable have SHA-256
+`2e7e1a4fd842ab2d09d268ac8ace9f3f19b938f7781a6fc29d75240e1342cf7c`.
+The client alternated which label ran first, reused the upload
+payloads within each pair and gave each process a fresh journal.
+Across all 136 runs we verified 204,800 PUTs, 50,414 concurrent
+GETs and 2,864 files after reopening.
+
+On one path with four concurrent readers, 32 writers, 128 KiB
+PUTs, 64 KiB chunks and no cache, the first label won all six
+pairs on both throughput and p99. The copies measured 2,920 and
+2,789 PUTs/s, with p99 of 14.405 and 22.970 ms. The median paired
+p99 difference was 58%. This gap occurred with identical code.
+
+We also [reversed the labels](journal-alloc-writers-briefbackhandoff.csv)
+in the [worker handoff comparison](README.md#recovering-a-write-queue-when-a-worker-never-starts).
+The build with the fix won all six of the new one-path, 64 KiB
+pairs. Across the three sessions, always using the old server as
+the denominator, there were 18 pairs for that case. The median
+paired changes were +0.38% for PUT throughput and +4.13% for PUT
+p99. Ten pairs had higher throughput with the fix and eight had
+lower p99. The change of sign between sessions rules out a
+confident diagnosis from those short runs alone.
+
+### Longer runs on one file
+
+We ran 12 pairs of 1,024 PUTs and eight pairs of 4,096 PUTs per
+comparison. Each server handled 32 writers and four readers on one
+path, with 128 KiB PUTs, 64 KiB chunks, 64 KiB reuse and no block
+cache. The two labels alternated which process started first. The
+client checked all 360,448 PUTs, 628,229 concurrent reads and 160
+files after restart. Each percentage is the median change within a
+pair, using the first label as the denominator regardless of run
+order. The number in parentheses counts wins out of the pairs.
+
+| First and second labels | PUTs per run | PUT/s change (higher) | PUT p99 change (lower) | GET p99 change (lower) |
+| --- | ---: | ---: | ---: | ---: |
+| [Same path to one executable](journal-alloc-writers-samebinary.csv) | 1,024 | +4.74% (10) | −22.10% (11) | −18.47% (9) |
+| Same path | 4,096 | +0.11% (4) | −3.76% (5) | −1.63% (4) |
+| [Copy and original](journal-alloc-writers-reversecontrol.csv) | 1,024 | −5.79% (5) | +18.10% (4) | +24.13% (3) |
+| Copy and original | 4,096 | −1.74% (4) | −14.36% (5) | +5.25% (3) |
+| [Before and after the handoff fix](journal-alloc-writers-lengthhandoff.csv) | 1,024 | −3.64% (3) | +14.31% (3) | +4.55% (4) |
+| Before and after | 4,096 | −3.16% (2) | +17.15% (1) | +6.58% (2) |
+| [After the fix and the queue candidate](journal-alloc-writers-lengthsent.csv) | 1,024 | +3.07% (7) | −28.88% (7) | −4.43% (6) |
+| After the fix and queue candidate | 4,096 | +2.02% (6) | −9.29% (5) | −5.58% (7) |
+
+Running the very same executable twice still gave a 22% apparent
+p99 improvement with the shorter test. Even with 4,096 PUTs, the
+identical copies had a 14% p99 difference. With the handoff fix, seven of eight longer pairs had
+higher p99. The earlier [admission counters](README.md#recovering-a-write-queue-when-a-worker-never-starts)
+show why that difference alone does not implicate the handoff.
+None of the one-file probes entered it. The longer queue trials
+look better, but changes of that size also occurred in the controls.
