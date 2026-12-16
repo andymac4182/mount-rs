@@ -625,6 +625,291 @@ block file growth and move more time to another stage. Use
 the [uninstrumented writer tests](#page-reuse-with-32-writers-on-one-drive)
 to compare end-to-end rates.
 
+### Checking the refreshed dependencies
+
+We [compared the two journal builds](journal-lock-deps-mixed.csv)
+with the same client from the earlier comparison and the same setting C.
+The first server (`journalhandover`) used the pins from
+`07563469`. The second (`journallocked`, `9f80b8a7`) included
+the updated locks, SDK validation cleanup and HTTP fixture change.
+Each ran first three times. Each run had 1,000 drives, 216 cycles,
+eight paths and the same mix of payloads. The timed interval started
+after setup. The first twelve seconds finished before any client left.
+
+| Server | Median ops/s | Active ops/s | p99 (ms) | PUT p99 (ms) | GET p99 (ms) | DELETE p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Earlier | 27,563 | 26,835 | 124.81 | 140.32 | 38.99 | 131.10 |
+| Refreshed | 29,108 | 28,945 | 114.49 | 129.91 | 36.94 | 118.16 |
+
+The refreshed server was faster in five of six pairs. Its median
+rate was 5.6% higher, but individual rate changes ranged from
+−19.6% to +27.8%. These runs do not isolate a particular dependency.
+All 7,776,000 requests, 12,000 cold reopens and 72,000 access denials
+were verified. Both builds kept all 1,000 drives in the paired format
+during the timed workload. Neither server was the original SQLite
+baseline. Use the [three-server comparison](#rechecking-the-smaller-cache-against-the-original)
+for that question.
+
+### Cost of checking one name change
+
+We used a separate release test executable to [time publication
+validation](journal-entry-validation.csv) without serialization, storage,
+HTTP or directory construction. The directory already had the number of
+regular files in the first column. We appended one new name, removed
+the first name from that larger directory, or changed a file timestamp
+with no name changes. All fixtures passed full namespace validation.
+Each cell is the median of eight per-process medians, in microseconds.
+Each process took seven samples. The original validator and the
+candidate (`delta`) each ran first in four rounds.
+
+| Files | Append before | Append after | Remove before | Remove after | Content before | Content after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 1.046 | 0.272 | 1.022 | 0.264 | 0.256 | 0.254 |
+| 64 | 8.883 | 0.911 | 8.623 | 0.649 | 0.370 | 0.386 |
+| 256 | 40.46 | 1.60 | 39.68 | 1.21 | 0.417 | 0.423 |
+| 4,096 | 995.61 | 17.38 | 1,000.94 | 10.97 | 0.548 | 0.576 |
+| 16,384 | 4,714.56 | 68.40 | 4,689.31 | 52.15 | 0.528 | 0.548 |
+
+The candidate checks for a single regular file and its sole link in a
+previously validated namespace. It compares the entries before and
+after the changed name, validates any new name, and still checks for
+duplicates. Work grows with the parent directory. Other structural
+edits use full validation. Both versions check the new block references
+before publication. The content-only path already examined just the
+changed files. Its median cost increased by up to 28 ns here.
+
+### HTTP trials for single file changes
+
+Both servers came from `07563469`. The second added the validation
+change above. Each ran first in three of six pairs, against the same
+local client with 64 KiB blocks and setting C. We increased the block
+file limit from 2 MiB to 64 MiB on the wider directories to fit
+the live data. All drives on the wider runs fell back to the ordinary
+log. The eight-path runs used paired checkpoints throughout.
+
+| Clients | Paths per drive | Cycles | Median ops/s before / after | Faster pairs | p99 before / after (ms) | RSS before / after (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [1,000](journal-entry-delta-mixed.csv) | 8 | 216 | 31,247 / 29,458 | 3/6 | 105.91 / 117.66 | 480.5 / 477.7 |
+| [32](journal-entry-delta-wide64.csv) | 64 | 216 | 19,806 / 20,450 | 4/6 | 5.23 / 6.29 | 45.1 / 43.0 |
+| [32](journal-entry-delta-wide256.csv) | 256 | 216 | 11,485 / 15,646 | 3/6 | 10.14 / 10.19 | 58.8 / 52.6 |
+| [32](journal-entry-extended-wide256.csv) | 256 | 2,160 | 16,881 / 15,392 | 1/6 | 6.56 / 16.84 | 59.7 / 70.4 |
+
+At 1,000 drives the first twelve seconds with all clients active
+reached 30,843 and 30,668 ops/s. The faster validation did not
+translate to a clear throughput gain there. The short runs on
+256 paths took only about one to two seconds. Their median
+within-pair speedup was 1.21×, and RSS was lower in all six pairs.
+
+Repeating the 256-path test at ten times the duration reversed that
+result. Only one pair got faster, PUT p99 went from 9.43 to 29.48 ms
+and median RSS rose 18%. We kept the full namespace checks. The four
+comparisons verified 10,761,984 timed requests, 13,152 reopens and
+78,912 access denials.
+
+### Memory used by whole-file replacements
+
+In [ten rounds](journal-layout-cost.csv), a single-threaded release
+test used the in-memory block and metadata stores. The test warmed up
+both versions of a file, counted allocations during one replacement,
+then alternated file contents for seven timing intervals and verified
+the final bytes. Each implementation occupied each position twice and
+immediately preceded each other implementation twice. Bytes are
+cumulative allocation requests for one overwrite. Timings are medians
+of per-process medians and include the work of the memory stores.
+
+| Payload | Chunk | Allocations before / after | Bytes before / after | Time before / after (µs) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 KiB | 64 KiB | 93 / 83 | 10,530 / 9,099 | 7.65 / 7.10 |
+| 4 KiB | 64 KiB | 93 / 83 | 10,530 / 9,099 | 13.85 / 13.32 |
+| 16 KiB | 64 KiB | 93 / 83 | 10,530 / 9,099 | 37.97 / 37.51 |
+| 128 KiB | 64 KiB | 107 / 95 | 19,137 / 10,496 | 262.12 / 260.63 |
+| 128 KiB | 16 KiB | 174 / 150 | 26,283 / 16,718 | 267.90 / 263.71 |
+| 8 MiB | 4 KiB | 24,892 / 20,788 | 2,769,011 / 2,223,078 | 18,005.95 / 17,833.18 |
+
+The table compares `base` and `both`. For a 128 KiB file split in two,
+sizing the temporary buffer for two blocks (`fit`) reduced allocation
+requests to 12,193 bytes. Sharing immutable metadata and the prepared
+replacement with the replay path (`share`) alone reached 17,440 bytes.
+Combining those changes saved 45% of the requested bytes, with a 0.6%
+reduction in median time. A further two-block special case (`pair`)
+saved 560 bytes and 0.30 µs on that input. We left that extra branch
+out of the server trials. These measurements exclude disk syncs.
+
+### Replacement metadata under concurrent load
+
+We compared the same journal build (`07563469`, `journalhandover`)
+with a version using both changes above. In [one-drive
+trials](journal-layout-writers-both.csv), each pair used identical
+settings. Each version ran first equally often. Median rates and
+p99s below are for 32 writers replacing 128 KiB files. Each writer
+had a separate file except in the last two rows, where four readers
+also checked for complete versions of the shared file.
+
+| Files | Chunk KiB | Reuse KiB | PUT/s before / after | Faster pairs | PUT p99 before / after (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Separate | 16 | 64 | 5,134 / 4,382 | 3/8 | 12.11 / 50.33 |
+| Separate | 64 | 64 | 8,165 / 7,464 | 3/8 | 7.14 / 9.10 |
+| Separate | 16 | 2,048 | 6,199 / 6,575 | 6/8 | 50.24 / 31.89 |
+| Separate | 64 | 2,048 | 6,283 / 6,930 | 5/8 | 13.49 / 13.34 |
+| Shared | 16 | 64 | 1,442 / 2,033 | 4/6 | 34.95 / 21.43 |
+| Shared | 64 | 64 | 2,166 / 2,245 | 4/6 | 19.84 / 20.28 |
+
+The full set of 136 trials also covered one writer, 4 KiB
+replacements and 4 KiB chunks. We verified 204,800 PUTs, 50,644
+overlapping GETs and 2,864 files on reopen.
+
+We then ran six pairs per workload with 1,000 drives, 216 cycles,
+64 KiB chunks and setting C. The second workload increased the
+block file limit to 16 MiB and added 32 writers to the first drive,
+as in the [pressure test](#extra-writers-on-one-of-the-1000-drives).
+The mixed rates exclude these writers. All mixed clients remained
+active through the first 12 seconds in the first workload and the
+first two seconds in the second.
+
+| Workload | Mixed ops/s before / after | Faster pairs | p99 before / after (ms) | GET p99 before / after (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| [Mixed](journal-layout-both-mixed.csv) | 30,660 / 35,738 | 4/6 | 190.09 / 85.80 | 17.66 / 20.25 |
+| [Mixed plus writers](journal-layout-both-writers.csv) | 33,314 / 29,855 | 2/6 | 141.48 / 157.72 | 18.65 / 18.95 |
+
+With mixed clients only, PUT p99 improved in every pair and GET p99
+worsened in five. With extra writers, their median rate fell from
+1,649 to 1,533 PUT/s and their p99 rose from 107.47 to 138.48 ms.
+We verified 15,552,000 mixed requests, 82,944 extra PUTs, 24,000
+reopened drives and 144,000 denials. Given the regressions on
+busy drives, we kept replay sharing out of the next trials and
+tested the smaller temporary buffer separately.
+
+### Measuring server allocations
+
+These diagnostic builds used the Rust system allocator on macOS.
+We started with `811804ff` and added counters only to a separate
+release executable. A local socket synchronized its first and last
+samples with the HTTP client, after setup and before checking the
+final state. All runs still checked response bodies, denials and
+cold reopens. Each 1,000-drive pair used setting C, 36 cycles,
+eight paths per drive, the same mixed request sizes and the
+same client executable. Each version went first three times.
+
+* A call is a successful Rust allocation, zeroed allocation or
+  reallocation in the server. Bytes include the full new size of
+  each reallocation. Dividing by completed PUTs, GETs and DELETEs
+  gives the allocation traffic per request. Freed memory can be
+  counted many times as it is reused.
+* The innermost instrumented scope owns each allocation. We
+  set the scope for each poll of an async operation and restored
+  it when the poll returned. Allocations outside those scopes
+  include runtime and HTTP work. Size bins give inclusive upper
+  bounds. A zero limit is the overflow bin.
+* Live bytes are requested sizes less releases since startup.
+  Reallocation releases the prior size. The sampler excluded
+  its own measurements and read per-thread counters roughly
+  every 100 ms. Concurrent updates can straddle a sample. These
+  counts omit native allocations outside the Rust allocator,
+  allocator overhead and reserved pages.
+* For 1,000 drives we also sampled the server's resident set
+  (RSS) roughly once a second, including setup and verification,
+  and took a final reading. Both sampled maxima can miss short
+  spikes. The memory columns below are medians of per-run maxima.
+  Sampling and instrumentation affect timings. Compare each
+  candidate with its own control. Use uninstrumented runs for
+  throughput decisions.
+
+| Pair | Calls/op | Bytes/op | Live MiB | RSS MiB | Ops/s | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Buffers](journal-alloc-buffers-mixed.csv), control | 117.09 | 71,780 | 531.2 | 528.2 | 31,772 | 93.48 |
+| Buffers, reuse | 116.49 | 64,071 | 528.4 | 564.7 | 27,409 | 118.06 |
+| [Tables](journal-alloc-tables-mixed.csv), control | 117.07 | 71,886 | 533.4 | 615.0 | 37,939 | 68.35 |
+| Tables, delayed allocation | 117.07 | 71,877 | 299.8 | 382.6 | 37,564 | 77.21 |
+
+The buffers experiment returned an owned upload buffer from the
+storage queue to the cache and kept a complete single HTTP frame
+when it matched the declared length. [Allocation counts by
+stage](journal-alloc-buffers-mixed-counts.csv) put cache insertion
+during PUT at 6,593 then 200 bytes per mixed operation. Body
+assembly fell from 6,417 to 4,960. The savings were consistent,
+but [live memory](journal-alloc-buffers-mixed-live.csv) barely
+changed and throughput improved in only two of six pairs.
+
+In [separate 32-drive pairs](journal-alloc-buffers-cases.csv),
+the same change reduced cumulative allocation requests in each case.
+Each row uses six trials per version, with 64 KiB chunks.
+
+| Profile | Cycles | Bytes/op before | Bytes/op after |
+| --- | ---: | ---: | ---: |
+| Mixed | 216 | 70,225 | 62,583 |
+| Mixed, SQLite WAL | 108 | 70,755 | 63,345 |
+| Mixed, cache disabled | 216 | 64,611 | 63,356 |
+| 4 KiB | 128 | 36,980 | 34,366 |
+| 16 KiB | 128 | 61,327 | 53,517 |
+| 128 KiB | 128 | 340,475 | 294,589 |
+
+The tables experiment delayed two allocations on each drive.
+The open-reference table originally reserved 1,024 padded slots
+even when clients used only whole-file requests. The cache also
+reserved 256 slots for concurrent misses. Deferring both reduced
+[sampled live memory](journal-alloc-tables-mixed-live.csv) by
+43.8% and RSS by 37.8%. Both decreased in all six pairs.
+The [allocation counts](journal-alloc-tables-mixed-counts.csv)
+during requests changed very little. The difference was already
+visible just after setup, at 453.6 versus 216.4 MiB live.
+The experiment still paid the full cost on each drive that
+used both features.
+
+### Memory after the first cache miss and open
+
+A separate [memory test](journal-alloc-activated-footprint.csv)
+took each of 1,000 independent in-memory drives through the same
+steps, sequentially on a single runtime thread. We used 64 KiB
+chunks, a 768 KiB cache with 12 entries, no access-time writes
+and a five-second lease cache. Each drive had one 4 KiB file. We
+checked the bytes on a cache hit, cleared each cache, required one
+backing read on the next snapshot, then opened and read one handle
+per drive. We held all 1,000 handles open at once before closing
+them and shutting down every drive. This isolates the filesystem's
+memory from sockets, durable stores and HTTP request buffering.
+
+The table gives median live Rust allocations in MiB above the
+initial sample. Each version ran six times in all six possible
+orders. The delayed version (`lazy`) allocated each entire table on
+first use. The smaller version (`compact`) allocated reference slots
+in groups of 64 and used 32 cache miss slots for this cache size.
+
+| After | Original tables | Delayed | Smaller |
+| --- | ---: | ---: | ---: |
+| Mount | 275.93 | 26.06 | 26.31 |
+| Write | 289.98 | 40.11 | 40.37 |
+| Cache hit | 289.98 | 40.11 | 40.37 |
+| Cache miss | 289.98 | 165.11 | 55.99 |
+| Open and read | 291.10 | 291.23 | 64.92 |
+| Close | 289.98 | 290.11 | 63.80 |
+| Shutdown and one runtime yield | 8.95 | 9.06 | 9.29 |
+| Another 100 ms | 0.008 | 0.008 | 0.008 |
+
+Delaying allocation alone lost the benefit as soon as every
+drive used both features. Smaller tables saved 226.18 MiB
+(77.7%) with all handles open. A drive that touches every
+reference group can still allocate all 1,024 slots. The last
+sample was 8,304 bytes above the initial reading in all 18
+processes. One runtime yield was insufficient for shutdown
+work such as polling cancelled heartbeat tasks to finish.
+
+Run the same checks on the current build with the allocator
+in [dispatch_baseline](../../../examples/dispatch_baseline.rs).
+
+```sh
+./scripts/cargo-shared run --release --locked -p mount-rs-core \
+  --example dispatch_baseline -- --drive-footprint 1000
+```
+
+The example accepts 1 to 1,000 drives. `liveBytes` includes runtime
+work but excludes report construction. The phase counters count
+allocations and reallocations separately. `phaseGrowthBytes`
+includes allocation sizes and only the growth of reallocations.
+`phaseReleasedBytes` includes frees and the shrinkage of
+reallocations. The net changes sum to the current live count
+in bytes. The HTTP counters above charge the full new size of
+each reallocation when measuring cumulative traffic.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)

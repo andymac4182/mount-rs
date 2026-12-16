@@ -4,6 +4,10 @@
 //! boxed async-trait futures and Arc<dyn FileHandle> result from open.
 //! It is a baseline, not an adapter optimization or an alternative trait
 //! design.
+//!
+//! Run with `--drive-footprint N` alone to follow live allocations from
+//! mounting N independent cached volumes through cold reads, opening
+//! handles and shutdown on a single runtime thread.
 
 use mount_rs_chunked::{ChunkedFs, ChunkedOptions};
 use mount_rs_core::{FileHandle, FsDriver};
@@ -179,7 +183,7 @@ fn parse_args() -> BenchResult<Config> {
                 eprintln!(
                     "usage: dispatch_baseline [--warmup N] [--iterations N] [--samples N] \
                      [--concurrency N[,N...]] [--payload-sizes N[,N...]] \
-                     [--chunk-sizes N[,N...]] [--operations stat,open_close,read,write]"
+                     [--chunk-sizes N[,N...]] [--operations stat,open_close,read,write]\n       dispatch_baseline --drive-footprint N (1..=1000)"
                 );
                 std::process::exit(0);
             }
@@ -605,6 +609,7 @@ async fn run_chunked_pair(config: &Config, chunk_size: usize) -> BenchResult<Vec
     Ok(vec![direct_output, erased_output])
 }
 
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn run() -> BenchResult<Value> {
     let config = parse_args()?;
     let mut lanes = Vec::new();
@@ -641,9 +646,117 @@ async fn run() -> BenchResult<Value> {
     }))
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() {
-    match run().await {
+/// Live Rust allocations across a population of independent, cached
+/// drives. Keep the same file in every phase, changing which tables
+/// each drive has used. Collect numbers before allocating the report.
+#[tokio::main(flavor = "current_thread")]
+async fn drive_footprint(count: usize) -> Result<Value, Box<dyn std::error::Error>> {
+    use mount_rs_chunked::{AtimePolicy, CachedBlockStore};
+    use std::time::Duration;
+
+    if !(1..=1000).contains(&count) {
+        return Err("drive count must be in 1..=1000".into());
+    }
+    let payload = [42_u8; 4096];
+    let mut samples = Vec::with_capacity(8);
+    let initial = counters();
+    let mut drives = Vec::with_capacity(count);
+    for index in 0..count {
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), 768 * 1024, 12);
+        let options = ChunkedOptions::fixed(format!("drive-{index}"), 64 * 1024)?
+            .with_atime_policy(AtimePolicy::NoAtime)
+            .with_read_lease_cache_window(Duration::from_secs(5));
+        drives.push(ChunkedFs::open(MemoryMetadataStore::new(), cache, options).await?);
+    }
+    samples.push(("mounted", counters()));
+    for drive in &drives {
+        drive.write_file("/data", &payload).await?;
+    }
+    samples.push(("written", counters()));
+    for cold in [false, true] {
+        for drive in &drives {
+            let cache = drive.block_store();
+            if cold {
+                cache.clear().await;
+            }
+            let file = drive
+                .read_file_snapshot("/data", payload.len())
+                .await?
+                .ok_or("snapshot unavailable")?;
+            if file.bytes != payload
+                || cache.stats().await.backing_gets_completed != u64::from(cold)
+            {
+                return Err("unexpected snapshot data or backing read count".into());
+            }
+        }
+        samples.push((if cold { "cacheMiss" } else { "cacheHit" }, counters()));
+    }
+    let mut handles = Vec::with_capacity(count);
+    for drive in &drives {
+        let handle = drive.open("/data", "r", 0).await?;
+        let mut bytes = [0_u8; 4096];
+        if handle.read(&mut bytes, Some(0)).await? != bytes.len() || bytes != payload {
+            return Err("unexpected handle data".into());
+        }
+        handles.push(handle);
+    }
+    samples.push(("handlesOpen", counters()));
+    for handle in handles {
+        handle.close().await?;
+    }
+    samples.push(("handlesClosed", counters()));
+    for drive in drives {
+        drive.shutdown().await?;
+    }
+    tokio::task::yield_now().await;
+    samples.push(("unmounted", counters()));
+    // Aborted heartbeat tasks still have to be polled by the runtime.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    samples.push(("after100ms", counters()));
+
+    let live = |s: CounterSnapshot| i128::from(s.allocated_bytes) - i128::from(s.deallocated_bytes);
+    let mut previous = initial;
+    let rows: Vec<_> = samples
+        .into_iter()
+        .map(|(phase, s)| {
+            let row = json!({
+                "phase": phase,
+                "liveBytes": live(s) - live(initial),
+                "phaseAllocations": s.allocations - previous.allocations,
+                "phaseDeallocations": s.deallocations - previous.deallocations,
+                "phaseReallocations": s.reallocations - previous.reallocations,
+                "phaseGrowthBytes": s.allocated_bytes - previous.allocated_bytes,
+                "phaseReleasedBytes": s.deallocated_bytes - previous.deallocated_bytes
+            });
+            previous = s;
+            row
+        })
+        .collect();
+    Ok(json!({
+        "schemaVersion": 1,
+        "producer": "examples/dispatch_baseline.rs",
+        "measurement": "drive-footprint",
+        "drives": count,
+        "payloadBytes": payload.len(),
+        "samples": rows
+    }))
+}
+
+fn run_requested() -> BenchResult<Value> {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() != Some("--drive-footprint") {
+        return run();
+    }
+    let number = args.next().ok_or("missing drive count")?;
+    if args.next().is_some() {
+        return Err("--drive-footprint takes just a drive count".to_owned());
+    }
+    let count = parse_positive(&number, "drive count")?;
+    drive_footprint(count).map_err(|error| error.to_string())
+}
+
+fn main() {
+    match run_requested() {
         Ok(output) => match serde_json::to_string(&output) {
             Ok(serialized) => println!("{serialized}"),
             Err(error) => {
@@ -655,5 +768,32 @@ async fn main() {
             eprintln!("dispatch baseline failed: {error}");
             std::process::exit(1);
         }
+    }
+}
+
+#[test]
+fn drive_footprint_reports_consistent_phase_totals() {
+    assert!(drive_footprint(0).is_err());
+    assert!(drive_footprint(1001).is_err());
+    let report = drive_footprint(2).unwrap();
+    assert_eq!(report["drives"], 2);
+    let samples = report["samples"].as_array().unwrap();
+    let phases = [
+        "mounted",
+        "written",
+        "cacheHit",
+        "cacheMiss",
+        "handlesOpen",
+        "handlesClosed",
+        "unmounted",
+        "after100ms",
+    ];
+    assert_eq!(samples.len(), phases.len());
+    let mut live = 0_i64;
+    for (sample, phase) in samples.iter().zip(phases) {
+        assert_eq!(sample["phase"], phase);
+        live += sample["phaseGrowthBytes"].as_i64().unwrap()
+            - sample["phaseReleasedBytes"].as_i64().unwrap();
+        assert_eq!(sample["liveBytes"], live);
     }
 }
