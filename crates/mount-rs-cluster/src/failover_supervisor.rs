@@ -679,12 +679,18 @@ impl Worker {
                 fence: owned.fence,
                 published: published_at.is_some_and(|at| at.elapsed() < self.options.route_ttl),
             });
-            if view == OwnerView::Held && self.candidates_due(now) {
-                self.refresh_candidates(now).await;
+            // A preferred candidate can withdraw before the next
+            // announcement. Use the same clock sample for the deadline
+            // check and the decision unless we just refreshed the list.
+            let mut decide_at = Instant::now();
+            if view == OwnerView::Held
+                && (self.candidates_due(decide_at) || self.machine.fail_back_due(decide_at))
+            {
+                self.refresh_candidates(decide_at).await;
+                decide_at = Instant::now();
             }
             if let OwnerAction::Release(reason) =
-                self.machine
-                    .owner(Instant::now(), view, self.live.as_deref())
+                self.machine.owner(decide_at, view, self.live.as_deref())
             {
                 return reason;
             }

@@ -261,6 +261,14 @@ impl FailoverMachine {
         }
     }
 
+    /// The next owner decision could release to a preferred candidate.
+    /// Recheck membership before acting on a cached ranking.
+    pub(crate) fn fail_back_due(&self, now: Instant) -> bool {
+        self.elsewhere_since
+            .zip(self.fail_back_after)
+            .is_some_and(|(since, after)| now.saturating_duration_since(since) >= after)
+    }
+
     /// One owner poll. `live` is as for `standby`.
     pub fn owner(&mut self, now: Instant, view: OwnerView, live: Option<&[String]>) -> OwnerAction {
         if view == OwnerView::Lost {
@@ -272,17 +280,17 @@ impl FailoverMachine {
         {
             self.failures = 0;
         }
-        let Some(after) = self.fail_back_after else {
+        if self.fail_back_after.is_none() {
             return OwnerAction::Keep;
-        };
+        }
         match live {
             // The preference must hold without interruption, and an
             // unreadable candidate set is an interruption.
             None => self.elsewhere_since = None,
             Some(live) if self.rank(live) == 0 => self.elsewhere_since = None,
             Some(live) => {
-                let since = *self.elsewhere_since.get_or_insert(now);
-                if now.saturating_duration_since(since) >= after {
+                self.elsewhere_since.get_or_insert(now);
+                if self.fail_back_due(now) {
                     let nodes = live.iter().map(String::as_str);
                     self.handed_back_to = placement::ranking(&self.volume, nodes)
                         .first()

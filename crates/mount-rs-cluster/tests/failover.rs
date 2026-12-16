@@ -592,6 +592,114 @@ async fn redis_renewals_keep_running_when_the_poll_interval_exceeds_route_lifeti
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn redis_fail_back_checks_whether_the_preferred_candidate_is_still_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let namespace = namespace("withdraw");
+    let observer = registry(&namespace).await;
+    let (best, second) = ranked();
+    let options = FailoverTimings {
+        fail_back_after: Some(Duration::from_secs(1)),
+        ..timings()
+    };
+    // The hand-back becomes due between candidate refreshes.
+    let ttl = Duration::from_secs(6);
+    let pause = Arc::new(Pause::default());
+    let gate = pause.clone();
+    let preferred = best.clone();
+    let owner = Node::configured(&second, &namespace, dir.path(), options, move |config| {
+        config.route_ttl = ttl;
+        let trusted = config.trusted.clone();
+        config.trusted = Arc::new(move |node| {
+            if node == preferred {
+                gate.once();
+            }
+            trusted(node)
+        });
+    })
+    .await;
+    assert!(owner.supervisor.settled(Duration::from_secs(10)).await);
+    let first = (second.clone(), owner.fence().unwrap());
+    let standby = Node::configured(&best, &namespace, dir.path(), options, |config| {
+        config.route_ttl = ttl
+    })
+    .await;
+    assert!(standby.supervisor.settled(Duration::from_secs(10)).await);
+    // Let the owner see a preferred candidate. Withdraw that candidate
+    // before the one-second preference interval can elapse.
+    pause.reached().await;
+    standby.supervisor.shutdown().await;
+    assert_eq!(observer.candidates(VOLUME).await.unwrap(), [second]);
+    pause.resume.notify_one();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let route = published(&observer).await;
+    let events = owner.events();
+    owner.supervisor.shutdown().await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, FailoverEvent::Released { .. })),
+        "released the volume for a withdrawn candidate: {events:?}"
+    );
+    assert_eq!(route, Some(first));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn redis_a_delayed_owner_can_republish_without_surrendering_its_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let namespace = namespace("delayed-owner");
+    let observer = registry(&namespace).await;
+    let (best, second) = ranked();
+    let pause = Arc::new(Pause::default());
+    let gate = pause.clone();
+    let preferred = best.clone();
+    let owner = Node::configured(&second, &namespace, dir.path(), timings(), move |config| {
+        let trusted = config.trusted.clone();
+        config.trusted = Arc::new(move |node| {
+            if node == preferred {
+                gate.once();
+            }
+            trusted(node)
+        });
+    })
+    .await;
+    assert!(owner.supervisor.settled(Duration::from_secs(10)).await);
+    let first = (second, owner.fence().unwrap());
+    assert_eq!(published(&observer).await, Some(first.clone()));
+    let standby = Node::start(&best, &namespace, dir.path(), timings()).await;
+    assert!(standby.supervisor.settled(Duration::from_secs(10)).await);
+    pause.reached().await;
+    assert_eq!(standby.opens.attempts.load(Ordering::SeqCst), 0);
+    // Delay only the owner's polling task. The separate storage
+    // heartbeat keeps the original lease alive after the route expires.
+    eventually(
+        "a held lease during a route gap",
+        Duration::from_secs(7),
+        async || {
+            standby.events().contains(&FailoverEvent::LeaseHeld {
+                volume: VOLUME.into(),
+            })
+        },
+    )
+    .await;
+    assert_eq!(published(&observer).await, None);
+    assert!(owner.owns() && !standby.owns());
+    pause.resume.notify_one();
+    eventually(
+        "the original owner to republish",
+        Duration::from_secs(5),
+        async || published(&observer).await.as_ref() == Some(&first),
+    )
+    .await;
+    assert_eq!(owner.opens.attempts.load(Ordering::SeqCst), 1);
+    assert!(standby.opens.attempts.load(Ordering::SeqCst) >= 1);
+    assert!(owner.owns() && !standby.owns());
+    standby.supervisor.shutdown().await;
+    owner.supervisor.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
 async fn redis_fail_back_returns_the_volume_to_the_preferred_node_when_enabled() {
     let (best, second) = ranked();
     for fail_back in [false, true] {
@@ -602,11 +710,15 @@ async fn redis_fail_back_returns_the_volume_to_the_preferred_node_when_enabled()
             fail_back_after: fail_back.then_some(Duration::from_secs(2)),
             ..timings()
         };
-        // The less preferred node starts alone and takes the volume.
-        let other = Node::start(&second, &namespace, dir.path(), timings).await;
+        // Keep the initial advertisement valid through the five-second
+        // policy check. The renewal and route-gap tests above exercise
+        // shorter TTLs and the resulting storage probes independently.
+        let policy = |config: &mut FailoverOptions| config.route_ttl = Duration::from_secs(6);
+        let other = Node::configured(&second, &namespace, dir.path(), timings, policy).await;
         assert!(other.supervisor.settled(Duration::from_secs(10)).await);
         let first = other.fence().expect("the only node owns the volume");
-        let preferred = Node::start(&best, &namespace, dir.path(), timings).await;
+        assert_eq!(published(&observer).await, Some((second.clone(), first)));
+        let preferred = Node::configured(&best, &namespace, dir.path(), timings, policy).await;
         assert!(preferred.supervisor.settled(Duration::from_secs(10)).await);
         if fail_back {
             eventually("the hand-back", Duration::from_secs(15), async || {
@@ -630,7 +742,13 @@ async fn redis_fail_back_returns_the_volume_to_the_preferred_node_when_enabled()
             tokio::time::sleep(Duration::from_secs(5)).await;
             assert_eq!(published(&observer).await, Some((second.clone(), first)));
             assert!(other.owns() && !preferred.owns());
-            assert_eq!(preferred.opens.attempts.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                preferred.opens.attempts.load(Ordering::SeqCst),
+                0,
+                "owner {:?}, standby {:?}",
+                other.events(),
+                preferred.events()
+            );
         }
         other.supervisor.shutdown().await;
         preferred.supervisor.shutdown().await;

@@ -574,9 +574,14 @@ therefore tends to leave the drives on the nodes restarted first.
 
 `fail_back: true` lets an owner hand a drive back. When another live
 candidate has ranked first for `fail_back_after_seconds` without
-interruption (any failed read of the candidate set restarts the count), the
-owner releases the drive as on a clean stop and does not try to take it back
-for one route TTL (15 s). A hand-back succeeds when the node it was meant
+interruption, the owner checks the candidate list again before
+releasing the drive. This check also runs when the hand-back becomes
+due between regular candidate announcements. A failed read or the
+owner returning to first place restarts the count. The storage lease
+still decides who can acquire the drive after the decision.
+
+The owner releases the drive as on a clean stop and does not try to take
+it back for one route TTL (15 s). A hand-back succeeds when the node it was meant
 for publishes the drive. If that node does not, whether nobody takes the
 drive or a third candidate does, the old owner doubles its own
 `fail_back_after_seconds` for that drive (up to one hour) the next time it
