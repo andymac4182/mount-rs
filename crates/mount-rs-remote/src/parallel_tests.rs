@@ -24,12 +24,14 @@ async fn run_overlap(http2: bool, headers: bool) {
     let arrivals = entered.clone();
     let permits = release.clone();
     let storage = tokio::spawn(async move {
+        let objects = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let mut connections = tokio::task::JoinSet::new();
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let arrivals = arrivals.clone();
             let permits = permits.clone();
             let served = finished.clone();
+            let objects = objects.clone();
             connections.spawn(async move {
                 let mut header = Vec::new();
                 while !header.ends_with(b"\r\n\r\n") {
@@ -43,15 +45,17 @@ async fn run_overlap(http2: bool, headers: bool) {
                 }).unwrap_or(0);
                 let mut body = vec![0; length];
                 socket.read_exact(&mut body).await.unwrap();
+                let path = header.split_ascii_whitespace().nth(1).unwrap();
                 let payload = if header.starts_with("PUT ") {
-                    assert_eq!(body, b"data");
-                    ""
+                    assert!(body == b"data" || body == b"more");
+                    objects.lock().unwrap().insert(path.to_owned(), String::from_utf8(body).unwrap());
+                    String::new()
                 } else {
                     assert!(header.starts_with("GET "));
                     arrivals.fetch_add(1, Ordering::SeqCst);
                     permits.acquire().await.unwrap().forget();
                     served.fetch_add(1, Ordering::SeqCst);
-                    "data"
+                    objects.lock().unwrap()[path].clone()
                 };
                 let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"test\"\r\nLast-Modified: Wed, 01 Jan 2025 00:00:00 GMT\r\nConnection: close\r\n\r\n{payload}", payload.len());
                 socket.write_all(response.as_bytes()).await.unwrap();
@@ -67,7 +71,9 @@ async fn run_overlap(http2: bool, headers: bool) {
     ));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let mut options = mount_rs_sdk::SplitOptions::memory("parallel-public", 4096);
+    // Identical cold blocks share a single GET. Two distinct blocks must
+    // still reach storage concurrently through the same remote handle.
+    let mut options = mount_rs_sdk::SplitOptions::memory("parallel-public", 4);
     options.metadata = mount_rs_sdk::StoreConfig::Sqlite {
         path: root.join("metadata.sqlite"),
     };
@@ -82,7 +88,10 @@ async fn run_overlap(http2: bool, headers: bool) {
     let seed = mount_rs_sdk::Filesystem::split(options.clone())
         .await
         .unwrap();
-    seed.driver().write_file("/data", b"data").await.unwrap();
+    seed.driver()
+        .write_file("/data", b"datamore")
+        .await
+        .unwrap();
     seed.shutdown().await.unwrap();
     assert_eq!(entered.load(Ordering::SeqCst), 0);
     let owner = Arc::new(mount_rs_sdk::Filesystem::split(options).await.unwrap());
@@ -118,12 +127,12 @@ async fn run_overlap(http2: bool, headers: bool) {
     }
     let handle = remote.open("/data", "r", 0).await.unwrap();
     let mut reads = tokio::task::JoinSet::new();
-    for _ in 0..2 {
+    for (offset, expected) in [(0, *b"data"), (4, *b"more")] {
         let handle = handle.clone();
         reads.spawn(async move {
             let mut bytes = [0; 4];
-            let n = handle.read(&mut bytes, Some(0)).await.unwrap();
-            (n, bytes)
+            let n = handle.read(&mut bytes, Some(offset)).await.unwrap();
+            assert_eq!((n, bytes), (4, expected));
         });
     }
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -156,7 +165,7 @@ async fn run_overlap(http2: bool, headers: bool) {
     assert_eq!(close.await.unwrap(), 2);
     // Both reads were admitted before the close, so both complete.
     while let Some(result) = reads.join_next().await {
-        assert_eq!(result.unwrap(), (4, *b"data"));
+        result.unwrap();
     }
     let mut bytes = [0; 4];
     assert_eq!(

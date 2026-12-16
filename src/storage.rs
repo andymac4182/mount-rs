@@ -1265,6 +1265,13 @@ pub fn copy_block_range(block: &[u8], offset: usize, buffer: &mut [u8]) -> Resul
     Ok(())
 }
 
+/// A single immutable range and its exact destination in a caller's buffer.
+pub struct BlockRead<'a> {
+    pub id: &'a BlockId,
+    pub offset: usize,
+    pub buffer: &'a mut [u8],
+}
+
 #[async_trait]
 pub trait BlockStore: Send + Sync {
     fn durable(&self) -> bool;
@@ -1283,6 +1290,12 @@ pub trait BlockStore: Send + Sync {
     /// Store immutable bytes; an existing identity may only name identical
     /// bytes. No caller can overwrite data referenced by an older layout.
     async fn put(&self, bytes: &[u8]) -> Result<BlockId>;
+    /// True only if every successful `put` already satisfies the block
+    /// publication barrier. A buffering wrapper must make its own guarantee.
+    /// This is independent of `durable()`. Explicit syncs still call `flush`.
+    fn put_includes_flush_barrier(&self) -> bool {
+        false
+    }
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>>;
     /// Fill `buffer` from block `id` starting at byte `offset`, failing with
     /// `EIO` when the range is outside the immutable block. The default
@@ -1291,6 +1304,19 @@ pub trait BlockStore: Send + Sync {
     async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
         let bytes = self.get(id).await?;
         copy_block_range(&bytes, offset, buffer)
+    }
+    /// Preferred number of ranges per provider call. Keep the single-range
+    /// path for caches and stores that cannot amortize work across ranges.
+    fn read_batch_size(&self) -> usize {
+        1
+    }
+    /// Equivalent to calling `read_into` for each range. On failure the
+    /// caller must disregard all output, including earlier ranges.
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        for read in reads {
+            self.read_into(read.id, read.offset, read.buffer).await?;
+        }
+        Ok(())
     }
     /// Barrier covering prior successful puts before metadata publication.
     async fn flush(&self) -> Result<()>;

@@ -27,7 +27,9 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
-use crate::server::{AccessLog, AccessRecord, DriveConfig, DriveRegistry, HttpServerError};
+use crate::server::{
+    AccessLog, AccessRecord, DownloadOutcome, DriveConfig, DriveRegistry, HttpServerError,
+};
 
 /// The `Content-Type` of the Prometheus text exposition format.
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -161,6 +163,7 @@ pub struct HttpMetrics {
     in_flight: AtomicI64,
     bytes_in: AtomicU64,
     bytes_out: AtomicU64,
+    downloads: [AtomicU64; DownloadOutcome::ALL.len()],
     /// Requests counted that another server of the cluster forwarded here.
     from_peers: AtomicU64,
     /// Added to while the server starts, read at each scrape.
@@ -188,6 +191,7 @@ impl HttpMetrics {
             in_flight: AtomicI64::new(0),
             bytes_in: AtomicU64::new(0),
             bytes_out: AtomicU64::new(0),
+            downloads: Default::default(),
             from_peers: AtomicU64::new(0),
             drives: ArcSwap::from_pointee(Vec::new()),
             owned_drives: OnceLock::new(),
@@ -329,6 +333,18 @@ impl HttpMetrics {
              mount_rs_http_response_body_bytes_total {}",
             self.bytes_out.load(Ordering::Relaxed)
         )?;
+        out.push_str(
+            "# HELP mount_rs_http_downloads_total File GET bodies with 200 or 206 headers and a declared length, by outcome.\n\
+             # TYPE mount_rs_http_downloads_total counter\n",
+        );
+        for outcome in DownloadOutcome::ALL {
+            writeln!(
+                out,
+                "mount_rs_http_downloads_total{{outcome=\"{}\"}} {}",
+                outcome.as_str(),
+                self.downloads[outcome as usize].load(Ordering::Relaxed)
+            )?;
+        }
         writeln!(
             out,
             "# HELP mount_rs_http_forwarded_requests_total Requests received from another server of the cluster, which forwarded them here. They are counted in mount_rs_http_requests_total too.\n\
@@ -387,6 +403,11 @@ impl AccessLog for HttpMetrics {
         self.in_flight.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_download(&self, record: &AccessRecord<'_>, _: u64, outcome: DownloadOutcome) {
+        self.downloads[outcome as usize].fetch_add(1, Ordering::Relaxed);
+        self.record(record);
+    }
+
     fn record(&self, record: &AccessRecord<'_>) {
         self.in_flight.fetch_sub(1, Ordering::Relaxed);
         self.bytes_in.fetch_add(record.bytes_in, Ordering::Relaxed);
@@ -422,6 +443,17 @@ impl AccessLog for AccessLogs {
     fn record(&self, record: &AccessRecord<'_>) {
         for log in &self.0 {
             log.record(record);
+        }
+    }
+
+    fn record_download(
+        &self,
+        record: &AccessRecord<'_>,
+        expected_bytes: u64,
+        outcome: DownloadOutcome,
+    ) {
+        for log in &self.0 {
+            log.record_download(record, expected_bytes, outcome);
         }
     }
 }

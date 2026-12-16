@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
 
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+#[path = "support/oidc.rs"]
+mod oidc;
 use mount_rs_service::auth::{
     Jwk, OidcVerifier, authorize_drive, is_safe_public_https_url, validated_jwks_uri,
 };
 use mount_rs_service::catalog::{
     CatalogSnapshot, DriveDefinition, GrantDefinition, PartitionDefinition, Permission,
 };
-use ring::{
-    rand::SystemRandom,
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
-};
+use oidc::{TestIssuer, TestKeySource};
 use serde_json::json;
 
 fn signed_token(claims: serde_json::Value) -> (String, Jwk) {
@@ -18,27 +16,8 @@ fn signed_token(claims: serde_json::Value) -> (String, Jwk) {
 }
 
 fn signed_token_with_header(claims: serde_json::Value, header: serde_json::Value) -> (String, Jwk) {
-    let random = SystemRandom::new();
-    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &random).unwrap();
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &random)
-        .unwrap();
-    let point = key.public_key().as_ref();
-    let jwk = Jwk::EcP256 {
-        kid: "test-key".into(),
-        x: URL_SAFE_NO_PAD.encode(&point[1..33]),
-        y: URL_SAFE_NO_PAD.encode(&point[33..65]),
-    };
-    let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
-    let signing_input = format!("{header}.{body}");
-    let signature = key.sign(&random, signing_input.as_bytes()).unwrap();
-    (
-        format!(
-            "{signing_input}.{}",
-            URL_SAFE_NO_PAD.encode(signature.as_ref())
-        ),
-        jwk,
-    )
+    let issuer = TestIssuer::new();
+    (issuer.sign(claims, header), issuer.public_key())
 }
 
 #[test]
@@ -201,19 +180,6 @@ fn discovery_must_match_pinned_issuer_and_public_jwks_url() {
     );
 }
 
-struct TestKeySource {
-    key: Jwk,
-}
-#[async_trait::async_trait]
-impl mount_rs_service::auth::OidcKeySource for TestKeySource {
-    async fn fetch(
-        &self,
-        issuer: &str,
-        audiences: &[String],
-    ) -> Result<OidcVerifier, mount_rs_service::auth::AuthError> {
-        OidcVerifier::new(issuer, audiences, vec![self.key.clone()])
-    }
-}
 #[tokio::test]
 async fn catalog_authentication_verifies_signature_and_partition_grants() {
     use mount_rs_service::{

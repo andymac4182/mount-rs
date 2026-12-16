@@ -1160,6 +1160,8 @@ async fn server() -> WebdavServer {
 struct DurableBarrierFs {
     inner: MemoryFs,
     syncfs_calls: AtomicUsize,
+    fail_next_rename: AtomicBool,
+    unlinks: AtomicUsize,
     fail_next_syncfs: AtomicBool,
     stall_next_syncfs: AtomicBool,
     syncfs_started: Notify,
@@ -1171,6 +1173,8 @@ impl DurableBarrierFs {
         Arc::new(Self {
             inner: MemoryFs::empty(),
             syncfs_calls: AtomicUsize::new(0),
+            fail_next_rename: AtomicBool::new(false),
+            unlinks: AtomicUsize::new(0),
             fail_next_syncfs: AtomicBool::new(false),
             stall_next_syncfs: AtomicBool::new(false),
             syncfs_started: Notify::new(),
@@ -1228,16 +1232,43 @@ impl FsDriver for DurableBarrierFs {
     }
 
     async fn unlink(&self, path: &str) -> FsResult<()> {
+        self.unlinks.fetch_add(1, Ordering::SeqCst);
         self.inner.unlink(path).await
     }
 
     async fn rename(&self, old_path: &str, new_path: &str) -> FsResult<()> {
+        if self.fail_next_rename.swap(false, Ordering::SeqCst) {
+            return Err(FsError::new(ErrorCode::Eio).with_syscall("rename"));
+        }
         self.inner.rename(old_path, new_path).await
     }
 
     async fn utimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> FsResult<()> {
         self.inner.utimes(path, atime_ms, mtime_ms).await
     }
+}
+
+#[tokio::test]
+async fn failed_atomic_move_preserves_both_files_and_can_be_retried() {
+    let driver = DurableBarrierFs::new();
+    driver.inner.write_file("/from", b"new").await.unwrap();
+    driver.inner.write_file("/to", b"old").await.unwrap();
+    let session = WebdavSession::new(driver.clone(), Default::default());
+    let request = || WebdavRequestHead {
+        method: "MOVE".into(),
+        target: "/from".into(),
+        headers: [("destination".into(), "/to".into())].into(),
+    };
+    driver.fail_next_rename.store(true, Ordering::SeqCst);
+    assert_eq!(session.handle_request(request(), b"").await.status, 500);
+    assert_eq!(driver.inner.read_file("/from").await.unwrap(), b"new");
+    assert_eq!(driver.inner.read_file("/to").await.unwrap(), b"old");
+    assert_eq!(driver.syncfs_calls(), 0);
+    assert_eq!(session.handle_request(request(), b"").await.status, 204);
+    assert!(driver.inner.stat("/from").await.is_err());
+    assert_eq!(driver.inner.read_file("/to").await.unwrap(), b"new");
+    assert_eq!(driver.syncfs_calls(), 1);
+    assert_eq!(driver.unlinks.load(Ordering::SeqCst), 0);
 }
 
 struct ShortSourceFs {
@@ -2208,6 +2239,60 @@ async fn unread_body_faults_report_once_and_close_the_connection() {
             .0
             .contains("deliberate WebDAV request stream failure")
     );
+}
+
+#[tokio::test]
+async fn overwrite_never_removes_a_source_ancestor_or_linked_tree() {
+    for verb in ["COPY", "MOVE"] {
+        let fs = Arc::new(MemoryFs::empty());
+        fs.mkdir("/work", Default::default()).await.unwrap();
+        fs.mkdir("/work/src", Default::default()).await.unwrap();
+        fs.write_file("/work/src/a", b"source").await.unwrap();
+        fs.write_file("/work/sibling", b"other").await.unwrap();
+        fs.write_file("/outside", b"outside").await.unwrap();
+        fs.symlink("/work/src", "/alias").await.unwrap();
+        let session = WebdavSession::new(fs.clone(), Default::default());
+        for (from, to) in [
+            ("/work/src/a", "/work/src/"),
+            ("/work/src", "/work"),
+            ("/work/src/a", "/"),
+            ("/alias/a", "/work"),
+            ("/work/src/a", "/alias/a"),
+            ("/outside", "/alias"),
+            ("/work", "/alias/inside"),
+        ] {
+            let response = session
+                .handle_request(
+                    WebdavRequestHead {
+                        method: verb.into(),
+                        target: from.into(),
+                        headers: [("destination".into(), to.into())].into(),
+                    },
+                    b"",
+                )
+                .await;
+            assert_eq!(response.status, 403, "{verb} {from} to {to}");
+            assert_eq!(fs.read_file("/work/src/a").await.unwrap(), b"source");
+            assert_eq!(fs.read_file("/work/sibling").await.unwrap(), b"other");
+            assert_eq!(fs.read_file("/outside").await.unwrap(), b"outside");
+            assert_eq!(fs.readlink("/alias").await.unwrap(), "/work/src");
+        }
+        // A common string prefix alone does not make a path an ancestor.
+        fs.write_file("/work/src-old", b"new").await.unwrap();
+        let response = session
+            .handle_request(
+                WebdavRequestHead {
+                    method: verb.into(),
+                    target: "/work/src-old".into(),
+                    headers: [("destination".into(), "/work/src".into())].into(),
+                },
+                b"",
+            )
+            .await;
+        assert_eq!(response.status, 204);
+        assert_eq!(fs.read_file("/work/src").await.unwrap(), b"new");
+        assert_eq!(fs.read_file("/work/sibling").await.unwrap(), b"other");
+    }
 }
 
 #[tokio::test]
@@ -3774,6 +3859,15 @@ async fn streaming_get_finishes_when_server_closes() {
 
 #[tokio::test]
 async fn server_close_cancels_stalled_response_and_closes_file_handle() {
+    stalled_response_closes_file_handle(false).await;
+}
+
+#[tokio::test]
+async fn disconnect_cancels_stalled_response_and_closes_file_handle() {
+    stalled_response_closes_file_handle(true).await;
+}
+
+async fn stalled_response_closes_file_handle(disconnect: bool) {
     let inner = MemoryFs::empty();
     inner.write_file("/stalled", b"x").await.unwrap();
     let started = Arc::new(AtomicBool::new(false));
@@ -3811,12 +3905,21 @@ async fn server_close_cancels_stalled_response_and_closes_file_handle() {
     .await
     .expect("response read did not start");
 
+    if disconnect {
+        drop(response);
+        timeout(Duration::from_secs(1), async {
+            while !closed.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("disconnected client left a stalled read open");
+    }
     timeout(Duration::from_secs(1), server.close())
         .await
         .expect("close did not complete")
         .expect("close");
     assert!(closed.load(Ordering::SeqCst));
-    drop(response);
 }
 
 #[tokio::test]

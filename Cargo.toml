@@ -7,6 +7,7 @@ members = [
     "filesystems/mount-rs-pglite-fs",
     "filesystems/mount-rs-r2-fs",
     "providers/mount-rs-memory",
+    "providers/mount-rs-journal",
     "filesystems/mount-rs-host",
     "filesystems/mount-rs-kv",
     "filesystems/mount-rs-chunked",
@@ -79,6 +80,7 @@ mount-rs-auto = { path = "transports/mount-rs-auto" }
 mount-rs-host = { path = "filesystems/mount-rs-host" }
 mount-rs-nfs = { path = "transports/mount-rs-nfs" }
 mount-rs-memory = { path = "providers/mount-rs-memory" }
+mount-rs-journal = { path = "providers/mount-rs-journal" }
 mount-rs-chunked = { path = "filesystems/mount-rs-chunked" }
 mount-rs-fuse = { path = "transports/mount-rs-fuse" }
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread"] }

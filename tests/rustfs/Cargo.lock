@@ -699,7 +699,10 @@ version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
 dependencies = [
+ "fastrand",
  "futures-core",
+ "futures-io",
+ "parking",
  "pin-project-lite",
 ]
 
@@ -1458,6 +1461,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-journal"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-trait",
+ "getrandom 0.4.3",
+ "mount-rs-core",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tokio",
+]
+
+[[package]]
 name = "mount-rs-kv"
 version = "0.1.0"
 dependencies = [
@@ -1503,6 +1521,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "bytes",
  "crossbeam-queue",
  "futures-util",
  "mount-rs-core",
@@ -1584,6 +1603,7 @@ dependencies = [
  "mount-rs-chunked",
  "mount-rs-core",
  "mount-rs-host",
+ "mount-rs-journal",
  "mount-rs-memfs",
  "mount-rs-memory",
  "mount-rs-pglite",
@@ -1614,9 +1634,11 @@ name = "mount-rs-sqlite"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-channel",
  "async-io",
  "async-trait",
  "crossbeam-queue",
+ "futures-lite",
  "libc",
  "mount-rs-core",
  "mount-rs-persist",

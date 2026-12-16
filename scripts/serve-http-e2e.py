@@ -1,8 +1,28 @@
 #!/usr/bin/env python3
 """End-to-end probe of `mount-rs serve-http` on a durable split-store drive.
 
-usage: scripts/serve-http-e2e.py [--smoke] <mount-rs binary> <empty work dir>
+usage: scripts/serve-http-e2e.py [--smoke | --write-profile [--baseline PATH]] <mount-rs binary> <empty work dir>
 Prints one line per check: PASS/FAIL name detail. Exits 1 on any FAIL.
+
+`--write-profile` runs only the write diagnostic, with a fresh
+SQLite split store for each number of simultaneous writers. Supply a
+baseline executable to compare both builds on the same payloads. The
+profile defaults to three trials of 256 writes at 1, 8 and 32 writers.
+Use `--writers N` to isolate one load. Add `--readers N` to measure
+simultaneous GETs of separate files during each trial. Each GET reads
+the smaller of the PUT size and 16 KiB unless `--read-bytes` is set.
+Use `--same-file` to replace one file concurrently and check that every
+GET sees a complete version. Set `--buffer-bytes` below the PUT size
+to compare streaming against the default buffered path.
+Use `--snapshot` to test a SQLite snapshot drive with the same workload.
+Use `--wal` for the updated server or `--existing-wal` for both servers.
+Use `--local-journal` for a private Unix journal on the updated server.
+Add `--reuse-after-bytes N` to exercise the online page reclaimer.
+Add `--block-page-bytes 16384` to `--wal` to test a different SQLite
+page size on the updated server's block database. Without a baseline
+executable this pairs each run with the same WAL server at its default
+page size. With a baseline executable the baseline keeps its defaults.
+Every trial reopens the drive and verifies the final contents.
 
 Runs on Linux, macOS and Windows. `--smoke` keeps the version check, the
 basic round trip (health, auth, put, get, list), both graceful stops and the
@@ -17,6 +37,7 @@ its close button does: the server must release its drive within the five
 seconds Windows allows after a console close, both when idle and when a
 request that would hold the drain open for much longer is in flight.
 """
+import argparse
 import concurrent.futures as cf
 import hashlib
 import http.client
@@ -25,22 +46,107 @@ import os
 import re
 import signal
 import socket
+import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import closing
 
-ARGS = [a for a in sys.argv[1:] if a != "--smoke"]
-SMOKE = len(ARGS) != len(sys.argv) - 1
-if len(ARGS) != 2:
-    raise SystemExit(__doc__)
+parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+mode = parser.add_mutually_exclusive_group()
+mode.add_argument("--smoke", action="store_true")
+mode.add_argument("--write-profile", action="store_true")
+parser.add_argument("--baseline", help="reference executable for --write-profile")
+parser.add_argument("--trials", type=int, help="trials per writer count (default 3)")
+parser.add_argument("--writes", type=int, help="PUTs per trial, divisible by each writer count (default 256)")
+parser.add_argument("--writers", type=int, help="measure a single writer count instead of 1, 8 and 32")
+parser.add_argument("--readers", type=int, help="background GET clients for --write-profile")
+parser.add_argument("--read-bytes", type=int, help="bytes per background GET, up to the PUT size")
+parser.add_argument("--same-file", action="store_true", default=None,
+                    help="all writers and readers access the same file")
+parser.add_argument("--buffer-bytes", type=int, help="HTTP buffering threshold (default 1 MiB)")
+parser.add_argument("--snapshot", action="store_true", default=None,
+                    help="measure a SQLite snapshot instead of a split store")
+journal = parser.add_mutually_exclusive_group()
+journal.add_argument("--local-journal", action="store_true", default=None,
+                     help="use a private local journal on the current server only")
+parser.add_argument("--paired-checkpoints", action="store_true", default=None,
+                    help="alternate metadata checkpoints for small local journal namespaces")
+parser.add_argument("--reuse-after-bytes", type=int,
+                    help="trigger local journal page reuse after this many allocated bytes")
+journal.add_argument("--wal", action="store_true", default=None,
+                     help="request WAL on the current server only")
+journal.add_argument("--existing-wal", action="store_true", default=None,
+                     help="initialize both builds' SQLite files in WAL mode before startup")
+parser.add_argument("--block-page-bytes", type=int,
+                    help="compare a SQLite block page size with the default (--wal split stores)")
+parser.add_argument("--put-bytes", type=int, help="PUT size in bytes (default 131072)")
+parser.add_argument("--chunk-bytes", type=int, help="split store chunk size in bytes (default 16384)")
+parser.add_argument("binary")
+parser.add_argument("work")
+args = parser.parse_args()
+SMOKE, WRITE_PROFILE = args.smoke, args.write_profile
+if not WRITE_PROFILE and any(x is not None for x in (
+        args.baseline, args.trials, args.writes, args.writers, args.readers,
+        args.put_bytes, args.chunk_bytes, args.snapshot, args.read_bytes, args.wal, args.existing_wal,
+        args.same_file, args.buffer_bytes, args.block_page_bytes, args.local_journal,
+        args.reuse_after_bytes, args.paired_checkpoints)):
+    parser.error("write benchmark options require --write-profile")
+if args.trials is not None and args.trials < 1:
+    parser.error("--trials must be positive")
+if args.writers is not None and args.writers < 1:
+    parser.error("--writers must be positive")
+if args.writes is None:
+    args.writes = 256
+if args.writes < 1 or args.writes % (args.writers or 32):
+    parser.error(f"--writes must be a positive multiple of {args.writers or 32}")
+if args.readers is not None and args.readers < 0:
+    parser.error("--readers cannot be negative")
 WINDOWS = os.name == "nt"
-# Absolute, so the path means the same thing whatever the server's directory.
-BIN, WORK = os.path.abspath(ARGS[0]), os.path.abspath(ARGS[1])
-if WINDOWS and not os.path.exists(BIN) and os.path.exists(BIN + ".exe"):
-    BIN += ".exe"
+
+
+def executable(path):
+    path = os.path.abspath(path)
+    if WINDOWS and not os.path.exists(path) and os.path.exists(path + ".exe"):
+        path += ".exe"
+    return path
+
+
+BIN, WORK = executable(args.binary), os.path.abspath(args.work)
 TOKEN = "e2e-token-" + "x" * 24
 CAP = 1 << 20  # 1 MiB request cap for the test
+if args.put_bytes is None:
+    args.put_bytes = 128 * 1024
+if not 1 <= args.put_bytes <= CAP:
+    parser.error(f"--put-bytes must be between 1 and {CAP}")
+if args.read_bytes is not None and (not args.readers or not 1 <= args.read_bytes <= args.put_bytes):
+    parser.error("--read-bytes requires readers and a size between 1 and --put-bytes")
+if args.same_file and args.read_bytes not in (None, args.put_bytes):
+    parser.error("--same-file reads the entire PUT payload")
+if args.buffer_bytes is not None and not 1 <= args.buffer_bytes <= CAP:
+    parser.error(f"--buffer-bytes must be between 1 and {CAP}")
+if args.snapshot and args.chunk_bytes is not None:
+    parser.error("--chunk-bytes applies only to split stores")
+if args.block_page_bytes is not None:
+    if args.snapshot or not args.wal:
+        parser.error("--block-page-bytes requires --wal and a split store")
+    size = args.block_page_bytes
+    if not 512 <= size <= 65536 or size & (size - 1):
+        parser.error("--block-page-bytes must be a power of two from 512 to 65536")
+if args.chunk_bytes is None:
+    args.chunk_bytes = 16384
+if args.chunk_bytes < 1:
+    parser.error("--chunk-bytes must be positive")
+if args.local_journal and (args.snapshot or WINDOWS or args.chunk_bytes > 16 << 20):
+    parser.error("--local-journal requires Unix split stores and chunks up to 16 MiB")
+if args.paired_checkpoints and not args.local_journal:
+    parser.error("--paired-checkpoints requires --local-journal")
+if args.reuse_after_bytes is not None and (
+        not args.local_journal or not 4096 <= args.reuse_after_bytes < 2**64):
+    parser.error("--reuse-after-bytes requires --local-journal and at least 4096 bytes as u64")
 UPLOAD = 4 << 20  # largest file; bodies above CAP are streamed to storage
 ENTRIES = 64
 failures = []
@@ -52,14 +158,15 @@ def check(name, ok, detail=""):
         failures.append(name)
 
 
-def write_config(name="http.json", timeout_ms=5000, upload=UPLOAD):
-    os.makedirs(os.path.join(WORK, "state"), exist_ok=True)
+def write_config(name="http.json", timeout_ms=5000, upload=UPLOAD, *, work=WORK, chunk=65536,
+                 wal=False, block_page_bytes=None, local_journal=False):
+    os.makedirs(os.path.join(work, "state"), exist_ok=True)
     cfg = {
         "version": 1,
         "http": {
             "host": "127.0.0.1",
             "port": 0,
-            "max_request_bytes": CAP,
+            "max_request_bytes": args.buffer_bytes or CAP,
             "max_upload_bytes": upload,
             "max_directory_entries": ENTRIES,
             "request_timeout_ms": timeout_ms,
@@ -73,7 +180,7 @@ def write_config(name="http.json", timeout_ms=5000, upload=UPLOAD):
                         "storage": {
                             "metadata": {"kind": "sqlite", "path": "./state/meta.db"},
                             "blocks": {"kind": "sqlite", "path": "./state/blocks.db"},
-                            "chunk_size_bytes": 65536,
+                            "chunk_size_bytes": chunk,
                             "owner": "e2e",
                         },
                     },
@@ -81,13 +188,29 @@ def write_config(name="http.json", timeout_ms=5000, upload=UPLOAD):
             ],
         },
     }
-    path = os.path.join(WORK, name)
+    if local_journal:
+        storage = cfg["http"]["drives"][0]["driver"]["storage"]
+        del storage["metadata"], storage["blocks"]
+        storage["local_journal"] = {"directory": "./state/volume"}
+        if args.paired_checkpoints:
+            storage["local_journal"]["paired_checkpoints"] = True
+        if args.reuse_after_bytes is not None:
+            storage["local_journal"]["reuse_after_bytes"] = args.reuse_after_bytes
+    if wal:
+        cfg["http"]["sqlite_wal"] = True
+        if block_page_bytes is not None:
+            cfg["http"]["drives"][0]["sqlite_block_page_bytes"] = block_page_bytes
+    if args.snapshot:
+        cfg["http"]["drives"][0]["driver"] = {
+            "kind": "sqlite", "database": "./state/drive.db", "uid": 1000, "gid": 1000,
+        }
+    path = os.path.join(work, name)
     with open(path, "w") as f:
         json.dump(cfg, f)
     return path
 
 
-def start(config):
+def start(config, binary=None):
     env = dict(os.environ, E2E_TOKEN=TOKEN)
     # On Windows the server gets a console of its own, so a control event can
     # be sent to it without also reaching this script or the CI shell.
@@ -100,7 +223,7 @@ def start(config):
         # does not have it set, so clear it before starting the server.
         ctypes.WinDLL("kernel32").SetConsoleCtrlHandler(None, False)
     proc = subprocess.Popen(
-        [BIN, "serve-http", "--config", config],
+        [binary or BIN, "serve-http", "--config", config],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env=env,
@@ -347,19 +470,21 @@ def stop(proc, second=False):
 PORT = None
 
 
-def req(method, path, body=None, token=TOKEN, headers=None):
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+def req(method, path, body=None, token=TOKEN, headers=None, *, connection=None):
+    conn = connection or http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
     h = dict(headers or {})
     if token is not None:
         h["Authorization"] = f"Bearer {token}"
     if isinstance(body, (dict, list)):
         body = json.dumps(body).encode()
         h["Content-Type"] = "application/json"
-    conn.request(method, path, body=body, headers=h)
-    r = conn.getresponse()
-    data = r.read()
-    conn.close()
-    return r.status, dict(r.getheaders()), data
+    try:
+        conn.request(method, path, body=body, headers=h)
+        r = conn.getresponse()
+        return r.status, dict(r.getheaders()), r.read()
+    finally:
+        if connection is None:
+            conn.close()
 
 
 FS = "/v1/drives/files/fs"
@@ -470,6 +595,213 @@ def limits():
     check("listing over the entry cap refused, not truncated", s >= 400, (s, d[:100]))
 
 
+def latency_percentiles(samples):
+    """Nearest-rank percentiles of successful requests, in milliseconds."""
+    if not samples:
+        return ()
+    ordered = sorted(samples)
+    return tuple(ordered[(len(ordered) * p + 99) // 100 - 1] for p in (50, 95, 99))
+
+
+def format_latency(values):
+    return "".join(f" p{p}={ms:.2f}ms" for p, ms in zip((50, 95, 99), values))
+
+
+def measure_batch(name, count, operation):
+    """Time each request from its worker, excluding the executor queue.
+
+    Each request opens its own connection. Latency includes the response
+    body and validation. Only correctness determines whether the probe passes.
+    """
+    def timed(index):
+        start = time.perf_counter()
+        ok = operation(index)
+        return ok, (time.perf_counter() - start) * 1000
+
+    start = time.perf_counter()
+    with cf.ThreadPoolExecutor(32) as pool:
+        results = list(pool.map(timed, range(count)))
+    elapsed = time.perf_counter() - start
+    samples = [ms for ok, ms in results if ok]
+    good = len(samples)
+    detail = f"{good}/{count} ok in {elapsed:.2f}s ({good / elapsed:.0f}/s)"
+    check(name, good == count, detail + format_latency(latency_percentiles(samples)))
+
+
+def profile_writes(port, workers, payloads, label, readers):
+    # Start after all warmups. Keep readback out of even the slowest PUTs.
+    times = []
+    done = threading.Event()
+    warmup = os.urandom(args.put_bytes) if args.same_file else b"warmup"
+    versions = set(payloads) | {warmup} if args.same_file and readers else None
+    observed = [None] * workers
+
+    def finish():
+        times.append(time.perf_counter())
+        done.set()
+
+    clients = workers + readers
+    ready = threading.Barrier(clients, action=lambda: times.append(time.perf_counter()), timeout=30)
+    finished = threading.Barrier(workers, action=finish, timeout=30)
+
+    def run(worker):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        samples = []
+        try:
+            if worker >= workers:
+                path = FS + ("/client-0" if args.same_file else f"/reader-{worker}")
+                content = warmup if args.same_file else payloads[0][:args.read_bytes or 16384]
+                status, _, _ = req("PUT", path, content, connection=conn)
+                ready.wait()
+                while status == 200 and not done.is_set():
+                    start = time.perf_counter()
+                    status, _, data = req("GET", path, connection=conn)
+                    valid = data in versions if versions is not None else data == content
+                    if status != 200 or not valid:
+                        print(f"Rejected GET {label} status={status} bytes={len(data)} "
+                              f"complete_version={valid}", flush=True)
+                        return samples, False
+                    # Check the last GET even if it ran past the final PUT,
+                    # but count only requests inside the timed interval.
+                    if not done.is_set():
+                        samples.append((time.perf_counter() - start) * 1000)
+                return samples, status == 200
+            path = FS + f"/client-{0 if args.same_file else worker}"
+            writes = payloads[worker::workers]
+            status, _, _ = req("PUT", path, warmup, connection=conn)
+            ready.wait()
+            if status == 200:
+                for payload in writes:
+                    start = time.perf_counter()
+                    status, _, data = req("PUT", path, payload, connection=conn)
+                    if status != 200 or json.loads(data).get("bytes") != len(payload):
+                        break
+                    samples.append((time.perf_counter() - start) * 1000)
+            finished.wait()
+            if len(samples) != len(writes):
+                return samples, False
+            status, _, data = req("GET", path, connection=conn)
+            if args.same_file:
+                # Each writer awaited the preceding reply. Only a writer's
+                # last payload can be the final version after the barrier.
+                observed[worker] = data
+                return samples, status == 200 and data in payloads[-workers:]
+            return samples, status == 200 and data == writes[-1]
+        except Exception:
+            done.set()
+            ready.abort()
+            finished.abort()
+            raise
+        finally:
+            conn.close()
+
+    with cf.ThreadPoolExecutor(clients) as pool:
+        results = list(pool.map(run, range(clients)))
+    elapsed = times[1] - times[0]
+    samples = [ms for batch, _ in results[:workers] for ms in batch]
+    verified = sum(ok for _, ok in results[:workers])
+    final_files = payloads[-workers:]
+    if args.same_file:
+        # Everyone must see the same winner. Reopen must see that exact
+        # winner too, even though the order of responses can vary.
+        verified = int(verified == workers and len(set(observed)) == 1)
+        final_files = observed[:1]
+    rate = len(samples) / elapsed
+    percentiles = latency_percentiles(samples)
+    check(f"writers={workers} {label}", len(samples) == len(payloads) and verified == len(final_files),
+          f"{len(samples)} PUTs, {verified} verified files, {rate:.1f}/s" + format_latency(percentiles))
+    metrics = {"PUT": (rate, *percentiles)}
+    if readers:
+        reads = [ms for batch, _ in results[workers:] for ms in batch]
+        rate = len(reads) / elapsed
+        percentiles = latency_percentiles(reads)
+        check(f"writers={workers} readers={readers} {label}", bool(reads) and all(ok for _, ok in results[workers:]),
+              f"{len(reads)} verified GETs, {rate:.1f}/s" + format_latency(percentiles))
+        metrics["GET"] = (rate, *percentiles)
+    return metrics, final_files
+
+
+def profile_wal(work, initialize, block_page_bytes=None):
+    import sqlite3
+    files = ["drive.db"] if args.snapshot else ["meta.db", "blocks.db"]
+    for name in files:
+        with closing(sqlite3.connect(os.path.join(work, "state", name))) as db:
+            pragma = "PRAGMA journal_mode=WAL" if initialize else "PRAGMA journal_mode"
+            if db.execute(pragma).fetchone()[0].lower() != "wal":
+                raise RuntimeError(f"expected WAL on {name}")
+            if name == "blocks.db" and args.block_page_bytes is not None:
+                actual = db.execute("PRAGMA page_size").fetchone()[0]
+                if block_page_bytes is not None and actual != block_page_bytes:
+                    raise RuntimeError(f"expected {block_page_bytes}-byte pages on {name}, got {actual}")
+                length = os.path.getsize(os.path.join(work, "state", name))
+                print(f"WAL block_page_bytes={actual} block_file_bytes={length}", flush=True)
+
+
+def write_profile():
+    os.makedirs(WORK, exist_ok=True)
+    builds = [("current", BIN)]
+    if args.baseline:
+        builds.insert(0, ("baseline", executable(args.baseline)))
+    elif args.block_page_bytes is not None:
+        builds.insert(0, ("baseline", BIN))
+    # Rotate the loads and alternate which build runs first. Each pair
+    # overwrites the same paths with the same pre-generated random bytes.
+    loads = [args.writers] if args.writers else [1, 8, 32]
+    results = {}
+    for trial in range(args.trials or 3):
+        for workers in loads:
+            payloads = [os.urandom(args.put_bytes) for _ in range(args.writes)]
+            for name, binary in builds:
+                with tempfile.TemporaryDirectory(dir=WORK) as work:
+                    wal = args.wal and (name == "current" or not args.baseline)
+                    pages = args.block_page_bytes if name == "current" else None
+                    local = args.local_journal and name == "current"
+                    config = write_config(work=work, chunk=args.chunk_bytes, wal=wal,
+                                          block_page_bytes=pages, local_journal=local)
+                    if args.existing_wal:
+                        profile_wal(work, initialize=True)
+                    proc, port = start(config, binary)
+                    try:
+                        metrics, final_files = profile_writes(
+                            port, workers, payloads, f"{name} trial={trial + 1}", args.readers or 0)
+                        for operation, row in metrics.items():
+                            results.setdefault((workers, name, operation), []).append(row)
+                    finally:
+                        stop(proc)
+                    if os.environ.get("MOUNT_RS_TRACE_REQUESTS") == "1":
+                        sys.stderr.writelines(line for line in proc.err
+                                             if line.startswith("MOUNT_RS_REQUEST_TRACE "))
+                    if wal or args.existing_wal:
+                        profile_wal(work, initialize=False, block_page_bytes=pages)
+                    if local:
+                        for file in ("blocks.pack", "metadata.log"):
+                            if os.path.getsize(os.path.join(work, "state", "volume", file)) < 4096:
+                                raise RuntimeError(f"short local journal file {file}")
+                        length = os.path.getsize(os.path.join(work, "state", "volume", "blocks.pack"))
+                        print(f"JOURNAL block_file_bytes={length}", flush=True)
+                    # Verify publication from a new process without any of
+                    # the original process's cached data or live handles.
+                    proc, port = start(config, binary)
+                    try:
+                        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as conn:
+                            verified = 0
+                            for i, expected in enumerate(final_files):
+                                status, _, data = req("GET", FS + f"/client-{i}", connection=conn)
+                                verified += status == 200 and data == expected
+                            check(f"reopened {name} trial={trial + 1}", verified == len(final_files),
+                                  f"{verified} verified files")
+                    finally:
+                        stop(proc)
+            del payloads
+        loads = loads[1:] + loads[:1]
+        builds.reverse()
+    if not failures:
+        for (workers, name, operation), rows in sorted(results.items()):
+            rate, *percentiles = map(statistics.median, zip(*rows))
+            print(f"MEDIAN writers={workers} {name} {operation} trials={len(rows)} {rate:.1f}/s"
+                  + format_latency(percentiles))
+
+
 def concurrency():
     req("POST", "/v1/drives/files/ops/mkdir", {"path": "/conc"})
     blobs = {i: os.urandom(50_000 + i) for i in range(64)}
@@ -500,20 +832,15 @@ def concurrency():
     check("racing puts to one file leave one whole version",
           all(x == 200 for x in statuses) and d in versions, (sorted(set(statuses)), len(d), len(set(d))))
 
-    t0 = time.time()
-    n = 0
-    with cf.ThreadPoolExecutor(32) as pool:
-        futs = [pool.submit(req, "GET", FS + f"/conc/{i % 64}") for i in range(2000)]
-        n = sum(1 for f in futs if f.result()[0] == 200)
-    dt = time.time() - t0
-    print(f"INFO 2000 reads of ~50 KB over 32 clients: {n} ok in {dt:.2f}s ({n / dt:.0f}/s)")
+    measure_batch("2000 reads of ~50 KB over 32 clients", 2000, lambda i: get(i % len(blobs)))
 
-    t0 = time.time()
-    with cf.ThreadPoolExecutor(32) as pool:
-        futs = [pool.submit(req, "PUT", FS + f"/conc/w{i % 128}", b"y" * 4096) for i in range(1000)]
-        n = sum(1 for f in futs if f.result()[0] == 200)
-    dt = time.time() - t0
-    print(f"INFO 1000 4 KiB writes over 32 clients: {n} ok in {dt:.2f}s ({n / dt:.0f}/s)")
+    payload = b"y" * 4096
+
+    def put_small(i):
+        status, _, data = req("PUT", FS + f"/conc/w{i % 128}", payload)
+        return status == 200 and json.loads(data).get("bytes") == len(payload)
+
+    measure_batch("1000 4 KiB writes over 32 clients", 1000, put_small)
 
 
 def shutdown_and_restart(proc, config):
@@ -583,4 +910,7 @@ def main():
     sys.exit(1 if failures else 0)
 
 
+if WRITE_PROFILE:
+    write_profile()
+    sys.exit(1 if failures else 0)
 main()

@@ -85,6 +85,9 @@ impl FsDriver for CommitThenWait {
     fn capabilities(&self) -> Capabilities {
         self.memory.capabilities()
     }
+    fn write_file_is_atomic(&self) -> bool {
+        self.memory.write_file_is_atomic()
+    }
     async fn stat(&self, path: &str) -> FsResult<Stats> {
         self.memory.stat(path).await
     }
@@ -108,13 +111,26 @@ impl FsDriver for CommitThenWait {
 
 #[tokio::test]
 async fn quic_disconnect_after_backend_commit_does_not_replay_uncertain_write() {
-    uncertain_write(false).await;
+    uncertain_write(WritePath::Numeric, false).await;
+    uncertain_write(WritePath::Inline, false).await;
 }
 #[tokio::test]
 async fn binary_disconnect_after_backend_commit_does_not_replay_uncertain_handle_write() {
-    uncertain_write(true).await;
+    uncertain_write(WritePath::Handle, false).await;
 }
-async fn uncertain_write(binary: bool) {
+#[tokio::test]
+async fn cancelling_a_committed_write_closes_the_session_without_replay() {
+    uncertain_write(WritePath::Numeric, true).await;
+    uncertain_write(WritePath::Handle, true).await;
+    uncertain_write(WritePath::Inline, true).await;
+}
+enum WritePath {
+    Numeric,
+    Inline,
+    Handle,
+}
+
+async fn uncertain_write(path: WritePath, cancel: bool) {
     let directory = tempfile::tempdir().unwrap();
     let catalog = Arc::new(
         SqliteCatalog::open(directory.path().join("catalog.sqlite"))
@@ -183,7 +199,7 @@ async fn uncertain_write(binary: bool) {
     .await
     .unwrap();
     assert_eq!(connection.protocol_version(), 2);
-    let handle = if binary {
+    let handle = if matches!(path, WritePath::Handle) {
         Some(
             connection
                 .request(
@@ -210,12 +226,17 @@ async fn uncertain_write(binary: bool) {
                     .await
                     .map(|_| json!(null))
             } else {
+                let body = match path {
+                    WritePath::Numeric => json!({"path":"/once","data":[1,2,3]}),
+                    WritePath::Inline => json!({"path":"/once","data_base64":"AQID"}),
+                    WritePath::Handle => unreachable!(),
+                };
                 connection
                     .request(
                         "data",
                         Operation {
                             name: OperationName::Write,
-                            body: json!({"path":"/once","data":[1,2,3]}),
+                            body,
                         },
                     )
                     .await
@@ -232,14 +253,19 @@ async fn uncertain_write(binary: bool) {
             .unwrap(),
         [1, 2, 3]
     );
-    connection.close();
-    assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(3), request)
-            .await
-            .unwrap()
-            .unwrap(),
-        Err(ClientError::Transport | ClientError::Protocol)
-    ));
+    if cancel {
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+    } else {
+        connection.close();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), request)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(ClientError::Transport | ClientError::Protocol)
+        ));
+    }
     assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
     assert!(matches!(
         connection

@@ -49,19 +49,37 @@ fn regular_file_stats(size: u64) -> Stats {
     }
 }
 
+#[derive(Clone)]
+enum ReadClose {
+    Ready,
+    Wait(Arc<Notify>),
+    Fail,
+}
+
 struct BlockingReadFs {
     closed: Arc<AtomicUsize>,
-    block_close: bool,
+    close: ReadClose,
 }
 
 struct BlockingReadHandle {
     closed: Arc<AtomicUsize>,
-    block_close: bool,
+    close: ReadClose,
+    short: bool,
+    empty: bool,
 }
 
 #[async_trait]
 impl FileHandle for BlockingReadHandle {
-    async fn read(&self, _buffer: &mut [u8], _position: Option<u64>) -> Result<usize> {
+    async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
+        if self.short {
+            // A read at offset 1 succeeds, then the data runs out before
+            // the advertised end. A one-byte range still fits.
+            if position == Some(1) {
+                buffer[0] = 7;
+                return Ok(1);
+            }
+            return Ok(0);
+        }
         pending().await
     }
 
@@ -70,7 +88,13 @@ impl FileHandle for BlockingReadHandle {
     }
 
     async fn stat(&self) -> Result<Stats> {
-        Ok(regular_file_stats(1))
+        Ok(regular_file_stats(if self.empty {
+            0
+        } else if self.short {
+            3
+        } else {
+            1
+        }))
     }
 
     async fn truncate(&self, _length: u64) -> Result<()> {
@@ -78,10 +102,13 @@ impl FileHandle for BlockingReadHandle {
     }
 
     async fn close(&self) -> Result<()> {
-        if self.block_close {
-            pending::<()>().await;
-        }
+        // Count attempts too. A timeout must not start a second close.
         self.closed.fetch_add(1, Ordering::AcqRel);
+        match &self.close {
+            ReadClose::Ready => {}
+            ReadClose::Wait(release) => release.notified().await,
+            ReadClose::Fail => return Err(FsError::backend("file close failed")),
+        }
         Ok(())
     }
 }
@@ -107,10 +134,31 @@ impl FsDriver for BlockingReadFs {
         Ok(Vec::new())
     }
 
-    async fn open(&self, _path: &str, _flags: &str, _mode: u32) -> Result<Arc<dyn FileHandle>> {
+    async fn read_file_snapshot(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<mount_rs_core::FileReadSnapshot>> {
+        let (size, bytes) = match path {
+            "/snapshot" => (1, vec![7]),
+            "/bad-length" => (2, vec![7]),
+            "/over-limit" => (max_bytes as u64 + 1, vec![7; max_bytes + 1]),
+            "/stalled-snapshot" => pending().await,
+            _ => return Ok(None),
+        };
+        Ok(Some(mount_rs_core::FileReadSnapshot {
+            stats: regular_file_stats(size),
+            bytes,
+            content_tag: Some("snapshot".into()),
+        }))
+    }
+
+    async fn open(&self, path: &str, _flags: &str, _mode: u32) -> Result<Arc<dyn FileHandle>> {
         Ok(Arc::new(BlockingReadHandle {
             closed: Arc::clone(&self.closed),
-            block_close: self.block_close,
+            close: self.close.clone(),
+            short: path == "/short",
+            empty: path == "/empty",
         }))
     }
 }
@@ -927,6 +975,648 @@ async fn stalled_request_body_is_terminated_by_the_request_timeout() {
     server.close().await.expect("server close");
 }
 
+// Pause after the store accepted the new revision but before the
+// publication future reports it. Losing the client here must not strand
+// the drive with the older in-memory revision or replay the mutation.
+mod publication_disconnect {
+    use super::*;
+    use mount_rs_core::storage::{LoadedMetadata, Namespace, WriterLease};
+    use std::future::poll_fn;
+    use std::sync::atomic::AtomicBool;
+    use std::task::Poll;
+
+    #[derive(Default)]
+    struct DelayedReply {
+        store: MemoryMetadataStore,
+        delay: AtomicBool,
+        published: Notify,
+        resume: Notify,
+    }
+
+    #[async_trait]
+    impl MetadataStore for DelayedReply {
+        fn durable(&self) -> bool {
+            false
+        }
+        async fn load(&self) -> Result<LoadedMetadata> {
+            self.store.load().await
+        }
+        async fn acquire_writer(&self, owner: &str, ttl: Duration) -> Result<WriterLease> {
+            self.store.acquire_writer(owner, ttl).await
+        }
+        async fn renew_writer(&self, lease: &WriterLease, ttl: Duration) -> Result<WriterLease> {
+            self.store.renew_writer(lease, ttl).await
+        }
+        async fn release_writer(&self, lease: &WriterLease) -> Result<()> {
+            self.store.release_writer(lease).await
+        }
+        async fn publish(&self, revision: u64, lease: &WriterLease, ns: Namespace) -> Result<u64> {
+            let committed = self.store.publish(revision, lease, ns).await?;
+            if self.delay.swap(false, Ordering::AcqRel) {
+                self.published.notify_one();
+                self.resume.notified().await;
+            }
+            Ok(committed)
+        }
+        async fn flush(&self) -> Result<()> {
+            self.store.flush().await
+        }
+    }
+
+    type Drive = ChunkedFs<DelayedReply, MemoryBlockStore>;
+
+    async fn fixture(
+        name: &str,
+        timeout: Duration,
+    ) -> (DriveRegistry, HttpServerOptions, Arc<Drive>) {
+        let drive = Arc::new(
+            ChunkedFs::open(
+                DelayedReply::default(),
+                MemoryBlockStore::new(),
+                ChunkedOptions::fixed(name, 4)
+                    .unwrap()
+                    .with_atime_policy(mount_rs_chunked::AtimePolicy::NoAtime),
+            )
+            .await
+            .unwrap(),
+        );
+        drive.write_file("/file", b"old").await.unwrap();
+        let mut registry = DriveRegistry::new();
+        registry
+            .register(DriveConfig::new(name, drive.clone(), MEMORY_TOKEN).unwrap())
+            .unwrap();
+        registry
+            .register(
+                DriveConfig::new("neighbour", Arc::new(MemoryFs::empty()), ALIAS_TOKEN).unwrap(),
+            )
+            .unwrap();
+        let options = HttpServerOptions {
+            max_connections: 1,
+            max_request_bytes: 4,
+            max_buffered_upload_bytes: Some(64 * 1024 * 1024),
+            request_timeout: timeout,
+            ..Default::default()
+        };
+        (registry, options, drive)
+    }
+
+    async fn server(name: &str, timeout: Duration) -> (HttpServer, Arc<Drive>) {
+        let (registry, options, drive) = fixture(name, timeout).await;
+        (HttpServer::unbound(registry, options), drive)
+    }
+
+    fn request(name: &str, data: Option<&'static [u8]>) -> hyper::Request<mount_rs_http::HttpBody> {
+        use http_body_util::BodyExt;
+        let method = if data.is_some() {
+            hyper::Method::PUT
+        } else {
+            hyper::Method::DELETE
+        };
+        let data = data.unwrap_or_default();
+        hyper::Request::builder()
+            .method(method)
+            .uri(format!("/v1/drives/{name}/fs/file"))
+            .header(
+                AUTHORIZATION,
+                bearer(if name == "neighbour" {
+                    ALIAS_TOKEN
+                } else {
+                    MEMORY_TOKEN
+                }),
+            )
+            .header(CONTENT_LENGTH, data.len())
+            .body(
+                http_body_util::Full::new(bytes::Bytes::from_static(data))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap()
+    }
+
+    async fn disconnect(
+        server: &HttpServer,
+        drive: &Drive,
+        name: &str,
+        data: Option<&'static [u8]>,
+    ) {
+        let metadata = drive.metadata_store();
+        metadata.delay.store(true, Ordering::Release);
+        let mut response = Box::pin(server.handle(request(name, data)));
+        tokio::select! {
+            _ = metadata.published.notified() => {}
+            early = &mut response => panic!("unexpected reply {}",early.status()),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("publication did not start"),
+        }
+        drop(response);
+        assert_eq!(server.connections(), 0);
+    }
+
+    async fn verify_commit(name: &str, data: Option<&'static [u8]>) {
+        let (server, drive) = server(name, Duration::from_secs(5)).await;
+        let metadata = drive.metadata_store();
+        let before = metadata.load().await.unwrap().revision;
+        disconnect(&server, &drive, name, data).await;
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        drive.health().expect("disconnect failed the drive");
+        // The dropped request returned its socket. It must keep the
+        // publication slot and its place in the server's drain count.
+        let mut other = Box::pin(server.handle(request("neighbour", Some(b"x"))));
+        assert!(poll_fn(|cx| Poll::Ready(other.as_mut().poll(cx).is_pending())).await);
+        drop(other);
+        let mut closing = Box::pin(server.close());
+        assert!(poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx).is_pending())).await);
+        metadata.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), closing)
+            .await
+            .unwrap()
+            .unwrap();
+        drive.health().unwrap();
+        if let Some(expected) = data {
+            assert_eq!(drive.read_file("/file").await.unwrap(), expected);
+        } else {
+            assert_eq!(
+                drive.lstat("/file").await.unwrap_err().code,
+                mount_rs_core::ErrorCode::Enoent
+            );
+        }
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        drive.write_file("/file", b"still usable").await.unwrap();
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn whole_put() {
+        verify_commit("whole-put", Some(b"new")).await;
+    }
+    #[tokio::test]
+    async fn streamed_put() {
+        verify_commit("streamed-put", Some(b"new and longer")).await;
+    }
+    #[tokio::test]
+    async fn delete_file() {
+        verify_commit("delete-file", None).await;
+    }
+
+    // Force the adapter's other upload path. It writes a temporary
+    // sibling except when a symlink requires an in-place write.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StopAt {
+        Open,
+        Write,
+        Rename,
+    }
+
+    struct HandleWrites(Arc<Drive>, StopAt);
+
+    #[async_trait]
+    impl FsDriver for HandleWrites {
+        fn capabilities(&self) -> Capabilities {
+            self.0.capabilities()
+        }
+        async fn stat(&self, path: &str) -> Result<Stats> {
+            self.0.stat(path).await
+        }
+        async fn lstat(&self, path: &str) -> Result<Stats> {
+            self.0.lstat(path).await
+        }
+        async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
+            self.0.readdir(path).await
+        }
+        async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
+            let arm = |step| {
+                if flags.contains('w') && self.1 == step {
+                    self.0.metadata_store().delay.store(true, Ordering::Release);
+                }
+            };
+            arm(StopAt::Open);
+            let handle = self.0.open(path, flags, mode).await?;
+            arm(StopAt::Write);
+            Ok(handle)
+        }
+        async fn unlink(&self, path: &str) -> Result<()> {
+            self.0.unlink(path).await
+        }
+        async fn rename(&self, from: &str, to: &str) -> Result<()> {
+            if self.1 == StopAt::Rename {
+                self.0.metadata_store().delay.store(true, Ordering::Release);
+            }
+            self.0.rename(from, to).await
+        }
+    }
+
+    async fn cancel_handle_write(stop: StopAt, link: bool, expected: &[u8]) {
+        let (_, options, drive) = fixture("files", Duration::from_secs(5)).await;
+        if link {
+            drive.rename("/file", "/actual").await.unwrap();
+            drive.symlink("/actual", "/file").await.unwrap();
+        }
+        let mut registry = DriveRegistry::new();
+        registry
+            .register(
+                DriveConfig::new(
+                    "files",
+                    Arc::new(HandleWrites(drive.clone(), stop)),
+                    MEMORY_TOKEN,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let server = HttpServer::unbound(registry, options);
+        let metadata = drive.metadata_store();
+        // The fixture accepts four bytes per buffer. The rest of the
+        // frame is available but must never be consumed after cancellation.
+        let mut response = Box::pin(server.handle(request("files", Some(b"more than a piece"))));
+        tokio::select! {
+            _=metadata.published.notified()=>{}
+            early=&mut response=>panic!("unexpected reply {}",early.status()),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("publication did not start"),
+        }
+        drop(response);
+        drive
+            .health()
+            .expect("disconnect during a handle write failed the drive");
+        let mut closing = Box::pin(server.close());
+        assert!(poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx).is_pending())).await);
+        metadata.resume.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), closing)
+            .await
+            .unwrap()
+            .unwrap();
+        drive.health().unwrap();
+        if link {
+            assert_eq!(drive.readlink("/file").await.unwrap(), "/actual");
+        }
+        assert_eq!(drive.read_file("/file").await.unwrap(), expected);
+        assert_eq!(
+            drive.readdir("/").await.unwrap().len(),
+            if link { 2 } else { 1 }
+        );
+        drive
+            .write_file("/another", b"still healthy")
+            .await
+            .unwrap();
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sibling_open() {
+        cancel_handle_write(StopAt::Open, false, b"old").await;
+    }
+    #[tokio::test]
+    async fn sibling_first_piece() {
+        cancel_handle_write(StopAt::Write, false, b"old").await;
+    }
+    #[tokio::test]
+    async fn sibling_rename() {
+        cancel_handle_write(StopAt::Rename, false, b"more than a piece").await;
+    }
+    #[tokio::test]
+    async fn interrupted_stream_through_a_link_keeps_the_committed_target() {
+        let (server, drive) = server("files", Duration::from_secs(5)).await;
+        drive.rename("/file", "/actual").await.unwrap();
+        drive.symlink("/actual", "/file").await.unwrap();
+        let before = drive.metadata_store().load().await.unwrap().revision;
+
+        // The fixture buffers four bytes at a time. Stream several pieces
+        // before ending the body early, then try a stale conditional PUT.
+        let mut incomplete = request("files", Some(b"partial upload"));
+        incomplete
+            .headers_mut()
+            .insert(CONTENT_LENGTH, "32".parse().unwrap());
+        assert_eq!(server.handle(incomplete).await.status(), 400);
+        let mut stale = request("files", Some(b"stale version"));
+        stale
+            .headers_mut()
+            .insert(reqwest::header::IF_MATCH, "\"old-tag\"".parse().unwrap());
+        assert_eq!(server.handle(stale).await.status(), 412);
+        assert_eq!(drive.read_file("/actual").await.unwrap(), b"old");
+        assert_eq!(drive.readlink("/file").await.unwrap(), "/actual");
+        assert_eq!(
+            drive.metadata_store().load().await.unwrap().revision,
+            before
+        );
+
+        let complete = request("files", Some(b"full replacement"));
+        assert_eq!(server.handle(complete).await.status(), 200);
+        assert_eq!(drive.readlink("/file").await.unwrap(), "/actual");
+        assert_eq!(
+            drive.read_file("/actual").await.unwrap(),
+            b"full replacement"
+        );
+        assert_eq!(
+            drive.metadata_store().load().await.unwrap().revision,
+            before + 1
+        );
+        server.close().await.unwrap();
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn through_link_open() {
+        cancel_handle_write(StopAt::Open, true, b"").await;
+    }
+    #[tokio::test]
+    async fn through_link_first_piece() {
+        cancel_handle_write(StopAt::Write, true, b"more").await;
+    }
+
+    async fn verify_metadata(operation: &str, body: &'static [u8]) {
+        let name = "metadata";
+        let (registry, mut options, drive) = fixture(name, Duration::from_secs(5)).await;
+        options.max_request_bytes = 1024;
+        let server = HttpServer::unbound(registry, options);
+        let mut req = request(name, Some(body));
+        if operation == "rmdir" {
+            drive
+                .mkdir("/empty", mount_rs_core::MkdirOptions::default())
+                .await
+                .unwrap();
+            *req.method_mut() = hyper::Method::DELETE;
+            *req.uri_mut() = "/v1/drives/metadata/fs/empty".parse().unwrap();
+        } else {
+            *req.method_mut() = hyper::Method::POST;
+            *req.uri_mut() = format!("/v1/drives/metadata/ops/{operation}")
+                .parse()
+                .unwrap();
+        }
+        let metadata = drive.metadata_store();
+        let before = metadata.load().await.unwrap().revision;
+        metadata.delay.store(true, Ordering::Release);
+        let mut response = Box::pin(server.handle(req));
+        tokio::select! {
+            _=metadata.published.notified()=>{}
+            early=&mut response=>panic!("unexpected reply {}",early.status()),
+        }
+        drop(response);
+        drive.health().expect("disconnect failed the drive");
+        metadata.resume.notify_one();
+        server.close().await.unwrap();
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        match operation {
+            "rmdir" => assert_eq!(
+                drive.lstat("/empty").await.unwrap_err().code,
+                mount_rs_core::ErrorCode::Enoent
+            ),
+            "mkdir" => assert!(drive.lstat("/new").await.unwrap().is_directory()),
+            "rename" => assert_eq!(drive.read_file("/new").await.unwrap(), b"old"),
+            "truncate" => assert_eq!(drive.read_file("/file").await.unwrap(), b"o"),
+            _ => unreachable!(),
+        }
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn remove_directory() {
+        verify_metadata("rmdir", b"").await;
+    }
+    #[tokio::test]
+    async fn make_directory() {
+        verify_metadata("mkdir", br#"{"path":"/new"}"#).await;
+    }
+    #[tokio::test]
+    async fn rename_file() {
+        verify_metadata("rename", br#"{"from":"/file","to":"/new"}"#).await;
+    }
+    #[tokio::test]
+    async fn truncate_file() {
+        verify_metadata("truncate", br#"{"path":"/file","length":1}"#).await;
+    }
+
+    #[tokio::test]
+    async fn closing_a_tcp_socket_mid_commit_preserves_the_new_revision() {
+        let (registry, options, drive) = fixture("socket", Duration::from_secs(8)).await;
+        let metadata = drive.metadata_store();
+        let before = metadata.load().await.unwrap().revision;
+        let server = HttpServer::start(registry, options).await.unwrap();
+        metadata.delay.store(true, Ordering::Release);
+        let mut peer = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        peer.write_all(format!(
+             "PUT /v1/drives/socket/fs/file HTTP/1.1\r\nHost: localhost\r\nAuthorization: {}\r\nContent-Length: 3\r\n\r\nnew",
+             bearer(MEMORY_TOKEN),
+        ).as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), metadata.published.notified())
+            .await
+            .unwrap();
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server.connections() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server did not release the disconnected socket");
+        drive.health().expect("disconnect failed the drive");
+        metadata.resume.notify_one();
+        server.close().await.unwrap();
+        drive.health().unwrap();
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        assert_eq!(drive.read_file("/file").await.unwrap(), b"new");
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_an_http2_connection_keeps_the_commit_in_the_drain_count() {
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        let (registry, mut options, drive) = fixture("multiplex", Duration::from_secs(8)).await;
+        options.http2_prior_knowledge = true;
+        let metadata = drive.metadata_store();
+        let before = metadata.load().await.unwrap().revision;
+        let server = HttpServer::start(registry, options).await.unwrap();
+        let peer = TcpStream::connect(("127.0.0.1", server.port()))
+            .await
+            .unwrap();
+        let (mut tx, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(peer))
+                .await
+                .unwrap();
+        let io = tokio::spawn(connection);
+        let mut req = request("multiplex", Some(b"new"));
+        *req.uri_mut() = format!(
+            "http://127.0.0.1:{}/v1/drives/multiplex/fs/file",
+            server.port()
+        )
+        .parse()
+        .unwrap();
+        metadata.delay.store(true, Ordering::Release);
+        let mut response = Box::pin(tx.send_request(req));
+        tokio::select! {
+            _=metadata.published.notified()=>{}
+            early=&mut response=>panic!("unexpected reply {:?}",early.map(|r|r.status())),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("publication did not start"),
+        }
+        io.abort();
+        let _ = io.await;
+        drop(response);
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server.connections() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("server did not release the disconnected socket");
+        let mut closing = Box::pin(server.close());
+        assert!(poll_fn(|cx| Poll::Ready(closing.as_mut().poll(cx).is_pending())).await);
+        drive.health().expect("disconnect failed the drive");
+        metadata.resume.notify_one();
+        closing.await.unwrap();
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        assert_eq!(drive.read_file("/file").await.unwrap(), b"new");
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_next_conditional_write_sees_the_completed_publication() {
+        let name = "conditional";
+        let (server, drive) = server(name, Duration::from_secs(5)).await;
+        let mut get = request(name, None);
+        *get.method_mut() = hyper::Method::HEAD;
+        let old = server.handle(get).await.headers()[hyper::header::ETAG].clone();
+        disconnect(&server, &drive, name, Some(b"new")).await;
+        let conditional = || {
+            let mut put = request(name, Some(b"late"));
+            put.headers_mut()
+                .insert(hyper::header::IF_MATCH, old.clone());
+            server.handle(put)
+        };
+        // The second request is waiting for the path, with no driver
+        // call started. Cancelling it must release its position.
+        let mut waiting = Box::pin(conditional());
+        assert!(poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx).is_pending())).await);
+        drop(waiting);
+        let mut next = Box::pin(conditional());
+        assert!(poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx).is_pending())).await);
+        drive.metadata_store().resume.notify_one();
+        assert_eq!(next.await.status(), 412);
+        assert_eq!(drive.read_file("/file").await.unwrap(), b"new");
+        server.close().await.unwrap();
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_upload_is_dropped_immediately() {
+        use http_body_util::{BodyExt, channel::Channel};
+        let (server, drive) = server("incomplete", Duration::from_secs(5)).await;
+        let mut req = request("incomplete", Some(b"new"));
+        let (mut tx, body) = Channel::new(1);
+        tx.send_data(bytes::Bytes::from_static(b"n")).await.unwrap();
+        *req.body_mut() = body.boxed_unsync();
+        let mut partial = Box::pin(server.handle(req));
+        assert!(poll_fn(|cx| Poll::Ready(partial.as_mut().poll(cx).is_pending())).await);
+        drop(partial);
+        assert!(
+            tx.send_data(bytes::Bytes::from_static(b"ew"))
+                .await
+                .is_err()
+        );
+        assert_eq!(drive.read_file("/file").await.unwrap(), b"old");
+        assert_eq!(
+            server
+                .handle(request("incomplete", Some(b"next")))
+                .await
+                .status(),
+            200
+        );
+        server.close().await.unwrap();
+        drive.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_live_request_times_out_once_without_resubmission() {
+        let (server, drive) = server("timeout", Duration::from_secs(4)).await;
+        let metadata = drive.metadata_store();
+        let before = metadata.load().await.unwrap().revision;
+        metadata.delay.store(true, Ordering::Release);
+        assert_eq!(
+            server
+                .handle(request("timeout", Some(b"new")))
+                .await
+                .status(),
+            504
+        );
+        assert!(drive.health().is_err());
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        assert_eq!(
+            server
+                .handle(request("neighbour", Some(b"x")))
+                .await
+                .status(),
+            200
+        );
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streamed_commit_cannot_reset_its_deadline_after_waiting_for_a_slot() {
+        let timeout = Duration::from_secs(4);
+        let (mut registry, options, first) = fixture("held", timeout).await;
+        let (_, _, next) = fixture("next", timeout).await;
+        registry
+            .register(DriveConfig::new("next", next.clone(), MEMORY_TOKEN).unwrap())
+            .unwrap();
+        let server = HttpServer::unbound(registry, options);
+        disconnect(&server, &first, "held", Some(b"new")).await;
+
+        // The two drives have independent publication gates. The
+        // first commit holds the server's only slot for three seconds.
+        let metadata = next.metadata_store();
+        let before = metadata.load().await.unwrap().revision;
+        metadata.delay.store(true, Ordering::Release);
+        let start = tokio::time::Instant::now();
+        let mut reply = Box::pin(server.handle(request("next", Some(b"longer than one buffer"))));
+        tokio::select! {
+            _=tokio::time::sleep(Duration::from_secs(3))=>{}
+            _=metadata.published.notified()=>panic!("ignored busy publication slot"),
+            early=&mut reply=>panic!("unexpected reply {}",early.status()),
+        }
+        assert_eq!(metadata.load().await.unwrap().revision, before);
+        first.metadata_store().resume.notify_one();
+        tokio::select! {
+            _=metadata.published.notified()=>{}
+            early=&mut reply=>panic!("unexpected reply {}",early.status()),
+        }
+        assert_eq!(reply.await.status(), 504);
+        assert!(start.elapsed() >= timeout && start.elapsed() < Duration::from_secs(5));
+        assert!(next.health().is_err());
+        assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+        assert_eq!(first.read_file("/file").await.unwrap(), b"new");
+        server.close().await.unwrap();
+        first.shutdown().await.unwrap();
+        next.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_detached_commit_keeps_its_deadline_and_releases_its_slot() {
+        let (server, drive) = server("deadline", Duration::from_secs(4)).await;
+        let metadata = drive.metadata_store();
+        metadata.delay.store(true, Ordering::Release);
+        let mut request_in_flight = Box::pin(server.handle(request("deadline", Some(b"new"))));
+        tokio::select! {
+            _=metadata.published.notified()=>{}
+            early=&mut request_in_flight=>panic!("unexpected reply {}",early.status()),
+        }
+        tokio::time::advance(Duration::from_secs(3)).await;
+        drop(request_in_flight);
+        tokio::task::yield_now().await;
+        assert!(drive.health().is_ok());
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        tokio::task::yield_now().await;
+        // Nobody acknowledged the stored revision by the actual request
+        // deadline. This is an ambiguous publication and must fail closed.
+        assert!(drive.health().is_err());
+        assert_eq!(
+            server
+                .handle(request("neighbour", Some(b"x")))
+                .await
+                .status(),
+            200
+        );
+        server.close().await.unwrap();
+    }
+}
+
 type SplitFs = ChunkedFs<MemoryMetadataStore, MemoryBlockStore>;
 
 /// A split-store drive with chunks that do not line up with the server's
@@ -1331,7 +2021,12 @@ async fn directory_entry_limit_bounds_both_listing_routes() {
         assert_eq!(response.status(), reqwest::StatusCode::OK);
     }
 
-    for path in ["entries/", "fs"] {
+    for path in [
+        "entries/",
+        "fs",
+        "entries/?limit=1",
+        "entries/?limit=1&cursor=v1.7a",
+    ] {
         let response = client
             .get(format!("{}/v1/drives/memory/{path}", server.url()))
             .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
@@ -1349,6 +2044,80 @@ async fn directory_entry_limit_bounds_both_listing_routes() {
     }
 
     server.close().await.expect("server close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_pages_never_fall_back_to_unbounded_enumeration() {
+    // This driver has a working readdir, but cannot enforce a raw limit.
+    let driver = BlockingReadFs {
+        closed: Arc::default(),
+        close: ReadClose::Ready,
+    };
+    let page = mount_rs_core::DirectoryPage {
+        after: None,
+        exclude_prefix: None,
+        limit: 1,
+    };
+    let error = driver
+        .readdir_page_bounded("/", 100, page)
+        .await
+        .unwrap_err();
+    assert!(error.is(mount_rs_core::ErrorCode::Enotsup));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn small_pages_exclude_uploads_and_can_continue_after_the_last_entry_is_removed() {
+    let (server, memory, sqlite, split) = streaming_server(Duration::from_secs(10), 65536).await;
+    let client = reqwest::Client::new();
+    for (id, driver) in [
+        ("memory", memory),
+        ("sqlite", sqlite),
+        ("split", Arc::new(split)),
+    ] {
+        let names = ["π", "m", ".mount-rs-upload.hidden", "z", "A", "💿"];
+        for name in names {
+            driver
+                .write_file(&format!("/{name}"), b"data")
+                .await
+                .unwrap();
+        }
+        let unpaged = driver.readdir_bounded("/", names.len()).await.unwrap();
+        assert_eq!(
+            unpaged.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            names
+        );
+        let get = async |query: &str| {
+            let response = client
+                .get(format!("{}/v1/drives/{id}/entries?{query}", server.url()))
+                .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{id}");
+            response.json::<serde_json::Value>().await.unwrap()
+        };
+        let listed = |page: &serde_json::Value| {
+            page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let first = get("limit=2").await;
+        assert_eq!(listed(&first), ["A", "m"]);
+        let after = first["next_cursor"].as_str().unwrap();
+        driver.unlink("/m").await.unwrap();
+        driver.write_file("/c", b"earlier").await.unwrap();
+        driver.write_file("/n", b"later").await.unwrap();
+        let second = get(&format!("limit=2&cursor={after}")).await;
+        assert_eq!(listed(&second), ["n", "z"]);
+        let after = second["next_cursor"].as_str().unwrap();
+        let last = get(&format!("limit=2&cursor={after}")).await;
+        assert_eq!(listed(&last), ["π", "💿"]);
+        assert!(last.get("next_cursor").is_none());
+    }
+    server.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1498,6 +2267,8 @@ async fn connection_limit_rejects_excess_idle_connections() {
         tokio::time::timeout(Duration::from_secs(1), second.read_to_end(&mut response))
             .await
             .expect("excess connection was not closed");
+    assert_eq!(server.connection_rejections(), 1);
+    assert_eq!(server.accept_failures(), 0);
     assert!(
         read_result.is_err() || response.is_empty(),
         "response: {response:?}"
@@ -1534,6 +2305,526 @@ async fn immediate_close_is_race_free_and_idempotent() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_stalled_download_releases_its_handle_on_timeout_or_body_drop() {
+    use http_body_util::{BodyExt, Empty};
+    let closed = Arc::new(AtomicUsize::new(0));
+    let mut registry = DriveRegistry::new();
+    registry
+        .register(
+            DriveConfig::new(
+                "blocked",
+                Arc::new(BlockingReadFs {
+                    closed: closed.clone(),
+                    close: ReadClose::Ready,
+                }),
+                MEMORY_TOKEN,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let timeout = Duration::from_secs(5);
+    let metrics = mount_rs_http::HttpMetrics::new("test");
+    let server = HttpServer::unbound(
+        registry,
+        HttpServerOptions {
+            request_timeout: timeout,
+            access_log: Some(Arc::new(mount_rs_http::AccessLogs(vec![metrics.clone()]))),
+            ..Default::default()
+        },
+    );
+    let get = || {
+        hyper::Request::get("/v1/drives/blocked/fs/file")
+            .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
+            .body(Empty::new().map_err(|never| match never {}).boxed_unsync())
+            .unwrap()
+    };
+    let mut response = server.handle(get()).await;
+    assert_eq!(response.status(), 200);
+    let started = tokio::time::Instant::now();
+    let frame = tokio::time::timeout(timeout * 2, response.body_mut().frame())
+        .await
+        .expect("read should time out")
+        .expect("a failed read must not produce a clean EOF");
+    assert!(frame.is_err());
+    assert!(started.elapsed() >= timeout);
+    drop(response);
+    assert_eq!(closed.load(Ordering::Acquire), 1);
+
+    let response = server.handle(get()).await;
+    tokio::task::yield_now().await;
+    drop(response);
+    tokio::task::yield_now().await;
+    assert_eq!(closed.load(Ordering::Acquire), 2);
+    let mut head = get();
+    *head.method_mut() = hyper::Method::HEAD;
+    assert_eq!(server.handle(head).await.status(), 200);
+    let text = metrics.render();
+    for (outcome, count) in [
+        ("timed_out", 1),
+        ("incomplete", 1),
+        ("body_error", 0),
+        ("complete", 0),
+    ] {
+        assert!(
+            text.contains(&format!(
+                "mount_rs_http_downloads_total{{outcome=\"{outcome}\"}} {count}\n"
+            )),
+            "{text}"
+        );
+    }
+    assert!(text.contains("mount_rs_http_requests_in_flight 0\n"));
+    server.close().await.unwrap();
+}
+
+fn close_test_server(
+    close: ReadClose,
+    closed: Arc<AtomicUsize>,
+) -> (HttpServer, Arc<mount_rs_http::HttpMetrics>) {
+    let mut registry = DriveRegistry::new();
+    registry
+        .register(
+            DriveConfig::new(
+                "download",
+                Arc::new(BlockingReadFs { closed, close }),
+                MEMORY_TOKEN,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let metrics = mount_rs_http::HttpMetrics::new("test");
+    let server = HttpServer::unbound(
+        registry,
+        HttpServerOptions {
+            max_connections: 1,
+            request_timeout: Duration::from_secs(5),
+            access_log: Some(metrics.clone()),
+            ..Default::default()
+        },
+    );
+    (server, metrics)
+}
+
+fn test_download(path: &str, range: Option<&str>) -> hyper::Request<mount_rs_http::HttpBody> {
+    use http_body_util::{BodyExt, Empty};
+    let mut request = hyper::Request::get(format!("/v1/drives/download/fs/{path}"))
+        .header(AUTHORIZATION, bearer(MEMORY_TOKEN));
+    if let Some(range) = range {
+        request = request.header(RANGE, range);
+    }
+    request
+        .body(Empty::new().map_err(|never| match never {}).boxed_unsync())
+        .unwrap()
+}
+
+async fn replace_during_download(driver: Arc<dyn FsDriver>) {
+    use http_body_util::BodyExt;
+    let mut registry = DriveRegistry::new();
+    registry
+        .register(DriveConfig::new("download", driver.clone(), MEMORY_TOKEN).unwrap())
+        .unwrap();
+    let server = HttpServer::unbound(
+        registry,
+        HttpServerOptions {
+            read_chunk_bytes: 512,
+            ..Default::default()
+        },
+    );
+    let old: Vec<u8> = (0..16384).map(|i| (i % 97) as u8).collect();
+    for (range, begin, end, size) in [
+        (None, 0, old.len(), old.len()),
+        (Some("bytes=7-12005"), 7, 12006, 13),
+    ] {
+        driver.write_file("/file", &old).await.unwrap();
+        let response = server.handle(test_download("file", range)).await;
+        assert_eq!(response.status(), if range.is_some() { 206 } else { 200 });
+        assert_eq!(
+            response.headers()[CONTENT_LENGTH],
+            (end - begin).to_string()
+        );
+        let mut body = response.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], &old[begin..begin + 512]);
+        // The two-frame queue cannot have read the whole file. A slow
+        // client must not hold the publication lock while waiting for us.
+        let new = vec![222; size];
+        let put = hyper::Request::put("/v1/drives/download/fs/file")
+            .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
+            .header(CONTENT_LENGTH, size)
+            .body(
+                http_body_util::Full::new(bytes::Bytes::from(new.clone()))
+                    .map_err(|never| match never {})
+                    .boxed_unsync(),
+            )
+            .unwrap();
+        let replaced = tokio::time::timeout(Duration::from_secs(5), server.handle(put))
+            .await
+            .expect("writer blocked behind the unfinished download");
+        assert_eq!(replaced.status(), 200);
+        let rest = body.collect().await.unwrap().to_bytes();
+        assert!(
+            rest[..] == old[begin + 512..end],
+            "GET mixed bytes from different versions"
+        );
+        let next = server.handle(test_download("file", None)).await;
+        assert_eq!(next.into_body().collect().await.unwrap().to_bytes(), new);
+    }
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_snapshot_rejects_inconsistent_or_oversized_downloads() {
+    use http_body_util::BodyExt;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (server, metrics) = close_test_server(ReadClose::Ready, attempts.clone());
+    for path in ["bad-length", "over-limit"] {
+        let response = server.handle(test_download(path, None)).await;
+        assert_eq!(response.status(), 500);
+    }
+    let mut pending = Box::pin(server.handle(test_download("stalled-snapshot", None)));
+    assert!(
+        std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(pending.as_mut().poll(cx).is_pending())
+        })
+        .await
+    );
+    drop(pending);
+    // The failed attempts and cancellation must return the only slot.
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        server.handle(test_download("snapshot", None)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()[CONTENT_LENGTH], "1");
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes()[..],
+        [7]
+    );
+    assert_eq!(attempts.load(Ordering::Acquire), 0);
+    assert!(
+        metrics
+            .render()
+            .contains("mount_rs_http_downloads_total{outcome=\"complete\"} 1\n")
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_wakes_a_blocked_file_snapshot() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (server, _) = close_test_server(ReadClose::Ready, attempts.clone());
+    let mut read = Box::pin(server.handle(test_download("stalled-snapshot", None)));
+    std::future::poll_fn(|cx| {
+        assert!(read.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    let (response, result) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(read, server.close())
+    })
+    .await
+    .expect("shutdown waited for the five-second read timeout");
+    result.unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(attempts.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_file_snapshot_uses_the_download_budget_until_its_deadline() {
+    use http_body_util::BodyExt;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (server, metrics) = close_test_server(ReadClose::Ready, attempts.clone());
+    let request = || server.handle(test_download("snapshot", None));
+    let mut read = Box::pin(server.handle(test_download("stalled-snapshot", None)));
+    let mut other = Box::pin(request());
+    std::future::poll_fn(|cx| {
+        assert!(read.as_mut().poll(cx).is_pending());
+        // The second snapshot would complete immediately with a free slot.
+        assert!(other.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(other);
+    let mut head = test_download("snapshot", None);
+    *head.method_mut() = hyper::Method::HEAD;
+    assert_eq!(server.handle(head).await.status(), 200);
+    assert_eq!(read.await.status(), 504);
+    let next = request().await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(
+        next.into_body().collect().await.unwrap().to_bytes()[..],
+        [7]
+    );
+    assert_eq!(attempts.load(Ordering::Acquire), 0);
+    assert!(
+        metrics
+            .render()
+            .contains("mount_rs_http_requests_in_flight 0\n")
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_snapshot_headers_match_streamed_conditional_and_partial_reads() {
+    use http_body_util::BodyExt;
+    use reqwest::header::{ACCEPT_RANGES, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+    let fs = Arc::new(
+        ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            ChunkedOptions::fixed("snapshot", 3)
+                .unwrap()
+                .with_atime_policy(mount_rs_chunked::AtimePolicy::NoAtime)
+                .with_read_lease_cache_window(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap(),
+    );
+    fs.write_file("/file", b"original").await.unwrap();
+    fs.symlink("/file", "/alias").await.unwrap();
+    let mut registry = DriveRegistry::new();
+    registry
+        .register(DriveConfig::new("download", fs.clone(), MEMORY_TOKEN).unwrap())
+        .unwrap();
+    let server = HttpServer::unbound(
+        registry,
+        HttpServerOptions {
+            read_chunk_bytes: 8,
+            ..Default::default()
+        },
+    );
+    let response = server.handle(test_download("file", None)).await;
+    assert_eq!(response.status(), 200);
+    let headers = response.headers();
+    let etag = headers[ETAG].clone();
+    let mut head = test_download("file", None);
+    *head.method_mut() = hyper::Method::HEAD;
+    for request in [head, test_download("alias", None)] {
+        let other = server.handle(request).await;
+        assert_eq!(other.status(), 200);
+        for name in [CONTENT_TYPE, CONTENT_LENGTH, ACCEPT_RANGES, ETAG] {
+            assert_eq!(headers[&name], other.headers()[&name]);
+        }
+    }
+    let mut conditional = test_download("file", None);
+    conditional
+        .headers_mut()
+        .insert(IF_NONE_MATCH, etag.clone());
+    assert_eq!(server.handle(conditional).await.status(), 304);
+    let partial = server
+        .handle(test_download("file", Some("bytes=2-5")))
+        .await;
+    assert_eq!(partial.status(), 206);
+    assert_eq!(partial.headers()[ETAG], etag);
+    assert_eq!(
+        partial.into_body().collect().await.unwrap().to_bytes(),
+        "igin"
+    );
+    fs.write_file("/file", b"v2").await.unwrap();
+    let next = server.handle(test_download("file", None)).await;
+    assert_ne!(next.headers()[ETAG], etag);
+    assert_eq!(next.into_body().collect().await.unwrap().to_bytes(), "v2");
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "original"
+    );
+    server.close().await.unwrap();
+    fs.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn split_download_keeps_one_version_during_replacement() {
+    let fs = ChunkedFs::open(
+        MemoryMetadataStore::new(),
+        MemoryBlockStore::new(),
+        ChunkedOptions::fixed("download", 4096).unwrap(),
+    )
+    .await
+    .unwrap();
+    replace_during_download(Arc::new(fs)).await;
+}
+
+#[tokio::test]
+async fn memory_download_keeps_one_version_during_replacement() {
+    replace_during_download(Arc::new(MemoryFs::empty())).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_close_delays_the_final_frame_and_retains_its_slot_after_timeout() {
+    use http_body_util::BodyExt;
+    let release = Arc::new(Notify::new());
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (server, metrics) = close_test_server(ReadClose::Wait(release.clone()), closed.clone());
+    let get = || test_download("short", Some("bytes=1-1"));
+    let mut body = server.handle(get()).await.into_body();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .is_err()
+    );
+    release.notify_one();
+    assert_eq!(
+        &body.frame().await.unwrap().unwrap().into_data().unwrap()[..],
+        &[7]
+    );
+    assert_eq!(closed.load(Ordering::Acquire), 1);
+    drop(body);
+
+    let mut body = server.handle(get()).await.into_body();
+    assert!(body.frame().await.unwrap().is_err());
+    drop(body);
+    // Accepting new downloads here would let disconnected clients pile up
+    // an arbitrary number of closing handles. HEAD needs no file handle.
+    assert_eq!(server.handle(get()).await.status(), 504);
+    let mut head = get();
+    *head.method_mut() = hyper::Method::HEAD;
+    head.headers_mut().remove(RANGE);
+    assert_eq!(server.handle(head).await.status(), 200);
+    assert_eq!(closed.load(Ordering::Acquire), 2);
+    release.notify_one();
+    let mut body = server.handle(get()).await.into_body();
+    release.notify_one();
+    assert_eq!(
+        &body.frame().await.unwrap().unwrap().into_data().unwrap()[..],
+        &[7]
+    );
+    drop(body);
+    server.close().await.unwrap();
+    assert_eq!(closed.load(Ordering::Acquire), 3);
+    let text = metrics.render();
+    assert!(
+        text.contains("mount_rs_http_downloads_total{outcome=\"timed_out\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mount_rs_http_downloads_total{outcome=\"complete\"} 2\n"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_and_rejected_downloads_keep_their_slot_until_close() {
+    let release = Arc::new(Notify::new());
+    let closed = Arc::new(AtomicUsize::new(0));
+    let (server, _) = close_test_server(ReadClose::Wait(release.clone()), closed.clone());
+    let get = || test_download("file", None);
+    drop(server.handle(get()).await);
+    assert_eq!(server.handle(get()).await.status(), 504);
+    release.notify_one();
+    assert_eq!(
+        server
+            .handle(test_download("file", Some("invalid")))
+            .await
+            .status(),
+        416
+    );
+    assert_eq!(server.handle(get()).await.status(), 504);
+    release.notify_one();
+    assert_eq!(
+        server.handle(test_download("empty", None)).await.status(),
+        504
+    );
+    assert_eq!(server.handle(get()).await.status(), 504);
+    release.notify_one();
+    server.close().await.unwrap();
+    assert_eq!(closed.load(Ordering::Acquire), 3);
+}
+
+#[tokio::test]
+async fn a_failed_close_fails_the_body_or_an_empty_response_before_success() {
+    use http_body_util::BodyExt;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let (server, metrics) = close_test_server(ReadClose::Fail, attempts.clone());
+    let response = server
+        .handle(test_download("short", Some("bytes=1-1")))
+        .await;
+    assert_eq!(response.status(), 206);
+    let mut body = response.into_body();
+    assert!(body.frame().await.unwrap().is_err());
+    drop(body);
+    assert_eq!(
+        server.handle(test_download("empty", None)).await.status(),
+        500
+    );
+    let mut cached = test_download("short", None);
+    cached
+        .headers_mut()
+        .insert(reqwest::header::IF_NONE_MATCH, "*".parse().unwrap());
+    assert_eq!(server.handle(cached).await.status(), 500);
+    server.close().await.unwrap();
+    assert_eq!(attempts.load(Ordering::Acquire), 3);
+    let text = metrics.render();
+    assert!(
+        text.contains("mount_rs_http_downloads_total{outcome=\"body_error\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mount_rs_http_downloads_total{outcome=\"complete\"} 0\n"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn download_metrics_measure_the_selected_range_and_keep_the_status_on_read_failure() {
+    use http_body_util::{BodyExt, Empty};
+    let mut registry = DriveRegistry::new();
+    registry
+        .register(
+            DriveConfig::new(
+                "drive",
+                Arc::new(BlockingReadFs {
+                    closed: Arc::default(),
+                    close: ReadClose::Ready,
+                }),
+                MEMORY_TOKEN,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let metrics = mount_rs_http::HttpMetrics::new("test");
+    let server = HttpServer::unbound(
+        registry,
+        HttpServerOptions {
+            access_log: Some(metrics.clone()),
+            ..Default::default()
+        },
+    );
+    for (range, fails) in [("bytes=1-1", false), ("bytes=1-2", true)] {
+        let request = hyper::Request::get("/v1/drives/drive/fs/short")
+            .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
+            .header(RANGE, range)
+            .body(Empty::new().map_err(|never| match never {}).boxed_unsync())
+            .unwrap();
+        let response = server.handle(request).await;
+        assert_eq!(response.status(), 206);
+        let mut body = response.into_body();
+        let frame = body.frame().await.unwrap().unwrap();
+        assert_eq!(frame.data_ref().unwrap().as_ref(), &[7]);
+        if fails {
+            assert!(body.frame().await.unwrap().is_err());
+        }
+        // A framing layer may stop polling as soon as the length matches.
+        drop(body);
+    }
+    let text = metrics.render();
+    assert!(
+        text.contains("mount_rs_http_downloads_total{outcome=\"complete\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mount_rs_http_downloads_total{outcome=\"body_error\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("method=\"GET\",status=\"2xx\"} 2\n"),
+        "{text}"
+    );
+    assert!(text.contains("mount_rs_http_response_body_bytes_total 2\n"));
+    server.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_cancels_and_drains_a_blocked_stream_producer() {
     let closed = Arc::new(AtomicUsize::new(0));
@@ -1544,7 +2835,7 @@ async fn close_cancels_and_drains_a_blocked_stream_producer() {
                 "blocked-read",
                 Arc::new(BlockingReadFs {
                     closed: Arc::clone(&closed),
-                    block_close: false,
+                    close: ReadClose::Ready,
                 }),
                 MEMORY_TOKEN,
             )
@@ -1584,7 +2875,7 @@ async fn timed_out_close_retains_state_for_a_repeat_attempt() {
                 "blocked-close",
                 Arc::new(BlockingReadFs {
                     closed: Arc::new(AtomicUsize::new(0)),
-                    block_close: true,
+                    close: ReadClose::Wait(Arc::default()),
                 }),
                 MEMORY_TOKEN,
             )
@@ -1769,6 +3060,18 @@ impl FsDriver for ReplaceBeforeOpenFs {
     async fn stat(&self, path: &str) -> Result<Stats> {
         self.inner.stat(path).await
     }
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        let stats = self.inner.stat(path).await?;
+        let tag = format!("size-{}", stats.size);
+        Ok((stats, Some(tag)))
+    }
+    async fn content_tag(&self, path: &str) -> Result<Option<String>> {
+        // A standalone second lookup observes a replacement.
+        let handle = self.open(path, "r", 0).await?;
+        let size = handle.stat().await?.size;
+        handle.close().await?;
+        Ok(Some(format!("size-{size}")))
+    }
     async fn lstat(&self, path: &str) -> Result<Stats> {
         self.inner.lstat(path).await
     }
@@ -1783,6 +3086,36 @@ impl FsDriver for ReplaceBeforeOpenFs {
             new.close().await?;
         }
         self.inner.open(path, flags, mode).await
+    }
+}
+
+#[tokio::test]
+async fn head_uses_one_version_for_length_range_and_tag_without_opening_a_file() {
+    let inner = MemoryFs::empty();
+    inner.write_file("/file", b"older").await.unwrap();
+    let driver = Arc::new(ReplaceBeforeOpenFs {
+        inner,
+        replaced: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut registry = DriveRegistry::new();
+    registry
+        .register(DriveConfig::new("download", driver.clone(), MEMORY_TOKEN).unwrap())
+        .unwrap();
+    let server = HttpServer::unbound(registry, HttpServerOptions::default());
+    for range in [None, Some("bytes=2-4")] {
+        let mut request = test_download("file", range);
+        *request.method_mut() = hyper::Method::HEAD;
+        let response = server.handle(request).await;
+        assert_eq!(response.status(), if range.is_some() { 206 } else { 200 });
+        assert_eq!(response.headers()["etag"], "\"size-5\"");
+        assert_eq!(
+            response.headers()[CONTENT_LENGTH],
+            if range.is_some() { "3" } else { "5" }
+        );
+        if range.is_some() {
+            assert_eq!(response.headers()[CONTENT_RANGE], "bytes 2-4/5");
+        }
+        assert!(!driver.replaced.load(Ordering::SeqCst));
     }
 }
 
@@ -1844,7 +3177,7 @@ async fn rejected_range_closes_the_handle_opened_for_representation_metadata() {
                         "range",
                         Arc::new(BlockingReadFs {
                             closed: closed.clone(),
-                            block_close: false,
+                            close: ReadClose::Ready,
                         }),
                         MEMORY_TOKEN,
                     )
@@ -1922,9 +3255,8 @@ async fn negotiated_listing_head_preserves_encoded_length_over_http() {
     server.close().await.unwrap();
 }
 
-/// A split-store drive, whose files have content tags, and a memory drive,
-/// whose files fall back to metadata tags.
-async fn tagged_server() -> (HttpServer, Arc<dyn FsDriver>) {
+/// Both drivers support content tags, including same-size rewrites.
+async fn tagged_server() -> (HttpServer, Arc<dyn FsDriver>, Arc<dyn FsDriver>) {
     let split: Arc<dyn FsDriver> = Arc::new(
         mount_rs_chunked::ChunkedFs::open(
             mount_rs_sqlite::SqliteMetadataStore::in_memory().expect("metadata store"),
@@ -1944,7 +3276,7 @@ async fn tagged_server() -> (HttpServer, Arc<dyn FsDriver>) {
     let server = HttpServer::start(registry, HttpServerOptions::default())
         .await
         .expect("HTTP server");
-    (server, split)
+    (server, split, memory)
 }
 
 fn etag_of(response: &reqwest::Response) -> String {
@@ -1959,7 +3291,7 @@ fn etag_of(response: &reqwest::Response) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn etags_change_with_content_and_answer_conditional_requests() {
-    let (server, _split) = tagged_server().await;
+    let (server, _split, _memory) = tagged_server().await;
     let client = reqwest::Client::new();
     for drive in ["split", "memory"] {
         let url = format!("{}/v1/drives/{drive}/fs/file.txt", server.url());
@@ -2025,13 +3357,7 @@ async fn etags_change_with_content_and_answer_conditional_requests() {
             assert!(cached.bytes().await.expect("304 body").is_empty());
         }
 
-        if drive == "memory" {
-            // Metadata tags change with the modification time, which has a
-            // resolution of a millisecond.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        // Same size, new bytes: the split store's tag changes even within
-        // the same millisecond.
+        // Neither rewrite needs to wait for the next clock tick.
         let second = put("other", None).await.expect("overwrite");
         let second = etag_of(&second);
         assert_ne!(second, first, "{drive}");
@@ -2067,6 +3393,7 @@ async fn etags_change_with_content_and_answer_conditional_requests() {
             .expect("current write");
         assert_eq!(current.status(), reqwest::StatusCode::OK, "{drive}");
         let third = etag_of(&current);
+        assert_ne!(third, second, "{drive}");
 
         // A range is honoured only while If-Range names the current tag.
         let ranged = |tag: String| {
@@ -2128,43 +3455,45 @@ async fn etags_change_with_content_and_answer_conditional_requests() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writes_conditioned_on_one_tag_have_one_winner() {
-    let (server, split) = tagged_server().await;
+    let (server, split, memory) = tagged_server().await;
     let client = reqwest::Client::new();
-    let url = format!("{}/v1/drives/split/fs/race.txt", server.url());
-    let base = client
-        .put(&url)
-        .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
-        .body("base")
-        .send()
-        .await
-        .expect("base write");
-    let base = etag_of(&base);
-    let writers = (0..16).map(|writer| {
-        let request = client
+    for (drive, driver) in [("split", split), ("memory", memory)] {
+        let url = format!("{}/v1/drives/{drive}/fs/race.txt", server.url());
+        let base = client
             .put(&url)
             .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
-            .header("if-match", base.clone())
-            .body(format!("writer {writer:02}"));
-        async move { (writer, request.send().await.expect("racing write").status()) }
-    });
-    let results = spawn_all(writers).await;
-    let winners: Vec<_> = results
-        .iter()
-        .filter(|(_, status)| *status == reqwest::StatusCode::OK)
-        .map(|(writer, _)| *writer)
-        .collect();
-    assert_eq!(winners.len(), 1, "{results:?}");
-    assert!(
-        results
+            .body("writer --")
+            .send()
+            .await
+            .expect("base write");
+        let base = etag_of(&base);
+        let writers = (0..16).map(|writer| {
+            let request = client
+                .put(&url)
+                .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
+                .header("if-match", base.clone())
+                .body(format!("writer {writer:02}"));
+            async move { (writer, request.send().await.expect("racing write").status()) }
+        });
+        let results = spawn_all(writers).await;
+        let winners: Vec<_> = results
             .iter()
-            .all(|(_, status)| *status == reqwest::StatusCode::OK
-                || *status == reqwest::StatusCode::PRECONDITION_FAILED),
-        "{results:?}"
-    );
-    assert_eq!(
-        read_all(&split, "/race.txt").await,
-        format!("writer {:02}", winners[0]).into_bytes()
-    );
+            .filter(|(_, status)| *status == reqwest::StatusCode::OK)
+            .map(|(writer, _)| *writer)
+            .collect();
+        assert_eq!(winners.len(), 1, "{drive}: {results:?}");
+        assert!(
+            results
+                .iter()
+                .all(|(_, status)| *status == reqwest::StatusCode::OK
+                    || *status == reqwest::StatusCode::PRECONDITION_FAILED),
+            "{results:?}"
+        );
+        assert_eq!(
+            read_all(&driver, "/race.txt").await,
+            format!("writer {:02}", winners[0]).into_bytes()
+        );
+    }
     server.close().await.expect("server close");
 }
 

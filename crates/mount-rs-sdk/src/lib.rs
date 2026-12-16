@@ -28,6 +28,7 @@ pub use mount_rs_observability::{
     Telemetry, TelemetryConfig, global as global_telemetry, set_global as set_global_telemetry,
 };
 pub use mount_rs_r2::SharedR2Client;
+pub use mount_rs_sqlite::SqliteWorkerPool;
 pub use mount_rs_tidb::TidbStorePool;
 pub use options::{
     BlockCacheOptions, DiskCacheOptions, FoundationDbLeaseAuthority, SplitOptions,
@@ -37,6 +38,51 @@ pub use options::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn write_through_caches_preserve_the_backing_put_barrier() {
+        use crate::providers::{CacheLayers, open_storage_layered};
+        use mount_rs_core::storage::BlockStore;
+
+        let pool = SqliteWorkerPool::new(2).unwrap();
+        for sqlite in [false, true] {
+            for disk in [false, true] {
+                if disk && !cfg!(unix) {
+                    continue;
+                }
+                let root = tempfile::tempdir().unwrap();
+                let store = if sqlite {
+                    StoreConfig::SqliteShared {
+                        path: root.path().join("blocks.db"),
+                        pool: pool.clone(),
+                    }
+                } else {
+                    StoreConfig::Memory
+                };
+                let layers = CacheLayers {
+                    block_cache: Some(BlockCacheOptions {
+                        max_bytes: 1024,
+                        max_entries: 4,
+                    }),
+                    disk_cache: disk.then(|| DiskCacheOptions {
+                        root: root.path().to_owned(),
+                        scope: "test-volume".into(),
+                        max_bytes: 1024,
+                        max_entries: 4,
+                    }),
+                    ..Default::default()
+                };
+                let opened = open_storage_layered(&StoreConfig::Memory, &store, None, layers)
+                    .await
+                    .unwrap();
+                assert_eq!(opened.blocks.put_includes_flush_barrier(), sqlite);
+                let id = opened.blocks.put(b"checked").await.unwrap();
+                assert_eq!(opened.authoritative.get(&id).await.unwrap(), b"checked");
+                opened.blocks.flush().await.unwrap();
+                opened.close().await.unwrap();
+            }
+        }
+    }
 
     #[tokio::test]
     async fn block_decorator_receives_original_config_and_is_used() {
@@ -187,6 +233,384 @@ mod tests {
         assert_eq!(view.read_file("/sdk.txt").await.unwrap(), b"rust sdk");
         assert_eq!(filesystem.kind(), FilesystemKind::Memory);
         filesystem.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn local_journal_can_reopen_with_a_cold_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let options = SplitOptions::local_journal(&path, "owner", 4096, None);
+        let runtime = SplitRuntimeOptions {
+            block_cache: Some(BlockCacheOptions {
+                max_bytes: 131072,
+                max_entries: 32,
+            }),
+            ..Default::default()
+        };
+        let payload = vec![73; 12003];
+        let id = {
+            let fs = Filesystem::split_with_runtime(options.clone(), runtime)
+                .await
+                .unwrap();
+            let view = Loopback::from_arc(fs.driver());
+            let id = fs.checked_owner_fence().await.unwrap();
+            view.write_file("/private", &payload).await.unwrap();
+            assert_eq!(view.read_file("/private").await.unwrap(), payload);
+            assert!(Filesystem::split(options.clone()).await.is_err());
+            fs.shutdown().await.unwrap();
+            id
+        };
+        let volume_id = mount_rs_journal::offline::volume_id(&path).unwrap();
+        let mut wrong = volume_id;
+        wrong[0] ^= 1;
+        let pinned = |id| SplitOptions::existing_local_journal(&path, "owner", 4096, None, id);
+        assert!(Filesystem::split(pinned(wrong)).await.is_err());
+        let fs = Filesystem::split_with_verified_blocks(
+            pinned(volume_id),
+            runtime,
+            None,
+            DiskCacheBudget::default(),
+        )
+        .await
+        .unwrap();
+        assert!(fs.checked_owner_fence().await.unwrap() > id);
+        let view = Loopback::from_arc(fs.driver());
+        assert_eq!(view.read_file("/private").await.unwrap(), payload);
+        fs.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_journal_reuse_keeps_whole_blocks_behind_sparse_extents() {
+        const CHUNK: usize = 65536;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let cap = 16 * CHUNK as u64;
+        let options = SplitOptions::local_journal(&path, "owner", CHUNK, Some(cap))
+            .with_journal_reuse(CHUNK as u64)
+            .unwrap();
+        let fs = Filesystem::split_with_runtime(
+            options.clone(),
+            SplitRuntimeOptions {
+                block_cache: Some(BlockCacheOptions {
+                    max_bytes: 4 * CHUNK,
+                    max_entries: 8,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let driver = fs.driver();
+        // A single surviving byte still needs the checksum of the entire
+        // original block. Leave a large hole before the second chunk.
+        driver.write_file("/file", &vec![91; CHUNK]).await.unwrap();
+        driver.truncate("/file", 1).await.unwrap();
+        let handle = driver.open("/file", "r+", 0).await.unwrap();
+        let mut expected = vec![91];
+        for generation in 1..=96_u8 {
+            let offset = CHUNK + (usize::from(generation) * 4093) % CHUNK;
+            let len = 1 + (usize::from(generation) * 509) % 8193;
+            let payload = vec![generation; len];
+            assert_eq!(
+                handle.write(&payload, Some(offset as u64)).await.unwrap(),
+                len
+            );
+            expected.resize(expected.len().max(offset + len), 0);
+            expected[offset..offset + len].copy_from_slice(&payload);
+            if generation % 5 == 0 {
+                handle.truncate((offset + 1) as u64).await.unwrap();
+                expected.truncate(offset + 1);
+            }
+            // Replace and unlink another file on the same pack. Force
+            // reuse through much more than the pack limit and a checkpoint.
+            driver
+                .write_file("/scratch", &vec![!generation; CHUNK])
+                .await
+                .unwrap();
+            driver.rename("/scratch", "/noise").await.unwrap();
+            if generation % 4 == 0 {
+                driver.unlink("/noise").await.unwrap();
+            }
+            assert_eq!(driver.read_file("/file").await.unwrap(), expected);
+        }
+        handle.close().await.unwrap();
+        fs.shutdown().await.unwrap();
+        drop((handle, driver, fs));
+        assert!(std::fs::metadata(path.join("blocks.pack")).unwrap().len() <= cap);
+        let fs = Filesystem::split_with_verified_blocks(
+            options,
+            SplitRuntimeOptions::default(),
+            None,
+            DiskCacheBudget::default(),
+        )
+        .await
+        .unwrap();
+        let driver = fs.driver();
+        assert_eq!(driver.read_file("/file").await.unwrap(), expected);
+        for removed in ["/scratch", "/noise"] {
+            assert_eq!(
+                driver.read_file(removed).await.unwrap_err().code,
+                ErrorCode::Enoent
+            );
+        }
+        fs.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_journal_restore_checks_the_bytes_behind_reused_addresses() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let pack = path.join("blocks.pack");
+        let log = path.join("metadata.log");
+        let options = SplitOptions::local_journal(&path, "owner", 4096, Some(3 * 4096))
+            .with_journal_reuse(4096)
+            .unwrap();
+        let mut prior = None;
+        for version in 1..=4 {
+            let fs = Filesystem::split(options.clone()).await.unwrap();
+            fs.driver()
+                .write_file("/data", &[version; 4096])
+                .await
+                .unwrap();
+            fs.shutdown().await.unwrap();
+            drop(fs);
+            if version == 2 {
+                prior = Some((std::fs::read(&log).unwrap(), std::fs::read(&pack).unwrap()));
+            }
+        }
+        let (old_log, old_pack) = prior.unwrap();
+        let id = mount_rs_journal::offline::volume_id(&path).unwrap();
+        let current_pack = std::fs::read(&pack).unwrap();
+        assert_eq!(old_pack.len(), 3 * 4096);
+        assert_eq!(current_pack.len(), old_pack.len());
+        assert_eq!(old_pack[..4096], current_pack[..4096]);
+        assert_ne!(old_pack[8192..], current_pack[8192..]);
+        let open = || {
+            Filesystem::split_with_verified_blocks(
+                SplitOptions::existing_local_journal(&path, "owner", 4096, Some(3 * 4096), id)
+                    .with_journal_reuse(4096)
+                    .unwrap(),
+                SplitRuntimeOptions::default(),
+                None,
+                DiskCacheBudget::default(),
+            )
+        };
+        // A pinned volume and valid ranges alone cannot distinguish two
+        // backups of that volume. Mix two versions in a disposable restore.
+        std::fs::write(&log, &old_log).unwrap();
+        assert_eq!(mount_rs_journal::offline::volume_id(&path).unwrap(), id);
+        assert_eq!(
+            open().await.err().unwrap().code,
+            mount_rs_core::ErrorCode::Eio
+        );
+        assert_eq!(std::fs::read(&pack).unwrap(), current_pack);
+        // The matching cold backup has the original complete contents.
+        std::fs::write(&pack, old_pack).unwrap();
+        std::fs::write(&log, old_log).unwrap();
+        let fs = open().await.unwrap();
+        assert_eq!(fs.driver().read_file("/data").await.unwrap(), vec![2; 4096]);
+        fs.shutdown().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_journal_reuse_preserves_unlinked_handles_downloads_streams_and_hard_links() {
+        for cached in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("volume");
+            let options = SplitOptions::local_journal(&path, "owner", 4096, Some(24 * 4096))
+                .with_journal_reuse(4096)
+                .unwrap();
+            let runtime = SplitRuntimeOptions {
+                block_cache: cached.then_some(BlockCacheOptions {
+                    max_bytes: 131072,
+                    max_entries: 32,
+                }),
+                ..Default::default()
+            };
+            let fs = Filesystem::split_with_runtime(options.clone(), runtime)
+                .await
+                .unwrap();
+            let driver = fs.driver();
+            driver.write_file("/orphan", &[8; 4096]).await.unwrap();
+            let orphan = driver.open("/orphan", "r", 0).await.unwrap();
+            driver.unlink("/orphan").await.unwrap();
+            driver.write_file("/doc", &[2; 4096]).await.unwrap();
+            let download = driver.open("/doc", "r", 0).await.unwrap();
+            download.pin_read_version().await.unwrap().unwrap();
+            driver.write_file("/doc", &[3; 4096]).await.unwrap();
+            driver.link("/doc", "/link").await.unwrap();
+            driver.unlink("/doc").await.unwrap();
+            let mut stream = driver.begin_file_write("/stream").await.unwrap().unwrap();
+            stream.write(&[4; 4101]).await.unwrap();
+            for byte in 1..=192 {
+                driver.write_file("/hot", &[byte; 8192]).await.unwrap();
+                assert_eq!(driver.read_file("/hot").await.unwrap(), vec![byte; 8192]);
+            }
+            let mut buf = [0; 4096];
+            assert_eq!(orphan.read(&mut buf, None).await.unwrap(), 4096);
+            assert_eq!(buf, [8; 4096]);
+            assert_eq!(download.read(&mut buf, None).await.unwrap(), 4096);
+            assert_eq!(buf, [2; 4096]);
+            orphan.close().await.unwrap();
+            download.close().await.unwrap();
+            stream.write(&[5; 4097]).await.unwrap();
+            assert_eq!(stream.commit().await.unwrap(), 8198);
+            assert!(std::fs::metadata(path.join("blocks.pack")).unwrap().len() <= 24 * 4096);
+            fs.shutdown().await.unwrap();
+            drop((orphan, download, driver, fs));
+            let fs = Filesystem::split_with_verified_blocks(
+                options,
+                runtime,
+                None,
+                DiskCacheBudget::default(),
+            )
+            .await
+            .unwrap();
+            let driver = fs.driver();
+            assert_eq!(driver.read_file("/hot").await.unwrap(), vec![192; 8192]);
+            assert_eq!(driver.read_file("/link").await.unwrap(), vec![3; 4096]);
+            assert_eq!(
+                driver.read_file("/stream").await.unwrap(),
+                [vec![4; 4101], vec![5; 4097]].concat()
+            );
+            fs.shutdown().await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn paired_checkpoints_are_optional_and_independent_of_block_reuse() {
+        assert!(
+            SplitOptions::memory("memory", 4096)
+                .with_paired_checkpoints()
+                .is_err()
+        );
+        let parent = tempfile::tempdir().unwrap();
+        for (n, reuse) in [false, true].into_iter().enumerate() {
+            let path = parent.path().join(format!("drive-{n}"));
+            let log = path.join("metadata.log");
+            let options = SplitOptions::local_journal(&path, "owner", 4096, None);
+            let mut paired = options.clone().with_paired_checkpoints().unwrap();
+            if reuse {
+                paired = paired.with_journal_reuse(8192).unwrap();
+            }
+            let fs = Filesystem::split(paired).await.unwrap();
+            for i in 1..=24 {
+                fs.driver().write_file("/data", &[i; 4096]).await.unwrap();
+            }
+            let image = std::fs::read(&log).unwrap();
+            assert_eq!(&image[..8], b"MRPAIR01");
+            assert_eq!(image.len(), 56 * 1024);
+            fs.shutdown().await.unwrap();
+            drop(fs);
+            assert_eq!(&std::fs::read(&log).unwrap()[..8], b"MRMETA01");
+            let fs = Filesystem::split(options).await.unwrap();
+            assert_eq!(fs.driver().read_file("/data").await.unwrap(), [24; 4096]);
+            fs.shutdown().await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_journal_reuse_during_32_optimistic_writers_reopens_every_result() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let options = SplitOptions::local_journal(&path, "owner", 4096, Some(2 * 1024 * 1024))
+            .with_journal_reuse(32768)
+            .unwrap();
+        for pass in 0..=3 {
+            // Start small. The first set of writers grows beyond the
+            // checkpoint size and the following mounts use ordinary logs.
+            let settings = if pass == 0 {
+                options.clone().with_paired_checkpoints().unwrap()
+            } else {
+                options.clone()
+            };
+            let fs = Filesystem::split(settings).await.unwrap();
+            let mut writers = tokio::task::JoinSet::new();
+            for index in 0u8..32 {
+                let driver = fs.driver();
+                writers.spawn(async move {
+                    let path = format!("/item-{index}");
+                    for generation in 1..=24 {
+                        let mut block = vec![index + 1; 8190 + usize::from(index)];
+                        block[..2].copy_from_slice(&[pass, generation]);
+                        driver.write_file(&path, &block).await.unwrap();
+                        assert_eq!(driver.read_file(&path).await.unwrap(), block);
+                        if generation % 5 == 0 {
+                            driver.unlink(&path).await.unwrap();
+                        }
+                    }
+                });
+            }
+            while let Some(result) = writers.join_next().await {
+                result.unwrap();
+            }
+            fs.shutdown().await.unwrap();
+            drop(fs);
+            let fs = Filesystem::split_with_verified_blocks(
+                options.clone(),
+                SplitRuntimeOptions::default(),
+                None,
+                DiskCacheBudget::default(),
+            )
+            .await
+            .unwrap();
+            for index in 0u8..32 {
+                let mut expected = vec![index + 1; 8190 + usize::from(index)];
+                expected[..2].copy_from_slice(&[pass, 24]);
+                assert_eq!(
+                    fs.driver()
+                        .read_file(&format!("/item-{index}"))
+                        .await
+                        .unwrap(),
+                    expected
+                );
+            }
+            fs.shutdown().await.unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mismatched_journal_and_unsupported_modes_have_no_side_effects() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let options = SplitOptions::local_journal(&path, "owner", 4096, None);
+        let invalid = [
+            SplitOptions {
+                metadata: StoreConfig::Memory,
+                ..options.clone()
+            },
+            SplitOptions {
+                blocks: StoreConfig::Memory,
+                ..options.clone()
+            },
+            SplitOptions {
+                blocks: StoreConfig::LocalJournal {
+                    directory: path.clone(),
+                    block_max_bytes: Some(8192),
+                    reuse_after_bytes: None,
+                    paired_checkpoints: false,
+                    expected_volume_id: None,
+                },
+                ..options.clone()
+            },
+            SplitOptions {
+                writeback: true,
+                ..options.clone()
+            },
+            options.clone().with_concurrent_writes(true),
+            options.with_inode_updates(true),
+        ];
+        for options in invalid {
+            assert!(Filesystem::split(options).await.is_err());
+            assert!(!path.exists());
+        }
     }
 
     #[tokio::test]

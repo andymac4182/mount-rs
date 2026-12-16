@@ -73,6 +73,8 @@ impl RemoteServer {
         .await
     }
 
+    /// Bound brief bursts across independent clients by waiting for a
+    /// global operation slot. Byte and per-connection limits are immediate.
     pub async fn bind_with_options(
         address: SocketAddr,
         certs: Vec<CertificateDer<'static>>,
@@ -81,19 +83,20 @@ impl RemoteServer {
         authenticator: Arc<dyn Authenticator>,
         options: RemoteServerOptions,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::bind_with_transfer_limits(
+        Self::bind_with_budgets(
             address,
             certs,
             key,
             dispatcher,
             authenticator,
             options,
-            RemoteTransferLimits::default(),
+            Budgets::new(RemoteTransferLimits::default()),
         )
         .await
     }
 
-    /// Bind with server-wide independent ingress/egress transfer capacities.
+    /// Bind with explicit server-wide transfer capacities. This entry point
+    /// preserves immediate rejection on operation or byte saturation.
     #[allow(clippy::too_many_arguments)]
     pub async fn bind_with_transfer_limits(
         address: SocketAddr,
@@ -105,7 +108,28 @@ impl RemoteServer {
         limits: RemoteTransferLimits,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         limits.validate()?;
-        let budgets = Arc::new(Budgets::new(limits));
+        Self::bind_with_budgets(
+            address,
+            certs,
+            key,
+            dispatcher,
+            authenticator,
+            options,
+            Budgets::new(limits).fail_fast(),
+        )
+        .await
+    }
+
+    async fn bind_with_budgets(
+        address: SocketAddr,
+        certs: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        dispatcher: Arc<DriveDispatcher>,
+        authenticator: Arc<dyn Authenticator>,
+        options: RemoteServerOptions,
+        budgets: Budgets,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let budgets = Arc::new(budgets);
         options.validate()?;
         let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -117,8 +141,8 @@ impl RemoteServer {
         let mut server_config =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
         let transport = Arc::get_mut(&mut server_config.transport).expect("new transport config");
-        // Reserve a stream for small control RPCs. Admission never queues
-        // behind data permits; global byte and operation limits are separate.
+        // Reserve streams for small control RPCs. They never queue behind
+        // data permits. Global byte and operation limits are separate.
         transport.stream_receive_window((256 * 1024_u32).into());
         transport.receive_window((2 * 1024 * 1024_u32).into());
         transport.send_window(2 * 1024 * 1024);
@@ -126,7 +150,25 @@ impl RemoteServer {
         transport.max_concurrent_uni_streams(0_u32.into());
         transport.max_idle_timeout(Some(std::time::Duration::from_secs(60).try_into()?));
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(15)));
-        let endpoint = quinn::Endpoint::server(server_config, address)?;
+        // One UDP socket receives every client's datagrams, before the
+        // per-stream flow control and application admission limits apply.
+        // Allow a burst of 4 KiB writes plus packet overhead. The OS may
+        // cap or reject the hint, in which case keep serving on this socket.
+        let socket = std::net::UdpSocket::bind(address)?;
+        let buffer = options.max_connections.min(1024) * 8192;
+        let sock = socket2::SockRef::from(&socket);
+        if sock
+            .recv_buffer_size()
+            .is_ok_and(|current| current < buffer)
+        {
+            let _ = sock.set_recv_buffer_size(buffer);
+        }
+        let endpoint = quinn::Endpoint::new(
+            Default::default(),
+            Some(server_config),
+            socket,
+            quinn::default_runtime().ok_or("no async runtime found")?,
+        )?;
         let accept_endpoint = endpoint.clone();
         let connections = Arc::new(Semaphore::new(options.max_connections));
         let task = tokio::spawn(async move {
@@ -221,6 +263,8 @@ async fn serve_connection(
         connection.close(1_u32.into(), b"authentication failed");
         return;
     }
+    drop(bearer);
+    drop(partition_id);
     // A hello occupies one complete stream: consume FIN so transport credit
     // is returned, and reject any bytes after the framed message.
     if !matches!(
@@ -239,17 +283,27 @@ async fn serve_connection(
         return;
     };
     let mut buffer = ResponseBuffer::new(reservation.wire_limit);
-    if binary::write_control(&mut buffer, &response).await.is_err()
-        || send
-            .write_chunk(charged_bytes(buffer.bytes, permit))
-            .await
-            .is_err()
+    if binary::write_control(&mut buffer, &response).await.is_err() {
+        return;
+    }
+    drop(response);
+    // Even this small reply can block indefinitely on stream credit.
+    // Bound the time it can occupy a shared control slot and a session.
+    let payload = charged_bytes(buffer.bytes, permit);
+    if !matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            send.write_chunk(payload)
+        )
+        .await,
+        Ok(Ok(()))
+    ) || send.finish().is_err()
     {
+        connection.close(1_u32.into(), b"handshake response failed");
         return;
     }
     drop(_hello_admission);
     // Release the hello stream's transport credit before admitting requests.
-    let _ = send.finish();
     drop(send);
     drop(recv);
     // Requests read the identity with one atomic load; a renewal swaps it.
@@ -282,7 +336,17 @@ async fn serve_connection(
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    handles.close_all().await;
+    if drain_session(&handles).await.is_err() {
+        eprintln!(r#"{{"event":"remote_close","outcome":"timeout"}}"#);
+    }
+}
+
+// The connection permit lives until this returns. A wedged backend must
+// neither consume that slot forever nor keep shutdown waiting indefinitely.
+pub(super) async fn drain_session(
+    handles: &SessionHandles,
+) -> Result<(), tokio::time::error::Elapsed> {
+    tokio::time::timeout(OPERATION_TIMEOUT, handles.close_all()).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,7 +361,7 @@ async fn serve_stream(
     budgets: Arc<Budgets>,
     connection_operations: Arc<Semaphore>,
 ) {
-    let Ok(Ok((incoming, mut admission))) = tokio::time::timeout(
+    let Ok(Ok((incoming, admission))) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         read_incoming(&mut recv, &budgets, &connection_operations),
     )
@@ -356,14 +420,17 @@ async fn serve_stream(
             return;
         }
     };
-    if matches!(message, Message::Request { .. })
-        && (budgets.request_operation(&mut admission).is_err()
-            || budgets
-                .connection_data_operation(&mut admission, &connection_operations)
-                .is_err())
-    {
-        return;
-    }
+    let _admission = if matches!(message, Message::Request { .. }) {
+        let Ok(data) = budgets
+            .request_operation(admission, &connection_operations)
+            .await
+        else {
+            return;
+        };
+        data
+    } else {
+        admission
+    };
     // Reserve output before reads or authoritative mutations. Raw reads use
     // their validated declared size; fixed scalar metadata has a small cap.
     let reservation = ResponseReservation::message(&message);
@@ -449,6 +516,7 @@ async fn serve_stream(
     };
     let mut buffer = ResponseBuffer::new(reservation.wire_limit);
     let encoded = binary::write_control(&mut buffer, &response).await;
+    drop(response);
     if encoded.is_err() {
         return;
     }
@@ -537,8 +605,7 @@ async fn read_incoming(
     connection_operations: &Arc<Semaphore>,
 ) -> Result<(Incoming, Admission), mount_rs_remote_protocol::FrameError> {
     let header = binary::Header::read(recv).await?;
-    let mut admission = budgets.ingress(header)?;
-    budgets.connection_data_operation(&mut admission, connection_operations)?;
+    let admission = budgets.ingress(header, connection_operations).await?;
     let incoming = binary::read_body(recv, header).await?;
     Ok((incoming, admission))
 }

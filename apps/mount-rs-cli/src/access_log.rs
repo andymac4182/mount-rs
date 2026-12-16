@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mount_rs_http::{AccessLog, AccessRecord};
+use mount_rs_http::{AccessLog, AccessRecord, DownloadOutcome};
 
 /// Lines that may wait for the writer before new ones are dropped.
 const QUEUED_LINES: usize = 8192;
@@ -76,13 +76,11 @@ impl JsonAccessLog {
         }
         let _ = wait.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     }
-}
 
-impl AccessLog for JsonAccessLog {
-    fn record(&self, record: &AccessRecord<'_>) {
+    fn enqueue(&self, record: &AccessRecord<'_>, download: Option<(u64, DownloadOutcome)>) {
         if self
             .queue
-            .try_send(Message::Line(render(record, SystemTime::now())))
+            .try_send(Message::Line(render(record, SystemTime::now(), download)))
             .is_err()
         {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -90,9 +88,28 @@ impl AccessLog for JsonAccessLog {
     }
 }
 
+impl AccessLog for JsonAccessLog {
+    fn record(&self, record: &AccessRecord<'_>) {
+        self.enqueue(record, None);
+    }
+
+    fn record_download(
+        &self,
+        record: &AccessRecord<'_>,
+        expected_bytes: u64,
+        outcome: DownloadOutcome,
+    ) {
+        self.enqueue(record, Some((expected_bytes, outcome)));
+    }
+}
+
 /// The line for one request. Every value is one the server chose or
 /// checked: there is no path, query or header text in it.
-fn render(record: &AccessRecord<'_>, finished: SystemTime) -> String {
+fn render(
+    record: &AccessRecord<'_>,
+    finished: SystemTime,
+    download: Option<(u64, DownloadOutcome)>,
+) -> String {
     let unix_ms = finished
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
@@ -109,6 +126,10 @@ fn render(record: &AccessRecord<'_>, finished: SystemTime) -> String {
     });
     if let Some(drive) = record.drive {
         line["drive"] = drive.into();
+    }
+    if let Some((expected, outcome)) = download {
+        line["expected_bytes"] = expected.into();
+        line["download"] = outcome.as_str().into();
     }
     line.to_string()
 }
@@ -206,7 +227,8 @@ mod tests {
     fn a_line_has_the_documented_fields_and_nothing_else() {
         let finished = UNIX_EPOCH + Duration::from_millis(1_794_439_474_775);
         let line: serde_json::Value =
-            serde_json::from_str(&render(&record(Some(200), Some("files")), finished)).unwrap();
+            serde_json::from_str(&render(&record(Some(200), Some("files")), finished, None))
+                .unwrap();
         assert_eq!(
             line,
             serde_json::json!({
@@ -224,10 +246,10 @@ mod tests {
         );
         // No response, and no configured drive named.
         let line: serde_json::Value =
-            serde_json::from_str(&render(&record(None, None), finished)).unwrap();
+            serde_json::from_str(&render(&record(None, None), finished, None)).unwrap();
         assert_eq!(line["status"], serde_json::Value::Null);
         assert!(line.get("drive").is_none());
-        assert!(!render(&record(None, None), finished).contains('\n'));
+        assert!(!render(&record(None, None), finished, None).contains('\n'));
     }
 
     #[test]

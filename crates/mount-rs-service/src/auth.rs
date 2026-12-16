@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use url::Url;
 
-use crate::catalog::{CatalogSnapshot, Permission};
+use crate::catalog::{CatalogSnapshot, GrantDefinition, Permission};
 
 const MAX_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_JWKS_BYTES: usize = 256 * 1024;
@@ -453,34 +454,76 @@ pub fn authorize_drive(
     partition_id: &str,
     drive_id: &str,
 ) -> Option<Permission> {
-    if !catalog
-        .partitions
-        .get(partition_id)?
-        .drives
-        .contains_key(drive_id)
-    {
-        return None;
+    MatchingGrants {
+        catalog,
+        policy_id,
+        claims,
+        partition_id,
+        drive_id,
+        candidates: None,
     }
-    catalog
-        .grants
-        .values()
-        .filter(|grant| {
-            grant_matches(
-                &grant.partition_id,
-                partition_id,
-                &grant.policy_id,
-                policy_id,
-                grant.claim_conditions.iter().map(|(path, expected)| {
-                    (
-                        crate::request_metadata::claim_pointer(claims, path)
-                            .and_then(Value::as_str),
-                        expected.as_str(),
-                    )
-                }),
+    .permission()
+}
+
+/// Both permission checks and audit output use this exact view of the
+/// request's catalog. Candidates only narrow the search, never grant access.
+pub(crate) struct MatchingGrants<'a> {
+    pub catalog: &'a CatalogSnapshot,
+    pub policy_id: &'a str,
+    pub claims: &'a Value,
+    pub partition_id: &'a str,
+    pub drive_id: &'a str,
+    pub candidates: Option<&'a [Arc<str>]>,
+}
+
+impl MatchingGrants<'_> {
+    pub(crate) fn permission(&self) -> Option<Permission> {
+        if !self
+            .catalog
+            .partitions
+            .get(self.partition_id)?
+            .drives
+            .contains_key(self.drive_id)
+        {
+            return None;
+        }
+        self.iter()
+            .map(|(_, permission)| permission)
+            .max_by_key(|permission| matches!(permission, Permission::Write))
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, Permission)> {
+        let grants = &self.catalog.grants;
+        let all = self.candidates.is_none().then_some(grants);
+        let indexed = self
+            .candidates
+            .into_iter()
+            .flatten()
+            .filter_map(|id| grants.get_key_value(id.as_ref()));
+        all.into_iter()
+            .flatten()
+            .chain(indexed)
+            .filter_map(|(id, grant)| {
+                let permission = *grant.drives.get(self.drive_id)?;
+                applies(grant, self.partition_id, self.policy_id, self.claims)
+                    .then_some((id.as_str(), permission))
+            })
+    }
+}
+
+fn applies(grant: &GrantDefinition, partition_id: &str, policy_id: &str, claims: &Value) -> bool {
+    grant_matches(
+        &grant.partition_id,
+        partition_id,
+        &grant.policy_id,
+        policy_id,
+        grant.claim_conditions.iter().map(|(path, expected)| {
+            (
+                crate::request_metadata::claim_pointer(claims, path).and_then(Value::as_str),
+                expected.as_str(),
             )
-        })
-        .filter_map(|grant| grant.drives.get(drive_id).copied())
-        .max_by_key(|permission| matches!(permission, Permission::Write))
+        }),
+    )
 }
 
 // Inputs are claim strings resolved by the production JSON-pointer lookup above.
@@ -748,7 +791,7 @@ impl crate::server::Authenticator for CatalogAuthenticator {
         )
         .map_err(|_| ())?;
         let claimed_issuer = unverified.get("iss").and_then(Value::as_str).ok_or(())?;
-        let catalog = self.catalog.load_current().await.map_err(|_| ())?;
+        let catalog = self.catalog.load_shared_current().await.map_err(|_| ())?;
         let partition = catalog.partitions.get(partition_id).ok_or(())?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -785,8 +828,12 @@ impl crate::server::Authenticator for CatalogAuthenticator {
                 continue;
             };
             if principal.expires_at <= now
-                || !partition.drives.keys().any(|drive| {
-                    authorize_drive(&catalog, id, &principal.claims, partition_id, drive).is_some()
+                || !catalog.grants.values().any(|grant| {
+                    applies(grant, partition_id, id, &principal.claims)
+                        && grant
+                            .drives
+                            .keys()
+                            .any(|drive| partition.drives.contains_key(drive))
                 })
             {
                 continue;

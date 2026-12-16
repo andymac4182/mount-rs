@@ -132,6 +132,9 @@ pub enum OperationName {
     GuardedRead,
     Readlink,
     Open,
+    /// Read a bounded prefix of a new, read-only file handle. Requires
+    /// the drive's inline_file_io capability.
+    OpenRead,
     HandleRead,
     HandleStat,
     HandleWrite,
@@ -169,6 +172,7 @@ impl OperationName {
             | Self::ReaddirBounded
             | Self::GuardedRead
             | Self::Readlink
+            | Self::OpenRead
             | Self::HandleRead
             | Self::HandleStat
             | Self::HandleClose => Permission::Read,

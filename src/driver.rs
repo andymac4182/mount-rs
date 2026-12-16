@@ -184,7 +184,25 @@ pub trait FileHandle: Send + Sync {
     }
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize>;
     async fn write(&self, buffer: &[u8], position: Option<u64>) -> Result<usize>;
+    /// Should a transport keep polling an in-flight [write](Self::write)
+    /// after losing a client, within the original request deadline?
+    /// Opt in when a write can publish metadata and cancellation would
+    /// leave its outcome unknown. Other handles can be closed promptly
+    /// even if a staging write is blocked. Wrappers must forward this.
+    fn write_requires_completion(&self) -> bool {
+        false
+    }
     async fn stat(&self) -> Result<Stats>;
+    /// Start a download on a private read-only handle. A driver returning
+    /// `Some` binds the returned metadata, content tag and subsequent reads
+    /// to the same file version until close. Repeated calls keep that version.
+    /// Ordinary handles stay live unless the caller requests this explicitly.
+    /// This does not extend a lease or override fencing. Drivers without
+    /// versioned reads return `None` and retain their usual handle semantics.
+    /// Wrappers must forward this to the handle they wrap.
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        Ok(None)
+    }
     /// An opaque tag for the bytes this handle would read now: two tags
     /// for the same file are equal only if the bytes are. `None` when the
     /// driver keeps nothing that identifies content, and callers fall back
@@ -221,6 +239,16 @@ pub trait StreamedFileWrite: Send {
     /// driver makes anything. A commit that is dropped part-way has
     /// published or not, as the driver got to it.
     async fn commit(self: Box<Self>) -> Result<u64>;
+}
+
+/// A complete regular file from one committed version, ready to return
+/// without a live handle. The content tag has the same meaning as
+/// [`FileHandle::content_tag`].
+#[derive(Debug)]
+pub struct FileReadSnapshot {
+    pub stats: Stats,
+    pub content_tag: Option<String>,
+    pub bytes: Vec<u8>,
 }
 
 /// The async filesystem driver contract shared by every backend.
@@ -271,7 +299,9 @@ pub trait FsDriver: Send + Sync {
     /// content supplied as it arrives, with the guarantees of
     /// [`StreamedFileWrite`]. `None` means this driver has no such path; the
     /// caller writes a sibling and renames it instead. The target is checked
-    /// again when the write commits. Wrappers must forward this to the
+    /// again when the write commits. Follow a final symlink like
+    /// `write_file`, preserving the link. A driver that cannot do this
+    /// can return `None` for that path. Wrappers must forward this to the
     /// driver they wrap.
     async fn begin_file_write(&self, _path: &str) -> Result<Option<Box<dyn StreamedFileWrite>>> {
         Ok(None)
@@ -301,6 +331,19 @@ pub trait FsDriver: Send + Sync {
     }
 
     async fn stat(&self, path: &str) -> Result<Stats>;
+    /// Metadata and content tag for one file representation, following
+    /// symbolic links. Drivers with content tags should resolve both in
+    /// one snapshot. The default combines the existing calls and cannot
+    /// guarantee that for a concurrent rewrite. Wrappers should forward it.
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        let stats = self.stat(path).await?;
+        let tag = if stats.is_file() {
+            self.content_tag(path).await?
+        } else {
+            None
+        };
+        Ok((stats, tag))
+    }
     /// [`FileHandle::content_tag`] for the file `path` names, following
     /// symbolic links. Wrappers must forward this to the driver they wrap.
     async fn content_tag(&self, _path: &str) -> Result<Option<String>> {
@@ -315,12 +358,27 @@ pub trait FsDriver: Send + Sync {
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>>;
     /// Enumerate at most `max_entries` directory entries.
     ///
-    /// HTTP and other remotely reachable adapters must use this method before
-    /// serializing a directory response. Drivers that cannot enforce the
+    /// HTTP and other remotely reachable adapters must use this method or
+    /// [`FsDriver::readdir_page_bounded`] before serializing a directory
+    /// response. Drivers that cannot enforce the
     /// bound at their enumeration boundary fail closed instead of falling back
     /// to [`FsDriver::readdir`], which may materialize an unbounded listing.
     async fn readdir_bounded(&self, _path: &str, _max_entries: usize) -> Result<Vec<DirEntry>> {
         Err(crate::error::FsError::enotsup("scandir"))
+    }
+    /// Return a page in byte order and whether more matching names follow.
+    /// Enforce the whole directory bound before any filtering, even if a
+    /// cursor would skip all entries. The default preserves the driver's
+    /// bounded enumeration. Drivers with resident names can instead select
+    /// references first and construct metadata only for this page.
+    async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        let entries = self.readdir_bounded(path, max_entries).await?;
+        Ok(page.select(entries, |entry| &entry.name))
     }
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>>;
 
@@ -337,6 +395,26 @@ pub trait FsDriver: Send + Sync {
             }
         }
         Err(crate::FsError::enotsup("open").with_path(path))
+    }
+
+    /// Optionally read a small regular file and its metadata in one
+    /// operation. Return `None` to use the ordinary stat and handle path.
+    /// Implementations must respect normal read admission and freshness,
+    /// check the limit before allocating, return exactly `stats.size`
+    /// bytes and finish all cleanup before returning `Some`.
+    async fn read_file_snapshot(
+        &self,
+        _path: &str,
+        _max_bytes: usize,
+    ) -> Result<Option<FileReadSnapshot>> {
+        Ok(None)
+    }
+
+    /// Read a complete file to EOF, including close. A remote driver may
+    /// combine the open and first reads into one request.
+    async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
+        let handle = self.open(path, "r", 0).await?;
+        read_file_from_handle(handle, path, Vec::new()).await
     }
 
     /// Replace a complete file through the driver's most efficient safe
@@ -407,6 +485,47 @@ pub trait FsDriver: Send + Sync {
     }
     async fn mknod(&self, _path: &str, _mode: u32, _dev: u64) -> Result<()> {
         Err(crate::error::FsError::enosys("mknod"))
+    }
+}
+
+/// Which names to include in one bounded directory page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryPage<'a> {
+    /// First returnable name is strictly greater than this value.
+    pub after: Option<&'a str>,
+    /// Omit internal names beginning with this prefix.
+    pub exclude_prefix: Option<&'a str>,
+    /// Maximum number of matching names to return.
+    pub limit: usize,
+}
+
+impl DirectoryPage<'_> {
+    /// Select from an already bounded collection. Partition before sorting
+    /// so only the returned names need to be sorted. The input can be an
+    /// iterator of borrowed names or an owned listing.
+    pub fn select<T>(
+        self,
+        entries: impl IntoIterator<Item = T>,
+        name: impl Fn(&T) -> &str,
+    ) -> (Vec<T>, bool) {
+        let mut selected: Vec<_> = entries
+            .into_iter()
+            .filter(|item| {
+                let key = name(item);
+                self.after.is_none_or(|after| key > after)
+                    && self
+                        .exclude_prefix
+                        .is_none_or(|prefix| !key.starts_with(prefix))
+            })
+            .collect();
+        let compare = |a: &T, b: &T| name(a).cmp(name(b));
+        let more = selected.len() > self.limit;
+        if more {
+            selected.select_nth_unstable_by(self.limit, compare);
+            selected.truncate(self.limit);
+        }
+        selected.sort_unstable_by(compare);
+        (selected, more)
     }
 }
 
@@ -490,6 +609,17 @@ impl Loopback {
     pub async fn readdir_bounded(&self, path: &str, max_entries: usize) -> Result<Vec<DirEntry>> {
         self.driver
             .readdir_bounded(&normalize_path(path), max_entries)
+            .await
+    }
+
+    pub async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.driver
+            .readdir_page_bounded(&normalize_path(path), max_entries, page)
             .await
     }
 
@@ -584,34 +714,44 @@ impl Loopback {
     }
 
     pub async fn read_file(&self, path: &str) -> Result<Vec<u8>> {
-        let handle = self.open(path, "r", 0).await?;
-        let operation = async {
-            let mut result = Vec::new();
-            let mut position = 0_u64;
-            loop {
-                let mut buffer = vec![0_u8; 64 * 1024];
-                let count = handle.read(&mut buffer, Some(position)).await?;
-                if count > buffer.len() {
-                    return Err(crate::error::FsError::new(crate::error::ErrorCode::Eio)
-                        .with_syscall("read")
-                        .with_path(path));
-                }
-                if count == 0 {
-                    break;
-                }
-                result.extend_from_slice(&buffer[..count]);
-                position += count as u64;
-            }
-            Ok(result)
-        }
-        .await;
-        handle.close().await?;
-        operation
+        self.driver.read_file(&normalize_path(path)).await
     }
 
     pub async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         self.driver.write_file(&normalize_path(path), data).await
     }
+}
+
+/// Finish a whole-file read on the same open handle. `prefix` contains
+/// bytes already read from offset zero. If supplying a prefix, request a
+/// read version before reading it. Always attempt close on error.
+pub async fn read_file_from_handle(
+    handle: Arc<dyn FileHandle>,
+    path: &str,
+    mut prefix: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let operation = async {
+        if prefix.is_empty() {
+            handle.pin_read_version().await?;
+        }
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            let count = handle.read(&mut buffer, Some(prefix.len() as u64)).await?;
+            if count > buffer.len() {
+                return Err(crate::error::FsError::new(crate::error::ErrorCode::Eio)
+                    .with_syscall("read")
+                    .with_path(path));
+            }
+            if count == 0 {
+                break;
+            }
+            prefix.extend_from_slice(&buffer[..count]);
+        }
+        Ok(prefix)
+    }
+    .await;
+    handle.close().await?;
+    operation
 }
 
 /// Replaces a file's contents by opening, writing and closing it: what

@@ -440,8 +440,7 @@ impl WebdavServer {
         &self,
         lifecycle: &mut TurnLockGuard<'_, ServerState>,
     ) -> Result<(), WebdavServerError> {
-        let task = lifecycle.task.take();
-        if task.is_none() && self.closing.load(Ordering::Acquire) == 0 {
+        if lifecycle.task.is_none() && self.closing.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
         self.closing.store(1, Ordering::Release);
@@ -449,11 +448,12 @@ impl WebdavServer {
         let connections = Arc::clone(&self.connections);
         let drained = Arc::clone(&self.drained);
         let background_tasks = Arc::clone(&self.background_tasks);
-        let mut task = task;
         let result = tokio::time::timeout(self.drain_timeout, async {
-            if let Some(task_handle) = task.as_mut() {
+            // A cancelled close or drain timeout must leave the accept
+            // task available for the next close to join.
+            if let Some(task_handle) = lifecycle.task.as_mut() {
                 let join_result = task_handle.await;
-                task = None;
+                lifecycle.task = None;
                 join_result.map_err(WebdavServerError::Join)?;
             }
             while connections.active() != 0 || background_tasks.load(Ordering::Acquire) != 0 {
@@ -477,11 +477,6 @@ impl WebdavServer {
             }
             Err(_) => {
                 connections.abort_all();
-                if let Some(task) = task.take()
-                    && !task.is_finished()
-                {
-                    lifecycle.task = Some(task);
-                }
                 Err(WebdavServerError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "WebDAV server close timed out",
@@ -668,8 +663,28 @@ fn full_body(bytes: Bytes) -> HttpBody {
         .boxed_unsync()
 }
 
+// Channel observes a disconnected client on the next send. A stalled read
+// may never reach that send, so also signal when Hyper drops the body.
+struct DownloadBody {
+    frames: Channel<Bytes, BoxError>,
+    _connected: tokio::sync::oneshot::Sender<()>,
+}
+
+impl hyper::body::Body for DownloadBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.frames).poll_frame(cx)
+    }
+}
+
 fn stream_file(file: crate::protocol::FileBody, control: StreamControl) -> HttpBody {
     let (mut sender, body) = Channel::<Bytes, BoxError>::new(2);
+    let (connected, mut disconnected) = tokio::sync::oneshot::channel();
     let task = StreamTaskGuard::new(&control);
     tokio::spawn(async move {
         let _task = task;
@@ -681,7 +696,7 @@ fn stream_file(file: crate::protocol::FileBody, control: StreamControl) -> HttpB
         } = file;
         let end = start.saturating_add(length);
         let mut position = start;
-        let mut buffer = vec![0_u8; chunk_size.max(1)];
+        let mut buffer = vec![0_u8; length.min(chunk_size.max(1) as u64) as usize];
         let mut failure: Option<BoxError> = None;
 
         let mut close_guard = ResponseFileCloseGuard::new(handle, &control);
@@ -699,6 +714,7 @@ fn stream_file(file: crate::protocol::FileBody, control: StreamControl) -> HttpB
                 break;
             }
             let read_result = tokio::select! {
+                _ = &mut disconnected => break,
                 _ = notified => break,
                 result = handle.read(&mut buffer[..wanted], Some(position)) => result,
             };
@@ -718,14 +734,20 @@ fn stream_file(file: crate::protocol::FileBody, control: StreamControl) -> HttpB
                     if control.closing.load(Ordering::Acquire) != 0 {
                         break;
                     }
+                    position += count as u64;
+                    let data = if position == end {
+                        buffer.truncate(count);
+                        Bytes::from(std::mem::take(&mut buffer))
+                    } else {
+                        Bytes::copy_from_slice(&buffer[..count])
+                    };
                     let send_result = tokio::select! {
                         _ = notified => break,
-                        result = sender.send_data(Bytes::copy_from_slice(&buffer[..count])) => result,
+                        result = sender.send_data(data) => result,
                     };
                     if send_result.is_err() {
                         break;
                     }
-                    position += count as u64;
                 }
                 Ok(_) => {
                     failure = Some(Box::new(
@@ -751,7 +773,11 @@ fn stream_file(file: crate::protocol::FileBody, control: StreamControl) -> HttpB
             sender.abort(error);
         }
     });
-    body.boxed_unsync()
+    DownloadBody {
+        frames: body,
+        _connected: connected,
+    }
+    .boxed_unsync()
 }
 
 struct StreamTaskGuard {
@@ -1129,6 +1155,40 @@ mod tests {
         assert!(task_is_running(Some(&task)));
 
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_keeps_the_pending_listener_for_the_next_close() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let server = super::WebdavServer::new(
+            Arc::new(mount_rs_memfs::MemoryFs::empty()),
+            super::WebdavServerOptions::default(),
+            super::WebdavServerHooks::default(),
+            super::WebdavSessionHooks::default(),
+        );
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        server.lifecycle.lock().await.task = Some(tokio::spawn(async move {
+            let _ = wait.await;
+        }));
+        {
+            let mut abandoned = std::pin::pin!(server.close());
+            assert!(
+                poll_fn(|cx| Poll::Ready(abandoned.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+        }
+        let mut resumed = std::pin::pin!(server.close());
+        assert!(
+            poll_fn(|cx| Poll::Ready(resumed.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        finish.send(()).expect("listener");
+        resumed.await.expect("join");
+        assert!(server.lifecycle.lock().await.task.is_none());
     }
 
     /// A `close` that arrives while `listen` has passed its checks but not

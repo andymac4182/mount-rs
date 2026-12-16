@@ -120,6 +120,8 @@ impl StorageResources {
 }
 
 pub(crate) struct OpenStorage {
+    #[cfg(unix)]
+    pub(crate) recycling: Option<mount_rs_journal::Recycling>,
     /// The provider block store beneath any local caches.
     pub(crate) authoritative: Arc<dyn BlockStore>,
     pub(crate) metadata: ErasedMetadataStore,
@@ -158,13 +160,68 @@ pub(crate) async fn open_storage_decorated(
     open_storage_layered(metadata, blocks, decorator, CacheLayers::default()).await
 }
 
-pub(crate) async fn open_storage_layered(
-    metadata: &StoreConfig,
-    blocks: &StoreConfig,
-    decorator: Option<&dyn crate::filesystem::BlockStoreDecorator>,
-    layers: CacheLayers,
-) -> Result<OpenStorage> {
-    let block_config = blocks;
+struct ProviderPair {
+    metadata: Arc<dyn MetadataStore>,
+    blocks: Arc<dyn BlockStore>,
+    resources: Vec<ProviderResource>,
+    #[cfg(unix)]
+    recycling: Option<mount_rs_journal::Recycling>,
+}
+
+fn require_pair() -> mount_rs_core::FsError {
+    mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Einval)
+        .with_message("both local journal roles must belong to the same volume")
+}
+
+async fn open_pair(metadata: &StoreConfig, blocks: &StoreConfig) -> Result<ProviderPair> {
+    // Do not create either half of a mismatched pair.
+    if matches!(metadata, StoreConfig::LocalJournal { .. })
+        || matches!(blocks, StoreConfig::LocalJournal { .. })
+    {
+        if metadata != blocks {
+            return Err(require_pair());
+        }
+        #[cfg(unix)]
+        if let StoreConfig::LocalJournal {
+            directory,
+            block_max_bytes,
+            reuse_after_bytes,
+            paired_checkpoints,
+            expected_volume_id,
+        } = metadata
+        {
+            let (mut metadata, blocks, recycling) = if let Some(threshold) = reuse_after_bytes {
+                let (metadata, blocks, recycling) = mount_rs_journal::open_with_reuse(
+                    directory,
+                    *block_max_bytes,
+                    *expected_volume_id,
+                    *threshold,
+                )
+                .await?;
+                (metadata, blocks, Some(recycling))
+            } else {
+                let (metadata, blocks) = match *expected_volume_id {
+                    Some(id) => {
+                        mount_rs_journal::open_existing(directory, *block_max_bytes, id).await?
+                    }
+                    None => mount_rs_journal::open(directory, *block_max_bytes).await?,
+                };
+                (metadata, blocks, None)
+            };
+            if *paired_checkpoints {
+                metadata.enable_paired_checkpoints().await;
+            }
+            return Ok(ProviderPair {
+                metadata: Arc::new(metadata),
+                blocks: Arc::new(blocks),
+                resources: Vec::new(),
+                recycling,
+            });
+        }
+        return Err(mount_rs_core::FsError::enotsup(
+            "local journals require Unix",
+        ));
+    }
     let (metadata, mut metadata_resources) = open_metadata(metadata).await?;
     let (blocks, mut block_resources) = match open_blocks(blocks).await {
         Ok(opened) => opened,
@@ -178,6 +235,42 @@ pub(crate) async fn open_storage_layered(
         }
     };
     metadata_resources.append(&mut block_resources);
+    Ok(ProviderPair {
+        metadata,
+        blocks,
+        resources: metadata_resources,
+        #[cfg(unix)]
+        recycling: None,
+    })
+}
+
+pub(crate) async fn open_storage_layered(
+    metadata: &StoreConfig,
+    blocks: &StoreConfig,
+    decorator: Option<&dyn crate::filesystem::BlockStoreDecorator>,
+    layers: CacheLayers,
+) -> Result<OpenStorage> {
+    let block_config = blocks;
+    if decorator.is_some()
+        && matches!(
+            blocks,
+            StoreConfig::LocalJournal {
+                reuse_after_bytes: Some(_),
+                ..
+            }
+        )
+    {
+        return Err(mount_rs_core::FsError::enotsup(
+            "journal reuse with external block decorators",
+        ));
+    }
+    let ProviderPair {
+        metadata,
+        blocks,
+        resources: metadata_resources,
+        #[cfg(unix)]
+        recycling,
+    } = open_pair(metadata, blocks).await?;
     let blocks = match decorator {
         Some(decorator) => match decorator.decorate(block_config, blocks) {
             Ok(blocks) => blocks,
@@ -241,6 +334,8 @@ pub(crate) async fn open_storage_layered(
         ErasedBlockStore::new(blocks),
     );
     Ok(OpenStorage {
+        #[cfg(unix)]
+        recycling,
         authoritative,
         metadata,
         blocks,
@@ -256,6 +351,7 @@ async fn open_metadata(
     provider: &StoreConfig,
 ) -> Result<(Arc<dyn MetadataStore>, Vec<ProviderResource>)> {
     match provider {
+        StoreConfig::LocalJournal { .. } => Err(require_pair()),
         StoreConfig::Local { .. } | StoreConfig::LocalWithWriteBudget { .. } => Err(
             mount_rs_core::FsError::enotsup("local files are block-only"),
         ),
@@ -274,6 +370,10 @@ async fn open_metadata(
         StoreConfig::Sqlite { path } => {
             Ok((Arc::new(SqliteMetadataStore::open(path)?), Vec::new()))
         }
+        StoreConfig::SqliteShared { path, pool } => Ok((
+            Arc::new(SqliteMetadataStore::open_with_pool(path, pool)?),
+            Vec::new(),
+        )),
         StoreConfig::Pglite {
             connection,
             volume_key,
@@ -380,6 +480,7 @@ async fn open_blocks(
     provider: &StoreConfig,
 ) -> Result<(Arc<dyn BlockStore>, Vec<ProviderResource>)> {
     match provider {
+        StoreConfig::LocalJournal { .. } => Err(require_pair()),
         StoreConfig::Local { path } => Ok((Arc::new(LocalBlockStore::open(path)?), Vec::new())),
         StoreConfig::LocalWithWriteBudget { path, budget } => Ok((
             Arc::new(LocalBlockStore::open_with_write_budget(
@@ -411,6 +512,10 @@ async fn open_blocks(
             "SlateDB is a metadata provider; use RustFS for immutable blocks",
         )),
         StoreConfig::Sqlite { path } => Ok((Arc::new(SqliteBlockStore::open(path)?), Vec::new())),
+        StoreConfig::SqliteShared { path, pool } => Ok((
+            Arc::new(SqliteBlockStore::open_with_pool(path, pool)?),
+            Vec::new(),
+        )),
         StoreConfig::Pglite {
             connection,
             volume_key,

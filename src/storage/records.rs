@@ -6,7 +6,7 @@
 //! row. Existing snapshot providers are unchanged until explicitly integrated.
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolumeRecord {
     pub format_version: u32,
     pub root: InodeId,

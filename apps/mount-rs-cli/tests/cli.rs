@@ -1355,6 +1355,39 @@ fn actual_binary_validates_remote_provider_without_token_or_network() {
     );
 }
 #[test]
+fn catalog_apply_accepts_bare_filenames_and_rejects_empty_storage_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let apply = serde_json::json!({
+        "version": 1, "catalog": "service.db", "document": "drives.json", "expected_revision": 0
+    });
+    fs::write(dir.path().join("apply.json"), apply.to_string()).unwrap();
+    let publish = |database: &str| {
+        let drives = serde_json::json!({
+            "revision": 0, "grants": {}, "issuer_policies": {},
+            "partitions": {"red": {"drives": {"data": {
+                "driver": {"kind":"sqlite","database":database}
+            }}}}
+        });
+        fs::write(dir.path().join("drives.json"), drives.to_string()).unwrap();
+        ProcessCommand::new(env!("CARGO_BIN_EXE_mount-rs"))
+            .args(["catalog-apply", "--config", "apply.json"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    assert!(!publish("").status.success());
+    assert!(!dir.path().join("service.db").exists());
+    let applied = publish("data.db");
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert!(dir.path().join("service.db").is_file());
+    assert!(!dir.path().join("data.db").exists());
+}
+
+#[test]
 fn remote_commands_require_config_and_preserve_paths() {
     for (name, expected) in [
         ("serve-remote", Command::ServeRemote("remote.json".into())),

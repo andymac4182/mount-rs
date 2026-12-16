@@ -346,11 +346,80 @@ impl Drop for RemoteRuntime {
     }
 }
 
-/// Optional process-shared resources for HTTP-served split stores.
-#[derive(Default)]
+/// Optional process-shared resources for served drives.
+#[derive(Clone, Default)]
 struct SharedResources {
     disk_budget: Option<mount_rs_sdk::DiskCacheBudget>,
     metadata_pool: Option<mount_rs_sdk::TidbStorePool>,
+    block_pool: Option<mount_rs_sdk::TidbStorePool>,
+    sqlite_pool: Option<mount_rs_sdk::SqliteWorkerPool>,
+}
+
+// Keep large block transfers out of the connection budget used for lease
+// renewal and metadata commits, even when the connection variable is the same.
+type TidbPools = std::collections::BTreeMap<String, mount_rs_sdk::TidbStorePool>;
+
+#[derive(Default)]
+struct HttpTidbPools {
+    metadata: TidbPools,
+    blocks: TidbPools,
+}
+
+fn http_tidb_pool(
+    pools: &mut TidbPools,
+    limit: Option<usize>,
+    provider: Option<&StorageProvider>,
+) -> Result<Option<mount_rs_sdk::TidbStorePool>, CliError> {
+    let (Some(limit), Some(StorageProvider::Tidb { connection, .. })) = (limit, provider) else {
+        return Ok(None);
+    };
+    let pool = match pools.entry(connection.name.clone()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+            mount_rs_sdk::TidbStorePool::new(&resolve_storage_env(connection)?, limit)?,
+        ),
+    };
+    Ok(Some(pool.clone()))
+}
+
+fn use_tidb_pool(store: &mut StoreConfig, pool: Option<mount_rs_sdk::TidbStorePool>) {
+    if let (
+        Some(pool),
+        StoreConfig::Tidb {
+            volume_key,
+            durable,
+            ..
+        },
+    ) = (pool, &mut *store)
+    {
+        *store = StoreConfig::TidbShared {
+            pool,
+            volume_key: std::mem::take(volume_key),
+            durable: *durable,
+        };
+    }
+}
+
+pub(crate) fn drive_sqlite_pool(
+    databases: usize,
+    workers: usize,
+    wal: bool,
+) -> Result<Option<mount_rs_sdk::SqliteWorkerPool>, CliError> {
+    if workers == 0 {
+        return Err(CliError::usage("sqlite_workers must be positive"));
+    }
+    if wal && databases == 0 {
+        return Err(CliError::usage(
+            "sqlite_wal requires a SQLite drive provider",
+        ));
+    }
+    // Keep the dedicated single-connection path for small deployments.
+    if !wal && databases <= workers {
+        return Ok(None);
+    }
+    Ok(Some(mount_rs_sdk::SqliteWorkerPool::for_databases(
+        workers, databases, wal,
+    )?))
 }
 
 impl DriverRuntime {
@@ -363,8 +432,19 @@ impl DriverRuntime {
         uid: u32,
         gid: u32,
         decorator: Option<&dyn mount_rs_sdk::BlockStoreDecorator>,
+        sqlite_pool: Option<mount_rs_sdk::SqliteWorkerPool>,
     ) -> Result<Self, CliError> {
-        Self::open_inner(options, uid, gid, decorator, SharedResources::default()).await
+        Self::open_inner(
+            options,
+            uid,
+            gid,
+            decorator,
+            SharedResources {
+                sqlite_pool,
+                ..SharedResources::default()
+            },
+        )
+        .await
     }
 
     async fn open_inner(
@@ -418,25 +498,25 @@ impl DriverRuntime {
                     .database
                     .as_deref()
                     .ok_or_else(|| CliError::usage("--driver sqlite requires --database <path>"))?;
-                Filesystem::sqlite(expand_path(database)).await?
+                match &shared.sqlite_pool {
+                    Some(pool) => Filesystem::sqlite_with_pool(expand_path(database), pool).await?,
+                    None => Filesystem::sqlite(expand_path(database)).await?,
+                }
             }
             DriverChoice::SplitStore => {
                 let mut split = split_options(options, uid, gid)?;
-                if let (
-                    Some(pool),
-                    StoreConfig::Tidb {
-                        volume_key,
-                        durable,
-                        ..
-                    },
-                ) = (shared.metadata_pool, &split.metadata)
-                {
-                    split.metadata = StoreConfig::TidbShared {
-                        pool,
-                        volume_key: volume_key.clone(),
-                        durable: *durable,
-                    };
+                if let Some(pool) = &shared.sqlite_pool {
+                    for store in [&mut split.metadata, &mut split.blocks] {
+                        if let StoreConfig::Sqlite { path } = store {
+                            *store = StoreConfig::SqliteShared {
+                                path: std::mem::take(path),
+                                pool: pool.clone(),
+                            };
+                        }
+                    }
                 }
+                use_tidb_pool(&mut split.metadata, shared.metadata_pool);
+                use_tidb_pool(&mut split.blocks, shared.block_pool);
                 let storage = options.storage.as_deref();
                 let runtime = storage.and_then(|storage| storage.runtime);
                 match (decorator, runtime) {
@@ -589,6 +669,19 @@ fn sdk_store_config(provider: &StorageProvider) -> Result<StoreConfig, CliError>
     match provider {
         StorageProvider::Memory => Ok(StoreConfig::Memory),
         StorageProvider::Local { path } => Ok(StoreConfig::Local { path: path.clone() }),
+        StorageProvider::LocalJournal {
+            directory,
+            block_max_bytes,
+            reuse_after_bytes,
+            paired_checkpoints,
+            expected_volume_id,
+        } => Ok(StoreConfig::LocalJournal {
+            directory: directory.clone(),
+            block_max_bytes: *block_max_bytes,
+            reuse_after_bytes: *reuse_after_bytes,
+            paired_checkpoints: *paired_checkpoints,
+            expected_volume_id: *expected_volume_id,
+        }),
         StorageProvider::Sqlite { path } => Ok(StoreConfig::Sqlite { path: path.clone() }),
         StorageProvider::Pglite {
             connection,
@@ -1063,6 +1156,283 @@ fn checked_storage(
     })
 }
 
+#[cfg(unix)]
+fn http_file_identity(path: &Path) -> Result<Option<(u64, u64)>, CliError> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(info) => Ok(Some((info.dev(), info.ino()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
+/// The static check only sees path spellings. Resolve symlinks including
+/// dangling targets, then check existing files by identity on Unix. Never
+/// open and close another descriptor here: that can drop SQLite's locks.
+fn check_http_sqlite_files(
+    http: &HttpServiceConfig,
+) -> Result<std::collections::BTreeSet<PathBuf>, CliError> {
+    if !http.require_distinct_sqlite_files {
+        return Ok(Default::default());
+    }
+    let mut names = std::collections::BTreeMap::new();
+    #[cfg(unix)]
+    let mut files = std::collections::BTreeMap::new();
+    for drive in &http.drives {
+        let conflict = |other: &str| {
+            CliError::usage(format!(
+                "require_distinct_sqlite_files found a SQLite database or sidecar shared by drives '{}' and '{other}'",
+                drive.id
+            ))
+        };
+        for path in drive.driver.sqlite_paths() {
+            let database = canonical_mountpoint_candidate(&expand_path(path))?;
+            for name in crate::config::sqlite_file_names(&database) {
+                // The parent is already resolved. A sidecar can itself
+                // name a symlink, even before its target has been created.
+                let name = if name.is_symlink() {
+                    let target = canonical_mountpoint_candidate(&name)?;
+                    // SQLite may recreate the sidecar as a regular file.
+                    // Reserve both spellings for later token rotations.
+                    if let Some(other) = names.insert(name, drive.id.as_str()) {
+                        return Err(conflict(other));
+                    }
+                    target
+                } else {
+                    name
+                };
+                #[cfg(unix)]
+                if let Some(key) = http_file_identity(&name)?
+                    && let Some(other) = files.insert(key, drive.id.as_str())
+                {
+                    return Err(conflict(other));
+                }
+                if let Some(other) = names.insert(name, drive.id.as_str()) {
+                    return Err(conflict(other));
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        return Ok(Default::default());
+    }
+    // A reloaded token file is opened and closed independently. Keep
+    // it clear of SQLite's locks and the sidecars SQLite can replace.
+    for drive in &http.drives {
+        let crate::config::TokenSource::File(path) = &drive.token else {
+            continue;
+        };
+        let conflict = |other: &str| {
+            CliError::usage(format!(
+                "require_distinct_sqlite_files found the token file of drive '{}' at a SQLite database or sidecar of drive '{other}'",
+                drive.id
+            ))
+        };
+        let name = canonical_mountpoint_candidate(path)?;
+        if let Some(other) = names.get(&name) {
+            return Err(conflict(other));
+        }
+        #[cfg(unix)]
+        if let Some(key) = http_file_identity(&name)?
+            && let Some(other) = files.get(&key)
+        {
+            return Err(conflict(other));
+        }
+    }
+    // Keep the names for reloads. SQLite can remove and recreate
+    // journals between polls, and the OS can reuse their inodes.
+    Ok(names.into_keys().collect())
+}
+
+/// Keep each journal private even when another drive exports a host
+/// directory. Resolve existing parents before opening any drive, then
+/// recheck after creation (including case folding on macOS). Use path
+/// components for ancestry so volume-1 and volume-10 are independent.
+fn check_http_storage_paths(
+    http: &HttpServiceConfig,
+) -> Result<std::collections::BTreeSet<PathBuf>, CliError> {
+    let mut reserved = check_http_sqlite_files(http)?;
+    let mut journals = std::collections::BTreeSet::new();
+    let conflict = || {
+        CliError::usage(
+            "a local journal directory must be separate from other volumes, host roots, caches, databases and tokens",
+        )
+    };
+    for drive in &http.drives {
+        if let Some(StorageProvider::LocalJournal { directory, .. }) =
+            drive.driver.storage.as_ref().map(|s| &s.metadata)
+            && !journals.insert(canonical_mountpoint_candidate(directory)?)
+        {
+            return Err(conflict());
+        }
+    }
+    if journals.is_empty() {
+        return Ok(reserved);
+    }
+    let inside = |path: &Path| path.ancestors().any(|part| journals.contains(part));
+    if journals.iter().filter_map(|dir| dir.parent()).any(inside)
+        || reserved.iter().any(|path| inside(path))
+    {
+        return Err(conflict());
+    }
+    let check_root = |path: &Path| -> Result<PathBuf, CliError> {
+        let root = canonical_mountpoint_candidate(path)?;
+        // Descendants are contiguous after their parent in Path order.
+        if inside(&root)
+            || journals
+                .range(root.clone()..)
+                .next()
+                .is_some_and(|p| p.starts_with(&root))
+        {
+            return Err(conflict());
+        }
+        Ok(root)
+    };
+    for drive in &http.drives {
+        if let Some(root) = &drive.driver.root {
+            // Credentials for any drive must stay outside exported
+            // directories, including across subsequent rotations.
+            reserved.insert(check_root(&expand_path(root))?);
+        }
+        if let Some(storage) = &drive.driver.storage {
+            if let Some(cache) = &storage.disk_cache {
+                check_root(&cache.root)?;
+            }
+            if let StorageProvider::Local { path } = &storage.blocks {
+                check_root(path)?;
+            }
+        }
+        if !http.require_distinct_sqlite_files {
+            for path in drive.driver.sqlite_paths() {
+                let db = canonical_mountpoint_candidate(&expand_path(path))?;
+                for file in crate::config::sqlite_file_names(&db) {
+                    if inside(&file)
+                        || (file.is_symlink() && inside(&canonical_mountpoint_candidate(&file)?))
+                    {
+                        return Err(conflict());
+                    }
+                }
+            }
+        }
+    }
+    for dir in journals {
+        // Protect against replacement tokens pointing into a volume,
+        // including hard links to either durable file.
+        reserved.insert(dir.join("metadata.log"));
+        reserved.insert(dir.join("blocks.pack"));
+        reserved.insert(dir);
+    }
+    let protected = |path: &Path| path.ancestors().any(|part| reserved.contains(part));
+    for drive in &http.drives {
+        let crate::config::TokenSource::File(path) = &drive.token else {
+            continue;
+        };
+        // Check the file and the location where an operator would
+        // replace a symlink to a secret manager's current version.
+        if protected(&canonical_mountpoint_candidate(path)?)
+            || (path.is_symlink()
+                && protected(&canonical_mountpoint_candidate(
+                    path.parent().unwrap_or(Path::new(".")),
+                )?))
+        {
+            return Err(CliError::usage(
+                "keep the token file outside every local journal directory and HTTP host root",
+            ));
+        }
+    }
+    Ok(reserved)
+}
+
+struct HttpOpen<'a> {
+    id: &'a str,
+    options: CliOptions,
+    shared: SharedResources,
+}
+
+/// Apply block settings to one handle. The direct open and any later
+/// failover open use the same settings, without changing other drives.
+fn http_drive_pool(
+    drive: &crate::config::HttpDriveConfig,
+    shared: Option<&mount_rs_sdk::SqliteWorkerPool>,
+) -> Result<Option<mount_rs_sdk::SqliteWorkerPool>, CliError> {
+    if drive.sqlite_block_page_bytes.is_none() && drive.sqlite_block_max_bytes.is_none() {
+        return Ok(shared.cloned());
+    }
+    let mut pool = match shared {
+        Some(pool) => pool.clone(),
+        // Small rollback deployments normally use dedicated connections.
+        // Pool only the drive with a configured block limit in that case.
+        None => mount_rs_sdk::SqliteWorkerPool::new(drive.driver.sqlite_connections())?,
+    };
+    if let Some(bytes) = drive.sqlite_block_page_bytes {
+        pool = pool.with_block_page_bytes(bytes)?;
+    }
+    if let Some(bytes) = drive.sqlite_block_max_bytes {
+        pool = pool.with_block_max_bytes(bytes)?;
+    }
+    Ok(Some(pool))
+}
+
+/// Complete the entire batch before returning an error or observing a
+/// shutdown signal. A successful open owns a writer lease even when a
+/// sibling failed first. Retain every success under its own drive ID so
+/// shutdown can release them all in reverse configuration order.
+async fn open_http_batch<'a>(
+    pending: &mut Vec<HttpOpen<'a>>,
+    opened: &mut Vec<(&'a str, DriverRuntime)>,
+    uid: u32,
+    gid: u32,
+    journal_tasks: bool,
+) -> Result<(), CliError> {
+    if pending.len() == 1 {
+        let HttpOpen {
+            id,
+            options,
+            shared,
+        } = pending.pop().expect("one pending open");
+        let runtime = DriverRuntime::open_inner(&options, uid, gid, None, shared).await?;
+        opened.push((id, runtime));
+        return Ok(());
+    }
+    // Opening a SQLite file and running migrations can block. Keep
+    // the runtime available for lease renewals on already-open drives.
+    let mut jobs = Vec::with_capacity(pending.len());
+    for HttpOpen {
+        id,
+        options,
+        shared,
+    } in pending.drain(..)
+    {
+        // Local journals already hand disk I/O to their own workers.
+        let job = if journal_tasks {
+            tokio::spawn(async move {
+                DriverRuntime::open_inner(&options, uid, gid, None, shared).await
+            })
+        } else {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current()
+                    .block_on(DriverRuntime::open_inner(&options, uid, gid, None, shared))
+            })
+        };
+        jobs.push((id, job));
+    }
+    let mut failure = None;
+    for (id, job) in jobs {
+        match job.await {
+            Ok(Ok(runtime)) => opened.push((id, runtime)),
+            Ok(Err(error)) => {
+                failure.get_or_insert(error);
+            }
+            Err(_) => {
+                failure.get_or_insert_with(|| {
+                    CliError::runtime(format!("open task failed for HTTP drive '{id}'"))
+                });
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
 async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let spec = load_config(config_path)?;
     let http = spec.http.as_ref().ok_or_else(|| {
@@ -1071,6 +1441,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
             config_path.display()
         ))
     })?;
+    let reserved = check_http_storage_paths(http)?;
     let (uid, gid) = effective_identity();
     #[cfg(feature = "observability")]
     let mut server_options = http_server_options(http, mount_rs_observability::global());
@@ -1129,16 +1500,23 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
         .disk_cache_budget
         .map(|limits| mount_rs_sdk::DiskCacheBudget::new(limits.workers, limits.fill_copies))
         .transpose()?;
+    let databases: usize = http
+        .drives
+        .iter()
+        .map(|drive| drive.driver.sqlite_connections())
+        .sum();
+    let sqlite_pool = drive_sqlite_pool(databases, http.sqlite_workers, http.sqlite_wal)?;
 
-    let mut metadata_pools =
-        std::collections::BTreeMap::<String, mount_rs_sdk::TidbStorePool>::new();
-    // Kept until the command returns: dropping one stops its thread.
-    let mut storage_checks = Vec::new();
+    let mut tidb_pools = HttpTidbPools::default();
+    // The probes stay live until the server has drained.
+    let mut storage_checks = crate::storage_check::StorageChecks::new();
     let mut configured_drives = Vec::with_capacity(http.drives.len());
     // The drives whose token is a file, which is read again while the
     // server runs.
     let mut token_files = Vec::new();
+    let token_index = http.require_distinct_tokens.then(Arc::default);
     for drive in &http.drives {
+        let mut assignment = crate::token_reload::TokenAssignment::new(token_index.clone());
         let invalid_drive = |error: &dyn std::fmt::Display| {
             CliError::usage(format!("invalid HTTP drive '{}': {error}", drive.id))
         };
@@ -1151,7 +1529,8 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
                 let token = std::env::var(&variable.name).map_err(|_| {
                     CliError::runtime(format!("missing environment variable {}", variable.name))
                 })?;
-                let tokens = mount_rs_http::DriveTokens::new(vec![token.clone()])
+                let tokens = assignment
+                    .install(vec![token.clone()])
                     .map_err(|error| invalid_drive(&error))?;
                 let credentials = if http.remote_sessions {
                     Some(mount_rs_cluster::SessionCredentials::new(vec![(
@@ -1166,8 +1545,9 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
             crate::config::TokenSource::File(path) => {
                 // With sessions, a file is valid only if the session routes
                 // accept each of its tokens, at startup and at each reload.
-                let loaded = crate::token_reload::LoadedTokens::load(path, http.remote_sessions)
-                    .map_err(|error| invalid_drive(&error))?;
+                let loaded =
+                    crate::token_reload::LoadedTokens::load(path, http.remote_sessions, assignment)
+                        .map_err(|error| invalid_drive(&error))?;
                 let tokens = loaded.tokens();
                 token_files.push((drive.id.clone(), loaded));
                 // Each token of the file is a client of its own, so a
@@ -1198,6 +1578,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
         Some(crate::token_reload::TokenReloader::start(
             token_files,
             poll,
+            reserved,
         )?)
     };
     let failover = http
@@ -1207,38 +1588,44 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let startup = async {
         let mut owned = Vec::new();
         let mut candidates = Vec::new();
-        for (drive, tokens, credentials) in configured_drives {
+        let mut pending = Vec::new();
+        let mut registrations = Vec::new();
+        // Open private journals concurrently when every drive uses
+        // this provider. Other servers keep their SQLite settings.
+        let journal_tasks = failover.is_none()
+            && http.drives.iter().all(|drive| {
+                matches!(
+                    drive.driver.storage.as_ref().map(|s| &s.metadata),
+                    Some(StorageProvider::LocalJournal { .. })
+                )
+            });
+        let width = if journal_tasks {
+            8
+        } else {
+            http.sqlite_open_parallelism
+        };
+        for (index, (drive, tokens, credentials)) in configured_drives.into_iter().enumerate() {
             let options = drive.driver.to_options();
-            let metadata_pool = match (
-                http.tidb_metadata_pool_limit,
-                options.storage.as_ref().map(|storage| &storage.metadata),
-            ) {
-                (Some(limit), Some(StorageProvider::Tidb { connection, .. })) => {
-                    let pool = match metadata_pools.entry(connection.name.clone()) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert(mount_rs_sdk::TidbStorePool::new(
-                                &resolve_storage_env(connection)?,
-                                limit,
-                            )?)
-                        }
-                    };
-                    Some(pool.clone())
-                }
-                _ => None,
+            let shared = SharedResources {
+                disk_budget: disk_budget.clone(),
+                sqlite_pool: http_drive_pool(drive, sqlite_pool.as_ref())?,
+                metadata_pool: http_tidb_pool(
+                    &mut tidb_pools.metadata,
+                    http.tidb_metadata_pool_limit,
+                    options.storage.as_ref().map(|storage| &storage.metadata),
+                )?,
+                block_pool: http_tidb_pool(
+                    &mut tidb_pools.blocks,
+                    http.tidb_block_pool_limit,
+                    options.storage.as_ref().map(|storage| &storage.blocks),
+                )?,
             };
             if failover.is_some() {
                 // A failover candidate opens a drive only when it takes it
                 // over, and may do so many times while the process runs.
-                let disk_budget = disk_budget.clone();
                 let factory = move || {
-                    let (options, disk_budget, metadata_pool) =
-                        (options.clone(), disk_budget.clone(), metadata_pool.clone());
+                    let (options, shared) = (options.clone(), shared.clone());
                     async move {
-                        let shared = SharedResources {
-                            disk_budget,
-                            metadata_pool,
-                        };
                         let opened =
                             DriverRuntime::open_inner(&options, uid, gid, None, shared).await;
                         let runtime = opened.map_err(|error| {
@@ -1259,55 +1646,61 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
                 });
                 continue;
             }
-            let runtime = DriverRuntime::open_inner(
-                &options,
-                uid,
-                gid,
-                None,
-                SharedResources {
-                    disk_budget: disk_budget.clone(),
-                    metadata_pool,
-                },
-            )
-            .await?;
-            runtimes.push(runtime);
-            // Finish the open before observing shutdown: cancelling it could
-            // discard a newly acquired lease before its runtime is retained.
+            registrations.push((drive, tokens, credentials, checked_storage(&options)?));
+            pending.push(HttpOpen {
+                id: &drive.id,
+                options,
+                shared,
+            });
+            if pending.len() < width && index + 1 < http.drives.len() {
+                continue;
+            }
+            let first = runtimes.len();
+            open_http_batch(&mut pending, &mut runtimes, uid, gid, journal_tasks).await?;
             if poll_signal_registration(ctrl_c.signal.as_mut()).await? {
                 return Err(CliError::runtime(
                     "received shutdown signal during HTTP startup",
                 ));
             }
-            let runtime = runtimes.last().expect("opened HTTP runtime");
-            if http.forwarding.as_ref().is_some_and(|config| config.owner) {
-                let Some(filesystem) = runtime.local() else {
-                    return Err(CliError::usage(
-                        "peer owner requires a local splitstore runtime",
-                    ));
-                };
-                owned.push((drive.id.clone(), tokens, filesystem.clone(), credentials));
-                continue;
+            debug_assert_eq!(registrations.len(), runtimes.len() - first);
+            for ((drive, tokens, credentials, storage), (id, runtime)) in
+                registrations.drain(..).zip(&runtimes[first..])
+            {
+                debug_assert_eq!(drive.id, *id);
+                if http.forwarding.as_ref().is_some_and(|config| config.owner) {
+                    let Some(filesystem) = runtime.local() else {
+                        return Err(CliError::usage(
+                            "peer owner requires a local splitstore runtime",
+                        ));
+                    };
+                    owned.push((drive.id.clone(), tokens, filesystem.clone(), credentials));
+                    continue;
+                }
+                if let Some(credentials) = credentials {
+                    let filesystem = runtime.local().expect("HTTP config rejects remote drivers");
+                    sessions.add(&drive.id, credentials, filesystem.clone())?;
+                }
+                let invalid_drive =
+                    |error| CliError::usage(format!("invalid HTTP drive '{}': {error}", drive.id));
+                let mut configured =
+                    HttpDriveConfig::with_tokens(drive.id.clone(), runtime.driver(), tokens)
+                        .map_err(invalid_drive)?;
+                if let Some(storage) = storage {
+                    configured =
+                        configured.with_health_check(storage_checks.add(&drive.id, storage));
+                }
+                if let Some(metrics) = &metrics {
+                    metrics.observe_drive(&configured);
+                }
+                registry.register(configured).map_err(invalid_drive)?;
             }
-            if let Some(credentials) = credentials {
-                let filesystem = runtime.local().expect("HTTP config rejects remote drivers");
-                sessions.add(&drive.id, credentials, filesystem.clone())?;
-            }
-            let invalid_drive =
-                |error| CliError::usage(format!("invalid HTTP drive '{}': {error}", drive.id));
-            let mut configured =
-                HttpDriveConfig::with_tokens(drive.id.clone(), runtime.driver(), tokens)
-                    .map_err(invalid_drive)?;
-            if let Some(storage) = checked_storage(&options)? {
-                let check = crate::storage_check::StorageCheck::start(&drive.id, storage)
-                    .map_err(io_error)?;
-                configured = configured.with_health_check(check.health_check());
-                storage_checks.push(check);
-            }
-            if let Some(metrics) = &metrics {
-                metrics.observe_drive(&configured);
-            }
-            registry.register(configured).map_err(invalid_drive)?;
         }
+        // A case-insensitive filesystem can resolve differently spelled
+        // names to the same file only after the first creation.
+        if failover.is_none() {
+            check_http_storage_paths(http)?;
+        }
+        storage_checks.start().map_err(io_error)?;
         if let Some(config) = http.forwarding.as_ref().filter(|config| config.owner) {
             let drives = if failover.is_some() {
                 // Releasing a drive drains its requests and then shuts it
@@ -1339,7 +1732,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let server = match startup {
         Ok(ready) => ready,
         Err(mut primary) => {
-            if let Err(cleanup) = shutdown_runtimes(http, &runtimes, &metadata_pools).await {
+            if let Err(cleanup) = shutdown_runtimes(http, &runtimes, &tidb_pools).await {
                 primary
                     .message
                     .push_str(&format!(" (drive rollback failed: {cleanup})"));
@@ -1352,7 +1745,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let before_ready = poll_signal_registration(ctrl_c.signal.as_mut()).await;
     if !matches!(before_ready, Ok(false)) {
         let closed = server.close().await;
-        let released = shutdown_runtimes(http, &runtimes, &metadata_pools).await;
+        let released = shutdown_runtimes(http, &runtimes, &tidb_pools).await;
         leave_if_abandoned(stop_failure(closed, released))?;
         before_ready?;
         return Err(CliError::runtime(
@@ -1369,26 +1762,38 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     println!("Press Ctrl-C to stop.");
     if let Err(error) = std::io::stdout().flush() {
         let closed = server.close().await;
-        let released = shutdown_runtimes(http, &runtimes, &metadata_pools).await;
+        let released = shutdown_runtimes(http, &runtimes, &tidb_pools).await;
         leave_if_abandoned(stop_failure(closed, released))?;
         return Err(io_error(error));
     }
 
+    let mut accept_failures = 0;
+    let mut connection_rejections = 0;
+    let mut report_listener = || {
+        let failures = server.accept_failures();
+        if failures != accept_failures {
+            // The listener retries by itself, so a failed accept has no
+            // corresponding HTTP request or access log.
+            accept_failures = failures;
+            let record = serde_json::json!({"event":"http_accept_failed", "total":failures});
+            let _ = writeln!(std::io::stderr().lock(), "{record}");
+        }
+        let rejected = server.connection_rejections();
+        if rejected != connection_rejections {
+            connection_rejections = rejected;
+            let record = serde_json::json!({
+                "event":"http_connection_limit", "total":rejected, "limit":http.max_connections
+            });
+            let _ = writeln!(std::io::stderr().lock(), "{record}");
+        }
+    };
     let signal_result = tokio::select! {
         _ = report_cache_stats(http, &runtimes, &server), if http.cache_report_interval_seconds.is_some() => unreachable!(),
         result = ctrl_c.wait_for_stop() => result,
         reason = async {
-            let mut accept_failures = 0;
             loop {
                 if let Some(reason) = server.failure() { break reason; }
-                let failures = server.accept_failures();
-                if failures != accept_failures {
-                    // The listener retries by itself; this is the only sign
-                    // that connections are being turned away meanwhile.
-                    accept_failures = failures;
-                    let record = serde_json::json!({"event":"http_accept_failed", "total":failures});
-                    let _ = writeln!(std::io::stderr().lock(), "{record}");
-                }
+                report_listener();
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         } => Err(CliError::runtime(reason)),
@@ -1417,6 +1822,9 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
             }
         }
     };
+    // Include any errors after the last poll, even if the client that
+    // saw a reset caused an immediate shutdown.
+    report_listener();
     if let Some(log) = access_log {
         // The listener has stopped: write out the lines of the last
         // requests before the drives, which may take a while, are closed.
@@ -1437,7 +1845,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let drive_limit = deadline
         .as_ref()
         .map_or(drive_limit, |budget| drive_limit.min(budget.remaining()));
-    let released = shutdown_runtimes_within(drive_limit, http, &runtimes, &metadata_pools).await;
+    let released = shutdown_runtimes_within(drive_limit, &runtimes, &tidb_pools).await;
     leave_if_abandoned(stop_failure(closed, released))?;
     signal_result?;
     println!("http stopped");
@@ -1446,7 +1854,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
 
 async fn report_cache_stats(
     config: &HttpServiceConfig,
-    runtimes: &[DriverRuntime],
+    runtimes: &[(&str, DriverRuntime)],
     server: &crate::http_sessions::Service,
 ) {
     let period = Duration::from_secs(
@@ -1458,11 +1866,9 @@ async fn report_cache_stats(
         tokio::time::sleep(period).await;
         // Drives opened at startup, then the drives a failover candidate
         // owns at this moment (it opens none at startup).
-        let open = config
-            .drives
+        let open = runtimes
             .iter()
-            .zip(runtimes)
-            .filter_map(|(drive, runtime)| Some((drive.id.clone(), runtime.local()?.clone())))
+            .filter_map(|(id, runtime)| Some(((*id).to_owned(), runtime.local()?.clone())))
             .chain(server.failover_filesystems());
         for (drive, fs) in open {
             let ram = fs.block_cache_stats().await.map(|s| {
@@ -1523,11 +1929,6 @@ fn http_server_options(
     }
 }
 
-/// Shut the HTTP drives down, last opened first, and then the pools they
-/// share, all within `config.drive_shutdown_timeout_ms`.
-///
-/// Running out of time is an error that says which drives were left, and
-/// one the process must not outlive: see [`CliError::abandons_running_work`].
 /// The time a stop with a deadline has, counted from when the stop began.
 struct StopBudget {
     total: Duration,
@@ -1553,33 +1954,37 @@ impl StopBudget {
     }
 }
 
+/// Shut the HTTP drives down in reverse config order, then the pools they
+/// share, all within `config.drive_shutdown_timeout_ms`. A timeout reports
+/// the drives left and requires immediate exit. See [`CliError::abandons_running_work`].
 async fn shutdown_runtimes(
     config: &HttpServiceConfig,
-    runtimes: &[DriverRuntime],
-    pools: &std::collections::BTreeMap<String, mount_rs_sdk::TidbStorePool>,
+    runtimes: &[(&str, DriverRuntime)],
+    pools: &HttpTidbPools,
 ) -> Result<(), CliError> {
     let limit = Duration::from_millis(config.drive_shutdown_timeout_ms);
-    shutdown_runtimes_within(limit, config, runtimes, pools).await
+    shutdown_runtimes_within(limit, runtimes, pools).await
 }
 
 /// Shut the drives down as `shutdown_runtimes` does, within `limit`.
 async fn shutdown_runtimes_within(
     limit: Duration,
-    config: &HttpServiceConfig,
-    runtimes: &[DriverRuntime],
-    pools: &std::collections::BTreeMap<String, mount_rs_sdk::TidbStorePool>,
+    runtimes: &[(&str, DriverRuntime)],
+    pools: &HttpTidbPools,
 ) -> Result<(), CliError> {
-    // Drives are opened in config order, so these are the first of them.
-    let drives = config
-        .drives
+    let drives = runtimes
         .iter()
-        .zip(runtimes)
-        .map(|(drive, runtime)| {
+        .map(|(id, runtime)| {
             let runtime = runtime.clone();
-            (drive.id.as_str(), async move { runtime.shutdown().await })
+            (*id, async move { runtime.shutdown().await })
         })
         .collect();
-    let pools: Vec<_> = pools.values().cloned().collect();
+    let pools: Vec<_> = pools
+        .metadata
+        .values()
+        .chain(pools.blocks.values())
+        .cloned()
+        .collect();
     let pools = async move {
         let mut first_error = None;
         for pool in pools {
@@ -2538,6 +2943,56 @@ mod tests {
 
     type DriveShutdown = Pin<Box<dyn Future<Output = FsResult<()>> + Send>>;
 
+    #[tokio::test]
+    async fn tidb_pools_keep_role_and_volume_boundaries() {
+        // Seed two independent lazy pools under the same variable name.
+        // Selecting an existing entry must not need a connection or an env read.
+        let mut pools = HttpTidbPools::default();
+        let metadata = mount_rs_sdk::TidbStorePool::new("mysql://localhost/test", 3).unwrap();
+        let blocks = mount_rs_sdk::TidbStorePool::new("mysql://localhost/test", 2).unwrap();
+        pools.metadata.insert("SAME".into(), metadata.clone());
+        pools.blocks.insert("SAME".into(), blocks.clone());
+        let provider = StorageProvider::Tidb {
+            connection: EnvReference {
+                name: "SAME".into(),
+            },
+            volume_key: "volume-a".into(),
+            durable: true,
+        };
+        let get =
+            |pools: &mut TidbPools, limit| http_tidb_pool(pools, limit, Some(&provider)).unwrap();
+        assert_eq!(get(&mut pools.blocks, None), None);
+        assert_eq!(get(&mut pools.metadata, Some(3)), Some(metadata.clone()));
+        assert_eq!(get(&mut pools.blocks, Some(2)), Some(blocks.clone()));
+        assert_ne!(metadata, blocks);
+        assert_eq!(
+            http_tidb_pool(&mut pools.blocks, Some(2), Some(&StorageProvider::Memory)).unwrap(),
+            None
+        );
+        for (key, durable) in [("volume-a", true), ("volume-b", false)] {
+            let mut store = StoreConfig::Tidb {
+                connection: "mysql://localhost/test".into(),
+                volume_key: key.into(),
+                durable,
+            };
+            let original = store.clone();
+            use_tidb_pool(&mut store, None);
+            assert_eq!(store, original);
+            use_tidb_pool(&mut store, get(&mut pools.blocks, Some(2)));
+            assert_eq!(
+                store,
+                StoreConfig::TidbShared {
+                    pool: blocks.clone(),
+                    volume_key: key.into(),
+                    durable,
+                }
+            );
+        }
+        shutdown_runtimes_within(Duration::from_secs(5), &[], &pools)
+            .await
+            .unwrap();
+    }
+
     /// A drive shutdown that records that it ran, and then finishes, fails
     /// or never returns.
     fn drive<'a>(
@@ -2819,7 +3274,7 @@ mod tests {
             None,
             SharedResources {
                 disk_budget: Some(mount_rs_sdk::DiskCacheBudget::new(1, 1).unwrap()),
-                metadata_pool: None,
+                ..Default::default()
             },
         )
         .await

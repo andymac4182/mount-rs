@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use mount_rs_core::Result;
 use mount_rs_core::storage::{BlockId, BlockStore};
 use mount_rs_core::turn_gate::TurnGate;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -697,9 +698,8 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
             fills: Arc::new(Fills::new()),
         }
     }
-    fn prepare_entry(&self, bytes: &[u8]) -> Option<Arc<Vec<u8>>> {
-        (self.max_entries != 0 && self.max_bytes != 0 && bytes.len() <= self.max_bytes)
-            .then(|| Arc::new(bytes.to_vec()))
+    fn cacheable(&self, bytes: &[u8]) -> bool {
+        self.max_entries != 0 && self.max_bytes != 0 && bytes.len() <= self.max_bytes
     }
     pub async fn stats(&self) -> BlockCacheStats {
         self.front.stats()
@@ -715,7 +715,12 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
         result
     }
     /// Miss path: fetch from the backing store, sharing one fill per block.
-    async fn fill(&self, id: &BlockId) -> Result<Vec<u8>> {
+    async fn fill<R>(
+        &self,
+        id: &BlockId,
+        whole_block: bool,
+        mut read: impl FnMut(Cow<'_, [u8]>) -> Result<R>,
+    ) -> Result<R> {
         // Share one fill per block. Cancellation releases the turn so a
         // waiter can retry the provider.
         let fill = if self.max_bytes != 0 && self.max_entries != 0 {
@@ -728,33 +733,47 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
             None => None,
         };
         // Another miss or put may have populated this entry while we waited.
-        if let Some(bytes) = self.front.hit(id, false, <[u8]>::to_vec) {
-            return Ok(bytes);
+        if let Some(result) = self
+            .front
+            .hit(id, false, |bytes| read(Cow::Borrowed(bytes)))
+        {
+            return result;
         }
         // Before the backing call: see `Front::deletes`.
         let generation = self.front.generation(id);
         let started = std::time::Instant::now();
         let result = self.backing.get(id).await;
         let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let cached = result
-            .as_ref()
-            .ok()
-            .and_then(|bytes| self.prepare_entry(bytes));
-        let read = result.as_ref().map(|bytes| bytes.len() as u64).ok();
         let front = &self.front;
         front.backing_gets_completed.fetch_add(1, Ordering::Relaxed);
         front
             .backing_get_nanoseconds
             .fetch_add(elapsed, Ordering::Relaxed);
-        match read {
-            Some(read) => front.backing_read_bytes.fetch_add(read, Ordering::Relaxed),
-            None => front.backing_gets_failed.fetch_add(1, Ordering::Relaxed),
-        };
+        let bytes = result.inspect_err(|_| {
+            front.backing_gets_failed.fetch_add(1, Ordering::Relaxed);
+        })?;
+        front
+            .backing_read_bytes
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if !self.cacheable(&bytes) {
+            return read(Cow::Owned(bytes));
+        }
+        if whole_block {
+            // A whole-block caller needs its own Vec. Give it the backing
+            // buffer and allocate an exact-size copy for the cache.
+            self.index
+                .insert(id.clone(), Arc::new(bytes.clone()), generation);
+            return read(Cow::Owned(bytes));
+        }
+        // Serve a range directly from the backing buffer, then move that
+        // buffer into the cache. Waiters borrow the same data on their turn.
+        let result = read(Cow::Borrowed(&bytes));
         // Never waits, like a put. The fill's turn is still held, so the
         // misses sharing it look for the block only after it is queued.
-        if let Some(cached) = cached {
-            self.index.insert(id.clone(), cached, generation);
-        }
+        // A provider may have overallocated its Vec. The cache accounts
+        // by length, so it must not retain any spare capacity.
+        let cached = Arc::new(bytes.into_boxed_slice().into_vec());
+        self.index.insert(id.clone(), cached, generation);
         result
     }
     /// Drops only cached copies; authoritative backing data is untouched.
@@ -771,27 +790,32 @@ impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
     fn durable(&self) -> bool {
         self.backing.durable()
     }
+    fn put_includes_flush_barrier(&self) -> bool {
+        // Every put reaches the authority before it can enter the cache.
+        self.backing.put_includes_flush_barrier()
+    }
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
         // Before the backing call: see `Front::deletes`. The id, and so the
         // stripe, is not known until the backing store answers.
         let generations = self.front.generations();
         let id = self.backing.put(bytes).await?;
         // Allocate/copy before taking the shared cache-state lock.
-        if let Some(cached) = self.prepare_entry(bytes) {
+        if self.cacheable(bytes) {
             // Never waits: if another thread is in the index, it files this
             // entry on its way out.
-            self.index
-                .insert(id.clone(), cached, generations[Front::stripe(&id)]);
+            self.index.insert(
+                id.clone(),
+                Arc::new(bytes.to_vec()),
+                generations[Front::stripe(&id)],
+            );
         }
         Ok(id)
     }
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
-        // Clone only the shared pointer under the cache lock. Potentially large
-        // caller-owned byte copies must not serialize other cache hits.
         if let Some(bytes) = self.lookup(id, <[u8]>::to_vec) {
             return Ok(bytes);
         }
-        self.fill(id).await
+        self.fill(id, true, |bytes| Ok(bytes.into_owned())).await
     }
     async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
         // A hit copies only the requested range out of the shared block.
@@ -800,8 +824,10 @@ impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
         }) {
             return copied;
         }
-        let bytes = self.fill(id).await?;
-        mount_rs_core::storage::copy_block_range(&bytes, offset, buffer)
+        self.fill(id, false, |bytes| {
+            mount_rs_core::storage::copy_block_range(&bytes, offset, buffer)
+        })
+        .await
     }
     async fn flush(&self) -> Result<()> {
         self.backing.flush().await
@@ -981,10 +1007,17 @@ mod tests {
             let leader = tokio::spawn(async move { worker.get(&key).await });
             entered.notified().await;
             let mut waiters = Vec::new();
-            for _ in 0..20 {
+            for i in 0..20 {
                 let worker = cache.clone();
                 let key = id.clone();
-                waiters.push(tokio::spawn(async move { worker.get(&key).await }));
+                waiters.push(tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        return worker.get(&key).await;
+                    }
+                    let mut bytes = b"s....d".to_vec();
+                    worker.read_into(&key, 1, &mut bytes[1..5]).await?;
+                    Ok(bytes)
+                }));
             }
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 while cache.stats().await.misses != 21 {
@@ -1013,6 +1046,9 @@ mod tests {
             }
             assert_eq!(cache.stats().await.backing_gets_completed, 1);
             assert_eq!(cache.stats().await.backing_read_bytes, 6);
+            cache.index.exclusive(|state| {
+                assert_eq!(state.entries[&id].hot.bytes.capacity(), 6);
+            });
         }
     }
 
@@ -1066,7 +1102,10 @@ mod tests {
         }
         async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
             self.wait().await;
-            self.inner.get(id).await
+            // A backing provider can return a small value in a large buffer.
+            let mut bytes = self.inner.get(id).await?;
+            bytes.reserve(4096);
+            Ok(bytes)
         }
         async fn flush(&self) -> Result<()> {
             self.wait().await;

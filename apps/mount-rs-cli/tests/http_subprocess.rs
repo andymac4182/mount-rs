@@ -653,6 +653,801 @@ fn config_driven_http_subprocess_isolates_drives_and_reopens_sqlite() {
 
 #[cfg(unix)]
 #[test]
+fn distinct_sqlite_files_reject_aliases_before_any_database_is_opened() {
+    use std::os::unix::fs::symlink;
+    for alias in ["hard link", "missing target", "parent link", "sidecar link"] {
+        let root = temporary_root();
+        let config = write_http_config(&root);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let http = &mut value["http"];
+        http["require_distinct_sqlite_files"] = true.into();
+        http["require_distinct_tokens"] = true.into();
+        http["sqlite_wal"] = true.into();
+        let snapshot = root.join("sqlite.db");
+        let mut blocks = root.join("blocks.db");
+        match alias {
+            "hard link" => {
+                fs::write(&snapshot, b"unchanged").unwrap();
+                fs::hard_link(&snapshot, &blocks).unwrap();
+            }
+            "missing target" => symlink("sqlite.db", &blocks).unwrap(),
+            "parent link" => {
+                symlink(".", root.join("other")).unwrap();
+                blocks = root.join("other/sqlite.db-wal");
+            }
+            "sidecar link" => symlink("blocks.db", root.join("sqlite.db-shm")).unwrap(),
+            _ => unreachable!(),
+        }
+        let storage = &mut http["drives"][2]["driver"]["storage"];
+        storage["metadata"] = serde_json::json!({"kind":"sqlite","path":"meta.db"});
+        storage["blocks"] = serde_json::json!({"kind":"sqlite","path":blocks});
+        fs::write(&config, value.to_string()).unwrap();
+        let mut child = HttpChild::start(&config, root.clone());
+        assert_eq!(child.wait_for_exit(Duration::from_secs(10)).code(), Some(2));
+        let (stdout, stderr) = child.output();
+        assert!(stdout.is_empty());
+        let message = stderr.join("\n");
+        assert!(
+            message.contains("require_distinct_sqlite_files"),
+            "{alias} {message}"
+        );
+        assert!(
+            message.contains("sqlite") && message.contains("splitstore"),
+            "{alias} {message}"
+        );
+        assert!(!root.join("meta.db").exists());
+        if alias == "hard link" {
+            assert_eq!(fs::read(snapshot).unwrap(), b"unchanged");
+        } else {
+            assert!(!snapshot.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn distinct_sqlite_files_reject_token_aliases_before_reading_credentials_or_opening_storage() {
+    use std::os::unix::fs::symlink;
+    for suffix in ["", "-wal", "-journal", "-shm"] {
+        let root = temporary_root();
+        let config = write_http_config(&root);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let http = &mut value["http"];
+        http["require_distinct_sqlite_files"] = true.into();
+        http["drives"][0]["token"] = serde_json::json!({"file":"private.token"});
+        fs::write(&config, value.to_string()).unwrap();
+        let target = root.join(format!("sqlite.db{suffix}"));
+        let token = root.join("private.token");
+        if suffix == "-wal" {
+            // Detect a dangling link without trying to load it first.
+            symlink(&target, &token).unwrap();
+        } else {
+            fs::write(&token, "private-test-credential").unwrap();
+            fs::hard_link(&token, &target).unwrap();
+        }
+        let mut child = HttpChild::start(&config, root.clone());
+        assert_eq!(child.wait_for_exit(Duration::from_secs(10)).code(), Some(2));
+        let (stdout, stderr) = child.output();
+        assert!(stdout.is_empty());
+        let message = stderr.join(" ");
+        assert!(
+            message.contains("require_distinct_sqlite_files"),
+            "{message}"
+        );
+        assert!(
+            message.contains("memory") && message.contains("sqlite"),
+            "{message}"
+        );
+        assert!(!message.contains("private-test-credential"));
+        if suffix == "-wal" {
+            assert!(!target.exists());
+        } else {
+            assert_eq!(
+                fs::read_to_string(target).unwrap(),
+                "private-test-credential"
+            );
+        }
+        if !suffix.is_empty() {
+            assert!(!root.join("sqlite.db").exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+fn parallel_sqlite_config(root: &Path) -> PathBuf {
+    let drives: Vec<_> = (0..6)
+        .map(|i| {
+            let token = format!("token-{i}");
+            fs::write(root.join(&token), format!("private-drive-token-{i}\n")).unwrap();
+            serde_json::json!({
+                "id":format!("d{i}"), "token":{"file":token},
+                "driver":{"kind":"splitstore", "storage":{
+                    "metadata":{"kind":"sqlite", "path":format!("meta-{i}.db")},
+                    "blocks":{"kind":"sqlite", "path":format!("blocks-{i}.db")}
+                }}
+            })
+        })
+        .collect();
+    let spec = serde_json::json!({"version":1, "http":{
+        "port":0, "require_distinct_tokens":true, "require_distinct_sqlite_files":true,
+        "sqlite_wal":true, "sqlite_open_parallelism":4, "sqlite_workers":4, "drives":drives
+    }});
+    let path = root.join("http.json");
+    fs::write(&path, spec.to_string()).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn sqlite_lease(root: &Path, i: usize) -> rusqlite::Result<(bool, i64)> {
+    // Read only, without creating any missing database during startup.
+    let db = rusqlite::Connection::open_with_flags(
+        root.join(format!("meta-{i}.db")),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    db.query_row(
+        "SELECT owner IS NULL AND expires=0, fence FROM mount_rs_metadata WHERE id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_limits_do_not_publish_a_partial_file_or_stop_neighbours() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut spec["http"];
+    http["sqlite_open_parallelism"] = 1.into();
+    // Leave the remaining drives on SQLite WAL. On d0 the header, the old
+    // file and only one block of the replacement will fit.
+    for i in 0..2 {
+        http["drives"][i]["driver"]["storage"] = serde_json::json!({
+            "local_journal":{"directory":format!("volume-{i}")},
+            "chunk_size_bytes":4096, "verify_backing_blocks":true,
+            "block_cache":{"max_bytes":32768,"max_entries":8}
+        });
+    }
+    let journal = &mut http["drives"][0]["driver"]["storage"]["local_journal"];
+    journal["block_max_bytes"] = 12288.into();
+    fs::write(&config, spec.to_string()).unwrap();
+    let payload = vec![73; 8192];
+    let file = "/v1/drives/d0/fs/shared";
+    let token = "private-drive-token-0";
+    let timeout = Duration::from_secs(12);
+    for reopen in [false, true] {
+        // Only the final child should clean up the persistent test drive.
+        let mut child = HttpChild::start(&config, temporary_root());
+        let (addr, _) = child.ready();
+        if !reopen {
+            assert_eq!(request(addr, "PUT", file, token, b"saved").status, 200);
+        }
+        let failed = request(addr, "PUT", file, token, &payload);
+        assert_eq!(failed.status, 507);
+        assert!(failed.header("retry-after").is_none());
+        assert_eq!(request(addr, "GET", file, token, &[]).body, b"saved");
+        for i in 1..=2 {
+            let other = format!("/v1/drives/d{i}/fs/shared");
+            let owner = format!("private-drive-token-{i}");
+            let data = vec![i as u8; 8192];
+            for method in ["GET", "PUT", "DELETE"] {
+                assert_eq!(request(addr, method, &other, token, &[]).status, 401);
+            }
+            if !reopen {
+                assert_eq!(request(addr, "PUT", &other, &owner, &data).status, 200);
+            }
+            assert_eq!(request(addr, "GET", &other, &owner, &[]).body, data);
+        }
+        child.signal(libc::SIGTERM);
+        assert!(child.wait_for_exit(timeout).success());
+        let pack = root.join("volume-0/blocks.pack");
+        assert!(fs::metadata(pack).unwrap().len() <= 12288);
+    }
+    spec["http"]["drives"][0]["driver"]["storage"]["local_journal"]["block_max_bytes"] =
+        32768.into();
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut child = HttpChild::start(&config, root);
+    let (addr, _) = child.ready();
+    assert_eq!(request(addr, "PUT", file, token, &payload).status, 200);
+    assert_eq!(request(addr, "GET", file, token, &[]).body, payload);
+    child.signal(libc::SIGTERM);
+    assert!(child.wait_for_exit(timeout).success());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_reuses_a_full_pack_without_losing_live_files_across_mode_changes() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    spec["http"]["sqlite_open_parallelism"] = 1.into();
+    let file = "/v1/drives/d0/fs/current";
+    let keep = "/v1/drives/d0/fs/keep";
+    let token = "private-drive-token-0";
+    let pack = root.join("volume/blocks.pack");
+    for pass in 0..3 {
+        let storage = &mut spec["http"]["drives"][0]["driver"]["storage"];
+        *storage = serde_json::json!({
+            "local_journal":{"directory":"volume","block_max_bytes":36864},
+            "chunk_size_bytes":4096,"verify_backing_blocks":true,
+            "block_cache":{"max_bytes":65536,"max_entries":16}
+        });
+        if pass == 1 {
+            storage["local_journal"]["reuse_after_bytes"] = 4096.into();
+        }
+        fs::write(&config, spec.to_string()).unwrap();
+        let mut child = HttpChild::start(
+            &config,
+            if pass == 2 {
+                root.clone()
+            } else {
+                temporary_root()
+            },
+        );
+        let (addr, _) = child.ready();
+        if pass == 0 {
+            assert_eq!(request(addr, "PUT", keep, token, &[1; 4096]).status, 200);
+            for byte in 2..=8 {
+                assert_eq!(request(addr, "PUT", file, token, &[byte; 4096]).status, 200);
+            }
+            assert_eq!(request(addr, "DELETE", file, token, &[]).status, 204);
+            assert_eq!(request(addr, "PUT", file, token, &[9; 4096]).status, 507);
+            assert_eq!(request(addr, "GET", file, token, &[]).status, 404);
+        } else if pass == 1 {
+            for byte in 9..=49 {
+                assert_eq!(request(addr, "PUT", file, token, &[byte; 4096]).status, 200);
+                assert_eq!(
+                    request(addr, "GET", file, token, &[]).body,
+                    vec![byte; 4096]
+                );
+                if byte < 49 {
+                    assert_eq!(request(addr, "DELETE", file, token, &[]).status, 204);
+                }
+            }
+        } else {
+            assert_eq!(request(addr, "GET", file, token, &[]).body, vec![49; 4096]);
+            assert_eq!(request(addr, "PUT", file, token, &[50; 4096]).status, 507);
+            assert_eq!(request(addr, "GET", file, token, &[]).body, vec![49; 4096]);
+        }
+        assert_eq!(request(addr, "GET", keep, token, &[]).body, vec![1; 4096]);
+        assert_eq!(fs::metadata(&pack).unwrap().len(), 36864);
+        child.signal(libc::SIGTERM);
+        assert!(child.wait_for_exit(Duration::from_secs(12)).success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_heartbeat_reports_detached_storage_on_idle_drives() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut spec["http"];
+    http["sqlite_open_parallelism"] = 1.into();
+    for i in 0..3 {
+        http["drives"][i]["driver"]["storage"] = serde_json::json!({
+            "local_journal":{"directory":format!("volume-{i}")},
+            "read_lease_cache_window_ms":400,
+            "block_cache":{"max_bytes":32768,"max_entries":8}
+        });
+    }
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut child = HttpChild::start(&config, root.clone());
+    let (addr, _) = child.ready();
+    let file = |i| format!("/v1/drives/d{i}/fs/shared");
+    let token = |i| format!("private-drive-token-{i}");
+    for i in 0..3 {
+        assert_eq!(request(addr, "PUT", &file(i), &token(i), &[i]).status, 200);
+    }
+    assert_eq!(request(addr, "GET", "/readyz", "", &[]).status, 200);
+    fs::rename(root.join("volume-0/blocks.pack"), root.join("old-pack")).unwrap();
+    fs::rename(root.join("volume-1"), root.join("old-directory")).unwrap();
+    // Only a readiness probe runs while the heartbeat checks the stores.
+    let failed = serde_json::json!({"status":"not_ready","drives":6,"failed":2});
+    assert_eq!(readiness_becomes(addr, &failed), 503);
+    for i in 0..2 {
+        let get = request(addr, "GET", &file(i), &token(i), &[]);
+        assert!(matches!(get.status, 500 | 503));
+    }
+    assert_eq!(request(addr, "GET", &file(2), &token(2), &[]).body, [2]);
+    assert_eq!(request(addr, "PUT", &file(2), &token(2), b"ok").status, 200);
+    child.signal(libc::SIGTERM);
+    child.wait_for_exit(Duration::from_secs(12));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_pins_reject_missing_or_swapped_private_drives() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut spec["http"];
+    // This case has only journals. Drop the SQLite fixture overrides.
+    for name in ["sqlite_wal", "sqlite_workers", "sqlite_open_parallelism"] {
+        http.as_object_mut().unwrap().remove(name);
+    }
+    http["drives"].as_array_mut().unwrap().truncate(2);
+    for i in 0..2 {
+        http["drives"][i]["driver"]["storage"] =
+            serde_json::json!({"local_journal":{"directory":format!("volume-{i}")}});
+    }
+    let timeout = Duration::from_secs(12);
+    let file = |i| format!("/v1/drives/d{i}/fs/private");
+    let token = |i| format!("private-drive-token-{i}");
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut first = HttpChild::start(&config, temporary_root());
+    let (addr, _) = first.ready();
+    for i in 0..2 {
+        assert_eq!(
+            request(addr, "PUT", &file(i), &token(i), &[i + 1]).status,
+            200
+        );
+    }
+    first.signal(libc::SIGTERM);
+    assert!(first.wait_for_exit(timeout).success());
+    for i in 0..2 {
+        let pack = fs::read(root.join(format!("volume-{i}/blocks.pack"))).unwrap();
+        let id = u128::from_be_bytes(pack[8..24].try_into().unwrap());
+        spec["http"]["drives"][i]["driver"]["storage"]["local_journal"]["expected_volume_id"] =
+            format!("{id:032x}").into();
+    }
+    let other = root.join("volume-1/metadata.log");
+    let before = fs::read(&other).unwrap();
+    for path in ["absent", "volume-1"] {
+        let mut wrong = spec.clone();
+        let drives = &mut wrong["http"]["drives"];
+        drives[0]["driver"]["storage"]["local_journal"]["directory"] = path.into();
+        drives[1]["driver"]["storage"]["local_journal"]["directory"] = "volume-0".into();
+        fs::write(&config, wrong.to_string()).unwrap();
+        let mut failed = HttpChild::start(&config, temporary_root());
+        assert!(!failed.wait_for_exit(timeout).success());
+        let (stdout, stderr) = failed.output();
+        assert!(stdout.is_empty());
+        if path == "volume-1" {
+            assert!(stderr.join(" ").contains("volume ID"), "{stderr:?}");
+        }
+        assert!(!root.join("absent").exists());
+        assert_eq!(fs::read(&other).unwrap(), before);
+    }
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut checked = HttpChild::start(&config, root);
+    let (addr, _) = checked.ready();
+    for i in 0..2 {
+        assert_eq!(request(addr, "GET", &file(i), &token(i), &[]).body, [i + 1]);
+    }
+    checked.signal(libc::SIGTERM);
+    assert!(checked.wait_for_exit(timeout).success());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_failed_open_drains_siblings_and_releases_every_lease() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut spec["http"];
+    for key in ["sqlite_wal", "sqlite_workers", "sqlite_open_parallelism"] {
+        http.as_object_mut().unwrap().remove(key);
+    }
+    let drives = http["drives"].as_array_mut().unwrap();
+    drives.truncate(4);
+    for (i, drive) in drives.iter_mut().enumerate() {
+        drive["driver"]["storage"] = serde_json::json!({
+            "local_journal":{"directory":format!("volume-{i}"), "reuse_after_bytes":4096},
+            "lease_ttl_ms": 60_000
+        });
+    }
+    // Require an existing volume on the third drive. Others on both
+    // sides of the failure should finish opening and shut down cleanly.
+    let mut wrong = spec.clone();
+    wrong["http"]["drives"][2]["driver"]["storage"]["local_journal"]["expected_volume_id"] =
+        "123456789abcdef0123456789abcdef0".into();
+    fs::write(&config, wrong.to_string()).unwrap();
+    let timeout = Duration::from_secs(15);
+    let mut failed = HttpChild::start(&config, temporary_root());
+    assert!(!failed.wait_for_exit(timeout).success());
+    let (stdout, stderr) = failed.output();
+    assert!(stdout.is_empty(), "{stdout:?} {stderr:?}");
+    assert!(!root.join("volume-2").exists());
+    for i in [0, 1, 3] {
+        assert!(root.join(format!("volume-{i}/metadata.log")).is_file());
+    }
+
+    // A leaked lease here would prevent immediate recovery.
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut child = HttpChild::start(&config, root);
+    let (addr, _) = child.ready_with_timeout(timeout);
+    for i in 0..4 {
+        let file = format!("/v1/drives/d{i}/fs/same");
+        let token = format!("private-drive-token-{i}");
+        assert_eq!(request(addr, "PUT", &file, &token, &[i + 1]).status, 200);
+    }
+    for i in 0..4 {
+        let file = format!("/v1/drives/d{i}/fs/same");
+        let token = format!("private-drive-token-{i}");
+        assert_eq!(request(addr, "GET", &file, &token, &[]).body, [i + 1]);
+    }
+    child.signal(libc::SIGTERM);
+    assert!(child.wait_for_exit(timeout).success());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_alias_fails_before_listening_and_releases_the_first_lease() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut spec["http"];
+    http["sqlite_open_parallelism"] = 1.into();
+    std::os::unix::fs::symlink(".", root.join("alias")).unwrap();
+    for (i, name) in ["volume", "alias/volume"].iter().enumerate() {
+        http["drives"][i]["driver"]["storage"] =
+            serde_json::json!({"local_journal":{"directory":name}});
+    }
+    fs::write(&config, spec.to_string()).unwrap();
+    let timeout = Duration::from_secs(12);
+    let mut failed = HttpChild::start(&config, temporary_root());
+    assert!(!failed.wait_for_exit(timeout).success());
+    let (stdout, stderr) = failed.output();
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.join(" ").contains("local journal directory"),
+        "{stderr:?}"
+    );
+    assert!(!root.join("volume").exists());
+    assert!(!root.join("meta-2.db").exists());
+
+    // Exercise cleanup after a successful first open, too. An existing
+    // but incomplete volume must not be initialized as an empty drive.
+    fs::create_dir(root.join("partial")).unwrap();
+    spec["http"]["drives"][1]["driver"]["storage"]["local_journal"]["directory"] = "partial".into();
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut failed = HttpChild::start(&config, temporary_root());
+    assert!(!failed.wait_for_exit(timeout).success());
+    assert!(failed.output().0.is_empty());
+    assert!(root.join("volume/metadata.log").is_file());
+    assert!(!root.join("meta-2.db").exists());
+
+    // The next startup must not wait for lease expiry.
+    spec["http"]["drives"][1]["driver"]["storage"]["local_journal"]["directory"] = "other".into();
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut child = HttpChild::start(&config, root);
+    let (addr, _) = child.ready();
+    for i in 0..2 {
+        let file = format!("/v1/drives/d{i}/fs/same");
+        let token = format!("private-drive-token-{i}");
+        assert_eq!(request(addr, "PUT", &file, &token, &[i + 1]).status, 200);
+    }
+    child.signal(libc::SIGTERM);
+    assert!(child.wait_for_exit(timeout).success());
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_block_max_bytes_keeps_full_drive_isolated_across_restart() {
+    for wal in [false, true] {
+        let root = temporary_root();
+        let config = parallel_sqlite_config(&root);
+        let mut spec: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        let http = &mut spec["http"];
+        http["sqlite_wal"] = wal.into();
+        if wal {
+            http["drives"][0]["sqlite_block_page_bytes"] = 16384.into();
+        } else {
+            // Exercise a deployment small enough for dedicated connections.
+            http["sqlite_workers"] = 16.into();
+            http["sqlite_open_parallelism"] = 1.into();
+        }
+        for drive in http["drives"].as_array_mut().unwrap() {
+            drive["driver"]["storage"]["chunk_size_bytes"] = 131072.into();
+        }
+        http["drives"][0]["sqlite_block_max_bytes"] = 131072.into();
+        fs::write(&config, spec.to_string()).unwrap();
+        let payload = vec![37; 131072];
+        let file = "/v1/drives/d0/fs/shared";
+        let other = "/v1/drives/d1/fs/shared";
+        let token = "private-drive-token-0";
+        let neighbor = "private-drive-token-1";
+        let mut child = HttpChild::start(&config, root.clone());
+        let (addr, _) = child.ready();
+        assert_eq!(request(addr, "PUT", file, token, b"saved").status, 200);
+        let failed = request(addr, "PUT", file, token, &payload);
+        assert_eq!(failed.status, 507);
+        assert!(failed.header("retry-after").is_none());
+        assert_eq!(request(addr, "GET", file, token, &[]).body, b"saved");
+        assert_eq!(request(addr, "PUT", other, neighbor, &payload).status, 200);
+        child.signal(libc::SIGTERM);
+        assert!(child.wait_for_exit(Duration::from_secs(10)).success());
+        assert!(fs::metadata(root.join("blocks-0.db")).unwrap().len() <= 131072);
+        let mut reopened = HttpChild::start(&config, root.clone());
+        let (addr, _) = reopened.ready();
+        assert_eq!(request(addr, "PUT", file, token, &payload).status, 507);
+        assert_eq!(request(addr, "GET", file, token, &[]).body, b"saved");
+        assert_eq!(request(addr, "GET", other, neighbor, &[]).body, payload);
+        reopened.signal(libc::SIGTERM);
+        assert!(reopened.wait_for_exit(Duration::from_secs(10)).success());
+        spec["http"]["drives"][0]["sqlite_block_max_bytes"] = 524288.into();
+        fs::write(&config, spec.to_string()).unwrap();
+        let mut raised = HttpChild::start(&config, root);
+        let (addr, _) = raised.ready();
+        assert_eq!(request(addr, "PUT", file, token, &payload).status, 200);
+        assert_eq!(request(addr, "GET", file, token, &[]).body, payload);
+        raised.signal(libc::SIGTERM);
+        assert!(raised.wait_for_exit(Duration::from_secs(10)).success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_sqlite_open_releases_successful_drives_on_both_sides_of_a_failure() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let original = value.to_string();
+    let blocks = root.join("blocks-1.db");
+    rusqlite::Connection::open(&blocks).unwrap().execute_batch(
+        "PRAGMA page_size=8192; CREATE TABLE original(id INTEGER); INSERT INTO original VALUES(123)"
+    ).unwrap();
+    let before = fs::read(&blocks).unwrap();
+    value["http"]["drives"][1]["sqlite_block_page_bytes"] = 16384.into();
+    fs::write(&config, value.to_string()).unwrap();
+    let mut failed = HttpChild::start(&config, root.clone());
+    let timeout = Duration::from_secs(15);
+    assert_eq!(failed.wait_for_exit(timeout).code(), Some(1));
+    let (stdout, stderr) = failed.output();
+    assert!(stdout.is_empty());
+    assert!(stderr.join(" ").contains("8192-byte pages"), "{stderr:?}");
+    assert_eq!(fs::read(blocks).unwrap(), before);
+    for i in [0, 2, 3] {
+        assert_eq!(sqlite_lease(&root, i).unwrap(), (true, 1), "d{i}");
+    }
+    assert!(!root.join("meta-4.db").exists());
+    assert!(!root.join("blocks-4.db").exists());
+
+    // No wait for lease expiry. Include a partial second batch and prove
+    // registration still pairs each drive with its credentials and store.
+    fs::write(&config, original).unwrap();
+    for reopen in [false, true] {
+        let mut child = HttpChild::start(&config, temporary_root());
+        let (address, _) = child.ready();
+        for i in 0..6 {
+            let path = format!("/v1/drives/d{i}/fs/same");
+            let token = format!("private-drive-token-{i}");
+            let other = format!("private-drive-token-{}", (i + 1) % 6);
+            let contents = format!("hello from {i}");
+            if !reopen {
+                assert_eq!(
+                    request(address, "PUT", &path, &token, contents.as_bytes()).status,
+                    200
+                );
+            }
+            assert_eq!(request(address, "GET", &path, &other, &[]).status, 401);
+            assert_eq!(
+                request(address, "GET", &path, &token, &[]).body,
+                contents.as_bytes()
+            );
+        }
+        child.signal(libc::SIGTERM);
+        assert!(child.wait_for_exit(timeout).success());
+    }
+    for i in 0..6 {
+        assert!(sqlite_lease(&root, i).unwrap().0, "d{i}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_sqlite_open_does_not_disturb_another_servers_lease() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    // Drive 4 is in the second batch. It is the only one already served.
+    let drive = spec["http"]["drives"][4].clone();
+    spec["http"]["drives"] = serde_json::json!([drive]);
+    let path = root.join("owner.json");
+    fs::write(&path, spec.to_string()).unwrap();
+    let mut owner = HttpChild::start(&path, root.clone());
+    let (address, _) = owner.ready();
+    let file = "/v1/drives/d4/fs/owned";
+    let token = "private-drive-token-4";
+    assert_eq!(
+        request(address, "PUT", file, token, b"original").status,
+        200
+    );
+    let timeout = Duration::from_secs(15);
+    let mut contender = HttpChild::start(&config, temporary_root());
+    assert_eq!(contender.wait_for_exit(timeout).code(), Some(1));
+    let (stdout, stderr) = contender.output();
+    assert!(stdout.is_empty());
+    assert!(stderr.join(" ").contains("EAGAIN"), "{stderr:?}");
+    for i in 0..6 {
+        assert_eq!(sqlite_lease(&root, i).unwrap(), (i != 4, 1), "d{i}");
+    }
+    assert_eq!(request(address, "GET", file, token, &[]).body, b"original");
+    assert_eq!(request(address, "PUT", file, token, b"updated").status, 200);
+    owner.signal(libc::SIGTERM);
+    assert!(owner.wait_for_exit(timeout).success());
+    let mut successor = HttpChild::start(&config, temporary_root());
+    let (address, _) = successor.ready();
+    assert_eq!(request(address, "GET", file, token, &[]).body, b"updated");
+    successor.signal(libc::SIGTERM);
+    assert!(successor.wait_for_exit(timeout).success());
+    for i in 0..6 {
+        assert_eq!(sqlite_lease(&root, i).unwrap(), (true, 2), "d{i}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_sqlite_open_drains_the_batch_if_signalled_during_startup() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut child;
+    {
+        // Keep one sibling in the schema transaction until SIGTERM.
+        let hold = rusqlite::Connection::open(root.join("blocks-1.db")).unwrap();
+        hold.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE")
+            .unwrap();
+        child = HttpChild::start(&config, root.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(sqlite_lease(&root, 2), Ok((false, 1))) {
+            assert!(
+                Instant::now() < deadline && child.child.try_wait().unwrap().is_none(),
+                "drive 2 did not acquire its lease while drive 1 was blocked"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        child.signal(libc::SIGTERM);
+        hold.execute_batch("ROLLBACK").unwrap();
+    }
+    assert_eq!(child.wait_for_exit(Duration::from_secs(15)).code(), Some(1));
+    let (stdout, stderr) = child.output();
+    assert!(stdout.is_empty());
+    assert!(
+        stderr
+            .join(" ")
+            .contains("shutdown signal during HTTP startup"),
+        "{stderr:?}"
+    );
+    for i in 0..4 {
+        assert_eq!(sqlite_lease(&root, i).unwrap(), (true, 1), "d{i}");
+    }
+    assert!(!root.join("meta-4.db").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn one_sqlite_worker_keeps_snapshot_and_split_drives_isolated_across_restart() {
+    let root = temporary_root();
+    let config = write_http_config(&root);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut value["http"];
+    http["sqlite_workers"] = 1.into();
+    http["require_distinct_sqlite_files"] = true.into();
+    http["sqlite_wal"] = true.into();
+    http["drives"][2]["sqlite_block_page_bytes"] = 16384.into();
+    let storage = &mut http["drives"][2]["driver"]["storage"];
+    for name in ["metadata", "blocks"] {
+        storage[name] =
+            serde_json::json!({"kind":"sqlite", "path":root.join(format!("{name}.db"))});
+    }
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let drives = [
+        ("sqlite", "sqlite-test-token"),
+        ("splitstore", "splitstore-test-token-for-sessions"),
+    ];
+    let mut child = HttpChild::start(&config, root.clone());
+    let (address, _) = child.ready();
+    thread::scope(|scope| {
+        for (id, token) in drives {
+            scope.spawn(move || {
+                let path = format!("/v1/drives/{id}/fs/same");
+                let bytes = id.as_bytes();
+                assert_eq!(request(address, "PUT", &path, token, bytes).status, 200);
+                assert_eq!(request(address, "GET", &path, token, &[]).body, bytes);
+            });
+        }
+    });
+    child.signal(libc::SIGTERM);
+    assert!(child.wait_for_exit(Duration::from_secs(10)).success());
+
+    // The default policy leaves the existing WAL and block page size alone.
+    value["http"].as_object_mut().unwrap().remove("sqlite_wal");
+    value["http"]["drives"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("sqlite_block_page_bytes");
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut reopened = HttpChild::start(&config, root.clone());
+    let (address, _) = reopened.ready();
+    for (i, (id, token)) in drives.iter().enumerate() {
+        let path = format!("/v1/drives/{id}/fs/same");
+        let other = drives[1 - i].1;
+        for method in ["GET", "PUT", "DELETE"] {
+            assert_eq!(request(address, method, &path, other, &[]).status, 401);
+        }
+        assert_eq!(
+            request(address, "GET", &path, token, &[]).body,
+            id.as_bytes()
+        );
+        assert_eq!(request(address, "DELETE", &path, token, &[]).status, 204);
+        assert_eq!(request(address, "GET", &path, token, &[]).status, 404);
+    }
+    reopened.signal(libc::SIGTERM);
+    assert!(reopened.wait_for_exit(Duration::from_secs(10)).success());
+    for name in ["sqlite.db", "metadata.db", "blocks.db"] {
+        let db = rusqlite::Connection::open(root.join(name)).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal", "{name}");
+        let bytes: usize = db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            bytes,
+            if name == "blocks.db" { 16384 } else { 4096 },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_cli_reports_connection_rejections_separately_from_accept_errors() {
+    let root = temporary_root();
+    let config = write_http_config(&root);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    value["http"]["max_connections"] = 1.into();
+    fs::write(&config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let mut child = HttpChild::start(&config, root);
+    let (address, _) = child.ready();
+    let mut first = TcpStream::connect(address).unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    first
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    first.read_exact(&mut [0; 1]).unwrap();
+    let _second = TcpStream::connect(address).unwrap();
+    let line = child.stderr.recv_timeout(Duration::from_secs(5)).unwrap();
+    let record: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        record,
+        serde_json::json!({"event":"http_connection_limit","limit":1,"total":1})
+    );
+    #[cfg(unix)]
+    {
+        // A final rejection can fall between the regular report and
+        // SIGTERM. Wait for the socket close, not another polling period.
+        let mut third = TcpStream::connect(address).unwrap();
+        third
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        match third.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("expected a rejected connection, got {result:?}"),
+        }
+        child.signal(libc::SIGTERM);
+        assert!(child.wait_for_exit(Duration::from_secs(10)).success());
+        let (_, lines) = child.output();
+        assert_eq!(lines.len(), 1, "expected only the final report: {lines:?}");
+        let record: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            record,
+            serde_json::json!({"event":"http_connection_limit","limit":1,"total":2})
+        );
+    }
+    #[cfg(not(unix))]
+    child.kill_owned();
+}
+
+#[cfg(unix)]
+#[test]
 fn unix_http_subprocess_stops_gracefully_and_boundedly() {
     let root = temporary_root();
     let config_path = write_http_config(&root);
@@ -835,6 +1630,197 @@ fn next_token_reload(child: &HttpChild, seen: &mut Vec<String>) -> serde_json::V
             return record;
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_checks_other_roots_and_credentials_before_any_open() {
+    let root = temporary_root();
+    let config = parallel_sqlite_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    fs::create_dir(root.join("data")).unwrap();
+    std::os::unix::fs::symlink("data", root.join("alias")).unwrap();
+    let http = &mut spec["http"];
+    http["sqlite_open_parallelism"] = 1.into();
+    http["drives"][0]["driver"]["storage"] =
+        serde_json::json!({"local_journal":{"directory":"data/volume"}});
+    let timeout = Duration::from_secs(12);
+    for driver in [
+        serde_json::json!({"kind":"host","root":"alias"}),
+        serde_json::json!({"kind":"host","root":"alias/volume/subdir"}),
+        serde_json::json!({"kind":"splitstore","storage":{"local_journal":{"directory":"alias/volume/second"}}}),
+        serde_json::json!({"kind":"splitstore","storage":{"metadata":{"kind":"sqlite","path":"metadata.db"},"blocks":{"kind":"local","path":"alias/volume"}}}),
+        serde_json::json!({"kind":"splitstore","storage":{"local_journal":{"directory":"second"},"disk_cache":{"root":"alias","scope":"private","max_bytes":8192,"max_entries":2}}}),
+        serde_json::json!({"kind":"sqlite","database":"alias/volume/metadata.log"}),
+    ] {
+        for distinct in [false, true] {
+            let mut invalid = spec.clone();
+            invalid["http"]["require_distinct_sqlite_files"] = distinct.into();
+            invalid["http"]["drives"][1]["driver"] = driver.clone();
+            fs::write(&config, invalid.to_string()).unwrap();
+            let mut child = HttpChild::start(&config, temporary_root());
+            assert_eq!(child.wait_for_exit(timeout).code(), Some(2), "{driver}");
+            let (stdout, stderr) = child.output();
+            assert!(stdout.is_empty());
+            assert!(
+                stderr.join(" ").contains("local journal directory"),
+                "{driver}: {stderr:?}"
+            );
+            assert!(!root.join("data/volume").exists());
+        }
+    }
+    spec["http"]["drives"][1]["token"] = serde_json::json!({"file":"alias/volume/token"});
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut child = HttpChild::start(&config, root.clone());
+    assert_eq!(child.wait_for_exit(timeout).code(), Some(2));
+    assert!(
+        child
+            .output()
+            .1
+            .join(" ")
+            .contains("local journal directory")
+    );
+    assert!(!root.join("data/volume").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn local_journal_keeps_rotated_credentials_outside_the_volume() {
+    let root = temporary_root();
+    let config = root.join("http.json");
+    let token = root.join("access");
+    // A common name prefix alone must not reject a sibling directory.
+    fs::create_dir(root.join("volume-public")).unwrap();
+    fs::write(root.join("volume-public/file"), "from-the-host").unwrap();
+    let mut spec = serde_json::json!({"version":1,"http":{
+        "port":0,"token_reload_seconds":0,"require_distinct_tokens":true,
+        "drives":[
+            {"id":"one","token":{"file":"access"},"driver":{"kind":"splitstore",
+             "storage":{"local_journal":{"directory":"volume"}}}},
+            {"id":"two","token":{"env":"MOUNT_RS_HTTP_MEMORY_TOKEN"},"driver":{"kind":"host","root":"volume-public"}}
+        ]
+    }});
+    replace_token_file(&token, "old-private-token");
+    let timeout = Duration::from_secs(10);
+    std::os::unix::fs::symlink("../access", root.join("volume-public/link")).unwrap();
+    for name in ["volume-public/file", "volume-public/link"] {
+        spec["http"]["drives"][0]["token"]["file"] = name.into();
+        fs::write(&config, spec.to_string()).unwrap();
+        let mut child = HttpChild::start(&config, temporary_root());
+        assert_eq!(child.wait_for_exit(timeout).code(), Some(2));
+        assert!(child.output().1.join(" ").contains("host root"));
+        assert!(!root.join("volume").exists());
+    }
+    spec["http"]["drives"][0]["token"]["file"] = "access".into();
+    fs::write(&config, spec.to_string()).unwrap();
+    let mut child = HttpChild::start(&config, root.clone());
+    let (addr, _) = child.ready();
+    let file = "/v1/drives/one/fs/data";
+    assert_eq!(
+        request(addr, "PUT", file, "old-private-token", b"ok").status,
+        200
+    );
+    let mut seen = Vec::new();
+    for name in [
+        "volume/blocks.pack",
+        "volume/metadata.log",
+        "volume-public/file",
+    ] {
+        let pending = root.join("pending");
+        std::os::unix::fs::symlink(root.join(name), &pending).unwrap();
+        fs::rename(pending, &token).unwrap();
+        child.signal(libc::SIGHUP);
+        let record = next_token_reload(&child, &mut seen);
+        assert_eq!(record["outcome"], "refused");
+        assert!(record["error"].as_str().unwrap().contains("local journal"));
+        assert_eq!(
+            request(addr, "GET", file, "old-private-token", &[]).body,
+            b"ok"
+        );
+    }
+    replace_token_file(&token, "new-private-token");
+    child.signal(libc::SIGHUP);
+    assert_eq!(next_token_reload(&child, &mut seen)["outcome"], "reloaded");
+    assert_eq!(
+        request(addr, "GET", file, "old-private-token", &[]).status,
+        401
+    );
+    assert_eq!(
+        request(addr, "GET", file, "new-private-token", &[]).body,
+        b"ok"
+    );
+    child.signal(libc::SIGTERM);
+    assert!(child.wait_for_exit(Duration::from_secs(10)).success());
+    assert!(!seen.join(" ").contains("private-token"));
+}
+
+#[cfg(unix)]
+#[test]
+fn distinct_sqlite_files_keeps_rotated_tokens_separate_from_live_storage() {
+    use std::os::unix::fs::symlink;
+    let root = temporary_root();
+    let config = write_http_config(&root);
+    let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    let http = &mut spec["http"];
+    http["require_distinct_sqlite_files"] = true.into();
+    http["sqlite_wal"] = true.into();
+    http["token_reload_seconds"] = 0.into();
+    http["drives"][0]["token"] = serde_json::json!({"file":"memory.token"});
+    fs::write(&config, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let token = root.join("memory.token");
+    replace_token_file(&token, "old-private-token");
+    let mut child = HttpChild::start(&config, root.clone());
+    let (address, _) = child.ready();
+    let mut seen = Vec::new();
+    let file = "/v1/drives/memory/fs/test";
+    assert_eq!(
+        request(address, "PUT", file, "old-private-token", b"data").status,
+        200
+    );
+    for name in ["sqlite.db", "sqlite.db-shm", "sqlite.db-wal"] {
+        let target = root.join(name);
+        assert!(target.is_file(), "{name}");
+        let staged = root.join("staged");
+        symlink(&target, &staged).unwrap();
+        fs::rename(staged, &token).unwrap();
+        child.signal(libc::SIGHUP);
+        let record = next_token_reload(&child, &mut seen);
+        assert_eq!(record["outcome"], "refused", "{record}");
+        assert!(
+            record["error"]
+                .as_str()
+                .unwrap()
+                .contains("require_distinct_sqlite_files"),
+            "{record}"
+        );
+        assert_eq!(
+            request(address, "GET", file, "old-private-token", &[]).body,
+            b"data"
+        );
+    }
+    // A valid replacement can itself be a symlink to a hard-linked
+    // file. It may have the same filename in a different directory.
+    let secrets = root.join("tokens");
+    fs::create_dir(&secrets).unwrap();
+    let source = secrets.join("sqlite.db");
+    fs::write(&source, "next-private-token").unwrap();
+    fs::hard_link(&source, secrets.join("current")).unwrap();
+    symlink(&source, root.join("staged")).unwrap();
+    fs::rename(root.join("staged"), &token).unwrap();
+    child.signal(libc::SIGHUP);
+    let record = next_token_reload(&child, &mut seen);
+    assert_eq!(record["outcome"], "reloaded", "{record}");
+    assert_eq!(
+        request(address, "GET", file, "old-private-token", &[]).status,
+        401
+    );
+    assert_eq!(
+        request(address, "GET", file, "next-private-token", &[]).body,
+        b"data"
+    );
+    child.signal(libc::SIGTERM);
+    assert!(child.wait_for_exit(Duration::from_secs(10)).success());
+    assert!(!seen.join(" ").contains("private-token"));
 }
 
 /// A drive whose token is a file is rotated without a restart: the new
@@ -1108,6 +2094,10 @@ fn the_metrics_listener_counts_requests_and_follows_drive_readiness() {
     );
     assert!(sample(&text, "mount_rs_http_response_body_bytes_total").unwrap() >= 1000.0);
     assert_eq!(
+        sample(&text, "mount_rs_http_downloads_total{outcome=\"complete\"}"),
+        Some(2.0)
+    );
+    assert_eq!(
         sample(&text, "mount_rs_http_drive_ready{drive=\"memory\"}"),
         Some(1.0)
     );
@@ -1246,6 +2236,90 @@ fn sighup_still_ends_a_server_that_has_no_token_file() {
     assert_eq!(exit.signal(), Some(libc::SIGHUP), "{exit}");
 }
 
+#[cfg(unix)]
+#[test]
+fn distinct_tokens_refuse_cross_drive_credentials_before_startup_and_during_rotation() {
+    let config = |distinct: bool| {
+        serde_json::json!({
+            "version": 1, "http": {
+                "host": "127.0.0.1", "port": 0, "token_reload_seconds": 0,
+                "require_distinct_tokens": distinct,
+                "drives": [
+                    {"id":"env", "token":{"env":"MOUNT_RS_HTTP_MEMORY_TOKEN"}, "driver":{"kind":"memory"}},
+                    {"id":"files", "token":{"file":"files.token"}, "driver":{"kind":"memory"}}
+                ]
+            }
+        })
+    };
+    const SHARED: &str = "memory-test-token";
+    const ORIGINAL: &str = "file-test-token";
+    for reverse in [false, true] {
+        let root = temporary_root();
+        let path = root.join("http.json");
+        let mut spec = config(true);
+        if reverse {
+            spec["http"]["drives"].as_array_mut().unwrap().reverse();
+        }
+        fs::write(&path, spec.to_string()).unwrap();
+        fs::write(root.join("files.token"), format!("{ORIGINAL}\n {SHARED}\n")).unwrap();
+        let mut child = HttpChild::start(&path, root);
+        assert_eq!(child.wait_for_exit(Duration::from_secs(10)).code(), Some(2));
+        let (stdout, stderr) = child.output();
+        assert!(stdout.is_empty());
+        let stderr = stderr.join("\n");
+        assert!(stderr.contains("token already in use by another drive"));
+        assert!(!stderr.contains(SHARED) && !stderr.contains(ORIGINAL));
+    }
+    for distinct in [false, true] {
+        let root = temporary_root();
+        let path = root.join("http.json");
+        fs::write(&path, config(distinct).to_string()).unwrap();
+        let file = root.join("files.token");
+        fs::write(&file, ORIGINAL).unwrap();
+        let mut child = HttpChild::start(&path, root);
+        let (address, _) = child.ready();
+        let status = |drive: &str, token: &str| {
+            request(
+                address,
+                "GET",
+                &format!("/v1/drives/{drive}/stat"),
+                token,
+                &[],
+            )
+            .status
+        };
+        let mut seen = Vec::new();
+        replace_token_file(&file, &format!("new-file-token\n{SHARED}\n"));
+        child.signal(libc::SIGHUP);
+        let reload = next_token_reload(&child, &mut seen);
+        assert_eq!(
+            reload["outcome"],
+            if distinct { "refused" } else { "reloaded" }
+        );
+        assert_eq!(status("env", SHARED), 200);
+        assert_eq!(status("files", SHARED), if distinct { 401 } else { 200 });
+        assert_eq!(
+            status("files", "new-file-token"),
+            if distinct { 401 } else { 200 }
+        );
+        assert_eq!(status("files", ORIGINAL), if distinct { 200 } else { 401 });
+        replace_token_file(&file, "new-file-token\n");
+        child.signal(libc::SIGHUP);
+        assert_eq!(next_token_reload(&child, &mut seen)["outcome"], "reloaded");
+        assert_eq!(status("files", SHARED), 401);
+        assert_eq!(status("files", "new-file-token"), 200);
+        child.signal(libc::SIGINT);
+        assert!(child.wait_for_exit(Duration::from_secs(10)).success());
+        let (_, rest) = child.output();
+        seen.extend(rest);
+        assert!(
+            !seen.iter().any(|s| s.contains(SHARED)
+                || s.contains(ORIGINAL)
+                || s.contains("new-file-token"))
+        );
+    }
+}
+
 /// A token file that is missing or not valid stops the server from
 /// starting, and the message does not quote the file.
 #[test]
@@ -1361,6 +2435,13 @@ fn the_access_log_writes_one_line_per_request_and_no_path_or_token() {
         assert_eq!(line["status"], status, "{line}");
         assert_eq!(line["bytes_in"], bytes_in, "{line}");
         assert_eq!(line["bytes_out"], bytes_out, "{line}");
+        let download = method == "GET" && route == fs_route && status == 200;
+        if download {
+            assert_eq!(line["expected_bytes"], 19);
+            assert_eq!(line["download"], "complete");
+        } else {
+            assert!(line.get("download").is_none() && line.get("expected_bytes").is_none());
+        }
         assert!(line["duration_ms"].as_f64().unwrap() >= 0.0, "{line}");
         assert!(
             line["unix_ms"].as_u64().unwrap() > 1_600_000_000_000,
@@ -1368,7 +2449,7 @@ fn the_access_log_writes_one_line_per_request_and_no_path_or_token() {
         );
         assert_eq!(
             line.as_object().unwrap().len(),
-            9 + usize::from(drive.is_some())
+            9 + usize::from(drive.is_some()) + 2 * usize::from(download)
         );
     }
     let everything = stderr.join("\n");

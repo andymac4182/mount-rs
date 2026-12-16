@@ -81,6 +81,17 @@ impl Filesystem {
         })
     }
 
+    /// Open a snapshot database on a shared pool of blocking workers.
+    pub async fn sqlite_with_pool(
+        path: impl AsRef<Path>,
+        pool: &crate::SqliteWorkerPool,
+    ) -> Result<Self> {
+        let store = mount_rs_sqlite::SqliteStore::open_with_pool(path, pool)?;
+        Ok(Self {
+            inner: FilesystemInner::Sqlite(SqliteFs::open(store).await?),
+        })
+    }
+
     /// Open a filesystem composed from independent metadata and block stores.
     pub async fn split(options: SplitOptions) -> Result<Self> {
         Self::split_impl(options, None, None).await
@@ -249,6 +260,20 @@ impl Filesystem {
                     && let Err(error) = driver
                         .verify_backing_extents(opened.authoritative.as_ref())
                         .await
+                {
+                    let _ = driver.shutdown().await;
+                    let _ = resources.close().await;
+                    return Err(error);
+                }
+                #[cfg(unix)]
+                if let Some(mount_rs_journal::Recycling {
+                    requests,
+                    reclaimer,
+                }) = opened.recycling
+                    && let Err(error) = driver
+                        .start_block_reuse(requests, move |lease, revision, live| {
+                            reclaimer.apply(lease, revision, live)
+                        })
                 {
                     let _ = driver.shutdown().await;
                     let _ = resources.close().await;
@@ -435,7 +460,12 @@ impl Filesystem {
         expected_revision: u64,
         expected_volume: VolumeId,
     ) -> Result<ConcurrentBackingId> {
-        if !options.concurrent_writes || !matches!(options.metadata, StoreConfig::Sqlite { .. }) {
+        if !options.concurrent_writes
+            || !matches!(
+                options.metadata,
+                StoreConfig::Sqlite { .. } | StoreConfig::SqliteShared { .. }
+            )
+        {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_message("trusted MRC1 reenrollment requires concurrent SQLite metadata"));
         }
@@ -554,6 +584,24 @@ async fn complete_migration_after_teardown(
 }
 
 fn validate_concurrent_split_options(options: &SplitOptions) -> Result<()> {
+    if matches!(&options.metadata, StoreConfig::LocalJournal { .. })
+        || matches!(&options.blocks, StoreConfig::LocalJournal { .. })
+    {
+        if options.metadata != options.blocks
+            || options.concurrent_writes
+            || options.writeback
+            || options.delegated
+            || options.inode_updates
+        {
+            return Err(FsError::new(ErrorCode::Einval)
+                .with_message("a local journal requires a matching pair and synchronous, single-owner publication"));
+        }
+        #[cfg(unix)]
+        if options.chunk_size_bytes > mount_rs_journal::MAX_BLOCK_BYTES {
+            return Err(FsError::new(ErrorCode::Einval)
+                .with_message("local journal chunks cannot exceed 16 MiB"));
+        }
+    }
     if options.inode_updates
         && (!options.concurrent_writes || options.delegated || options.writeback)
     {
@@ -582,8 +630,9 @@ fn validate_concurrent_split_options(options: &SplitOptions) -> Result<()> {
             }
             | StoreConfig::Pglite { .. }
             | StoreConfig::Tidb { .. } => {}
-            StoreConfig::Sqlite { path } if sqlite_durable_path(path) => {}
-            StoreConfig::Sqlite { .. } => {
+            StoreConfig::Sqlite { path } | StoreConfig::SqliteShared { path, .. }
+                if sqlite_durable_path(path) => {}
+            StoreConfig::Sqlite { .. } | StoreConfig::SqliteShared { .. } => {
                 return Err(FsError::new(ErrorCode::Einval).with_message(
                     "concurrent_writes SQLite metadata requires a durable local database path",
                 ));
@@ -600,9 +649,11 @@ fn validate_concurrent_split_options(options: &SplitOptions) -> Result<()> {
                     "concurrent_writes requires a shared block provider; memory blocks are unavailable to independent mounts",
                 ));
             }
-            StoreConfig::Sqlite { path }
-                if !matches!(&options.metadata, StoreConfig::Sqlite { .. })
-                    || !sqlite_durable_path(path) =>
+            StoreConfig::Sqlite { path } | StoreConfig::SqliteShared { path, .. }
+                if !matches!(
+                    &options.metadata,
+                    StoreConfig::Sqlite { .. } | StoreConfig::SqliteShared { .. }
+                ) || !sqlite_durable_path(path) =>
             {
                 return Err(FsError::new(ErrorCode::Einval).with_message(
                     "concurrent_writes requires a shared block provider; local SQLite blocks require local SQLite metadata on the same host and a durable block database path",

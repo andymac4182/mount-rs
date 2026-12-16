@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
-#[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -23,8 +21,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
-#[cfg(unix)]
-const CONNECTION_POOL_SIZE: usize = 8;
 
 #[cfg(test)]
 static TEST_CONNECTION_OPENS: std::sync::LazyLock<Mutex<BTreeMap<PathBuf, usize>>> =
@@ -256,11 +252,11 @@ pub struct SqliteCatalog {
 struct CatalogConnections {
     state: Arc<CatalogState>,
     #[cfg(unix)]
-    owners: ConnectionOwners,
+    owner: ConnectionOwner,
 }
 
-/// What a catalog job reads besides its connection. Jobs hold this and never
-/// the owners, so the last handle to the owners is never dropped by a job.
+/// Catalog jobs only borrow the connection. Holding just the state here
+/// keeps a job from dropping the owner on its own thread.
 struct CatalogState {
     path: PathBuf,
     current: ArcSwapOption<CachedSnapshot>,
@@ -268,59 +264,53 @@ struct CatalogState {
     identity: FileIdentity,
 }
 
-/// One unit of work for an owner thread: a whole load or a whole
-/// compare-and-swap transaction, so a transaction never spans two jobs.
+/// Each operation is either a load or a whole compare-and-swap transaction.
+/// The result slot lives only for callers already queued before a read.
 #[cfg(unix)]
-type Job = Box<dyn FnOnce(&mut Connection) + Send>;
+type Job = Box<dyn FnOnce(&mut Connection, &mut Option<Arc<CatalogSnapshot>>) + Send>;
 
-/// A thread that owns one SQLite connection and runs the jobs it is sent, one
-/// at a time and in arrival order.
+/// One thread per catalog. A single queue lets overlapping loads share a
+/// fresh SELECT and keeps competing writers out of SQLite's busy handler.
+/// No async runtime thread blocks on a query.
 #[cfg(unix)]
 struct ConnectionOwner {
     jobs: Option<std::sync::mpsc::Sender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// The pooled connections, each on its own thread. A caller picks one
-/// round-robin, sends it a job, and waits for the reply without holding a
-/// runtime thread.
 #[cfg(unix)]
-struct ConnectionOwners {
-    owners: Vec<ConnectionOwner>,
-    next: AtomicUsize,
-}
-
-#[cfg(unix)]
-impl ConnectionOwners {
-    fn start(connections: Vec<Connection>) -> Result<Self, CatalogError> {
-        let mut owners = Vec::with_capacity(connections.len());
-        for connection in connections {
-            let (jobs, queue) = std::sync::mpsc::channel::<Job>();
-            // On failure the owners already started are dropped, which joins them.
-            let thread = std::thread::Builder::new()
-                .name("mount-rs-catalog".into())
-                .spawn(move || {
-                    let mut connection = connection;
-                    for job in queue {
-                        job(&mut connection);
+impl ConnectionOwner {
+    fn start(connection: Connection) -> Result<Self, CatalogError> {
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        let thread = std::thread::Builder::new()
+            .name("mount-rs-catalog".into())
+            .spawn(move || {
+                let mut connection = connection;
+                const MAX_GROUP: usize = 8;
+                let mut ready = Vec::with_capacity(MAX_GROUP);
+                for first in &queue {
+                    // Freeze this group *before* the first SELECT. A call
+                    // arriving during that query must make a fresh read,
+                    // even at the same revision. Never wait to fill a group.
+                    ready.push(first);
+                    ready.extend(queue.try_iter().take(MAX_GROUP - 1));
+                    let mut observed = None;
+                    for job in ready.drain(..) {
+                        job(&mut connection, &mut observed);
                     }
-                    // Every sender is gone: close the connection here.
-                    let _profile = Span::new(Event::CatalogClose);
-                    drop(connection);
-                })
-                .map_err(|_| CatalogError::Invalid("cannot start catalog connection thread"))?;
-            owners.push(ConnectionOwner {
-                jobs: Some(jobs),
-                thread: Some(thread),
-            });
-        }
+                }
+                // Every sender is gone: close the connection here.
+                let _profile = Span::new(Event::CatalogClose);
+                drop(connection);
+            })
+            .map_err(|_| CatalogError::Invalid("cannot start catalog connection thread"))?;
         Ok(Self {
-            owners,
-            next: AtomicUsize::new(0),
+            jobs: Some(jobs),
+            thread: Some(thread),
         })
     }
 
-    /// Runs `work` on the next connection and returns its result.
+    /// Runs a job that must see the connection exclusively.
     ///
     /// A caller that goes away before its job starts cancels it: the job is
     /// skipped. Once started, a job runs to its end. A panic in `work` is
@@ -332,19 +322,47 @@ impl ConnectionOwners {
         R: Send + 'static,
         F: FnOnce(&mut Connection) -> R + Send + 'static,
     {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.owners.len();
+        self.schedule(move |connection, observed| {
+            // No result may cross a write, even a failed transaction.
+            *observed = None;
+            work(connection)
+        })
+        .await
+    }
+
+    async fn load<F>(&self, read: F) -> Result<Arc<CatalogSnapshot>, CatalogError>
+    where
+        F: FnOnce(&mut Connection) -> Result<Arc<CatalogSnapshot>, CatalogError> + Send + 'static,
+    {
+        self.schedule(move |connection, observed| {
+            if let Some(snapshot) = observed {
+                return Ok(snapshot.clone());
+            }
+            let snapshot = read(connection)?;
+            *observed = Some(snapshot.clone());
+            Ok(snapshot)
+        })
+        .await?
+    }
+
+    async fn schedule<R, F>(&self, work: F) -> Result<R, CatalogError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Connection, &mut Option<Arc<CatalogSnapshot>>) -> R + Send + 'static,
+    {
         let wait_profile = Span::new(Event::CatalogPoolWait);
         let (reply, outcome) = tokio::sync::oneshot::channel::<std::thread::Result<R>>();
-        let job: Job = Box::new(move |connection| {
+        let job: Job = Box::new(move |connection, observed| {
             drop(wait_profile);
             if reply.is_closed() {
                 return;
             }
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(connection)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                work(connection, observed)
+            }));
             let _ = reply.send(outcome);
         });
-        if let Some(jobs) = &self.owners[index].jobs {
+        if let Some(jobs) = &self.jobs {
             // A failed send drops the job and with it the reply sender.
             let _ = jobs.send(job);
         }
@@ -364,20 +382,14 @@ impl ConnectionOwners {
 }
 
 #[cfg(unix)]
-impl Drop for ConnectionOwners {
+impl Drop for ConnectionOwner {
     fn drop(&mut self) {
-        // One connection at a time, as when the pool was a list of
-        // connections: two that close together each see the other still open
-        // and neither checkpoints and removes the write-ahead log. When this
-        // returns every connection is closed.
-        let current = std::thread::current().id();
-        for owner in &mut self.owners {
-            owner.jobs = None;
-            if let Some(thread) = owner.thread.take()
-                && thread.thread().id() != current
-            {
-                let _ = thread.join();
-            }
+        // Finish outstanding work and close SQLite before returning.
+        self.jobs = None;
+        if let Some(thread) = self.thread.take()
+            && thread.thread().id() != std::thread::current().id()
+        {
+            let _ = thread.join();
         }
     }
 }
@@ -456,8 +468,25 @@ impl CatalogState {
 }
 
 impl CatalogConnections {
+    async fn load<F>(&self, read: F) -> Result<Arc<CatalogSnapshot>, CatalogError>
+    where
+        F: FnOnce(&CatalogState, &mut Connection) -> Result<Arc<CatalogSnapshot>, CatalogError>
+            + Send
+            + 'static,
+    {
+        #[cfg(unix)]
+        {
+            let state = self.state.clone();
+            self.owner
+                .load(move |connection| read(&state, connection))
+                .await
+        }
+        #[cfg(not(unix))]
+        self.run(read).await
+    }
+
     /// Runs `work` with the shared state and a connection, off the caller's
-    /// runtime thread: on a pooled connection's own thread on Unix, and on a
+    /// runtime thread: on the catalog owner thread on Unix, and on a
     /// blocking thread with a fresh connection elsewhere.
     async fn run<R, F>(&self, work: F) -> Result<R, CatalogError>
     where
@@ -467,7 +496,7 @@ impl CatalogConnections {
         let state = Arc::clone(&self.state);
         #[cfg(unix)]
         {
-            self.owners
+            self.owner
                 .run(move |connection| work(&state, connection))
                 .await?
         }
@@ -508,30 +537,18 @@ impl SqliteCatalog {
             )?;
             #[cfg(unix)]
             {
-            let identity = file_identity(&setup_path)?;
-            if initial_identity != identity {
-                return Err(CatalogError::Invalid("catalog backing file changed"));
-            }
-            let mut connections = Vec::with_capacity(CONNECTION_POOL_SIZE);
-            connections.push(connection);
-            for _ in 1..CONNECTION_POOL_SIZE {
-                if file_identity(&setup_path)? != identity {
+                let identity = file_identity(&setup_path)?;
+                if initial_identity != identity {
                     return Err(CatalogError::Invalid("catalog backing file changed"));
                 }
-                let connection = connect(&setup_path)?;
-                if file_identity(&setup_path)? != identity {
-                    return Err(CatalogError::Invalid("catalog backing file changed"));
-                }
-                connections.push(connection);
-            }
-            Ok(CatalogConnections {
-                state: Arc::new(CatalogState {
-                    path: setup_path,
-                    current: ArcSwapOption::empty(),
-                    identity,
-                }),
-                owners: ConnectionOwners::start(connections)?,
-            })
+                Ok(CatalogConnections {
+                    state: Arc::new(CatalogState {
+                        path: setup_path,
+                        current: ArcSwapOption::empty(),
+                        identity,
+                    }),
+                    owner: ConnectionOwner::start(connection)?,
+                })
             }
             #[cfg(not(unix))]
             {
@@ -578,11 +595,11 @@ impl CatalogStore for SqliteCatalog {
     async fn load_shared_current(&self) -> Result<Arc<CatalogSnapshot>, CatalogError> {
         let _load_profile = Span::new(Event::CatalogLoad);
         let queue_profile = Span::new(Event::CatalogQueue);
-        self.shared.run(move |shared, connection| {
+        self.shared.load(move |shared, connection| {
             drop(queue_profile);
             #[cfg(unix)]
             shared.verify_backing()?;
-            // The row itself is read every time.
+            // Every caller has a complete row read after its request began.
             let current = &shared.current;
             let mut query_profile = Span::new(Event::CatalogQuery);
             let mut statement = connection.prepare_cached(
@@ -1042,29 +1059,84 @@ mod reuse_tests {
 #[cfg(all(test, unix))]
 mod owner_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc;
 
-    fn pool(path: &Path, size: usize) -> ConnectionOwners {
-        let connections = (0..size).map(|_| connect(path).unwrap()).collect();
-        ConnectionOwners::start(connections).unwrap()
+    fn owner(path: &Path) -> ConnectionOwner {
+        ConnectionOwner::start(connect(path).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_catalog_read_only_covers_waiters_already_queued_before_it_began() {
+        // Poll once to submit each job in a known order while the owner is busy.
+        fn enqueue<F: Future>(job: F) -> std::pin::Pin<Box<F>> {
+            let mut job = Box::pin(job);
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(job.as_mut().poll(&mut context).is_pending());
+            job
+        }
+        fn snapshot(revision: u64) -> Arc<CatalogSnapshot> {
+            Arc::new(CatalogSnapshot {
+                revision,
+                ..CatalogSnapshot::empty()
+            })
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let owner = owner(&directory.path().join("pool.sqlite"));
+        let (started, busy) = tokio::sync::oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let blocker = enqueue(owner.run(move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        busy.await.unwrap();
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (finish, wait) = mpsc::channel();
+        let failed = enqueue(owner.load(|_| Err(CatalogError::Invalid("read failed"))));
+        let first = enqueue(owner.load(move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(snapshot(1))
+        }));
+        let sibling = enqueue(owner.load(|_| panic!("unexpected second read")));
+        let write = enqueue(owner.run(|_| ()));
+        let after_write = enqueue(owner.load(|_| Ok(snapshot(2))));
+        release.send(()).unwrap();
+        reading.await.unwrap();
+        let late = enqueue(owner.load(|_| Ok(snapshot(3))));
+        finish.send(()).unwrap();
+
+        blocker.await.unwrap();
+        assert!(matches!(
+            failed.await,
+            Err(CatalogError::Invalid("read failed"))
+        ));
+        let first = first.await.unwrap();
+        assert_eq!(first.revision, 1);
+        assert!(Arc::ptr_eq(&first, &sibling.await.unwrap()));
+        write.await.unwrap();
+        assert_eq!(after_write.await.unwrap().revision, 2);
+        assert_eq!(late.await.unwrap().revision, 3);
     }
 
     #[tokio::test]
     async fn each_connection_runs_its_jobs_one_at_a_time_in_arrival_order() {
         let directory = tempfile::tempdir().unwrap();
-        let owners = Arc::new(pool(&directory.path().join("pool.sqlite"), 4));
+        let owners: Vec<_> = (0..4)
+            .map(|_| Arc::new(owner(&directory.path().join("pool.sqlite"))))
+            .collect();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicUsize::new(0));
         // A current-thread runtime polls these in spawn order, so job `n` is
         // sent `n`th and lands on connection `n % 4`.
         let tasks: Vec<_> = (0..256_usize)
             .map(|sequence| {
-                let owners = Arc::clone(&owners);
+                let owner = Arc::clone(&owners[sequence % owners.len()]);
                 let seen = Arc::clone(&seen);
                 let running = Arc::clone(&running);
                 tokio::spawn(async move {
-                    owners
+                    owner
                         .run(move |connection| {
                             // The connection's own address marks which one ran the job.
                             let connection = std::ptr::from_ref(connection) as usize;
@@ -1107,8 +1179,8 @@ mod owner_tests {
     #[tokio::test]
     async fn a_panicking_job_fails_its_caller_and_leaves_the_connection_usable() {
         let directory = tempfile::tempdir().unwrap();
-        let owners = pool(&directory.path().join("pool.sqlite"), 1);
-        owners
+        let owner = owner(&directory.path().join("pool.sqlite"));
+        owner
             .run(|connection| {
                 connection
                     .execute_batch("CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1);")
@@ -1116,7 +1188,7 @@ mod owner_tests {
             })
             .await
             .unwrap();
-        let failed = owners
+        let failed = owner
             .run(|connection| {
                 let transaction = connection
                     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1138,7 +1210,7 @@ mod owner_tests {
             other => panic!("unexpected outcome: {other:?}"),
         }
         // The same connection serves the next job, with the transaction rolled back.
-        let value: i64 = owners
+        let value: i64 = owner
             .run(|connection| {
                 assert!(connection.is_autocommit());
                 connection
@@ -1153,13 +1225,13 @@ mod owner_tests {
     #[tokio::test]
     async fn a_job_whose_caller_left_before_it_started_is_skipped() {
         let directory = tempfile::tempdir().unwrap();
-        let owners = Arc::new(pool(&directory.path().join("pool.sqlite"), 1));
+        let owner = Arc::new(owner(&directory.path().join("pool.sqlite")));
         let (started, has_started) = tokio::sync::oneshot::channel();
         let (release, released) = mpsc::channel::<()>();
         let blocker = tokio::spawn({
-            let owners = Arc::clone(&owners);
+            let owner = Arc::clone(&owner);
             async move {
-                owners
+                owner
                     .run(move |_| {
                         started.send(()).unwrap();
                         released.recv().unwrap();
@@ -1171,10 +1243,10 @@ mod owner_tests {
         let ran = Arc::new(AtomicBool::new(false));
         let (sent, was_sent) = tokio::sync::oneshot::channel::<()>();
         let victim = tokio::spawn({
-            let owners = Arc::clone(&owners);
+            let owner = Arc::clone(&owner);
             let ran = Arc::clone(&ran);
             async move {
-                let job = owners.run(move |_| ran.store(true, Ordering::SeqCst));
+                let job = owner.run(move |_| ran.store(true, Ordering::SeqCst));
                 tokio::pin!(job);
                 // Poll once so the job is queued, then report and keep waiting.
                 assert!(
@@ -1193,20 +1265,20 @@ mod owner_tests {
         release.send(()).unwrap();
         blocker.await.unwrap().unwrap();
         // The owner reached this job, so it has already passed the skipped one.
-        owners.run(|_| ()).await.unwrap();
+        owner.run(|_| ()).await.unwrap();
         assert!(!ran.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn dropping_the_pool_waits_until_every_connection_is_closed() {
+    async fn dropping_owners_waits_until_every_connection_is_closed() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("pool.sqlite");
-        let owners = pool(&path, 3);
+        let owners: Vec<_> = (0..3).map(|_| owner(&path)).collect();
         // Every connection touches the database, so each has the write-ahead
         // log open. SQLite removes the log when the last one closes, and only
         // if no other is closing at that moment.
-        for value in 0..3 {
-            owners
+        for (value, owner) in owners.iter().enumerate() {
+            owner
                 .run(move |connection| {
                     connection
                         .execute_batch("CREATE TABLE IF NOT EXISTS t (v INTEGER);")
@@ -1308,7 +1380,7 @@ mod owner_tests {
         for call in calls {
             call.await.unwrap().unwrap();
         }
-        // Every handle is gone, so every pooled connection is closed.
+        // Every handle is gone, so the catalog connection is closed.
         let reopened = SqliteCatalog::open(&path).await.unwrap();
         assert_eq!(reopened.load_current().await.unwrap().revision, 0);
     }

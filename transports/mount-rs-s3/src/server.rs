@@ -10,13 +10,11 @@ use std::future::poll_fn;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arc_swap::ArcSwapOption;
-use atomic_waker::AtomicWaker;
 use axum::{
     Router,
     body::{Body, BodyDataStream},
@@ -27,13 +25,12 @@ use axum::{
     serve::Listener,
 };
 use futures_core::Stream;
-use mount_rs_core::append_log::AppendLog;
-use mount_rs_core::take_cell::TakeCell;
+use mount_rs_core::turn_gate::TurnLock;
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
-    sync::oneshot,
+    sync::{Notify, futures::OwnedNotified, oneshot},
     task::JoinHandle,
 };
 
@@ -105,10 +102,49 @@ pub struct S3Server {
     drain_timeout: Duration,
     active_connections: Arc<AtomicUsize>,
     connection_shutdowns: Arc<ConnectionShutdowns>,
-    /// Taken once, by `close` or `Drop`; nothing reads it in place.
-    shutdown: ArcSwapOption<oneshot::Sender<()>>,
-    /// Taken once, by `close` or `Drop`.
-    task: TakeCell<JoinHandle<Result<(), std::io::Error>>>,
+    // Session cleanup removes staging files. It must wait for the
+    // listener even when the first caller cancelled its close.
+    drain: TurnLock<ServerDrain>,
+}
+
+struct ServerDrain {
+    shutdown: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<std::io::Result<()>>>,
+    aborted: bool,
+    outcome: Option<Result<(), String>>,
+}
+
+impl ServerDrain {
+    fn signal(&mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+    }
+
+    async fn stop(
+        &mut self,
+        timeout: Duration,
+        connections: &ConnectionShutdowns,
+    ) -> Result<(), String> {
+        self.signal();
+        let Some(task) = &mut self.task else {
+            return Ok(());
+        };
+        if !self.aborted {
+            if let Ok(joined) = tokio::time::timeout(timeout, &mut *task).await {
+                self.task = None;
+                return joined
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string());
+            }
+            connections.cancel_all();
+            task.abort();
+            self.aborted = true;
+        }
+        let _ = task.await;
+        self.task = None;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -117,51 +153,74 @@ struct HttpState {
     hooks: S3ServerHooks,
 }
 
-#[derive(Default)]
 struct ConnectionShutdown {
-    cancelled: AtomicBool,
-    waker: AtomicWaker,
+    state: Arc<ConnectionShutdowns>,
+    notified: Pin<Box<OwnedNotified>>,
 }
 
 impl ConnectionShutdown {
-    fn register(&self, context: &Context<'_>) -> bool {
-        if self.cancelled.load(Ordering::Acquire) {
-            return true;
-        }
-        self.waker.register(context.waker());
-        // Checked again after registering: a `cancel` that set the flag
-        // before the waker was in place would otherwise wake no one.
-        self.cancelled.load(Ordering::Acquire)
-    }
-
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.waker.wake();
+    fn cancelled(&mut self, context: &mut Context<'_>) -> bool {
+        self.is_cancelled()
+            || self.notified.as_mut().poll(context).is_ready()
+            || self.is_cancelled()
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.state.cancelled.load(Ordering::Acquire)
     }
 }
 
 #[derive(Default)]
 struct ConnectionShutdowns {
-    /// Only added to, by the accept loop; read once, when a drain times out.
-    entries: AppendLog<Weak<ConnectionShutdown>>,
+    cancelled: AtomicBool,
+    wake: Arc<Notify>,
 }
 
 impl ConnectionShutdowns {
-    fn register(&self, shutdown: &Arc<ConnectionShutdown>) {
-        self.entries.push(Arc::downgrade(shutdown));
+    // Each socket owns its waiter. Dropping the socket unregisters it.
+    // The flag covers sockets accepted after cancel_all.
+    fn subscribe(self: &Arc<Self>) -> ConnectionShutdown {
+        ConnectionShutdown {
+            state: Arc::clone(self),
+            notified: Box::pin(Arc::clone(&self.wake).notified_owned()),
+        }
     }
 
     fn cancel_all(&self) {
-        // A connection accepted after this snapshot belongs to a listener
-        // that is being aborted, as it did when a lock ordered the two.
-        for shutdown in self.entries.snapshot().iter().filter_map(Weak::upgrade) {
-            shutdown.cancel();
+        self.cancelled.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_connection_only_keeps_its_own_waiter_until_drop() {
+    use std::task::{Wake, Waker};
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
+    let connections = Arc::new(ConnectionShutdowns::default());
+    let counter = Arc::new(Count::default());
+    let waker = Waker::from(Arc::clone(&counter));
+    let mut cx = Context::from_waker(&waker);
+    for _ in 0..1_000 {
+        let mut closed = connections.subscribe();
+        assert!(!closed.cancelled(&mut cx));
+    }
+    assert_eq!(Arc::strong_count(&connections.wake), 1);
+    assert_eq!(Arc::strong_count(&counter), 2);
+    let mut active = connections.subscribe();
+    let mut idle = connections.subscribe();
+    assert!(!active.cancelled(&mut cx));
+    connections.cancel_all();
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    assert!(active.cancelled(&mut cx));
+    assert!(idle.cancelled(&mut cx));
+    assert!(connections.subscribe().cancelled(&mut cx));
 }
 
 impl S3Server {
@@ -228,8 +287,12 @@ impl S3Server {
             drain_timeout: options.drain_timeout,
             active_connections,
             connection_shutdowns,
-            shutdown: ArcSwapOption::from_pointee(shutdown_tx),
-            task: TakeCell::new(task),
+            drain: TurnLock::new(ServerDrain {
+                shutdown: Some(shutdown_tx),
+                task: Some(task),
+                aborted: false,
+                outcome: None,
+            }),
         })
     }
 
@@ -264,42 +327,32 @@ impl S3Server {
     }
 
     pub async fn close(&self) -> Result<(), S3BindError> {
-        if let Some(sender) = self.shutdown.swap(None).and_then(Arc::into_inner) {
-            let _ = sender.send(());
+        let mut drain = self.drain.lock().await;
+        if let Some(outcome) = &drain.outcome {
+            return outcome.clone().map_err(S3BindError::Task);
         }
-        if let Some(mut task) = self.task.take() {
-            match tokio::time::timeout(self.drain_timeout, &mut task).await {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(error))) => {
-                    return Err(S3BindError::Task(error.to_string()));
-                }
-                Ok(Err(error)) => {
-                    return Err(S3BindError::Task(error.to_string()));
-                }
-                Err(_) => {
-                    // Dropping a JoinHandle detaches the task. Cancel every
-                    // tracked connection before aborting it so an in-flight
-                    // stream cannot keep serving or retain a connection after
-                    // the bounded drain.
-                    self.connection_shutdowns.cancel_all();
-                    task.abort();
-                    let _ = task.await;
-                }
-            }
-        }
-        self.session
-            .close()
+        let result = match drain
+            .stop(self.drain_timeout, &self.connection_shutdowns)
             .await
-            .map_err(|error| S3BindError::Task(error.to_string()))
+        {
+            Ok(()) => self
+                .session
+                .close()
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error),
+        };
+        drain.outcome = Some(result.clone());
+        result.map_err(S3BindError::Task)
     }
 }
 
 impl Drop for S3Server {
     fn drop(&mut self) {
-        if let Some(sender) = self.shutdown.swap(None).and_then(Arc::into_inner) {
-            let _ = sender.send(());
-        }
-        if let Some(task) = self.task.take() {
+        let drain = self.drain.get_mut();
+        drain.signal();
+        self.connection_shutdowns.cancel_all();
+        if let Some(task) = drain.task.take() {
             task.abort();
         }
     }
@@ -321,8 +374,7 @@ impl Listener for TrackedListener {
             match self.listener.accept().await {
                 Ok((stream, peer)) => {
                     self.active_connections.fetch_add(1, Ordering::AcqRel);
-                    let shutdown = Arc::new(ConnectionShutdown::default());
-                    self.connection_shutdowns.register(&shutdown);
+                    let shutdown = self.connection_shutdowns.subscribe();
                     return (
                         TrackedIo {
                             stream,
@@ -355,17 +407,13 @@ impl Listener for TrackedListener {
 struct TrackedIo {
     stream: tokio::net::TcpStream,
     active_connections: Arc<AtomicUsize>,
-    shutdown: Arc<ConnectionShutdown>,
+    shutdown: ConnectionShutdown,
     hooks: S3ServerHooks,
     peer: String,
     reported: bool,
 }
 
 impl TrackedIo {
-    fn cancelled(context: &Context<'_>, shutdown: &ConnectionShutdown) -> bool {
-        shutdown.register(context)
-    }
-
     fn report_io_error<T>(&mut self, result: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
         if let Poll::Ready(Err(error)) = &result
             && !self.reported
@@ -391,7 +439,7 @@ impl AsyncRead for TrackedIo {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if Self::cancelled(context, &self.shutdown) {
+        if self.shutdown.cancelled(context) {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::ConnectionAborted,
                 "S3 server connection closed",
@@ -408,7 +456,7 @@ impl AsyncWrite for TrackedIo {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if Self::cancelled(context, &self.shutdown) {
+        if self.shutdown.cancelled(context) {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::ConnectionAborted,
                 "S3 server connection closed",
@@ -422,7 +470,7 @@ impl AsyncWrite for TrackedIo {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if Self::cancelled(context, &self.shutdown) {
+        if self.shutdown.cancelled(context) {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::ConnectionAborted,
                 "S3 server connection closed",
@@ -436,7 +484,7 @@ impl AsyncWrite for TrackedIo {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if Self::cancelled(context, &self.shutdown) {
+        if self.shutdown.cancelled(context) {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::ConnectionAborted,
                 "S3 server connection closed",
@@ -584,13 +632,15 @@ impl FramedResponseBody {
         );
     }
 
-    fn framing_error(&mut self, message: String) -> Poll<Option<Result<Vec<u8>, std::io::Error>>> {
-        self.report_failure(message.clone());
+    fn framing_error(
+        &mut self,
+        expected: u64,
+        produced: u64,
+    ) -> Poll<Option<Result<Vec<u8>, std::io::Error>>> {
+        let error = crate::session::response_length_error(expected, produced);
+        self.report_failure(error.to_string());
         self.finished = true;
-        Poll::Ready(Some(Err(std::io::Error::new(
-            ErrorKind::UnexpectedEof,
-            message,
-        ))))
+        Poll::Ready(Some(Err(error)))
     }
 }
 
@@ -607,9 +657,7 @@ impl Stream for FramedResponseBody {
                 if let Some(expected) = self.expected_length
                     && produced > expected
                 {
-                    return self.framing_error(format!(
-                        "S3 response body out of frame: declared {expected} bytes and produced {produced}"
-                    ));
+                    return self.framing_error(expected, produced);
                 }
                 self.written = produced;
                 Poll::Ready(Some(Ok(chunk)))
@@ -625,10 +673,7 @@ impl Stream for FramedResponseBody {
                     && self.written != expected
                 {
                     let written = self.written;
-                    return self.framing_error(format!(
-                        "S3 response body out of frame: declared {expected} bytes and produced {}",
-                        written
-                    ));
+                    return self.framing_error(expected, written);
                 }
                 Poll::Ready(None)
             }

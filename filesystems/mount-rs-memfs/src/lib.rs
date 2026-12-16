@@ -1,16 +1,23 @@
 //! In-memory filesystem driver for mount-rs.
 
+#[cfg(test)]
+mod lifetime_tests;
+mod snapshot_json;
+
 use mount_rs_core::park_cell::{ParkCell, ParkCellGuard};
+use mount_rs_core::turn_cell::TurnCell;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use mount_rs_core::driver::{
-    FileHandle, FsDriver, GuardedDirectoryEntry, GuardedMutation, GuardedMutationResult,
-    GuardedRead, GuardedReadResult, GuardedSetattr, ObservedEntry, PathGuard, PathIdentity,
+    DirectoryPage, FileHandle, FsDriver, GuardedDirectoryEntry, GuardedMutation,
+    GuardedMutationResult, GuardedRead, GuardedReadResult, GuardedSetattr, ObservedEntry,
+    PathGuard, PathIdentity,
 };
 use mount_rs_core::error::{ErrorCode, FsError, Result};
 use mount_rs_core::handle::{OpenFlags, checked_position};
@@ -82,11 +89,48 @@ impl Default for MemoryOptions {
     }
 }
 
+// A millisecond timestamp cannot identify two same-size writes. Keep
+// the digest with the bytes so a pinned download and its tag refer to
+// the same version. Compute it on demand outside the filesystem lock.
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+struct FileData {
+    bytes: Vec<u8>,
+    #[serde(skip)]
+    tag: OnceLock<String>,
+}
+
+impl FileData {
+    fn shared(bytes: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            bytes,
+            tag: OnceLock::new(),
+        })
+    }
+
+    fn content_tag(&self) -> String {
+        self.tag
+            .get_or_init(|| format!("sha256-{:x}", Sha256::digest(&self.bytes)))
+            .clone()
+    }
+}
+
+impl std::ops::Deref for FileData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Node {
     ino: u64,
     mode: u32,
     nlink: u64,
+    // Count distinct live handles, independent of descriptor clones.
+    // Open handles are process-local and never part of the snapshot.
+    opens: usize,
     uid: u32,
     gid: u32,
     rdev: u64,
@@ -94,13 +138,30 @@ struct Node {
     mtime_ms: i64,
     ctime_ms: i64,
     birthtime_ms: i64,
-    data: Vec<u8>,
+    data: Arc<FileData>,
     target: Option<String>,
     children: Children,
     subdirs: u64,
 }
 
 impl Node {
+    // Downloads and snapshot encoders retain the old allocation. A whole
+    // replacement just swaps it. Copy only the surviving prefix when a
+    // partial write or resize needs a private buffer.
+    fn writable_data(&mut self, length: usize, syscall: &str) -> Result<&mut Vec<u8>> {
+        if Arc::get_mut(&mut self.data).is_none() {
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(length)
+                .map_err(|_| FsError::new(ErrorCode::Efbig).with_syscall(syscall))?;
+            bytes.extend_from_slice(&self.data[..length.min(self.data.len())]);
+            self.data = FileData::shared(bytes);
+        }
+        let data = Arc::get_mut(&mut self.data).expect("private file data");
+        data.tag.take();
+        Ok(&mut data.bytes)
+    }
+
     fn file_type(&self) -> FileType {
         FileType::from_mode(self.mode)
     }
@@ -189,7 +250,8 @@ struct SnapshotNode {
     mtime_ms: i64,
     ctime_ms: i64,
     birthtime_ms: i64,
-    data: Vec<u8>,
+    #[serde(serialize_with = "snapshot_json::bytes")]
+    data: Arc<FileData>,
     target: Option<String>,
     children: Vec<(String, u64)>,
     subdirs: u64,
@@ -279,6 +341,7 @@ impl MemoryFs {
             ino: 1,
             mode: S_IFDIR | (options.root_mode & 0o7777),
             nlink: 1,
+            opens: 0,
             uid: options.uid,
             gid: options.gid,
             rdev: 0,
@@ -286,7 +349,7 @@ impl MemoryFs {
             mtime_ms: timestamp,
             ctime_ms: timestamp,
             birthtime_ms: timestamp,
-            data: Vec::new(),
+            data: Arc::default(),
             target: None,
             children: Children::new(),
             subdirs: 0,
@@ -349,7 +412,10 @@ impl MemoryFs {
                 })
                 .collect(),
         };
-        serde_json::to_vec(&snapshot).map_err(mount_rs_core::error::backend_error)
+        // The snapshot owns its contents. Other file operations can proceed
+        // during the potentially much longer JSON encoding step.
+        drop(state);
+        snapshot_json::encode(&snapshot).map_err(mount_rs_core::error::backend_error)
     }
 
     /// Restore a filesystem state produced by [`MemoryFs::snapshot_bytes`].
@@ -368,6 +434,7 @@ impl MemoryFs {
                 ino: node.ino,
                 mode: node.mode,
                 nlink: node.nlink,
+                opens: 0,
                 uid: node.uid,
                 gid: node.gid,
                 rdev: node.rdev,
@@ -424,6 +491,7 @@ impl MemoryFs {
             ino,
             mode,
             nlink: 1,
+            opens: 0,
             uid: state.uid,
             gid: state.gid,
             rdev,
@@ -431,7 +499,7 @@ impl MemoryFs {
             mtime_ms: timestamp,
             ctime_ms: timestamp,
             birthtime_ms: timestamp,
-            data: Vec::new(),
+            data: Arc::default(),
             target,
             children: Children::new(),
             subdirs: 0,
@@ -594,6 +662,9 @@ impl MemoryFs {
         if child.nlink == 0 {
             state.node_count = state.node_count.saturating_sub(1);
             state.used_blocks = state.used_blocks.saturating_sub(child.blocks());
+            if child.opens == 0 {
+                state.nodes.remove(&node);
+            }
         }
         Ok(())
     }
@@ -606,12 +677,12 @@ impl MemoryFs {
             .get_mut(&node_id)
             .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall(syscall))?;
         let before = node.blocks();
-        if length > node.data.len() {
-            node.data
-                .try_reserve(length - node.data.len())
+        let data = node.writable_data(length, syscall)?;
+        if length > data.len() {
+            data.try_reserve(length - data.len())
                 .map_err(|_| FsError::new(ErrorCode::Efbig).with_syscall(syscall))?;
         }
-        node.data.resize(length, 0);
+        data.resize(length, 0);
         if node.nlink > 0 {
             state.used_blocks = state.used_blocks + node.blocks() - before;
         }
@@ -671,11 +742,11 @@ impl MemoryFs {
     }
 
     fn apply_ctime(state: &mut MemoryState, inode: u64, ctime_ms: i64) {
-        state
-            .nodes
-            .get_mut(&inode)
-            .expect("inode retained through locked mutation")
-            .ctime_ms = ctime_ms;
+        // Unlink or replacing a destination may have freed its last link.
+        // A surviving hard link or open handle must still see the update.
+        if let Some(node) = state.nodes.get_mut(&inode) {
+            node.ctime_ms = ctime_ms;
+        }
     }
 
     fn check_path_guard(state: &MemoryState, guard: &PathGuard, syscall: &str) -> Result<u64> {
@@ -735,24 +806,24 @@ impl MemoryFs {
         Ok(entry)
     }
 
-    fn open_flags_locked(
-        &self,
+    /// Resolve or create the inode without constructing a handle. In
+    /// particular, whole-file replacement never needs an open reference.
+    fn prepare_open(
         state: &mut MemoryState,
-        path: &str,
+        normalized: &str,
         parsed: OpenFlags,
         mode: u32,
-    ) -> Result<(Arc<dyn FileHandle>, PathIdentity)> {
-        let normalized = normalize_path(path);
+    ) -> Result<u64> {
         if !parsed.has_valid_truncate_access() {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_syscall("open")
-                .with_path(&normalized)
+                .with_path(normalized)
                 .with_message("truncate requires write access"));
         }
         let umask = state.umask;
         let entry = Self::walk(
             state,
-            &normalized,
+            normalized,
             !(parsed.create && parsed.exclusive),
             "open",
             0,
@@ -796,8 +867,27 @@ impl MemoryFs {
             Self::link_entry(state, &entry, node)?;
             node
         };
+        Ok(node)
+    }
+
+    fn open_flags_locked(
+        &self,
+        state: &mut MemoryState,
+        path: &str,
+        parsed: OpenFlags,
+        mode: u32,
+    ) -> Result<(Arc<dyn FileHandle>, PathIdentity)> {
+        let normalized = normalize_path(path);
+        // Fail before a create or truncate can change the live namespace.
         let fd = state.next_fd;
-        state.next_fd += 1;
+        let next = fd.checked_add(1).ok_or_else(|| {
+            FsError::new(ErrorCode::Emfile)
+                .with_syscall("open")
+                .with_path(&normalized)
+        })?;
+        let node = Self::prepare_open(state, &normalized, parsed, mode)?;
+        state.next_fd = next;
+        state.nodes.get_mut(&node).expect("opened inode").opens += 1;
         let handle = Arc::new(MemoryHandle {
             fs: self.clone(),
             node,
@@ -807,6 +897,7 @@ impl MemoryFs {
             state: HandleState {
                 position: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
+                version: TurnCell::default(),
             },
         });
         Ok((handle, PathIdentity { dev: 0, ino: node }))
@@ -984,6 +1075,14 @@ impl MemoryFs {
 struct HandleState {
     position: AtomicU64,
     closed: AtomicBool,
+    // Accessed only under the filesystem lock. Explicit close can
+    // release a replaced buffer even while the caller keeps the handle.
+    version: TurnCell<Option<Box<ReadVersion>>>,
+}
+
+struct ReadVersion {
+    stats: Stats,
+    data: Arc<FileData>,
 }
 
 struct MemoryHandle {
@@ -996,16 +1095,25 @@ struct MemoryHandle {
 }
 
 impl MemoryHandle {
-    fn begin(&self, write: bool, syscall: &str) -> Result<()> {
-        if self.state.closed.load(Ordering::Acquire)
-            || (write && !self.flags.write)
-            || (!write && !self.flags.read)
-        {
+    fn open_state(&self, syscall: &str) -> Result<ParkCellGuard<'_, MemoryState>> {
+        // Check and use the handle under one lock. A concurrent close
+        // cannot reclaim an unlinked inode between the two steps.
+        let fs = self.fs.lock()?;
+        if self.state.closed.load(Ordering::Relaxed) {
             return Err(FsError::new(ErrorCode::Ebadf)
                 .with_syscall(syscall)
                 .with_path(&self.path));
         }
-        let fs = self.fs.lock()?;
+        Ok(fs)
+    }
+
+    fn begin(&self, write: bool, syscall: &str) -> Result<ParkCellGuard<'_, MemoryState>> {
+        let fs = self.open_state(syscall)?;
+        if (write && !self.flags.write) || (!write && !self.flags.read) {
+            return Err(FsError::new(ErrorCode::Ebadf)
+                .with_syscall(syscall)
+                .with_path(&self.path));
+        }
         let node = fs.nodes.get(&self.node).ok_or_else(|| {
             FsError::new(ErrorCode::Estale)
                 .with_syscall(syscall)
@@ -1021,8 +1129,34 @@ impl MemoryHandle {
                 .with_syscall(syscall)
                 .with_path(&self.path));
         }
-        drop(fs);
+        Ok(fs)
+    }
+
+    fn release(&self) -> Result<()> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut fs = self.fs.lock()?;
+        if self.state.closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.state.version.lock_recovered().take();
+        let node = fs
+            .nodes
+            .get_mut(&self.node)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("close"))?;
+        node.opens -= 1;
+        if node.opens == 0 && node.nlink == 0 {
+            fs.nodes.remove(&self.node);
+        }
         Ok(())
+    }
+}
+
+impl Drop for MemoryHandle {
+    fn drop(&mut self) {
+        // A cancelled caller may never explicitly close the handle.
+        let _ = self.release();
     }
 }
 
@@ -1032,9 +1166,24 @@ impl FileHandle for MemoryHandle {
         Some(self.fd)
     }
 
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        let fs = self.begin(false, "read")?;
+        if self.flags.write {
+            return Ok(None);
+        }
+        let node = &fs.nodes[&self.node];
+        let mut slot = self.state.version.lock_recovered();
+        let version = slot.get_or_insert_with(|| {
+            Box::new(ReadVersion {
+                stats: node.stat(),
+                data: Arc::clone(&node.data),
+            })
+        });
+        Ok(Some(version.stats.clone()))
+    }
+
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
-        self.begin(false, "read")?;
-        let mut fs = self.fs.lock()?;
+        let mut fs = self.begin(false, "read")?;
         let handle_position = self.state.position.load(Ordering::Relaxed);
         let node = fs.nodes.get_mut(&self.node).ok_or_else(|| {
             FsError::new(ErrorCode::Estale)
@@ -1043,13 +1192,11 @@ impl FileHandle for MemoryHandle {
         })?;
         let from = position.unwrap_or(handle_position);
         let from = usize::try_from(from).unwrap_or(usize::MAX);
-        let count = if from >= node.data.len() {
-            0
-        } else {
-            buffer.len().min(node.data.len() - from)
-        };
+        let version = self.state.version.lock_recovered();
+        let data = version.as_ref().map_or(&node.data, |v| &v.data);
+        let count = buffer.len().min(data.len().saturating_sub(from));
         if count > 0 {
-            buffer[..count].copy_from_slice(&node.data[from..from + count]);
+            buffer[..count].copy_from_slice(&data[from..from + count]);
         }
         if position.is_none() {
             self.state.position.store(
@@ -1057,13 +1204,14 @@ impl FileHandle for MemoryHandle {
                 Ordering::Relaxed,
             );
         }
-        node.atime_ms = now_ms();
+        if Arc::ptr_eq(data, &node.data) {
+            node.atime_ms = now_ms();
+        }
         Ok(count)
     }
 
     async fn write(&self, buffer: &[u8], position: Option<u64>) -> Result<usize> {
-        self.begin(true, "write")?;
-        let mut fs = self.fs.lock()?;
+        let mut fs = self.begin(true, "write")?;
         let handle_position = self.state.position.load(Ordering::Relaxed);
         let from = if self.flags.append {
             fs.nodes
@@ -1093,7 +1241,8 @@ impl FileHandle for MemoryHandle {
             .get_mut(&self.node)
             .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
         let start = checked_position(from)?;
-        node.data[start..start + buffer.len()].copy_from_slice(buffer);
+        let data = node.writable_data(node.data.len(), "write")?;
+        data[start..start + buffer.len()].copy_from_slice(buffer);
         if self.flags.append || position.is_none() {
             self.state.position.store(end, Ordering::Relaxed);
         }
@@ -1103,18 +1252,35 @@ impl FileHandle for MemoryHandle {
     }
 
     async fn stat(&self) -> Result<Stats> {
-        if self.state.closed.load(Ordering::Acquire) {
-            return Err(FsError::new(ErrorCode::Ebadf)
-                .with_syscall("fstat")
-                .with_path(&self.path));
+        let fs = self.open_state("fstat")?;
+        if let Some(version) = self.state.version.lock_recovered().as_ref() {
+            return Ok(version.stats.clone());
         }
-        let fs = self.fs.lock()?;
         MemoryFs::stat_locked(&fs, self.node, "fstat")
     }
 
+    async fn content_tag(&self) -> Result<Option<String>> {
+        let data = {
+            let fs = self.open_state("fstat")?;
+            let version = self.state.version.lock_recovered();
+            if let Some(pinned) = version.as_ref() {
+                Arc::clone(&pinned.data)
+            } else {
+                let node = fs
+                    .nodes
+                    .get(&self.node)
+                    .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+                if node.file_type() != FileType::File {
+                    return Ok(None);
+                }
+                Arc::clone(&node.data)
+            }
+        };
+        Ok(Some(data.content_tag()))
+    }
+
     async fn truncate(&self, length: u64) -> Result<()> {
-        self.begin(true, "ftruncate")?;
-        let mut fs = self.fs.lock()?;
+        let mut fs = self.begin(true, "ftruncate")?;
         MemoryFs::resize(&mut fs, self.node, length, "ftruncate")?;
         let node = fs
             .nodes
@@ -1126,8 +1292,7 @@ impl FileHandle for MemoryHandle {
     }
 
     async fn close(&self) -> Result<()> {
-        self.state.closed.store(true, Ordering::Release);
-        Ok(())
+        self.release()
     }
 }
 
@@ -1576,6 +1741,21 @@ impl FsDriver for MemoryFs {
         Self::stat_locked(&state, node, "stat")
     }
 
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        let (stats, data) = {
+            let state = self.lock()?;
+            let id = Self::resolve(&state, path, true, "stat")?;
+            let stats = Self::stat_locked(&state, id, "stat")?;
+            let data = stats.is_file().then(|| Arc::clone(&state.nodes[&id].data));
+            (stats, data)
+        };
+        Ok((stats, data.map(|file| file.content_tag())))
+    }
+
+    async fn content_tag(&self, path: &str) -> Result<Option<String>> {
+        Ok(self.stat_with_content_tag(path).await?.1)
+    }
+
     async fn lstat(&self, path: &str) -> Result<Stats> {
         let state = self.lock()?;
         let node = Self::resolve(&state, path, false, "lstat")?;
@@ -1599,11 +1779,22 @@ impl FsDriver for MemoryFs {
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
-        self.readdir_with_limit(path, None)
+        self.read_directory(path, usize::MAX, None)
+            .map(|(entries, _)| entries)
     }
 
     async fn readdir_bounded(&self, path: &str, max_entries: usize) -> Result<Vec<DirEntry>> {
-        self.readdir_with_limit(path, Some(max_entries))
+        self.read_directory(path, max_entries, None)
+            .map(|(entries, _)| entries)
+    }
+
+    async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.read_directory(path, max_entries, Some(page))
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
@@ -1650,13 +1841,13 @@ impl FsDriver for MemoryFs {
             append: false,
             exclusive: false,
         };
-        let (_handle, identity) = self.open_flags_locked(&mut state, &normalized, flags, 0o666)?;
+        let inode = Self::prepare_open(&mut state, &normalized, flags, 0o666)?;
         let node = state
             .nodes
-            .get_mut(&identity.ino)
+            .get_mut(&inode)
             .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
         let before = node.blocks();
-        node.data = content;
+        node.data = FileData::shared(content);
         node.mtime_ms = now_ms();
         node.ctime_ms = node.mtime_ms;
         let (after, linked) = (node.blocks(), node.nlink > 0);
@@ -1971,8 +2162,13 @@ impl MemoryFs {
         Ok(())
     }
 
-    fn readdir_with_limit(&self, path: &str, max_entries: Option<usize>) -> Result<Vec<DirEntry>> {
-        if max_entries == Some(0) {
+    fn read_directory(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: Option<DirectoryPage<'_>>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        if max_entries == 0 {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_syscall("scandir")
                 .with_path(normalize_path(path))
@@ -1980,40 +2176,43 @@ impl MemoryFs {
         }
         let mut state = self.lock()?;
         let node_id = Self::resolve(&state, path, true, "scandir")?;
-        let children = {
-            let node = state
-                .nodes
-                .get_mut(&node_id)
-                .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-            if !node.is_directory() {
-                return Err(FsError::new(ErrorCode::Enotdir)
-                    .with_syscall("scandir")
-                    .with_path(normalize_path(path)));
-            }
-            node.atime_ms = now_ms();
-            let mut children = Vec::new();
-            for (name, child) in node.children.iter() {
-                if max_entries.is_some_and(|limit| children.len() == limit) {
-                    return Err(FsError::new(ErrorCode::Eoverflow)
-                        .with_syscall("scandir")
-                        .with_path(normalize_path(path))
-                        .with_message("directory exceeds the configured entry limit"));
-                }
-                children.push((name.clone(), *child));
-            }
-            children
-        };
+        let node = state
+            .nodes
+            .get_mut(&node_id)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+        if !node.is_directory() {
+            return Err(FsError::new(ErrorCode::Enotdir)
+                .with_syscall("scandir")
+                .with_path(normalize_path(path)));
+        }
+        node.atime_ms = now_ms();
+        if node.children.order.len() > max_entries {
+            return Err(FsError::new(ErrorCode::Eoverflow)
+                .with_syscall("scandir")
+                .with_path(normalize_path(path))
+                .with_message("directory exceeds the configured entry limit"));
+        }
+        // Borrow the directory immutably for the rest of this lookup so
+        // constructing each entry can also borrow the child's file type.
+        let children = &state
+            .nodes
+            .get(&node_id)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?
+            .children;
         let parent_path = normalize_path(path);
-        let entries = children
-            .into_iter()
-            .filter_map(|(name, child)| {
-                state.nodes.get(&child).map(|node| DirEntry {
-                    name,
-                    parent_path: parent_path.clone(),
-                    file_type: node.file_type(),
-                })
+        let describe = |name: &String| {
+            let child = children.get(name)?;
+            state.nodes.get(child).map(|node| DirEntry {
+                name: name.clone(),
+                parent_path: parent_path.clone(),
+                file_type: node.file_type(),
             })
-            .collect();
-        Ok(entries)
+        };
+        if let Some(page) = page {
+            let (names, more) = page.select(&children.order, |name| name.as_str());
+            Ok((names.into_iter().filter_map(describe).collect(), more))
+        } else {
+            Ok((children.order.iter().filter_map(describe).collect(), false))
+        }
     }
 }

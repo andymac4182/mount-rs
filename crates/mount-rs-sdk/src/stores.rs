@@ -11,7 +11,7 @@ use mount_rs_core::Result;
 use mount_rs_core::diagnostics::profile::{Event, Span, add};
 use mount_rs_core::storage::InodeId;
 use mount_rs_core::storage::{
-    BlockId, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
+    BlockId, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
     ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState,
     DirectoryGrant, InodeMetadataSnapshot, InodeModeState, InodeVersion, LoadedInode,
     LoadedMetadata, MetadataStore, Namespace, NodeMetadata, WriterLease,
@@ -579,6 +579,10 @@ impl BlockStore for ErasedBlockStore {
         self.inner.durable()
     }
 
+    fn put_includes_flush_barrier(&self) -> bool {
+        self.inner.put_includes_flush_barrier()
+    }
+
     async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
         #[cfg(feature = "observability")]
         {
@@ -690,6 +694,26 @@ impl BlockStore for ErasedBlockStore {
         self.inner.read_into(id, offset, buffer).await
     }
 
+    fn read_batch_size(&self) -> usize {
+        self.inner.read_batch_size()
+    }
+
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        let mut profile = Span::new(Event::BlockGet);
+        let length = reads.iter().map(|read| read.buffer.len() as u64).sum();
+        profile.set_units(length);
+        #[cfg(feature = "observability")]
+        {
+            self.telemetry
+                .observe_fs("provider.blocks", "get", None, self.inner.read_batch(reads))
+                .await?;
+            self.telemetry.record_bytes("read", length);
+            return Ok(());
+        }
+        #[cfg(not(feature = "observability"))]
+        self.inner.read_batch(reads).await
+    }
+
     async fn flush(&self) -> Result<()> {
         let _profile = Span::new(Event::BlockFlush);
         #[cfg(feature = "observability")]
@@ -796,6 +820,7 @@ mod tests {
         let erased = ErasedBlockStore::new(inner, Telemetry::disabled());
         #[cfg(not(feature = "observability"))]
         let erased = ErasedBlockStore::new(inner);
+        assert!(!erased.put_includes_flush_barrier());
         assert_eq!(erased.prepare_concurrent_backing().await.unwrap(), id);
         erased.verify_concurrent_backing(id).await.unwrap();
         let different = ConcurrentBackingId::from_bytes([0x92; 16]).unwrap();
@@ -1208,6 +1233,7 @@ mod tests {
         let erased = ErasedBlockStore::new(inner, Telemetry::disabled());
         #[cfg(not(feature = "observability"))]
         let erased = ErasedBlockStore::new(inner);
+        assert!(erased.put_includes_flush_barrier());
         let error = erased
             .prepare_concurrent_backing()
             .await

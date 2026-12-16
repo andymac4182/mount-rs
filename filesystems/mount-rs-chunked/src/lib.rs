@@ -16,15 +16,16 @@ use mount_rs_core::chunking::{Chunker, FixedSizeChunker, from_config};
 use mount_rs_core::diagnostics::RequestTrace;
 use mount_rs_core::diagnostics::profile::{self, Event, Span};
 use mount_rs_core::driver::{
-    FileHandle, FsDriver, GuardedDirectoryEntry, GuardedMutation, GuardedMutationResult,
-    GuardedRead, GuardedReadResult, GuardedSetattr, ObservedEntry, PathGuard, PathIdentity,
-    StreamedFileWrite,
+    DirectoryPage, FileHandle, FsDriver, GuardedDirectoryEntry, GuardedMutation,
+    GuardedMutationResult, GuardedRead, GuardedReadResult, GuardedSetattr, ObservedEntry,
+    PathGuard, PathIdentity, StreamedFileWrite,
 };
 use mount_rs_core::error::{ErrorCode, FsError, Result};
 use mount_rs_core::handle::OpenFlags;
+use mount_rs_core::node_map::NodeSnapshot;
 use mount_rs_core::path::{is_path_inside, normalize_path, split_path};
 use mount_rs_core::storage::{
-    BlockExtent, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
+    BlockExtent, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
     ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DirectoryGrant, FileLayout, InodeId,
     InodeVersion, MetadataStore, NAMESPACE_FORMAT_VERSION, Namespace, NodeData, NodeMetadata,
     WriterLease,
@@ -68,12 +69,12 @@ const LIFECYCLE_STRIPES: usize = 16;
 // below caps each delay at 20 ms, so 128 attempts bound retry waiting to at
 // most about 2.6 seconds before reporting a known, uncommitted conflict.
 const MAX_CONCURRENT_CAS_RETRIES: usize = 128;
-/// Most block puts a streamed whole-file write keeps in flight. Blocks are
+/// Most block puts a single fixed-size write keeps in flight. Blocks are
 /// immutable and independent, so small chunks need not wait on each other,
 /// and a store that batches puts (SQLite) can commit many in one step.
-const STREAMED_WRITE_PUTS: usize = 64;
+const MAX_WRITE_PUTS: usize = 64;
 /// Most chunk bytes those puts may hold, since a store may copy each one.
-const STREAMED_WRITE_PUT_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_WRITE_PUT_BYTES: u64 = 8 * 1024 * 1024;
 const CAS_BACKOFF_INITIAL_MICROS: u64 = 250;
 const CAS_BACKOFF_MAX_MICROS: u64 = 20_000;
 // The W26 Ozone qualification uses 64 concurrent lifecycle workers. Start
@@ -347,6 +348,7 @@ impl std::ops::Deref for NamespaceRef {
 }
 
 enum ReadLayoutSnapshot {
+    Pinned(NodeSnapshot),
     Selected(Arc<NodeMetadata>),
     SharedNamespace {
         namespace: NamespaceRef,
@@ -358,6 +360,10 @@ enum ReadLayoutSnapshot {
 impl ReadLayoutSnapshot {
     fn layout(&self) -> Result<&FileLayout> {
         match self {
+            Self::Pinned(node) => match &node.data {
+                NodeData::File(layout) => Ok(layout),
+                _ => Err(FsError::backend("download inode is not a file")),
+            },
             Self::Selected(node) => match &node.data {
                 NodeData::File(layout) => Ok(layout),
                 _ => Err(FsError::backend("captured inode is not a file")),
@@ -405,6 +411,10 @@ struct StateCell {
     /// Written by every open; kept off the lines the fields above share,
     /// which every operation reads.
     next_fd: Padded<std::sync::atomic::AtomicU64>,
+    /// Versions in use between download frames. Registration holds a
+    /// lifecycle read permit. Reconciliation takes the exclusive permit
+    /// before enumerating these and the published namespace together.
+    downloads: mount_rs_core::park_cell::ParkCell<HashMap<u64, Arc<DownloadVersion>>>,
     /// Read access times awaiting publication, recorded without the mutex.
     atimes: PendingAtimes,
     /// True when `RuntimeState::pending_atime` holds entries the table
@@ -773,6 +783,7 @@ impl StateCell {
             handle_seq: std::sync::atomic::AtomicU64::new(0),
             retained: std::sync::atomic::AtomicU64::new(retained_filter(&state)),
             next_fd: Padded(std::sync::atomic::AtomicU64::new(3)),
+            downloads: Default::default(),
             atimes: PendingAtimes::new(),
             atime_overflow: AtomicBool::new(!state.pending_atime.is_empty()),
             mutex: mount_rs_core::park_cell::ParkCell::new(state),
@@ -794,11 +805,12 @@ impl StateCell {
     }
 
     fn allocate_fd(&self) -> Result<u64> {
-        let fd = self.next_fd.0.fetch_add(1, Ordering::Relaxed);
-        if fd == u64::MAX {
-            return Err(FsError::new(ErrorCode::Emfile).with_message("file descriptor overflow"));
-        }
-        Ok(fd)
+        // A live descriptor can be a download root. Never wrap to a
+        // previously issued number after reporting exhaustion.
+        self.next_fd
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |fd| fd.checked_add(1))
+            .map_err(|_| FsError::new(ErrorCode::Emfile).with_message("file descriptor overflow"))
     }
 
     fn lock(&self) -> std::result::Result<StateGuard<'_>, ()> {
@@ -859,6 +871,20 @@ impl StateGuard<'_> {
 
     fn has_open(&self, inode: InodeId) -> bool {
         self.guard.open_refs.contains_key(&inode) || self.cell.fast_refs.count(inode) > 0
+    }
+
+    fn release_open(&mut self, inode: InodeId, fast: bool) {
+        if fast {
+            self.cell.fast_refs.release(inode);
+        } else if let Some(count) = self.guard.open_refs.get_mut(&inode) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.guard.open_refs.remove(&inode);
+            }
+        }
+        if !self.has_open(inode) {
+            self.guard.orphans.remove(&inode);
+        }
     }
 
     fn open_count(&self, inode: InodeId) -> u64 {
@@ -1121,12 +1147,20 @@ enum MutationResult {
     Unit,
 }
 
+impl MutationResult {
+    fn committed(&self) -> bool {
+        matches!(
+            self,
+            Self::WholeFile(WholeFileMutationResult::Committed) | Self::Unit
+        )
+    }
+}
+
 enum WholeFileMutationResult {
     Committed,
     Conflict,
 }
 
-#[derive(Clone)]
 struct WholeFileMutation {
     path: String,
     inode: InodeId,
@@ -1151,6 +1185,12 @@ enum MutationRequest {
 }
 
 impl MutationRequest {
+    fn cancelled(&self) -> bool {
+        match self {
+            Self::WholeFile { reply, .. } | Self::Unlink { reply, .. } => reply.is_closed(),
+        }
+    }
+
     fn mark_committed(&self) {
         match self {
             Self::WholeFile { committed, .. } | Self::Unlink { committed, .. } => {
@@ -1444,6 +1484,14 @@ impl LeaseTrust {
     }
 }
 
+#[derive(Default)]
+enum ReuseWorker {
+    #[default]
+    Idle,
+    Running(tokio::task::JoinHandle<()>),
+    Stopped,
+}
+
 struct ChunkedInner<M, B>
 where
     M: MetadataStore,
@@ -1473,6 +1521,10 @@ where
     streamed: StreamedWrites,
     /// Optional idle-owner heartbeat; aborted under `lease_gate` on shutdown.
     lease_worker: arc_swap::ArcSwapOption<tokio::task::AbortHandle>,
+    /// Only installed for online reuse. Stop incoming block writers
+    /// before draining readers so GETs can run during the last fsyncs.
+    reuse_writes: std::sync::OnceLock<Box<mount_rs_core::drain_gate::DrainGate>>,
+    reuse_worker: mount_rs_core::turn_gate::TurnLock<ReuseWorker>,
 }
 
 /// The extents each in-progress streamed whole-file write has stored but not
@@ -1683,6 +1735,8 @@ where
                 streamed: StreamedWrites::default(),
                 mutations: MutationQueue::new(),
                 lease_worker: arc_swap::ArcSwapOption::empty(),
+                reuse_writes: Default::default(),
+                reuse_worker: Default::default(),
             }),
         };
         if let Some(path) = checkout {
@@ -2239,6 +2293,8 @@ where
                         streamed: StreamedWrites::default(),
                         mutations: MutationQueue::new(),
                         lease_worker: arc_swap::ArcSwapOption::empty(),
+                        reuse_writes: Default::default(),
+                        reuse_worker: Default::default(),
                     }),
                 });
             }
@@ -2325,6 +2381,8 @@ where
                 streamed: StreamedWrites::default(),
                 mutations: MutationQueue::new(),
                 lease_worker: arc_swap::ArcSwapOption::empty(),
+                reuse_writes: Default::default(),
+                reuse_worker: Default::default(),
             }),
         };
 
@@ -2477,6 +2535,19 @@ where
             self.lock_state()?.closed = true;
             return Ok(());
         }
+        // The scan callback is synchronous and never persists state.
+        // Join the worker so it cannot prolong the volume lock on reopen.
+        {
+            let mut slot = self.inner.reuse_worker.lock().await;
+            if let ReuseWorker::Running(worker) = &mut *slot {
+                // Keep the handle in the slot until joined. A cancelled
+                // shutdown leaves the next caller able to finish the join.
+                worker.abort();
+                let _ = worker.await;
+            }
+            // Never let a new worker start while the lease drains below.
+            *slot = ReuseWorker::Stopped;
+        }
         // Wait for any in-flight heartbeat renewal before cancelling it, so a
         // renewal is never abandoned with an unknown outcome.
         {
@@ -2555,7 +2626,8 @@ where
     /// The writer lease and operation gate exclude concurrent publications in
     /// this filesystem. The grace period additionally protects blocks from a
     /// crashed or ambiguous publication in another process. Open unlinked
-    /// files remain roots until their final handle closes.
+    /// files and versions selected for downloads remain roots until their
+    /// final handle closes.
     pub async fn reconcile_blocks(&self, grace: Duration) -> Result<BlockReconcileReport> {
         if self.inner.options.concurrent_writes {
             return Err(FsError::new(ErrorCode::Enotsup)
@@ -2575,7 +2647,97 @@ where
         drop(gate_profile);
         self.validate_lease().await?;
         self.drain_writeback().await?;
-        let (namespace, _) = self.snapshot()?;
+        let (_, live) = self.block_roots()?;
+        self.inner.blocks.reconcile(&live, grace).await
+    }
+
+    /// Service a local provider's coalesced space requests. The callback
+    /// must verify its *own* current lease and durable revision and must
+    /// not perform I/O. Only a provider with an exclusive volume lock
+    /// and no other references may recycle immediately after this scan.
+    /// The receiver closes when its backing provider is dropped.
+    pub fn start_block_reuse(
+        &self,
+        mut requests: tokio::sync::mpsc::Receiver<()>,
+        recycle: impl Fn(&WriterLease, u64, BTreeSet<mount_rs_core::storage::BlockId>) -> Result<()>
+        + Send
+        + 'static,
+    ) -> Result<()> {
+        let options = &self.inner.options;
+        if options.concurrent_writes
+            || options.writeback
+            || options.inode_updates
+            || options.delegated
+        {
+            return Err(FsError::enotsup(
+                "local block reuse requires synchronous exclusive ownership",
+            ));
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
+            FsError::new(ErrorCode::Einval)
+                .with_message("local block reuse requires a Tokio runtime")
+        })?;
+        let weak = Arc::downgrade(&self.inner);
+        let mut worker = self
+            .inner
+            .reuse_worker
+            .try_lock()
+            .ok_or_else(|| FsError::new(ErrorCode::Ebusy))?;
+        self.health()?;
+        if !matches!(*worker, ReuseWorker::Idle) {
+            return Err(FsError::new(ErrorCode::Ebusy));
+        }
+        self.inner.reuse_writes.get_or_init(Default::default);
+        *worker = ReuseWorker::Running(runtime.spawn(async move {
+            while requests.recv().await.is_some() {
+                let Some(inner) = weak.upgrade() else { break };
+                let fs = Self { inner };
+                // Wait for this drive's block writers to finish while
+                // still allowing readers to use the published revision.
+                let writers = fs.inner.reuse_writes.get().expect("installed before spawn");
+                let _writers = writers.write().await;
+                // Same lock order and root set as explicit reconciliation.
+                // Drain optimistic writes and reads before taking the gate.
+                // Keep the heartbeat from replacing the lease under a scan.
+                let _lifecycle = fs.inner.lifecycle.write().await;
+                let _gate = fs.inner.gate.lock().await;
+                let _lease = fs.inner.lease_gate.lock().await;
+                // A second request queued during the drain covers work
+                // already included in this scan. Requests arriving during
+                // or after the scan must still trigger a new pass.
+                let _ = requests.try_recv();
+                let Ok((revision, live)) = fs.block_roots() else {
+                    break;
+                };
+                let Some(lease) = fs.current_lease() else {
+                    break;
+                };
+                if let Err(error) = recycle(&lease, revision, live) {
+                    // A lapse during a scan is recoverable at the normal
+                    // lease boundary. Never recycle under a stale token.
+                    if error.code != ErrorCode::Estale {
+                        fs.fail_closed(with_context(error, "block-reuse", None));
+                        break;
+                    }
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    // Only a scheduling aid. The lifecycle gate below always provides
+    // exclusion, even for writers already running when reuse starts.
+    // Take this permit before lifecycle and hold it through publication.
+    async fn admit_reuse_writer(&self) -> Option<mount_rs_core::drain_gate::DrainShared<'_>> {
+        match self.inner.reuse_writes.get() {
+            Some(writers) => Some(writers.read().await),
+            None => None,
+        }
+    }
+
+    // Requires both the lifecycle write guard and the operation gate.
+    fn block_roots(&self) -> Result<(u64, BTreeSet<mount_rs_core::storage::BlockId>)> {
+        let (namespace, revision) = self.snapshot()?;
         // The namespace is a private copy: scan it without the state lock,
         // which is only needed for the retained inodes. The lifecycle and
         // operation gates held above keep both from changing in between.
@@ -2588,7 +2750,20 @@ where
             }
         }
         self.inner.streamed.collect_roots(&mut live);
-        self.inner.blocks.reconcile(&live, grace).await
+        // Close can remove roots while the lifecycle gate is held. Keep
+        // the registry lock out of the (possibly large) extent scans.
+        let downloads: Vec<_> = self
+            .inner
+            .state
+            .downloads
+            .lock_recovered()
+            .values()
+            .cloned()
+            .collect();
+        for version in downloads {
+            collect_block_roots_from_node(&version.node, &mut live);
+        }
+        Ok((revision, live))
     }
 
     pub fn failed(&self) -> bool {
@@ -2701,6 +2876,15 @@ where
         }
         if state.closed {
             return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
+        }
+        Ok(())
+    }
+
+    // A retained inode skips lookup in the published namespace. Honor
+    // its failure/close barrier anyway, including after block I/O.
+    fn check_download_runtime(&self) -> Result<()> {
+        if self.inner.state.locked_reads.load(Ordering::Acquire) {
+            self.check_inode_runtime()?;
         }
         Ok(())
     }
@@ -2874,16 +3058,7 @@ where
                     .write_at_serial(inode, path, buffer, position, append)
                     .await;
             };
-            let layout = match &original.data {
-                NodeData::File(layout) => layout,
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, "write", path));
-                }
-                NodeData::Special => return Err(error_with_path(ErrorCode::Enxio, "write", path)),
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, "write", path));
-                }
-            };
+            let layout = write_layout(&original, path)?;
             let start = if append {
                 original.stats.size
             } else {
@@ -2909,8 +3084,10 @@ where
             )
             .await?;
             self.flush_mutation_blocks().await?;
-            let mut node = (*original).clone();
-            node.data = NodeData::File(layout);
+            let mut node = NodeMetadata {
+                stats: original.stats.clone(),
+                data: NodeData::File(layout),
+            };
             set_file_size(&mut node.stats, size);
             touch_modified(&mut node.stats, true)?;
             let _gate = self.inner.gate.lock().await;
@@ -3110,7 +3287,7 @@ where
             } else {
                 rewrite_layout(&self.inner.blocks, &empty, 0, 0, data, size, path).await?
             };
-            self.inner.blocks.flush().await?;
+            self.flush_mutation_blocks().await?;
             let mut node = (*original).clone();
             node.data = NodeData::File(layout);
             set_file_size(&mut node.stats, size);
@@ -3217,7 +3394,7 @@ where
                 self.lock_state()?.orphans.insert(inode, node);
                 return Ok(());
             };
-            self.inner.blocks.flush().await?;
+            self.flush_mutation_blocks().await?;
             match self.publish_selected_node(inode, expected, node).await {
                 Ok(()) => return Ok(()),
                 Err(error) if error.code == ErrorCode::Eagain => {
@@ -3393,6 +3570,40 @@ where
         self.ensure_operation_lease().await
     }
 
+    async fn read_directory(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: Option<DirectoryPage<'_>>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        if max_entries == 0 {
+            return Err(error_with_path(ErrorCode::Einval, "scandir", path)
+                .with_message("directory entry limit must be positive"));
+        }
+        let normalized = normalize_path(path);
+        if self.lock_free_reads() && self.inner.options.atime_policy == AtimePolicy::NoAtime {
+            self.read_lease(false).await?;
+            let namespace = self.read_view()?;
+            let (_, entries, more) = list_directory(&namespace, &normalized, max_entries, page)?;
+            return Ok((entries, more));
+        }
+        let gate_profile = Span::new(Event::GateWait);
+        let _gate = self.inner.gate.lock().await;
+        drop(gate_profile);
+        self.ensure_operation_lease().await?;
+        let (mut namespace, revision) = self.snapshot()?;
+        let (inode, entries, more) = list_directory(&namespace, &normalized, max_entries, page)?;
+        if !self.inner.options.concurrent_writes
+            && self.inner.options.atime_policy != AtimePolicy::NoAtime
+        {
+            if let Some(node) = namespace.nodes.get_mut(&inode) {
+                node.stats.atime_ms = now_ms();
+            }
+            self.publish_namespace(revision, namespace, false).await?;
+        }
+        Ok((entries, more))
+    }
+
     /// Committed namespace for a read-only operation, shared rather than
     /// copied. Pending read atimes are not folded in: callers that return
     /// stats overlay them with `overlay_atime`.
@@ -3451,18 +3662,36 @@ where
         Ok(())
     }
 
-    fn view_stats(
+    /// Resolve once so the size, timestamps and entity tag can describe
+    /// the same committed inode even when a replacement races the lookup.
+    async fn inspect_path<T>(
         &self,
-        namespace: &Namespace,
-        inode: InodeId,
-        syscall: &str,
         path: &str,
-    ) -> Result<Stats> {
-        let mut stats = namespace
+        follow: bool,
+        inspect: impl FnOnce(InodeId, &NodeMetadata) -> Result<T>,
+    ) -> Result<T> {
+        let _gate = if self.lock_free_reads() {
+            self.read_lease(true).await?;
+            None
+        } else {
+            let gate_profile = Span::new(Event::GateWait);
+            let gate = self.inner.gate.lock().await;
+            drop(gate_profile);
+            self.validate_lease().await?;
+            Some(gate)
+        };
+        let namespace = self.read_view()?;
+        let syscall = if follow { "stat" } else { "lstat" };
+        let inode = resolve(&namespace, path, follow, syscall)?;
+        let node = namespace
             .nodes
             .get(&inode)
-            .map(|node| node.stats.clone())
             .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, path))?;
+        inspect(inode, node)
+    }
+
+    fn view_stats(&self, inode: InodeId, node: &NodeMetadata) -> Result<Stats> {
+        let mut stats = node.stats.clone();
         self.overlay_atime(inode, &mut stats)?;
         Ok(stats)
     }
@@ -3649,7 +3878,7 @@ where
     }
 
     async fn flush_mutation_blocks(&self) -> Result<()> {
-        if self.inner.options.writeback {
+        if self.inner.options.writeback || self.inner.blocks.put_includes_flush_barrier() {
             return Ok(());
         }
         self.inner.blocks.flush().await
@@ -3662,6 +3891,11 @@ where
         blocks_flushed: bool,
     ) -> Result<u64> {
         if !self.inner.options.writeback {
+            // Handle creation and other namespace changes also reach this
+            // path without a preceding mutation batch. Avoid queuing behind
+            // unrelated writes when every acknowledged put is already safe
+            // to publish. A writeback drain calls the durable path directly.
+            let blocks_flushed = blocks_flushed || self.inner.blocks.put_includes_flush_barrier();
             return self
                 .publish_namespace_durable(expected_revision, namespace, blocks_flushed)
                 .await;
@@ -4111,6 +4345,7 @@ where
     }
 
     async fn apply_mutation_batch(&self, requests: Vec<MutationRequest>) {
+        let mut trace = RequestTrace::new("chunked", "apply_batch");
         let gate_profile = Span::new(Event::GateWait);
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
@@ -4137,77 +4372,37 @@ where
             let mut responses = Vec::with_capacity(requests.len());
 
             for request in &requests {
-                match request {
-                    MutationRequest::WholeFile {
-                        mutation, reply, ..
-                    } => {
-                        if reply.is_closed() {
-                            responses.push(None);
-                            continue;
-                        }
-                        let mut mutation = (**mutation).clone();
-                        // An exclusive owner made every publication since
-                        // this request was prepared, and the checks below
-                        // re-read from the current namespace everything the
-                        // request depends on: the path still naming the same
-                        // inode with an unchanged layout, or still naming
-                        // nothing. Its prepared blocks depend only on the
-                        // bytes and the chunker, so an older revision alone
-                        // is no reason to send it down the replay path.
-                        if mutation.expected_revision != revision
-                            && !self.inner.options.concurrent_writes
-                            && !self.inner.options.delegated
-                            && (!mutation.new_inode
-                                || mutation.layout.chunker == namespace.default_chunker)
-                        {
-                            mutation.expected_revision = revision;
-                        }
-                        // Same-revision creates can share one batch. A
-                        // remote CAS loss invalidates prepared inode/layout
-                        // assumptions, so those requests report Conflict
-                        // and take the caller's full replay path.
-                        if mutation.new_inode && mutation.expected_revision == revision {
-                            mutation.inode = namespace.next_inode;
-                        }
-                        let mut candidate = namespace.clone();
-                        let result = apply_whole_file_mutation(
-                            &mut candidate,
-                            revision,
-                            &mutation,
-                            self.inner.options.concurrent_writes,
-                        );
-                        match result {
-                            Ok(WholeFileMutationResult::Committed) => {
-                                namespace = candidate;
-                                changed = true;
-                                responses.push(Some(Ok(MutationResult::WholeFile(
-                                    WholeFileMutationResult::Committed,
-                                ))));
-                            }
-                            Ok(WholeFileMutationResult::Conflict) => responses.push(Some(Ok(
-                                MutationResult::WholeFile(WholeFileMutationResult::Conflict),
-                            ))),
-                            Err(error) => responses.push(Some(Err(error))),
-                        }
-                    }
-                    MutationRequest::Unlink { path, reply, .. } => {
-                        if reply.is_closed() {
-                            responses.push(None);
-                            continue;
-                        }
-                        let mut candidate = namespace.clone();
-                        match apply_unlink_mutation(self, &mut candidate, path) {
-                            Ok(()) => {
-                                namespace = candidate;
-                                changed = true;
-                                responses.push(Some(Ok(MutationResult::Unit)));
-                            }
-                            Err(error) => responses.push(Some(Err(error))),
-                        }
-                    }
+                if request.cancelled() {
+                    responses.push(None);
+                    continue;
                 }
+                let result = match request {
+                    MutationRequest::WholeFile { mutation, .. } => apply_whole_file_mutation(
+                        &mut namespace,
+                        revision,
+                        mutation,
+                        &self.inner.options,
+                    )
+                    .map(MutationResult::WholeFile),
+                    MutationRequest::Unlink { path, .. } => {
+                        // A failed unlink can leave a half-detached inode.
+                        // Only a batch needs a copy to protect its other
+                        // requests. A lone failure discards the snapshot.
+                        let mut copy = (requests.len() > 1).then(|| namespace.clone());
+                        let candidate = copy.as_mut().unwrap_or(&mut namespace);
+                        apply_unlink_mutation(self, candidate, path).map(|()| {
+                            if let Some(next) = copy {
+                                namespace = next;
+                            }
+                            MutationResult::Unit
+                        })
+                    }
+                };
+                changed |= result.as_ref().is_ok_and(MutationResult::committed);
+                responses.push(Some(result));
             }
 
+            trace.stage("applied", format_args!("requests={}", requests.len()));
             if changed {
                 match self.publish_namespace(revision, namespace, true).await {
                     Ok(_) => {}
@@ -4230,15 +4425,10 @@ where
                     }
                 }
             }
+            trace.finish(format_args!("requests={}", requests.len()));
             for (request, response) in requests.into_iter().zip(responses) {
                 if let Some(response) = response {
-                    let committed = matches!(
-                        response,
-                        Ok(
-                            MutationResult::WholeFile(WholeFileMutationResult::Committed)
-                                | MutationResult::Unit
-                        )
-                    );
+                    let committed = response.as_ref().is_ok_and(MutationResult::committed);
                     if committed {
                         request.mark_committed();
                     }
@@ -4327,10 +4517,13 @@ where
         path: &str,
         buffer: &mut [u8],
         position: u64,
+        version: Option<&NodeSnapshot>,
     ) -> Result<usize> {
         let _lifecycle = self.inner.lifecycle.read().await;
         if self.lock_free_reads() {
-            return self.read_at_exclusive(inode, path, buffer, position).await;
+            return self
+                .read_at_exclusive(inode, path, buffer, position, version)
+                .await;
         }
         let (layout, original, orphan, size, count) = {
             let gate_profile = Span::new(Event::GateWait);
@@ -4341,7 +4534,15 @@ where
             } else {
                 self.ensure_operation_lease().await?;
             }
-            let (layout, original, orphan, size) = if self.inner.options.inode_updates {
+            let (layout, original, orphan, size) = if let Some(version) = version {
+                self.check_download_runtime()?;
+                (
+                    ReadLayoutSnapshot::Pinned(version.clone()),
+                    None,
+                    false,
+                    version.stats.size,
+                )
+            } else if self.inner.options.inode_updates {
                 let state = self.lock_state()?;
                 if let Some(node) = state.orphans.get(&inode) {
                     let NodeData::File(layout) = &node.data else {
@@ -4467,6 +4668,9 @@ where
         } else {
             self.ensure_operation_lease().await?;
         }
+        if version.is_some() {
+            self.check_download_runtime()?;
+        }
         if self.inner.options.concurrent_writes
             || self.inner.options.atime_policy == AtimePolicy::NoAtime
         {
@@ -4482,11 +4686,10 @@ where
             }
             return Ok(count);
         }
+        let original = version.map(|v| &**v).or(original.as_ref());
         let (namespace, _) = self.snapshot()?;
         if namespace.nodes.get(&inode).is_some_and(|node| {
-            original
-                .as_ref()
-                .is_some_and(|original| write_base_unchanged(node, original))
+            original.is_some_and(|original| write_base_unchanged(node, original))
         }) {
             let atime_ms = now_ms();
             let mut state = self.lock_state()?;
@@ -4496,9 +4699,7 @@ where
                 .and_modify(|pending| *pending = (*pending).max(atime_ms))
                 .or_insert(atime_ms);
         } else if let Some(node) = self.lock_state()?.orphans.get_mut(&inode)
-            && original
-                .as_ref()
-                .is_some_and(|original| write_base_unchanged(node, original))
+            && original.is_some_and(|original| write_base_unchanged(node, original))
         {
             node.stats.atime_ms = now_ms();
         }
@@ -4516,23 +4717,33 @@ where
         path: &str,
         buffer: &mut [u8],
         position: u64,
+        version: Option<&NodeSnapshot>,
     ) -> Result<usize> {
         self.read_lease(false).await?;
-        let shared = self.inner.state.published().and_then(|namespace| {
-            let size = match namespace.nodes.get(&inode) {
-                Some(node) if matches!(node.data, NodeData::File(_)) => node.stats.size,
-                // Orphans and non-files are classified under the mutex.
-                _ => return None,
-            };
+        let shared = if let Some(version) = version {
+            self.check_download_runtime()?;
             Some((
-                ReadLayoutSnapshot::SharedNamespace {
-                    namespace: NamespaceRef::Published(namespace),
-                    inode,
-                },
+                ReadLayoutSnapshot::Pinned(version.clone()),
                 false,
-                size,
+                version.stats.size,
             ))
-        });
+        } else {
+            self.inner.state.published().and_then(|namespace| {
+                let size = match namespace.nodes.get(&inode) {
+                    Some(node) if matches!(node.data, NodeData::File(_)) => node.stats.size,
+                    // Orphans and non-files are classified under the mutex.
+                    _ => return None,
+                };
+                Some((
+                    ReadLayoutSnapshot::SharedNamespace {
+                        namespace: NamespaceRef::Published(namespace),
+                        inode,
+                    },
+                    false,
+                    size,
+                ))
+            })
+        };
         let (layout, orphan, size) = if let Some(shared) = shared {
             shared
         } else {
@@ -4592,23 +4803,25 @@ where
             .await?;
         }
         self.read_lease(false).await?;
+        if version.is_some() {
+            self.check_download_runtime()?;
+        }
         if self.inner.options.atime_policy == AtimePolicy::NoAtime || count == 0 {
             return Ok(count);
         }
         // The access is recorded for the next publication to fold in. That
         // publication only forgets times it actually carried, so recording
         // neither waits for one in progress nor needs the state mutex.
-        if !orphan
-            && let ReadLayoutSnapshot::SharedNamespace { namespace, .. } = &layout
-            && let Some(original) = namespace.nodes.get(&inode)
+        let original = match &layout {
+            ReadLayoutSnapshot::SharedNamespace { namespace, .. } => namespace.nodes.get(&inode),
+            ReadLayoutSnapshot::Pinned(version) => Some(&**version),
+            _ => None,
+        };
+        if let Some(original) = original
             && let Some(current) = self.inner.state.published()
             // Record the access only if the bytes returned still describe the
             // file: a concurrent rewrite owns the newer timestamps.
-            && (Arc::ptr_eq(namespace, &current)
-                || current
-                    .nodes
-                    .get(&inode)
-                    .is_some_and(|node| write_base_unchanged(node, original)))
+            && current.nodes.get(&inode).is_some_and(|node| write_base_unchanged(node, original))
             && self.inner.state.atimes.record(inode, now_ms())
         {
             return Ok(count);
@@ -4626,18 +4839,14 @@ where
             }
             return Ok(count);
         }
-        let ReadLayoutSnapshot::SharedNamespace { namespace, .. } = &layout else {
+        let Some(original) = original else {
             return Ok(count);
         };
-        let Some(original) = namespace.nodes.get(&inode) else {
-            return Ok(count);
-        };
-        if Arc::ptr_eq(namespace, &state.namespace)
-            || state
-                .namespace
-                .nodes
-                .get(&inode)
-                .is_some_and(|node| write_base_unchanged(node, original))
+        if state
+            .namespace
+            .nodes
+            .get(&inode)
+            .is_some_and(|node| write_base_unchanged(node, original))
         {
             state.record_atime(inode, now_ms());
         } else if let Some(node) = state.orphans.get_mut(&inode)
@@ -4656,41 +4865,34 @@ where
         position: u64,
         append: bool,
     ) -> Result<(usize, u64)> {
+        let _writers = self.admit_reuse_writer().await;
         let _lifecycle = self.inner.lifecycle.read().await;
         if self.inner.options.inode_updates {
             return self
                 .write_selected_inode(inode, path, buffer, position, append)
                 .await;
         }
-        let (layout, original, orphan, start, end, new_size) = {
+        let (original, orphan) = {
             let gate_profile = Span::new(Event::GateWait);
             let _gate = self.inner.gate.lock().await;
             drop(gate_profile);
             self.ensure_operation_lease().await?;
             let (namespace, _) = self.read_view_at_revision()?;
-            let (node, orphan) = self.node_snapshot(&namespace, inode, "write", path)?;
-            let layout = match &node.data {
-                NodeData::File(layout) => layout.clone(),
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, "write", path));
-                }
-                NodeData::Special => return Err(error_with_path(ErrorCode::Enxio, "write", path)),
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, "write", path));
-                }
-            };
-            let start = if append { node.stats.size } else { position };
-            let input_length = u64::try_from(buffer.len())
-                .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let end = start
-                .checked_add(input_length)
-                .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-            if buffer.is_empty() {
-                return Ok((0, start));
-            }
-            let new_size = node.stats.size.max(end);
-            (layout, node, orphan, start, end, new_size)
+            self.node_snapshot(&namespace, inode, "write", path)?
         };
+        let layout = write_layout(&original, path)?;
+        let start = if append {
+            original.stats.size
+        } else {
+            position
+        };
+        let end = start
+            .checked_add(buffer.len() as u64)
+            .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
+        if buffer.is_empty() {
+            return Ok((0, start));
+        }
+        let new_size = original.stats.size.max(end);
 
         // Block reads/writes are immutable and can safely overlap while the
         // metadata commit remains serialized below. The captured node is
@@ -4698,7 +4900,7 @@ where
         // replacement or unlink cannot be lost.
         let new_layout = rewrite_layout(
             &self.inner.blocks,
-            &layout,
+            layout,
             original.stats.size,
             start,
             buffer,
@@ -4790,16 +4992,7 @@ where
             self.ensure_operation_lease().await?;
             let (mut namespace, revision) = self.snapshot()?;
             let (node, orphan) = self.node_snapshot(&namespace, inode, "write", path)?;
-            let layout = match &node.data {
-                NodeData::File(layout) => layout.clone(),
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, "write", path));
-                }
-                NodeData::Special => return Err(error_with_path(ErrorCode::Enxio, "write", path)),
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, "write", path));
-                }
-            };
+            let layout = write_layout(&node, path)?;
             let start = if append { node.stats.size } else { position };
             let input_length = u64::try_from(buffer.len())
                 .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
@@ -4812,7 +5005,7 @@ where
             let new_size = node.stats.size.max(end);
             let new_layout = rewrite_layout(
                 &self.inner.blocks,
-                &layout,
+                layout,
                 node.stats.size,
                 start,
                 buffer,
@@ -4859,10 +5052,13 @@ where
     }
 
     async fn write_file_atomic(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut trace = RequestTrace::new("chunked", "whole_write");
         let normalized = normalize_path(path);
+        let _writers = self.admit_reuse_writer().await;
         let _lifecycle = self.inner.lifecycle.read().await;
         if self.inner.options.inode_updates && self.replace_selected_file(&normalized, data).await?
         {
+            trace.finish(format_args!("bytes={} selected=true", data.len()));
             return Ok(());
         }
         let preparation = self.begin_mutation_preparation();
@@ -4873,7 +5069,7 @@ where
         // concurrent whole-file preparations can overlap; lease renewal has
         // its own gate because it may perform a provider mutation.
         self.ensure_operation_lease().await?;
-        let (layout, original, inode, expected_revision, new_inode) = {
+        let (chunker, original, inode, expected_revision, new_inode) = {
             // Preparation only reads: share the snapshot rather than copy a
             // namespace that the batch runner will copy again to publish.
             let (namespace, revision) = self.read_view_at_revision()?;
@@ -4884,8 +5080,8 @@ where
                     .nodes
                     .get(&inode)
                     .ok_or_else(|| error_with_path(ErrorCode::Estale, "open", &entry.path))?;
-                let layout = match &node.data {
-                    NodeData::File(layout) => layout.clone(),
+                let chunker = match &node.data {
+                    NodeData::File(layout) => layout.chunker.clone(),
                     NodeData::Directory { .. } => {
                         return Err(error_with_path(ErrorCode::Eisdir, "open", &entry.path));
                     }
@@ -4896,7 +5092,7 @@ where
                         return Err(error_with_path(ErrorCode::Eio, "open", &entry.path));
                     }
                 };
-                (layout, Some(node.clone()), inode, revision, false)
+                (chunker, Some(node.clone()), inode, revision, false)
             } else {
                 let parent = namespace
                     .nodes
@@ -4905,26 +5101,21 @@ where
                 if !matches!(parent.data, NodeData::Directory { .. }) {
                     return Err(error_with_path(ErrorCode::Enotdir, "open", &entry.path));
                 }
-                let inode = namespace.next_inode;
-                let original = new_file_node(
-                    inode,
-                    S_IFREG | (0o666 & !namespace.umask & 0o7777),
-                    namespace.default_uid,
-                    namespace.default_gid,
+                (
                     namespace.default_chunker.clone(),
-                );
-                let layout = match &original.data {
-                    NodeData::File(layout) => layout.clone(),
-                    _ => unreachable!("new_file_node must create a regular file"),
-                };
-                (layout, None, inode, revision, true)
+                    None,
+                    namespace.next_inode,
+                    revision,
+                    true,
+                )
             }
         };
 
         let empty_layout = FileLayout {
-            chunker: layout.chunker.clone(),
+            chunker,
             extents: Vec::new(),
         };
+        trace.stage("prepared", format_args!("bytes={}", data.len()));
         let new_layout = if data.is_empty() {
             empty_layout
         } else {
@@ -4944,12 +5135,14 @@ where
         // selected chunker. A known namespace CAS miss can reuse this flushed
         // immutable layout after rebasing the path and inode metadata.
         let replay_layout = new_layout.clone();
+        trace.stage("blocks", format_args!(""));
         if !data.is_empty() {
             self.flush_mutation_blocks()
                 .await
                 .map_err(|error| with_context(error, "block-flush", Some(&normalized)))?;
         }
 
+        trace.stage("flushed", format_args!(""));
         let mutation = WholeFileMutation {
             path: normalized.clone(),
             inode,
@@ -4966,7 +5159,10 @@ where
         // response; otherwise the first runner would wait on itself.
         preparation.release();
         match self.submit_whole_file_mutation(mutation).await {
-            Ok(WholeFileMutationResult::Committed) => return Ok(()),
+            Ok(WholeFileMutationResult::Committed) => {
+                trace.finish(format_args!("bytes={}", data.len()));
+                return Ok(());
+            }
             Ok(WholeFileMutationResult::Conflict) => {}
             Err(error)
                 if self.inner.options.concurrent_writes && error.code == ErrorCode::Eagain => {}
@@ -4980,13 +5176,16 @@ where
         // process stopped between the two publications.
         let data_length = u64::try_from(data.len())
             .map_err(|_| error_with_path(ErrorCode::Efbig, "write", &normalized))?;
+        trace.stage("replay", format_args!(""));
         self.write_file_atomic_concurrent_replay(
             &normalized,
             Some(data),
             data_length,
             replay_layout,
         )
-        .await
+        .await?;
+        trace.finish(format_args!("bytes={data_length} replayed=true"));
+        Ok(())
     }
 
     /// A prepared whole-file batch can lose its CAS to an unrelated writer.
@@ -5227,15 +5426,16 @@ where
         if kind.is_special() {
             return Err(error_with_path(ErrorCode::Enxio, "open", &entry.path));
         }
+        // Reserve a descriptor before acquiring a reference. A racing
+        // publication can leave a gap, but no failed open strands a pin.
+        let fd = cell.allocate_fd()?;
         // Count the reference first, then confirm nothing decided this
         // inode's fate in between. If the sequence is unchanged, `namespace`
         // was the committed one throughout and every later decision sees the
         // reference.
         let fast = shared && !cell.may_be_retained(inode) && cell.fast_refs.acquire(inode);
         let settled = fast && epoch == Some(cell.handle_seq.load(Ordering::SeqCst));
-        let fd = if settled {
-            cell.allocate_fd()?
-        } else {
+        if !settled {
             let mut state = self.lock_state()?;
             // A fast reference taken during a publication may be what kept
             // the unlinked inode alive; opening it then is this open ordered
@@ -5246,16 +5446,16 @@ where
             let admitted = if !present {
                 Ok(None)
             } else if !fast {
-                Self::allocate_fd_locked(&mut state, inode).map(Some)
+                Self::register_open(&mut state, inode).map(Some)
             } else if let Some(error) = &state.failure {
                 Err(error.clone())
             } else if state.closed {
                 Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"))
             } else {
-                cell.allocate_fd().map(Some)
+                Ok(Some(()))
             };
             match admitted {
-                Ok(Some(fd)) => fd,
+                Ok(Some(())) => {}
                 other => {
                     if fast {
                         cell.fast_refs.release(inode);
@@ -5263,7 +5463,7 @@ where
                     return other.map(|_| None);
                 }
             }
-        };
+        }
         Ok(Some((
             Arc::new(ChunkedHandle {
                 filesystem: self.clone(),
@@ -5279,12 +5479,7 @@ where
         )))
     }
 
-    fn allocate_fd(&self, inode: InodeId) -> Result<u64> {
-        let mut state = self.lock_state()?;
-        Self::allocate_fd_locked(&mut state, inode)
-    }
-
-    fn allocate_fd_locked(state: &mut StateGuard<'_>, inode: InodeId) -> Result<u64> {
+    fn register_open(state: &mut StateGuard<'_>, inode: InodeId) -> Result<()> {
         if let Some(error) = &state.failure {
             return Err(error.clone());
         }
@@ -5300,9 +5495,8 @@ where
             .ok_or_else(|| {
                 FsError::new(ErrorCode::Emfile).with_message("open reference overflow")
             })?;
-        let fd = state.cell.allocate_fd()?;
         state.open_refs.insert(inode, next_count);
-        Ok(fd)
+        Ok(())
     }
 
     /// Called with `inner.gate` held after the handle is marked closed. The
@@ -5311,15 +5505,7 @@ where
     async fn close_inode_after_gate(&self, inode: InodeId) -> Result<()> {
         let should_reap = {
             let mut state = self.lock_state()?;
-            if let Some(count) = state.open_refs.get_mut(&inode) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    state.open_refs.remove(&inode);
-                }
-            }
-            if !state.has_open(inode) {
-                state.orphans.remove(&inode);
-            }
+            state.release_open(inode, false);
             if (self.inner.options.concurrent_writes && !self.inner.options.delegated)
                 || state.failure.is_some()
                 || state.closed
@@ -5715,6 +5901,9 @@ where
                 inode
             };
 
+            // Publication can truncate or create a file. Detect descriptor
+            // exhaustion first and only register a live handle on success.
+            let fd = self.inner.state.allocate_fd()?;
             let changed = entry.node.is_none() || flags.truncate;
             if changed {
                 trace.stage(
@@ -5740,7 +5929,7 @@ where
                         let node = namespace.nodes.get(&inode).cloned().ok_or_else(|| {
                             error_with_path(ErrorCode::Estale, "open", &entry.path)
                         })?;
-                        self.inner.blocks.flush().await?;
+                        self.flush_mutation_blocks().await?;
                         self.publish_selected_node(inode, expected, node)
                             .await
                             .map(|()| revision)
@@ -5778,7 +5967,7 @@ where
                     }
                 }
             }
-            let fd = self.allocate_fd(inode)?;
+            Self::register_open(&mut self.lock_state()?, inode)?;
             trace.finish(format_args!("attempt={attempt} inode={inode} fd={fd}"));
             return Ok((
                 Arc::new(ChunkedHandle {
@@ -5800,7 +5989,19 @@ where
     }
 }
 
+fn write_layout<'a>(node: &'a NodeMetadata, path: &str) -> Result<&'a FileLayout> {
+    match &node.data {
+        NodeData::File(layout) => Ok(layout),
+        NodeData::Directory { .. } => Err(error_with_path(ErrorCode::Eisdir, "write", path)),
+        NodeData::Special => Err(error_with_path(ErrorCode::Enxio, "write", path)),
+        NodeData::Symlink { .. } => Err(error_with_path(ErrorCode::Eio, "write", path)),
+    }
+}
+
 fn write_base_unchanged(current: &NodeMetadata, original: &NodeMetadata) -> bool {
+    if std::ptr::eq(current, original) {
+        return true;
+    }
     current.stats.ino == original.stats.ino
         && current.stats.size == original.stats.size
         && match (&current.data, &original.data) {
@@ -5856,9 +6057,28 @@ where
     gate: mount_rs_core::drain_gate::DrainGate,
 }
 
+struct DownloadVersion {
+    node: NodeSnapshot,
+    // The pending timestamp overlay can change with a replacement.
+    atime_ms: i64,
+}
+
+impl DownloadVersion {
+    fn stats(&self) -> Stats {
+        let mut stats = self.node.stats.clone();
+        stats.atime_ms = self.atime_ms;
+        stats
+    }
+}
+
 /// Cursor and lifecycle of one open handle. Writers of either field hold the
 /// handle gate exclusively; positional reads only load `closed`.
 struct HandleState {
+    // The registry owns the layout so close can release it even when
+    // the caller retains this handle. Frames can look it up without
+    // locking the registry. A released version must never fall back to
+    // the current inode.
+    version: std::sync::OnceLock<std::sync::Weak<DownloadVersion>>,
     position: std::sync::atomic::AtomicU64,
     closed: AtomicBool,
     /// Whether this handle's open reference is counted in `FastRefs` rather
@@ -5873,14 +6093,46 @@ impl HandleState {
 
     fn new_with(fast_ref: bool) -> Self {
         Self {
+            version: std::sync::OnceLock::new(),
             position: std::sync::atomic::AtomicU64::new(0),
             closed: AtomicBool::new(false),
             fast_ref: AtomicBool::new(fast_ref),
         }
     }
 
+    fn download(&self) -> Result<Option<Arc<DownloadVersion>>> {
+        self.version
+            .get()
+            .map(|weak| weak.upgrade().ok_or_else(|| FsError::new(ErrorCode::Ebadf)))
+            .transpose()
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+}
+
+impl<M: MetadataStore, B: BlockStore> ChunkedHandle<M, B> {
+    fn mark_closed(&self) {
+        self.state.closed.store(true, Ordering::Release);
+        let inner = &self.filesystem.inner;
+        if self.state.version.get().is_some() {
+            inner.state.downloads.lock_recovered().remove(&self.fd);
+        }
+    }
+}
+
+impl<M: MetadataStore, B: BlockStore> Drop for ChunkedHandle<M, B> {
+    fn drop(&mut self) {
+        // A cancelled caller can abandon a handle before close starts.
+        // Release its local roots just as a cancelled close does. A
+        // durable orphan still needs the usual gated publication.
+        if !self.state.is_closed() {
+            self.mark_closed();
+            if let Ok(mut state) = self.filesystem.inner.state.lock() {
+                state.release_open(self.inode, self.state.fast_ref.load(Ordering::Acquire));
+            }
+        }
     }
 }
 
@@ -5922,13 +6174,97 @@ where
         Some(self.fd)
     }
 
+    fn write_requires_completion(&self) -> bool {
+        true
+    }
+
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        let _handle = self.gate.write().await;
+        self.check_open(false, "read")?;
+        if self.flags.write {
+            return Ok(None);
+        }
+        let fs = &self.filesystem;
+        let _lifecycle = fs.inner.lifecycle.read().await;
+        let _gate = if fs.lock_free_reads() {
+            fs.read_lease(true).await?;
+            None
+        } else {
+            let gate = fs.inner.gate.lock().await;
+            if fs.inner.options.inode_updates {
+                fs.refresh_selected_inode(self.inode).await?;
+            } else {
+                fs.validate_lease().await?;
+            }
+            Some(gate)
+        };
+        self.check_generation("fstat")?;
+        if let Some(version) = self.state.download()? {
+            fs.check_download_runtime()?;
+            return Ok(Some(version.stats()));
+        }
+        let version = if fs.lock_free_reads()
+            && let Some(node) = fs
+                .inner
+                .state
+                .published()
+                .and_then(|view| view.nodes.snapshot_node(&self.inode))
+        {
+            node
+        } else {
+            let state = fs.lock_state()?;
+            if let Some(error) = &state.failure {
+                return Err(error.clone());
+            }
+            if state.closed {
+                return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
+            }
+            if let Some(node) = state.orphans.get(&self.inode) {
+                node.clone().into()
+            } else if let Some(node) = state.selected_inodes.get(&self.inode) {
+                (**node).clone().into()
+            } else {
+                state
+                    .namespace
+                    .nodes
+                    .snapshot_node(&self.inode)
+                    .ok_or_else(|| error_with_path(ErrorCode::Estale, "fstat", &self.path))?
+            }
+        };
+        if !matches!(version.data, NodeData::File(_)) {
+            return Ok(None);
+        }
+        let mut stats = version.stats.clone();
+        fs.overlay_atime(self.inode, &mut stats)?;
+        self.state.version.get_or_init(|| {
+            let version = Arc::new(DownloadVersion {
+                node: version,
+                atime_ms: stats.atime_ms,
+            });
+            let weak = Arc::downgrade(&version);
+            fs.inner
+                .state
+                .downloads
+                .lock_recovered()
+                .insert(self.fd, version);
+            weak
+        });
+        Ok(Some(stats))
+    }
+
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
         if let Some(from) = position {
             let _shared = self.gate.read().await;
             self.check_open(false, "read")?;
             return self
                 .filesystem
-                .read_at(self.inode, &self.path, buffer, from)
+                .read_at(
+                    self.inode,
+                    &self.path,
+                    buffer,
+                    from,
+                    self.state.download()?.as_ref().map(|version| &version.node),
+                )
                 .await;
         }
         let _gate = self.gate.write().await;
@@ -5936,7 +6272,13 @@ where
         let from = position.unwrap_or(current);
         let count = self
             .filesystem
-            .read_at(self.inode, &self.path, buffer, from)
+            .read_at(
+                self.inode,
+                &self.path,
+                buffer,
+                from,
+                self.state.download()?.as_ref().map(|version| &version.node),
+            )
             .await?;
         if position.is_none() {
             let next = current
@@ -5983,6 +6325,10 @@ where
             self.filesystem.validate_lease().await?;
             Some(gate)
         };
+        if let Some(version) = self.state.download()? {
+            self.filesystem.check_download_runtime()?;
+            return Ok(version.stats());
+        }
         self.filesystem.stat_inode(self.inode, "fstat", &self.path)
     }
 
@@ -5999,6 +6345,10 @@ where
             self.filesystem.validate_lease().await?;
             Some(gate)
         };
+        if let Some(version) = self.state.download()? {
+            self.filesystem.check_download_runtime()?;
+            return Ok(layout_tag(&version.node));
+        }
         self.filesystem
             .inode_content_tag(self.inode, "fstat", &self.path)
     }
@@ -6057,7 +6407,7 @@ where
                 // read it meanwhile.
                 cell.fast_refs.release(self.inode);
                 if cell.handle_seq.load(Ordering::SeqCst) == epoch {
-                    self.state.closed.store(true, Ordering::Release);
+                    self.mark_closed();
                     return Ok(());
                 }
                 // A publication overlapped and may have kept the inode for
@@ -6080,18 +6430,8 @@ where
                         .get(&self.inode)
                         .is_some_and(|node| node.stats.nlink == 0));
             if !reaps {
-                self.state.closed.store(true, Ordering::Release);
-                if fast {
-                    cell.fast_refs.release(self.inode);
-                } else if let Some(count) = filesystem.open_refs.get_mut(&self.inode) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        filesystem.open_refs.remove(&self.inode);
-                    }
-                }
-                if last {
-                    filesystem.orphans.remove(&self.inode);
-                }
+                self.mark_closed();
+                filesystem.release_open(self.inode, fast);
                 return Ok(());
             }
         }
@@ -6111,7 +6451,7 @@ where
             if self.state.is_closed() {
                 return Ok(());
             }
-            self.state.closed.store(true, Ordering::Release);
+            self.mark_closed();
         }
         self.filesystem.close_inode_after_gate(self.inode).await
     }
@@ -6176,7 +6516,7 @@ where
             rest = &rest[take..];
             if self.carry.len() == self.chunk_size {
                 extents.extend(
-                    store_streamed_chunks(
+                    store_fixed_chunks(
                         self.fs.inner.blocks.as_ref(),
                         &self.path,
                         file_offset,
@@ -6191,7 +6531,7 @@ where
         }
         let whole = rest.len() - rest.len() % self.chunk_size;
         extents.extend(
-            store_streamed_chunks(
+            store_fixed_chunks(
                 self.fs.inner.blocks.as_ref(),
                 &self.path,
                 file_offset,
@@ -6234,6 +6574,7 @@ where
             .and_then(|added| self.length.checked_add(added))
             .ok_or_else(|| self.too_big())?;
         let fs = self.fs.clone();
+        let _writers = fs.admit_reuse_writer().await;
         let _lifecycle = fs.inner.lifecycle.read().await;
         fs.health()?;
         self.broken = true;
@@ -6252,11 +6593,12 @@ where
         // Held through the publication, so reconciliation (which takes the
         // write side) cannot run between taking this write's blocks out of
         // the registry and publishing the layout that names them.
+        let _writers = fs.admit_reuse_writer().await;
         let _lifecycle = fs.inner.lifecycle.read().await;
         fs.health()?;
         let size = u64::try_from(self.chunk_size).map_err(|_| self.too_big())?;
         let tail_offset = self.length - self.carry.len() as u64;
-        let tail = store_streamed_chunks(
+        let tail = store_fixed_chunks(
             fs.inner.blocks.as_ref(),
             &self.path,
             tail_offset,
@@ -6286,26 +6628,38 @@ where
 /// Store consecutive chunks starting at `start`, `size` bytes apart, a
 /// bounded number at a time, and return their extents in file order. All-zero
 /// chunks are left as holes, as a handle write leaves them.
-async fn store_streamed_chunks<'a, B: BlockStore + ?Sized>(
+async fn store_fixed_chunks<'a, B: BlockStore + ?Sized>(
     blocks: &B,
     path: &str,
     start: u64,
     size: u64,
-    chunks: impl Iterator<Item = &'a [u8]>,
+    mut chunks: impl Iterator<Item = &'a [u8]> + Send,
 ) -> Result<Vec<BlockExtent>> {
-    let in_flight = usize::try_from(STREAMED_WRITE_PUT_BYTES / size.max(1))
+    // Single-chunk writes need neither a batch nor a join future.
+    if matches!(chunks.size_hint().1, Some(0 | 1)) {
+        let Some(first) = chunks.next() else {
+            return Ok(Vec::new());
+        };
+        return Ok(store_fixed_chunk(blocks, path, start, first)
+            .await?
+            .into_iter()
+            .collect());
+    }
+    let mut chunks = chunks.peekable();
+    let in_flight = usize::try_from(MAX_WRITE_PUT_BYTES / size.max(1))
         .unwrap_or(usize::MAX)
-        .clamp(1, STREAMED_WRITE_PUTS);
+        .clamp(1, MAX_WRITE_PUTS);
     let mut extents = Vec::new();
     let mut batch = Vec::with_capacity(in_flight);
     let mut file_offset = start;
-    let mut chunks = chunks.peekable();
     while chunks.peek().is_some() {
         batch.clear();
         for chunk in chunks.by_ref().take(in_flight) {
-            batch.push(store_streamed_chunk(blocks, path, file_offset, chunk));
+            batch.push(store_fixed_chunk(blocks, path, file_offset, chunk));
+            // At the end of a sparse file a short final chunk can fit
+            // even when advancing by another full chunk would overflow.
             file_offset = file_offset
-                .checked_add(size)
+                .checked_add(chunk.len() as u64)
                 .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
         }
         let stored = futures_util::future::try_join_all(batch.drain(..)).await?;
@@ -6314,7 +6668,7 @@ async fn store_streamed_chunks<'a, B: BlockStore + ?Sized>(
     Ok(extents)
 }
 
-async fn store_streamed_chunk<B: BlockStore + ?Sized>(
+async fn store_fixed_chunk<B: BlockStore + ?Sized>(
     blocks: &B,
     path: &str,
     file_offset: u64,
@@ -6766,53 +7120,83 @@ where
     }
 
     async fn stat(&self, path: &str) -> Result<Stats> {
-        let _gate = if self.lock_free_reads() {
-            self.read_lease(true).await?;
-            None
-        } else {
-            let gate_profile = Span::new(Event::GateWait);
-            let gate = self.inner.gate.lock().await;
-            drop(gate_profile);
-            self.validate_lease().await?;
-            Some(gate)
+        self.inspect_path(path, true, |inode, node| self.view_stats(inode, node))
+            .await
+    }
+
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        self.inspect_path(path, true, |inode, node| {
+            Ok((self.view_stats(inode, node)?, layout_tag(node)))
+        })
+        .await
+    }
+
+    async fn read_file_snapshot(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<mount_rs_core::FileReadSnapshot>> {
+        if !self.lock_free_reads()
+            || self.inner.options.atime_policy != AtimePolicy::NoAtime
+            || self.inner.options.read_lease_cache_window.is_zero()
+        {
+            return Ok(None);
+        }
+        // The read holds the lifecycle gate through block I/O. Reconciliation
+        // cannot remove the blocks until the bytes are owned, even if an
+        // unlink races the read. A multi-frame download instead needs a
+        // handle and a registered version between reads.
+        let Some(_lifecycle) = self.inner.lifecycle.try_read() else {
+            return Ok(None);
         };
-        let namespace = self.read_view()?;
-        let inode = resolve(&namespace, path, true, "stat")?;
-        self.view_stats(&namespace, inode, "stat", path)
+        let node = {
+            if !self.lease_is_cached() {
+                return Ok(None);
+            }
+            let Some(view) = self.inner.state.published() else {
+                return Ok(None);
+            };
+            let inode = resolve(&view, path, false, "lstat")?;
+            let Some(node) = view.nodes.snapshot_node(&inode) else {
+                return Ok(None);
+            };
+            node
+        };
+        let NodeData::File(layout) = &node.data else {
+            return Ok(None);
+        };
+        let size = node.stats.size;
+        if size > max_bytes as u64 {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; size as usize];
+        read_layout_into(
+            &self.inner.blocks,
+            layout,
+            size,
+            0,
+            &mut bytes,
+            path,
+            "read",
+        )
+        .await?;
+        self.read_lease(false).await?;
+        self.check_download_runtime()?;
+        Ok(Some(mount_rs_core::FileReadSnapshot {
+            stats: node.stats.clone(),
+            content_tag: layout_tag(&node),
+            bytes,
+        }))
     }
 
     async fn content_tag(&self, path: &str) -> Result<Option<String>> {
-        let _gate = if self.lock_free_reads() {
-            self.read_lease(true).await?;
-            None
-        } else {
-            let gate = self.inner.gate.lock().await;
-            self.validate_lease().await?;
-            Some(gate)
-        };
-        let namespace = self.read_view()?;
-        let inode = resolve(&namespace, path, true, "stat")?;
-        namespace
-            .nodes
-            .get(&inode)
-            .map(layout_tag)
-            .ok_or_else(|| error_with_path(ErrorCode::Estale, "stat", path))
+        self.inspect_path(path, true, |_, node| Ok(layout_tag(node)))
+            .await
     }
 
     async fn lstat(&self, path: &str) -> Result<Stats> {
-        let _gate = if self.lock_free_reads() {
-            self.read_lease(true).await?;
-            None
-        } else {
-            let gate_profile = Span::new(Event::GateWait);
-            let gate = self.inner.gate.lock().await;
-            drop(gate_profile);
-            self.validate_lease().await?;
-            Some(gate)
-        };
-        let namespace = self.read_view()?;
-        let inode = resolve(&namespace, path, false, "lstat")?;
-        self.view_stats(&namespace, inode, "lstat", path)
+        self.inspect_path(path, false, |inode, node| self.view_stats(inode, node))
+            .await
     }
 
     async fn statfs(&self, path: &str) -> Result<StatsFs> {
@@ -6856,99 +7240,24 @@ where
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
-        if self.lock_free_reads() && self.inner.options.atime_policy == AtimePolicy::NoAtime {
-            self.read_lease(false).await?;
-            let namespace = self.read_view()?;
-            return list_directory(&namespace, &normalize_path(path), usize::MAX);
-        }
-        let gate_profile = Span::new(Event::GateWait);
-        let _gate = self.inner.gate.lock().await;
-        drop(gate_profile);
-        self.ensure_operation_lease().await?;
-        let (mut namespace, revision) = self.snapshot()?;
-        let normalized = normalize_path(path);
-        let inode = resolve(&namespace, &normalized, true, "scandir")?;
-        let node = namespace
-            .nodes
-            .get(&inode)
-            .ok_or_else(|| error_with_path(ErrorCode::Estale, "scandir", &normalized))?;
-        let entries = match &node.data {
-            NodeData::Directory { entries } => entries.clone(),
-            _ => return Err(error_with_path(ErrorCode::Enotdir, "scandir", &normalized)),
-        };
-        let result = entries
-            .into_iter()
-            .filter_map(|entry| {
-                namespace.nodes.get(&entry.inode).map(|node| DirEntry {
-                    name: entry.name,
-                    parent_path: normalized.clone(),
-                    file_type: FileType::from_mode(node.stats.mode),
-                })
-            })
-            .collect();
-        if self.inner.options.concurrent_writes
-            || self.inner.options.atime_policy == AtimePolicy::NoAtime
-        {
-            return Ok(result);
-        }
-        if let Some(node) = namespace.nodes.get_mut(&inode) {
-            node.stats.atime_ms = now_ms();
-        }
-        self.publish_namespace(revision, namespace, false).await?;
-        Ok(result)
+        self.read_directory(path, usize::MAX, None)
+            .await
+            .map(|(entries, _)| entries)
     }
 
     async fn readdir_bounded(&self, path: &str, max_entries: usize) -> Result<Vec<DirEntry>> {
-        if max_entries == 0 {
-            return Err(error_with_path(ErrorCode::Einval, "scandir", path)
-                .with_message("directory entry limit must be positive"));
-        }
-        if self.lock_free_reads() && self.inner.options.atime_policy == AtimePolicy::NoAtime {
-            self.read_lease(false).await?;
-            let namespace = self.read_view()?;
-            return list_directory(&namespace, &normalize_path(path), max_entries);
-        }
-        let gate_profile = Span::new(Event::GateWait);
-        let _gate = self.inner.gate.lock().await;
-        drop(gate_profile);
-        self.ensure_operation_lease().await?;
-        let (mut namespace, revision) = self.snapshot()?;
-        let normalized = normalize_path(path);
-        let inode = resolve(&namespace, &normalized, true, "scandir")?;
-        let node = namespace
-            .nodes
-            .get(&inode)
-            .ok_or_else(|| error_with_path(ErrorCode::Estale, "scandir", &normalized))?;
-        let entries = match &node.data {
-            NodeData::Directory { entries } => entries,
-            _ => return Err(error_with_path(ErrorCode::Enotdir, "scandir", &normalized)),
-        };
-        let mut result = Vec::new();
-        for entry in entries {
-            if result.len() == max_entries {
-                return Err(
-                    error_with_path(ErrorCode::Eoverflow, "scandir", &normalized)
-                        .with_message("directory exceeds the configured entry limit"),
-                );
-            }
-            if let Some(node) = namespace.nodes.get(&entry.inode) {
-                result.push(DirEntry {
-                    name: entry.name.clone(),
-                    parent_path: normalized.clone(),
-                    file_type: FileType::from_mode(node.stats.mode),
-                });
-            }
-        }
-        if self.inner.options.concurrent_writes
-            || self.inner.options.atime_policy == AtimePolicy::NoAtime
-        {
-            return Ok(result);
-        }
-        if let Some(node) = namespace.nodes.get_mut(&inode) {
-            node.stats.atime_ms = now_ms();
-        }
-        self.publish_namespace(revision, namespace, false).await?;
-        Ok(result)
+        self.read_directory(path, max_entries, None)
+            .await
+            .map(|(entries, _)| entries)
+    }
+
+    async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.read_directory(path, max_entries, Some(page)).await
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
@@ -7050,6 +7359,7 @@ where
 
     async fn unlink(&self, path: &str) -> Result<()> {
         let normalized = normalize_path(path);
+        let _writers = self.admit_reuse_writer().await;
         let _lifecycle = self.inner.lifecycle.read().await;
         self.submit_unlink_mutation(normalized).await
     }
@@ -7263,16 +7573,18 @@ where
         error_with_path(ErrorCode::Enoent, "rename", &old_normalized)
             .with_dest(new_normalized.clone())
     })?;
+    // Resolve the destination first, as in memfs. Renaming a directory
+    // to itself is a no-op even at the root, but the root can never move.
+    let to = walk(namespace, &new_normalized, false, "rename", 0)?;
+    if to.node == Some(source) {
+        return Ok(());
+    }
     if source == namespace.root {
         return Err(error_with_path(
             ErrorCode::Einval,
             "rename",
             &old_normalized,
         ));
-    }
-    let to = walk(namespace, &new_normalized, false, "rename", 0)?;
-    if to.node == Some(source) {
-        return Ok(());
     }
     let source_is_dir = namespace
         .nodes
@@ -7559,52 +7871,64 @@ fn mutation_reply(request: MutationRequest, result: Result<MutationResult>) -> b
     }
 }
 
+/// Apply to the unpublished batch snapshot. A conflict or error must
+/// leave it unchanged so that other requests can still commit.
 fn apply_whole_file_mutation(
     namespace: &mut Namespace,
     current_revision: u64,
     mutation: &WholeFileMutation,
-    concurrent: bool,
+    options: &ChunkedOptions,
 ) -> Result<WholeFileMutationResult> {
+    let concurrent = options.concurrent_writes;
+    // An exclusive owner can reuse prepared bytes across its own revisions
+    // after rechecking the path and layout below. A changed default chunker
+    // on create or another owner's publication requires a full replay.
+    let revision_matches = current_revision == mutation.expected_revision
+        || (!concurrent
+            && !options.delegated
+            && (!mutation.new_inode || mutation.layout.chunker == namespace.default_chunker));
     if mutation.new_inode {
         let entry = walk(namespace, &mutation.path, true, "open", 0)?;
-        if current_revision != mutation.expected_revision
-            || namespace.next_inode != mutation.inode
-            || entry.node.is_some()
-        {
+        if !revision_matches || entry.node.is_some() {
             return Ok(WholeFileMutationResult::Conflict);
         }
-        namespace.next_inode = namespace
-            .next_inode
+        // Earlier creates in this batch may have taken the inode that
+        // was available during preparation.
+        let inode = namespace.next_inode;
+        let next = inode
             .checked_add(1)
             .ok_or_else(|| error_with_path(ErrorCode::Eoverflow, "open", &mutation.path))?;
-        let node = new_file_node(
-            mutation.inode,
+        let mut node = new_file_node(
+            inode,
             S_IFREG | (0o666 & !namespace.umask & 0o7777),
             namespace.default_uid,
             namespace.default_gid,
             namespace.default_chunker.clone(),
         );
-        namespace.nodes.insert(mutation.inode, node);
-        add_entry(
+        node.data = NodeData::File(mutation.layout.clone());
+        set_file_size(&mut node.stats, mutation.data_length);
+        touch_modified(&mut node.stats, concurrent)?;
+        if namespace.nodes.contains_key(&inode) {
+            return Err(error_with_path(ErrorCode::Eio, "open", &mutation.path));
+        }
+        namespace.nodes.insert(inode, node);
+        if let Err(error) = add_entry(
             namespace,
             entry.parent,
             entry.name,
-            mutation.inode,
+            inode,
             "open",
             &entry.path,
             concurrent,
-        )?;
-        let target = namespace
-            .nodes
-            .get_mut(&mutation.inode)
-            .ok_or_else(|| error_with_path(ErrorCode::Estale, "write", &mutation.path))?;
-        target.data = NodeData::File(mutation.layout.clone());
-        set_file_size(&mut target.stats, mutation.data_length);
-        touch_modified(&mut target.stats, concurrent)?;
+        ) {
+            namespace.nodes.remove(&inode);
+            return Err(error);
+        }
+        namespace.next_inode = next;
         return Ok(WholeFileMutationResult::Committed);
     }
 
-    if current_revision != mutation.expected_revision {
+    if !revision_matches {
         return Ok(WholeFileMutationResult::Conflict);
     }
     // A same-batch unlink or rename can leave the old inode as a concurrent
@@ -7627,9 +7951,9 @@ fn apply_whole_file_mutation(
     {
         return Ok(WholeFileMutationResult::Conflict);
     }
+    touch_modified(&mut target.stats, concurrent)?;
     target.data = NodeData::File(mutation.layout.clone());
     set_file_size(&mut target.stats, mutation.data_length);
-    touch_modified(&mut target.stats, concurrent)?;
     Ok(WholeFileMutationResult::Committed)
 }
 
@@ -8115,7 +8439,8 @@ fn list_directory(
     namespace: &Namespace,
     normalized: &str,
     max_entries: usize,
-) -> Result<Vec<DirEntry>> {
+    page: Option<DirectoryPage<'_>>,
+) -> Result<(InodeId, Vec<DirEntry>, bool)> {
     let inode = resolve(namespace, normalized, true, "scandir")?;
     let node = namespace
         .nodes
@@ -8124,21 +8449,27 @@ fn list_directory(
     let NodeData::Directory { entries } = &node.data else {
         return Err(error_with_path(ErrorCode::Enotdir, "scandir", normalized));
     };
-    let mut result = Vec::with_capacity(entries.len().min(max_entries));
-    for entry in entries {
-        if result.len() == max_entries {
-            return Err(error_with_path(ErrorCode::Eoverflow, "scandir", normalized)
-                .with_message("directory exceeds the configured entry limit"));
-        }
-        if let Some(node) = namespace.nodes.get(&entry.inode) {
-            result.push(DirEntry {
-                name: entry.name.clone(),
-                parent_path: normalized.to_owned(),
-                file_type: FileType::from_mode(node.stats.mode),
-            });
-        }
+    if entries.len() > max_entries {
+        return Err(error_with_path(ErrorCode::Eoverflow, "scandir", normalized)
+            .with_message("directory exceeds the configured entry limit"));
     }
-    Ok(result)
+    let describe = |entry: &mount_rs_core::storage::DirectoryEntry| {
+        namespace.nodes.get(&entry.inode).map(|node| DirEntry {
+            name: entry.name.clone(),
+            parent_path: normalized.to_owned(),
+            file_type: FileType::from_mode(node.stats.mode),
+        })
+    };
+    if let Some(page) = page {
+        let (names, more) = page.select(entries, |entry| &entry.name);
+        Ok((
+            inode,
+            names.into_iter().filter_map(describe).collect(),
+            more,
+        ))
+    } else {
+        Ok((inode, entries.iter().filter_map(describe).collect(), false))
+    }
 }
 
 fn resolve(
@@ -8177,15 +8508,20 @@ fn add_entry(
     if entries.iter().any(|entry| entry.name == name) {
         return Err(error_with_path(ErrorCode::Eexist, syscall, path));
     }
-    entries.push(mount_rs_core::storage::DirectoryEntry { name, inode });
-    if is_directory {
-        parent_node.stats.nlink = parent_node
+    // Validate every fallible change before publishing a directory entry.
+    // A failed batched create must leave the parent unchanged.
+    let links = if is_directory {
+        parent_node
             .stats
             .nlink
             .checked_add(1)
-            .ok_or_else(|| error_with_path(ErrorCode::Emlink, syscall, path))?;
-    }
+            .ok_or_else(|| error_with_path(ErrorCode::Emlink, syscall, path))?
+    } else {
+        parent_node.stats.nlink
+    };
     touch_modified(&mut parent_node.stats, concurrent)?;
+    parent_node.stats.nlink = links;
+    entries.push(mount_rs_core::storage::DirectoryEntry { name, inode });
     Ok(())
 }
 
@@ -8273,60 +8609,61 @@ fn trim_extents(extents: &mut Vec<BlockExtent>, length: u64) -> Result<()> {
     Ok(())
 }
 
+/// Both inputs are sorted. Copy the two surviving runs once, trimming
+/// extents that straddle the replaced interval (even a single extent
+/// spanning both ends). Gaps in the replacement must stay holes.
 fn replace_extent_range(
-    extents: &mut Vec<BlockExtent>,
+    extents: &[BlockExtent],
     start: u64,
     end: u64,
-    replacement: Option<BlockExtent>,
-) -> Result<()> {
-    if start >= end {
-        return Err(
-            FsError::new(ErrorCode::Einval).with_message("invalid extent replacement range")
-        );
+    replacement: Vec<BlockExtent>,
+) -> Result<Vec<BlockExtent>> {
+    if extents.is_empty() {
+        return Ok(replacement);
     }
-    let capacity = extents
-        .len()
-        .checked_add(usize::from(replacement.is_some()))
-        .ok_or_else(|| FsError::new(ErrorCode::Enomem).with_message("extent list is too large"))?;
-    let mut kept = Vec::with_capacity(capacity);
-    for extent in extents.drain(..) {
-        let extent_end = extent
-            .file_offset
-            .checked_add(extent.length)
-            .ok_or_else(|| {
-                FsError::new(ErrorCode::Eio).with_message("file extent range overflow")
-            })?;
-        if extent_end <= start || extent.file_offset >= end {
-            kept.push(extent);
-            continue;
-        }
-        if extent.file_offset < start {
-            let length = start - extent.file_offset;
-            kept.push(BlockExtent {
-                file_offset: extent.file_offset,
-                block: extent.block.clone(),
-                block_offset: extent.block_offset,
-                length,
-            });
-        }
-        if extent_end > end {
-            let delta = end - extent.file_offset;
+    let before = extents.partition_point(|extent| extent.file_offset < start);
+    let after = extents.partition_point(|extent| extent.file_offset < end);
+    let mut kept = Vec::new();
+    kept.try_reserve_exact(before + replacement.len() + (extents.len() - after) + 1)
+        .map_err(|_| FsError::new(ErrorCode::Enomem).with_message("extent list is too large"))?;
+    kept.extend_from_slice(&extents[..before]);
+    if let Some(left) = kept.last_mut() {
+        left.length = left.length.min(start - left.file_offset);
+    }
+    kept.extend(replacement);
+    if let Some(right) = extents[..after].last() {
+        let removed = end - right.file_offset;
+        if removed < right.length {
             kept.push(BlockExtent {
                 file_offset: end,
-                block: extent.block,
-                block_offset: extent.block_offset.checked_add(delta).ok_or_else(|| {
+                block: right.block.clone(),
+                block_offset: right.block_offset.checked_add(removed).ok_or_else(|| {
                     FsError::new(ErrorCode::Eio).with_message("block range overflow")
                 })?,
-                length: extent_end - end,
+                length: right.length - removed,
             });
         }
     }
-    if let Some(replacement) = replacement {
-        kept.push(replacement);
-    }
-    kept.sort_by_key(|extent| extent.file_offset);
-    *extents = kept;
-    Ok(())
+    kept.extend_from_slice(&extents[after..]);
+    Ok(kept)
+}
+
+async fn preserved_chunk<B: BlockStore>(
+    blocks: &Arc<B>,
+    layout: &FileLayout,
+    old_size: u64,
+    start: u64,
+    length: usize,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let mut chunk = Vec::new();
+    chunk
+        .try_reserve_exact(length)
+        .map_err(|_| error_with_path(ErrorCode::Enomem, "write", path))?;
+    chunk.resize(length, 0);
+    let _profile = Span::new(Event::RewriteRead).units(length as u64);
+    read_layout_into(blocks, layout, old_size, start, &mut chunk, path, "write").await?;
+    Ok(chunk)
 }
 
 async fn read_layout_into<B: BlockStore>(
@@ -8349,7 +8686,21 @@ async fn read_layout_into<B: BlockStore>(
     let first = layout
         .extents
         .partition_point(|extent| extent.file_offset.saturating_add(extent.length) <= position);
-    for extent in &layout.extents[first..] {
+    let extents = &layout.extents[first..];
+    // Keep one-block reads allocation-free here. Limit the work queued by
+    // any one read, even if a provider advertises a larger preferred size.
+    let batch_size = if extents
+        .get(1)
+        .is_some_and(|next| next.file_offset < end.min(file_size))
+    {
+        blocks.read_batch_size().clamp(1, 8)
+    } else {
+        1
+    };
+    let mut reads = Vec::with_capacity(if batch_size == 1 { 0 } else { batch_size });
+    let mut remaining = buffer;
+    let mut consumed = 0;
+    for extent in extents {
         if extent.file_offset >= end {
             break;
         }
@@ -8372,15 +8723,41 @@ async fn read_layout_into<B: BlockStore>(
             .map_err(|_| error_with_path(ErrorCode::Eio, syscall, path))?;
         let destination_offset = usize::try_from(start - position)
             .map_err(|_| error_with_path(ErrorCode::Efbig, syscall, path))?;
-        let destination = destination_offset
-            .checked_add(copy_length)
-            .and_then(|destination_end| buffer.get_mut(destination_offset..destination_end))
+        // Extents cannot overlap. Split off each disjoint destination,
+        // leaving the intervening holes zeroed and out of the read batch.
+        let (destination, rest) = destination_offset
+            .checked_sub(consumed)
+            .and_then(|gap| remaining.get_mut(gap..))
+            .and_then(|tail| tail.split_at_mut_checked(copy_length))
             .ok_or_else(|| {
                 error_with_path(ErrorCode::Eio, syscall, path)
                     .with_message("block extent exceeds immutable block length")
             })?;
+        remaining = rest;
+        consumed = destination_offset + copy_length;
+        if batch_size == 1 {
+            blocks
+                .read_into(&extent.block, source_offset, destination)
+                .await
+                .map_err(|error| with_context(error, syscall, Some(path)))?;
+        } else {
+            reads.push(BlockRead {
+                id: &extent.block,
+                offset: source_offset,
+                buffer: destination,
+            });
+            if reads.len() == batch_size {
+                blocks
+                    .read_batch(&mut reads)
+                    .await
+                    .map_err(|error| with_context(error, syscall, Some(path)))?;
+                reads.clear();
+            }
+        }
+    }
+    if !reads.is_empty() {
         blocks
-            .read_into(&extent.block, source_offset, destination)
+            .read_batch(&mut reads)
             .await
             .map_err(|error| with_context(error, syscall, Some(path)))?;
     }
@@ -8404,6 +8781,17 @@ async fn read_layout_all<B: BlockStore>(
     Ok(bytes)
 }
 
+fn fixed_chunks<'a>(
+    head: Option<&'a [u8]>,
+    middle: &'a [u8],
+    tail: Option<&'a [u8]>,
+    chunk_size: usize,
+) -> impl Iterator<Item = &'a [u8]> + Send {
+    head.into_iter()
+        .chain(middle.chunks(chunk_size))
+        .chain(tail)
+}
+
 async fn rewrite_layout<B: BlockStore>(
     blocks: &Arc<B>,
     layout: &FileLayout,
@@ -8417,86 +8805,47 @@ async fn rewrite_layout<B: BlockStore>(
     if let Some(chunk_size) = chunk_size {
         let size = u64::try_from(chunk_size)
             .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-        let first = position / size;
-        let input_length = u64::try_from(input.len())
-            .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-        let input_end = position
-            .checked_add(input_length)
-            .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-        let last = (input_end - 1) / size;
-        let mut extents = layout.extents.clone();
-        for index in first..=last {
-            let chunk_start = index
-                .checked_mul(size)
-                .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let chunk_length = usize::try_from(
-                new_size
-                    .checked_sub(chunk_start)
-                    .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?
-                    .min(size),
-            )
-            .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let chunk_length_u64 = u64::try_from(chunk_length)
-                .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let mut chunk = Vec::new();
-            chunk
-                .try_reserve_exact(chunk_length)
-                .map_err(|_| error_with_path(ErrorCode::Enomem, "write", path))?;
-            chunk.resize(chunk_length, 0);
-            let chunk_end = chunk_start
-                .checked_add(chunk_length_u64)
-                .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-            // Read existing bytes only when the input leaves part of the
-            // resulting chunk untouched, including a short chunk at EOF.
-            if position > chunk_start || input_end < chunk_end {
-                let old_read_profile = Span::new(Event::RewriteRead).units(chunk_length as u64);
-                read_layout_into(
-                    blocks,
-                    layout,
-                    old_size,
-                    chunk_start,
-                    &mut chunk,
-                    path,
-                    "write",
-                )
-                .await?;
-                drop(old_read_profile);
-            }
-            let write_start = position.max(chunk_start);
-            let write_end = input_end.min(chunk_end);
-            let destination = usize::try_from(write_start - chunk_start)
-                .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let source = usize::try_from(write_start - position)
-                .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let count = usize::try_from(write_end - write_start)
-                .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let destination_end = destination
-                .checked_add(count)
-                .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-            let source_end = source
-                .checked_add(count)
-                .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-            if destination_end > chunk.len() || source_end > input.len() {
-                return Err(error_with_path(ErrorCode::Eio, "write", path)
-                    .with_message("chunk write range exceeds buffer"));
-            }
-            chunk[destination..destination_end].copy_from_slice(&input[source..source_end]);
-            let replacement = if chunk.iter().any(|byte| *byte != 0) {
-                let block = blocks
-                    .put(&chunk)
-                    .await
-                    .map_err(|error| with_context(error, "block-put", Some(path)))?;
-                Some(BlockExtent {
-                    file_offset: chunk_start,
-                    block,
-                    block_offset: 0,
-                    length: chunk_length_u64,
-                })
-            } else {
-                None
-            };
-            replace_extent_range(&mut extents, chunk_start, chunk_end, replacement)?;
+        if input.is_empty() {
+            return Ok(layout.clone());
         }
+        let input_end = position
+            .checked_add(input.len() as u64)
+            .filter(|end| *end <= new_size)
+            .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
+        let start = position - position % size;
+        let last = (input_end - 1) / size * size;
+        let end = last.saturating_add(size).min(new_size);
+
+        // Only partial edge chunks need a read and a scratch buffer. A
+        // write wholly inside one chunk is handled by just one edge.
+        let mut middle = input;
+        let head = if position != start {
+            let length = (start.saturating_add(size).min(new_size) - start) as usize;
+            let offset = (position - start) as usize;
+            let (bytes, rest) = middle.split_at((length - offset).min(middle.len()));
+            middle = rest;
+            let mut chunk = preserved_chunk(blocks, layout, old_size, start, length, path).await?;
+            chunk[offset..offset + bytes.len()].copy_from_slice(bytes);
+            Some(chunk)
+        } else {
+            None
+        };
+        let tail = if input_end < end && !middle.is_empty() {
+            let (rest, bytes) = middle.split_at(middle.len() - (input_end - last) as usize);
+            middle = rest;
+            let mut chunk =
+                preserved_chunk(blocks, layout, old_size, last, (end - last) as usize, path)
+                    .await?;
+            chunk[..bytes.len()].copy_from_slice(bytes);
+            Some(chunk)
+        } else {
+            None
+        };
+        // Full chunks (including a short final chunk at EOF) borrow the
+        // caller's bytes. The bounded batches retain file order and holes.
+        let chunks = fixed_chunks(head.as_deref(), middle, tail.as_deref(), chunk_size);
+        let replacement = store_fixed_chunks(blocks.as_ref(), path, start, size, chunks).await?;
+        let extents = replace_extent_range(&layout.extents, start, end, replacement)?;
         return Ok(FileLayout {
             chunker: layout.chunker.clone(),
             extents,
@@ -8741,10 +9090,12 @@ mod tests {
     #[derive(Clone)]
     struct FaultBlockStore {
         inner: MemoryBlockStore,
-        fail_put: Arc<AtomicBool>,
+        puts_before_failure: Arc<AtomicUsize>,
+        put_includes_flush_barrier: bool,
         pause_flush: Arc<AtomicBool>,
         fail_flush: Arc<AtomicBool>,
         gets: Arc<AtomicUsize>,
+        read_batches: Arc<Mutex<Vec<usize>>>,
         reconciled: Arc<Mutex<Option<BTreeSet<mount_rs_core::storage::BlockId>>>>,
     }
 
@@ -8752,13 +9103,55 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: MemoryBlockStore::new(),
-                fail_put: Arc::new(AtomicBool::new(false)),
+                puts_before_failure: Arc::new(AtomicUsize::new(usize::MAX)),
+                put_includes_flush_barrier: false,
                 pause_flush: Arc::new(AtomicBool::new(false)),
                 fail_flush: Arc::new(AtomicBool::new(false)),
                 gets: Arc::new(AtomicUsize::new(0)),
+                read_batches: Arc::new(Mutex::new(Vec::new())),
                 reconciled: Arc::new(Mutex::new(None)),
             }
         }
+    }
+
+    #[test]
+    fn batched_reads_preserve_sparse_offsets_and_clip_both_edges() {
+        let blocks = Arc::new(FaultBlockStore::new());
+        let id = block_on(blocks.put(b"-ABC-")).unwrap();
+        let mut layout = FileLayout {
+            chunker: FixedSizeChunker::new(4).unwrap().config(),
+            extents: (0..11)
+                .map(|index| BlockExtent {
+                    file_offset: index * 5,
+                    block: id.clone(),
+                    block_offset: 1,
+                    length: 3,
+                })
+                .collect(),
+        };
+        let mut out = [0xff; 50];
+        block_on(read_layout_into(
+            &blocks, &layout, 53, 2, &mut out, "/f", "read",
+        ))
+        .unwrap();
+        assert_eq!(out[..], b"ABC\0\0".repeat(11)[2..52]);
+        assert_eq!(*blocks.read_batches.lock().unwrap(), [3, 3, 3, 2]);
+        assert_eq!(blocks.gets.load(Ordering::Relaxed), 11);
+
+        layout.extents[4].block_offset = 4;
+        let err = block_on(read_layout_into(
+            &blocks, &layout, 53, 2, &mut out, "/f", "read",
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Eio);
+        assert_eq!(blocks.gets.load(Ordering::Relaxed), 16);
+        let mut one = [0; 3];
+        block_on(read_layout_into(
+            &blocks, &layout, 53, 1, &mut one, "/f", "read",
+        ))
+        .unwrap();
+        assert_eq!(&one, b"BC\0");
+        assert_eq!(*blocks.read_batches.lock().unwrap(), [3, 3, 3, 2, 3, 3]);
     }
 
     #[test]
@@ -8822,6 +9215,172 @@ mod tests {
                 .unwrap(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn fixed_rewrites_preserve_partial_blocks_holes_and_unaligned_extents() {
+        let blocks = Arc::new(MemoryBlockStore::new());
+        let bytes = b"_abcdefghijklmnopq_";
+        let block = block_on(blocks.put(bytes)).unwrap();
+        // One nonzero block offset, spanning both edges of some replacements.
+        let layout = FileLayout {
+            chunker: FixedSizeChunker::new(4).unwrap().config(),
+            extents: vec![BlockExtent {
+                file_offset: 2,
+                block,
+                block_offset: 1,
+                length: 17,
+            }],
+        };
+        let mut old = vec![0; 21];
+        old[2..19].copy_from_slice(&bytes[1..18]);
+        for start in 0..=24 {
+            for length in 1..=22 {
+                let mut input = vec![0; length];
+                if length > 4 {
+                    input[0] = 42;
+                    input[length - 1] = 99;
+                }
+                let mut expected = old.clone();
+                expected.resize(old.len().max(start + length), 0);
+                expected[start..start + length].copy_from_slice(&input);
+                let size = expected.len() as u64;
+                let rewritten = block_on(rewrite_layout(
+                    &blocks,
+                    &layout,
+                    old.len() as u64,
+                    start as u64,
+                    &input,
+                    size,
+                    "/f",
+                ))
+                .unwrap();
+                let mut end = 0;
+                for extent in &rewritten.extents {
+                    assert!(extent.length > 0 && extent.file_offset >= end);
+                    end = extent.file_offset + extent.length;
+                    assert!(end <= size);
+                }
+                assert_eq!(
+                    block_on(read_layout_all(&blocks, &rewritten, size, "/f")).unwrap(),
+                    expected,
+                    "start {start} length {length}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_rewrite_accepts_a_short_last_chunk_at_the_largest_offset() {
+        let blocks = Arc::new(MemoryBlockStore::new());
+        let empty = FileLayout {
+            chunker: FixedSizeChunker::new(4).unwrap().config(),
+            extents: Vec::new(),
+        };
+        let start = u64::MAX - 7;
+        let layout = block_on(rewrite_layout(
+            &blocks,
+            &empty,
+            0,
+            start,
+            b"abcdefg",
+            u64::MAX,
+            "/f",
+        ))
+        .unwrap();
+        let mut bytes = [0; 7];
+        block_on(read_layout_into(
+            &blocks,
+            &layout,
+            u64::MAX,
+            start,
+            &mut bytes,
+            "/f",
+            "read",
+        ))
+        .unwrap();
+        assert_eq!(&bytes, b"abcdefg");
+        let overflow = block_on(rewrite_layout(
+            &blocks,
+            &empty,
+            0,
+            start,
+            b"abcdefgh",
+            u64::MAX,
+            "/f",
+        ))
+        .unwrap_err();
+        assert_eq!(overflow.code, ErrorCode::Efbig);
+    }
+
+    #[test]
+    fn fixed_rewrite_overlaps_puts_within_operation_and_byte_limits() {
+        for (size, limit) in [(4, MAX_WRITE_PUTS), (1024 * 1024, 8)] {
+            let blocks = Arc::new(ParkingBlockStore::new());
+            blocks.park_puts.store(true, Ordering::SeqCst);
+            let empty = FileLayout {
+                chunker: FixedSizeChunker::new(size).unwrap().config(),
+                extents: Vec::new(),
+            };
+            let input = vec![1; (limit + 1) * size];
+            let mut write = Box::pin(rewrite_layout(
+                &blocks,
+                &empty,
+                0,
+                0,
+                &input,
+                input.len() as u64,
+                "/f",
+            ));
+            let waker = Waker::from(Arc::new(NoopWaker));
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            assert_eq!(blocks.parked.load(Ordering::SeqCst), limit);
+        }
+    }
+
+    #[test]
+    #[ignore = "local timing diagnostic, run alone in release mode with --nocapture"]
+    fn fixed_rewrite_profile() {
+        for chunks in [1, 128, 512, 2048] {
+            let blocks = Arc::new(MemoryBlockStore::new());
+            let layout = FileLayout {
+                chunker: FixedSizeChunker::new(4096).unwrap().config(),
+                extents: Vec::new(),
+            };
+            let mut input = vec![1; chunks * 4096];
+            for (i, chunk) in input.chunks_mut(4096).enumerate() {
+                chunk[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            }
+            let size = input.len() as u64;
+            let rewrite = || {
+                block_on(rewrite_layout(
+                    &blocks, &layout, 0, 0, &input, size, "/bench",
+                ))
+                .unwrap()
+            };
+            let warm = rewrite();
+            assert_eq!(warm.extents.len(), chunks);
+            assert_eq!(
+                block_on(read_layout_all(&blocks, &warm, size, "/bench")).unwrap(),
+                input
+            );
+            let repetitions = (128 / chunks).max(1);
+            let mut samples = [Duration::ZERO; 11];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                for _ in 0..repetitions {
+                    std::hint::black_box(rewrite());
+                }
+                *sample = start.elapsed() / repetitions as u32;
+            }
+            samples.sort_unstable();
+            eprintln!("{chunks} chunks, median per rewrite {:?}", samples[5]);
         }
     }
 
@@ -9168,6 +9727,28 @@ mod tests {
         assert_eq!(&bytes, b"new!new!");
         block_on(handle.close()).expect("close");
         block_on(fs.shutdown()).expect("shutdown");
+    }
+
+    #[test]
+    fn concurrent_download_checks_metadata_before_and_after_reading_the_pinned_blocks() {
+        let metadata = ConditionalRevisionMetadata::new();
+        let fs = conditional_filesystem(&metadata);
+        block_on(fs.write_file("/file", b"content")).unwrap();
+        let handle = block_on(fs.open("/file", "r", 0)).unwrap();
+        block_on(handle.pin_read_version()).unwrap().unwrap();
+        block_on(fs.write_file("/file", b"other")).unwrap();
+        for (position, expected) in [(0, b"cont".as_slice()), (4, b"ent"), (7, b"")] {
+            let before = metadata.conditional_loads.load(Ordering::SeqCst);
+            let mut bytes = [0; 4];
+            let count = block_on(handle.read(&mut bytes, Some(position))).unwrap();
+            assert_eq!(&bytes[..count], expected);
+            assert_eq!(
+                metadata.conditional_loads.load(Ordering::SeqCst) - before,
+                2
+            );
+        }
+        block_on(handle.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
     }
 
     #[test]
@@ -9585,6 +10166,58 @@ mod tests {
     }
 
     #[test]
+    fn rejected_batch_writes_leave_the_pending_directory_and_file_unchanged() {
+        let options = options("rejected-batch").with_concurrent_writes(true);
+        let mut namespace = initial_namespace(&options).unwrap();
+        let inode = namespace.next_inode;
+        let root = namespace.root;
+        let mut change = WholeFileMutation {
+            path: "/file".into(),
+            inode,
+            expected_revision: 1,
+            new_inode: true,
+            original: None,
+            layout: FileLayout {
+                chunker: namespace.default_chunker.clone(),
+                extents: Vec::new(),
+            },
+            data_length: 0,
+        };
+
+        // Concurrent clocks must advance. Force a failure while installing
+        // the new directory entry, after the inode has been allocated.
+        namespace.nodes.get_mut(&root).unwrap().stats.ctime_ms = i64::MAX;
+        let before = namespace.nodes.clone();
+        assert!(matches!(
+            apply_whole_file_mutation(&mut namespace, 1, &change, &options),
+            Err(error) if error.is(ErrorCode::Eoverflow)
+        ));
+        assert_eq!(namespace.nodes, before);
+        assert_eq!(namespace.next_inode, inode);
+
+        namespace.nodes.get_mut(&root).unwrap().stats.ctime_ms = 0;
+        assert!(matches!(
+            apply_whole_file_mutation(&mut namespace, 1, &change, &options),
+            Ok(WholeFileMutationResult::Committed)
+        ));
+        // A failed replacement must preserve that successful create,
+        // including its size, times and original layout.
+        let target = namespace.nodes.get_mut(&inode).unwrap();
+        target.stats.ctime_ms = i64::MAX;
+        change.original = Some(target.clone());
+        change.new_inode = false;
+        change.data_length = 5;
+        let before = namespace.nodes.clone();
+        assert!(matches!(
+            apply_whole_file_mutation(&mut namespace, 1, &change, &options),
+            Err(error) if error.is(ErrorCode::Eoverflow)
+        ));
+        assert_eq!(namespace.nodes, before);
+        assert_eq!(namespace.next_inode, inode + 1);
+        namespace.validate().unwrap();
+    }
+
+    #[test]
     fn prepared_whole_file_mutation_conflicts_if_same_batch_unlinks_its_path() {
         let fs = block_on(ChunkedFs::open(
             RevisionRaceMetadata::new(),
@@ -9617,7 +10250,7 @@ mod tests {
             "concurrent tombstone remains"
         );
         assert!(matches!(
-            apply_whole_file_mutation(&mut candidate, revision, &mutation, true)
+            apply_whole_file_mutation(&mut candidate, revision, &mutation, &fs.inner.options)
                 .expect("prepared write outcome"),
             WholeFileMutationResult::Conflict,
         ));
@@ -9754,8 +10387,16 @@ mod tests {
             false
         }
 
+        fn put_includes_flush_barrier(&self) -> bool {
+            self.put_includes_flush_barrier
+        }
+
         async fn put(&self, bytes: &[u8]) -> Result<mount_rs_core::storage::BlockId> {
-            if self.fail_put.load(Ordering::SeqCst) {
+            if self
+                .puts_before_failure
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_err()
+            {
                 return Err(FsError::new(ErrorCode::Eio).with_message("injected block put failure"));
             }
             self.inner.put(bytes).await
@@ -9764,6 +10405,18 @@ mod tests {
         async fn get(&self, id: &mount_rs_core::storage::BlockId) -> Result<Vec<u8>> {
             self.gets.fetch_add(1, Ordering::SeqCst);
             self.inner.get(id).await
+        }
+
+        fn read_batch_size(&self) -> usize {
+            3
+        }
+
+        async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+            self.read_batches.lock().unwrap().push(reads.len());
+            for read in reads {
+                self.read_into(read.id, read.offset, read.buffer).await?;
+            }
+            Ok(())
         }
 
         async fn flush(&self) -> Result<()> {
@@ -9957,9 +10610,10 @@ mod tests {
 
     #[test]
     fn exclusive_writeback_barrier_failure_and_cancellation_fail_closed() {
-        for cancel in [false, true] {
+        for (cancel, included) in [(false, false), (true, false), (false, true), (true, true)] {
             let metadata = MemoryMetadataStore::new();
-            let blocks = FaultBlockStore::new();
+            let mut blocks = FaultBlockStore::new();
+            blocks.put_includes_flush_barrier = included;
             let fs = block_on(ChunkedFs::open(
                 metadata.clone(),
                 blocks.clone(),
@@ -10883,6 +11537,28 @@ mod tests {
         assert_eq!(ready!(fs.readlink("/link")).unwrap(), "directory/file");
         assert_eq!(ready!(fs.readdir("/directory")).unwrap().len(), 1);
         assert_eq!(ready!(fs.readdir_bounded("/", 2)).unwrap().len(), 2);
+        let page = DirectoryPage {
+            limit: 1,
+            after: None,
+            exclude_prefix: None,
+        };
+        let (entries, more) = ready!(fs.readdir_page_bounded("/", 2, page)).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "directory");
+        assert!(more);
+        let filtered = DirectoryPage {
+            exclude_prefix: Some("dir"),
+            ..page
+        };
+        let (entries, more) = ready!(fs.readdir_page_bounded("/", 2, filtered)).unwrap();
+        assert_eq!(entries[0].name, "link");
+        assert!(!more);
+        assert_eq!(
+            ready!(fs.readdir_page_bounded("/", 1, filtered))
+                .unwrap_err()
+                .code,
+            ErrorCode::Eoverflow
+        );
         assert_eq!(
             ready!(fs.readdir_bounded("/", 1)).unwrap_err().code,
             ErrorCode::Eoverflow
@@ -11303,14 +11979,38 @@ mod tests {
         let file = block_on(filesystem.open("/file", "w+", 0o600)).unwrap();
         let before = block_on(metadata.load()).unwrap().revision;
 
-        blocks.fail_put.store(true, Ordering::SeqCst);
+        blocks.puts_before_failure.store(0, Ordering::SeqCst);
         let error = block_on(file.write(b"data", Some(0))).unwrap_err();
         assert_eq!(error.code, ErrorCode::Eio);
         assert_eq!(block_on(metadata.load()).unwrap().revision, before);
         assert_eq!(block_on(file.stat()).unwrap().size, 0);
 
-        blocks.fail_put.store(false, Ordering::SeqCst);
+        blocks
+            .puts_before_failure
+            .store(usize::MAX, Ordering::SeqCst);
         assert_eq!(block_on(file.write(b"data", Some(0))).unwrap(), 4);
+
+        // Fail in the second batch, after the first 64 puts succeeded.
+        let before = block_on(metadata.load()).unwrap().revision;
+        let replacement = vec![42; (MAX_WRITE_PUTS + 1) * 4];
+        blocks
+            .puts_before_failure
+            .store(MAX_WRITE_PUTS, Ordering::SeqCst);
+        let error = block_on(file.write(&replacement, Some(0))).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Eio);
+        assert_eq!(block_on(metadata.load()).unwrap().revision, before);
+        assert_eq!(block_on(file.stat()).unwrap().size, 4);
+        let mut retained = [0; 4];
+        assert_eq!(block_on(file.read(&mut retained, Some(0))).unwrap(), 4);
+        assert_eq!(&retained, b"data");
+
+        blocks
+            .puts_before_failure
+            .store(usize::MAX, Ordering::SeqCst);
+        assert_eq!(
+            block_on(file.write(&replacement, Some(0))).unwrap(),
+            replacement.len()
+        );
         block_on(file.close()).unwrap();
         block_on(filesystem.shutdown()).unwrap();
     }
@@ -11418,6 +12118,119 @@ mod tests {
         B: BlockStore + 'static,
     {
         block_on(fs.reconcile_blocks(Duration::from_secs(60))).unwrap();
+    }
+
+    #[test]
+    fn reconciliation_keeps_each_download_version_until_its_last_close_or_drop() {
+        let blocks = ReclaimingBlockStore::default();
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            options("download-roots"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/doc", b"original")).unwrap();
+        let a = block_on(fs.open("/doc", "r", 0)).unwrap();
+        let b = block_on(fs.open("/doc", "r", 0)).unwrap();
+        for handle in [&a, &b] {
+            block_on(handle.pin_read_version()).unwrap().unwrap();
+        }
+        let layout = Arc::downgrade(&fs.inner.state.downloads.lock_recovered()[&a.fd().unwrap()]);
+        let mut data = [0; 4];
+        assert_eq!(block_on(a.read(&mut data, None)).unwrap(), 4);
+        assert_eq!(&data, b"orig");
+        block_on(fs.write_file("/doc", b"middle")).unwrap();
+        let middle = block_on(fs.open("/doc", "r", 0)).unwrap();
+        block_on(middle.pin_read_version()).unwrap().unwrap();
+        block_on(fs.write_file("/doc", b"last")).unwrap();
+        reclaim(&fs);
+        assert_eq!(blocks.stored(), 5, "two old versions plus the new file");
+        assert_eq!(block_on(a.read(&mut data, None)).unwrap(), 4);
+        assert_eq!(&data, b"inal");
+        block_on(a.close()).unwrap();
+        assert!(
+            layout.upgrade().is_none(),
+            "closed handle still owns its layout"
+        );
+        reclaim(&fs);
+        assert_eq!(blocks.stored(), 5, "second reader still holds the original");
+        block_on(b.close()).unwrap();
+        reclaim(&fs);
+        assert_eq!(blocks.stored(), 3, "close releases the version before drop");
+        assert_eq!(block_on(middle.read(&mut data, None)).unwrap(), 4);
+        assert_eq!(&data, b"midd");
+        drop(middle);
+        reclaim(&fs);
+        assert_eq!(blocks.stored(), 1);
+        assert!(!fs.lock_state().unwrap().any_open());
+        assert!(fs.inner.state.downloads.lock_recovered().is_empty());
+        assert_eq!(read_whole(&fs, "/doc"), b"last");
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn download_keeps_the_access_time_selected_with_its_metadata() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("download-times"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/doc", b"old")).unwrap();
+        let handle = block_on(fs.open("/doc", "r", 0)).unwrap();
+        let first = block_on(handle.pin_read_version()).unwrap().unwrap();
+        block_on(fs.write_file("/doc", b"new")).unwrap();
+        let later = first.atime_ms + 123_456;
+        assert!(fs.inner.state.atimes.record(first.ino, later));
+        assert_eq!(block_on(fs.stat("/doc")).unwrap().atime_ms, later);
+        assert_eq!(block_on(handle.stat()).unwrap(), first);
+        assert_eq!(block_on(handle.pin_read_version()).unwrap().unwrap(), first);
+        block_on(handle.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn download_descriptor_exhaustion_precedes_any_create_or_truncate() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("download-write-fds"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/doc", b"old")).unwrap();
+        let before = block_on(fs.stat("/doc")).unwrap();
+        fs.inner.state.next_fd.0.store(u64::MAX, Ordering::Relaxed);
+        for path in ["/doc", "/new"] {
+            let err = block_on(fs.open(path, "w", 0o644))
+                .err()
+                .expect("exhausted");
+            assert_eq!(err.code, ErrorCode::Emfile);
+            assert_eq!(block_on(fs.stat("/doc")).unwrap(), before);
+            assert_eq!(
+                block_on(fs.stat("/new")).unwrap_err().code,
+                ErrorCode::Enoent
+            );
+        }
+        assert!(!fs.lock_state().unwrap().any_open());
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn download_descriptor_exhaustion_cannot_wrap_or_leak_a_reference() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("download-fds"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/doc", b"old")).unwrap();
+        fs.inner.state.next_fd.0.store(u64::MAX, Ordering::Relaxed);
+        for _ in 0..2 {
+            let error = block_on(fs.open("/doc", "r", 0)).err().expect("exhausted");
+            assert_eq!(error.code, ErrorCode::Emfile);
+            assert!(!fs.lock_state().unwrap().any_open());
+        }
+        block_on(fs.shutdown()).unwrap();
     }
 
     #[test]
@@ -11692,6 +12505,78 @@ mod tests {
     }
 
     #[test]
+    fn put_barrier_skips_only_implicit_block_flushes() {
+        for included in [false, true] {
+            let metadata = MemoryMetadataStore::new();
+            let mut blocks = FaultBlockStore::new();
+            blocks.put_includes_flush_barrier = included;
+            let filesystem = block_on(ChunkedFs::open(
+                metadata.clone(),
+                blocks.clone(),
+                options("put-barrier").with_atime_policy(AtimePolicy::NoAtime),
+            ))
+            .unwrap();
+            let before = block_on(metadata.load()).unwrap().revision;
+            blocks.fail_flush.store(true, Ordering::SeqCst);
+            let written = block_on(filesystem.write_file("/file", b"data"));
+            if included {
+                written.unwrap();
+                let file = block_on(filesystem.open("/file", "r", 0)).unwrap();
+                let mut data = [0; 4];
+                assert_eq!(block_on(file.read(&mut data, Some(0))).unwrap(), data.len());
+                assert_eq!(&data, b"data");
+                block_on(file.close()).unwrap();
+            } else {
+                assert_eq!(written.unwrap_err().code, ErrorCode::Eio);
+            }
+            assert_eq!(
+                block_on(metadata.load()).unwrap().revision,
+                before + u64::from(included)
+            );
+            assert_eq!(
+                block_on(filesystem.syncfs()).unwrap_err().code,
+                ErrorCode::Eio
+            );
+            blocks.fail_flush.store(false, Ordering::SeqCst);
+            let _ = block_on(filesystem.shutdown());
+        }
+    }
+
+    #[test]
+    fn handle_create_and_remove_use_the_put_barrier_but_handle_sync_still_flushes() {
+        for included in [false, true] {
+            let metadata = MemoryMetadataStore::new();
+            let mut blocks = FaultBlockStore::new();
+            blocks.put_includes_flush_barrier = included;
+            let fs = block_on(ChunkedFs::open(
+                metadata.clone(),
+                blocks.clone(),
+                options("open-barrier").with_atime_policy(AtimePolicy::NoAtime),
+            ))
+            .unwrap();
+            let before = block_on(metadata.load()).unwrap().revision;
+            blocks.fail_flush.store(true, Ordering::SeqCst);
+            let created = block_on(fs.open("/file", "w+", 0o600));
+            if included {
+                let file = created.unwrap();
+                assert_eq!(block_on(file.write(b"data", Some(0))).unwrap(), 4);
+                assert_eq!(block_on(file.sync()).unwrap_err().code, ErrorCode::Eio);
+                block_on(file.close()).unwrap();
+                block_on(fs.unlink("/file")).unwrap();
+                assert_eq!(
+                    block_on(fs.stat("/file")).unwrap_err().code,
+                    ErrorCode::Enoent
+                );
+            } else {
+                assert_eq!(created.err().unwrap().code, ErrorCode::Eio);
+                assert_eq!(block_on(metadata.load()).unwrap().revision, before);
+            }
+            blocks.fail_flush.store(false, Ordering::SeqCst);
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
     fn publish_barrier_capability_skips_redundant_flush_but_syncfs_still_checks_it() {
         let metadata = TestMetadataStore {
             inner: MemoryMetadataStore::new(),
@@ -11859,6 +12744,88 @@ mod tests {
     }
 
     #[test]
+    fn download_keeps_size_tag_and_cursor_across_replacement_and_unlink() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("download"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"original")).unwrap();
+        let pinned = block_on(fs.open("/file", "r", 0)).unwrap();
+        let live = block_on(fs.open("/file", "r+", 0)).unwrap();
+        assert!(block_on(live.pin_read_version()).unwrap().is_none());
+        let first = block_on(pinned.pin_read_version()).unwrap().unwrap();
+        let tag = block_on(pinned.content_tag()).unwrap().unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(block_on(pinned.read(&mut bytes[..3], None)).unwrap(), 3);
+        assert_eq!(&bytes[..3], b"ori");
+        block_on(live.write(b"new!", Some(0))).unwrap();
+        block_on(live.truncate(4)).unwrap();
+        assert_eq!(block_on(live.read(&mut bytes, None)).unwrap(), 4);
+        assert_eq!(&bytes[..4], b"new!");
+        assert_ne!(block_on(live.content_tag()).unwrap().unwrap(), tag);
+        block_on(fs.unlink("/file")).unwrap();
+        block_on(live.close()).unwrap();
+        assert_eq!(
+            block_on(pinned.pin_read_version()).unwrap().unwrap().size,
+            first.size
+        );
+        assert_eq!(block_on(pinned.stat()).unwrap().size, 8);
+        assert_eq!(block_on(pinned.content_tag()).unwrap().unwrap(), tag);
+        assert_eq!(block_on(pinned.read(&mut bytes, Some(1))).unwrap(), 7);
+        assert_eq!(&bytes[..7], b"riginal");
+        assert_eq!(block_on(pinned.read(&mut bytes, None)).unwrap(), 5);
+        assert_eq!(&bytes[..5], b"ginal");
+        assert_eq!(block_on(pinned.read(&mut bytes, None)).unwrap(), 0);
+        block_on(pinned.close()).unwrap();
+        assert_eq!(
+            block_on(pinned.pin_read_version()).unwrap_err().code,
+            ErrorCode::Ebadf
+        );
+        assert_eq!(
+            block_on(pinned.read(&mut bytes, None)).unwrap_err().code,
+            ErrorCode::Ebadf
+        );
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn a_download_does_not_bypass_fencing() {
+        let clock = Arc::new(ManualClock::new(0));
+        let metadata = MemoryMetadataStore::with_clock(clock.clone());
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            MemoryBlockStore::new(),
+            options("old").with_lease_ttl(Duration::from_secs(1)),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"original")).unwrap();
+        let handle = block_on(fs.open("/file", "r", 0)).unwrap();
+        block_on(handle.pin_read_version()).unwrap().unwrap();
+        assert!(clock.advance_ms(1_000));
+        let newer = block_on(metadata.acquire_writer("new", Duration::from_secs(10))).unwrap();
+        let mut buffer = [0; 4];
+        assert_eq!(
+            block_on(handle.read(&mut buffer, None)).unwrap_err().code,
+            ErrorCode::Estale
+        );
+        assert!(fs.failed());
+        assert_eq!(
+            block_on(handle.pin_read_version()).unwrap_err().code,
+            ErrorCode::Estale
+        );
+        assert_eq!(block_on(handle.stat()).unwrap_err().code, ErrorCode::Estale);
+        assert_eq!(
+            block_on(handle.content_tag()).unwrap_err().code,
+            ErrorCode::Estale
+        );
+        block_on(handle.close()).ok();
+        block_on(fs.shutdown()).ok();
+        block_on(metadata.release_writer(&newer)).unwrap();
+    }
+
+    #[test]
     fn lease_loss_fails_closed_after_another_owner_fences_the_driver() {
         let clock = Arc::new(ManualClock::new(0));
         let metadata = MemoryMetadataStore::with_clock(clock.clone());
@@ -11960,6 +12927,38 @@ mod tests {
         let replacement = block_on(metadata.acquire_writer("replacement", Duration::from_secs(10)))
             .expect("shutdown must release its refreshed lease");
         block_on(metadata.release_writer(&replacement)).unwrap();
+    }
+
+    #[test]
+    fn root_rename_checks_the_destination_without_detaching_the_root() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("rename-root"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"data")).unwrap();
+        block_on(fs.symlink("/file", "/alias")).unwrap();
+        let before = fs.snapshot().unwrap().0;
+        block_on(fs.rename("/", "/")).unwrap();
+        block_on(fs.rename("/.", "/a/..")).unwrap();
+        for (path, code) in [
+            ("/missing/child", ErrorCode::Enoent),
+            ("/file/child", ErrorCode::Enotdir),
+            ("/alias/child", ErrorCode::Enotdir),
+            ("/new", ErrorCode::Einval),
+            ("/file", ErrorCode::Einval),
+        ] {
+            assert_eq!(
+                block_on(fs.rename("/", path)).unwrap_err().code,
+                code,
+                "{path}"
+            );
+        }
+        let after = fs.snapshot().unwrap().0;
+        assert_eq!(after.root, before.root);
+        assert_eq!(after.next_inode, before.next_inode);
+        assert_eq!(after.nodes, before.nodes);
     }
 
     #[test]
@@ -12200,6 +13199,261 @@ mod tests {
 
         async fn delete(&self, id: &mount_rs_core::storage::BlockId) -> Result<()> {
             self.inner.delete(id).await
+        }
+    }
+
+    fn snapshot_options() -> ChunkedOptions {
+        options("snapshot")
+            .with_atime_policy(AtimePolicy::NoAtime)
+            .with_read_lease_cache_window(Duration::from_secs(1))
+    }
+
+    #[tokio::test]
+    async fn interrupted_shutdown_keeps_the_reuse_worker_joinable_and_prevents_restart() {
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            ParkingBlockStore::new(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        fs.start_block_reuse(rx, |_, _, _| Ok(())).unwrap();
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+
+        // On this single-thread runtime the spawned worker cannot observe
+        // the abort until we yield. Cancel shutdown while it waits to join.
+        let mut interrupted = Box::pin(fs.shutdown());
+        assert!(interrupted.as_mut().poll(&mut cx).is_pending());
+        drop(interrupted);
+        assert!(matches!(
+            *fs.inner.reuse_worker.try_lock().unwrap(),
+            ReuseWorker::Running(_)
+        ));
+        tokio::time::timeout(Duration::from_secs(2), tx.closed())
+            .await
+            .unwrap();
+
+        // Pause the retry after the join, before the filesystem is closed.
+        let lease_gate = fs.inner.lease_gate.lock().await;
+        let mut finishing = Box::pin(fs.shutdown());
+        assert!(finishing.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            *fs.inner.reuse_worker.try_lock().unwrap(),
+            ReuseWorker::Stopped
+        ));
+        fs.health().unwrap();
+        let (_, rx) = tokio::sync::mpsc::channel(1);
+        let error = fs.start_block_reuse(rx, |_, _, _| Ok(())).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Ebusy);
+        drop(lease_gate);
+        finishing.await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_reuse_scan_admits_reads_until_block_writers_finish() {
+        let blocks = ParkingBlockStore::new();
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/file", b"old").await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (report, mut scans) = tokio::sync::mpsc::unbounded_channel();
+        fs.start_block_reuse(rx, move |_, revision, live| {
+            report.send((revision, live)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // Hold a replacement inside its first PUT. Once the scan
+        // queues, later writes have to wait but GETs still see "old".
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        blocks.park_puts.store(true, Ordering::SeqCst);
+        let mut write = Box::pin(fs.write_file("/file", b"new"));
+        assert!(write.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(blocks.parked.load(Ordering::SeqCst), 1);
+        tx.try_send(()).unwrap();
+        let writers = fs.inner.reuse_writes.get().unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while writers.try_read().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        tx.try_send(()).unwrap();
+        let mut later = Box::pin(fs.write_file("/other", b"next"));
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(blocks.parked.load(Ordering::SeqCst), 1);
+        let snapshot = fs.read_file_snapshot("/file", 8).await.unwrap().unwrap();
+        assert_eq!(snapshot.bytes, b"old");
+
+        // The scan must wait for a previously admitted read even
+        // after the write has published its replacement.
+        blocks.park_gets.store(true, Ordering::SeqCst);
+        let mut read = Box::pin(fs.read_file_snapshot("/file", 8));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(blocks.parked.load(Ordering::SeqCst), 2);
+        blocks.park_puts.store(false, Ordering::SeqCst);
+        write.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fs.inner.lifecycle.try_read().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(scans.try_recv().is_err());
+        blocks.park_gets.store(false, Ordering::SeqCst);
+        assert_eq!(read.await.unwrap().unwrap().bytes, b"old");
+        let (revision, live) = tokio::time::timeout(Duration::from_secs(2), scans.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(revision, fs.snapshot().unwrap().1);
+        assert_eq!(live.len(), 1);
+        assert_eq!(blocks.get(live.first().unwrap()).await.unwrap(), b"new");
+        later.await.unwrap();
+        // Coalesce the second request made while draining. A request
+        // after publication must still run with the latest roots.
+        tx.try_send(()).unwrap();
+        let (next, live) = tokio::time::timeout(Duration::from_secs(2), scans.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next, revision + 1);
+        assert_eq!(live.len(), 2);
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_snapshot_keeps_the_layout_and_tag_across_replacement_and_unlink() {
+        let blocks = ParkingBlockStore::new();
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        let bytes = b"before\0\0\0\0\0\0tail";
+        fs.write_file("/file", bytes).await.unwrap();
+        let (stats, tag) = fs.stat_with_content_tag("/file").await.unwrap();
+        blocks.park_gets.store(true, Ordering::SeqCst);
+        let mut read = Box::pin(fs.read_file_snapshot("/file", bytes.len()));
+        let waker = Waker::from(Arc::new(NoopWaker));
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert_eq!(blocks.parked.load(Ordering::SeqCst), 1);
+        // Reconciliation must wait for the read, but a writer need not.
+        assert!(fs.inner.lifecycle.try_write().is_none());
+        fs.write_file("/file", b"after").await.unwrap();
+        fs.unlink("/file").await.unwrap();
+        blocks.park_gets.store(false, Ordering::SeqCst);
+        let snapshot = read.await.unwrap().unwrap();
+        assert_eq!(snapshot.stats, stats);
+        assert_eq!(snapshot.content_tag, tag);
+        assert_eq!(snapshot.bytes, bytes);
+        assert!(fs.inner.lifecycle.try_write().is_some());
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_snapshot_releases_cancelled_reads_and_rechecks_failure_after_io() {
+        let blocks = ParkingBlockStore::new();
+        let clock = Arc::new(ManualClock::new(now_ms().try_into().unwrap()));
+        let metadata = MemoryMetadataStore::with_clock(clock.clone());
+        let ttl = Duration::from_secs(60);
+        let fs = ChunkedFs::open(
+            metadata.clone(),
+            blocks.clone(),
+            snapshot_options().with_lease_ttl(ttl),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/file", b"data").await.unwrap();
+        blocks.park_gets.store(true, Ordering::SeqCst);
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let parked = || {
+            let mut read = Box::pin(fs.read_file_snapshot("/file", 4));
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            read
+        };
+        drop(parked());
+        assert!(fs.inner.lifecycle.try_write().is_some());
+        let read = parked();
+        // The provider clock reaches expiry while our cached lease still
+        // looks fresh. A heartbeat discovers the new owner during block I/O.
+        assert!(clock.advance_ms(ttl.as_millis() as u64));
+        let newer = metadata.acquire_writer("new", ttl).await.unwrap();
+        assert_eq!(
+            fs.validate_lease().await.unwrap_err().code,
+            ErrorCode::Estale
+        );
+        blocks.park_gets.store(false, Ordering::SeqCst);
+        assert_eq!(read.await.unwrap_err().code, ErrorCode::Estale);
+        assert!(fs.read_file_snapshot("/file", 4).await.unwrap().is_none());
+        assert_eq!(fs.lstat("/file").await.unwrap_err().code, ErrorCode::Estale);
+        assert!(fs.inner.lifecycle.try_write().is_some());
+        fs.shutdown().await.ok();
+        metadata.release_writer(&newer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_snapshot_only_serves_eligible_files_within_the_read_budget() {
+        for (opts, eligible) in [
+            (snapshot_options(), true),
+            (
+                snapshot_options().with_atime_policy(AtimePolicy::Strict),
+                false,
+            ),
+            (
+                snapshot_options().with_read_lease_cache_window(Duration::ZERO),
+                false,
+            ),
+        ] {
+            let fs = ChunkedFs::open(MemoryMetadataStore::new(), MemoryBlockStore::new(), opts)
+                .await
+                .unwrap();
+            fs.write_file("/file", b"data").await.unwrap();
+            fs.write_file("/empty", b"").await.unwrap();
+            fs.symlink("/file", "/alias").await.unwrap();
+            for (path, max_bytes) in [("/", 64), ("/alias", 64), ("/file", 3)] {
+                assert!(
+                    fs.read_file_snapshot(path, max_bytes)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            for (path, bound) in [("/file", 4), ("/empty", 0)] {
+                let result = fs.read_file_snapshot(path, bound).await.unwrap();
+                assert_eq!(result.is_some(), eligible);
+                if let Some(file) = result {
+                    assert_eq!(file.bytes.len(), bound);
+                    assert_eq!(file.stats.size, bound as u64);
+                }
+            }
+            let held = fs.inner.lifecycle.write().await;
+            assert!(fs.read_file_snapshot("/file", 4).await.unwrap().is_none());
+            drop(held);
+            fs.cache_lease_deadline(None);
+            assert!(fs.read_file_snapshot("/file", 4).await.unwrap().is_none());
+            fs.shutdown().await.unwrap();
         }
     }
 

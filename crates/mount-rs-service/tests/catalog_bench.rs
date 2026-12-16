@@ -1,4 +1,4 @@
-//! Throughput and runtime-stall measurement for the SQLite catalog pool.
+//! Throughput and runtime-stall measurement for the SQLite catalog.
 //!
 //! Run with:
 //! `./scripts/cargo-shared test --release --locked -p mount-rs-service --test catalog_bench -- --ignored --nocapture`

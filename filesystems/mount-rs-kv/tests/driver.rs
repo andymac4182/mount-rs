@@ -720,6 +720,31 @@ async fn keeps_special_node_mknod_explicitly_unsupported() {
 }
 
 #[tokio::test]
+async fn cancelled_save_keeps_the_current_buffer_for_sync_and_last_close() {
+    use std::sync::atomic::Ordering;
+
+    for sync_again in [false, true] {
+        let (store, fs) = setup();
+        fs.write_file("/f", b"old").await.unwrap();
+        let handle = fs.open("/f", "r+", 0).await.unwrap();
+        handle.write(b"new", Some(0)).await.unwrap();
+        store.held_set.armed.store(true, Ordering::SeqCst);
+        let writer = handle.clone();
+        let pending = tokio::spawn(async move { writer.sync().await });
+        store.held_set.entered.notified().await;
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        assert_eq!(store.bytes("f").unwrap(), b"old");
+        if sync_again {
+            handle.sync().await.unwrap();
+            assert_eq!(store.bytes("f").unwrap(), b"new");
+        }
+        handle.close().await.unwrap();
+        assert_eq!(store.bytes("f").unwrap(), b"new");
+    }
+}
+
+#[tokio::test]
 async fn overlapping_flushes_of_one_file_reach_the_store_in_order() {
     let (store, fs) = setup();
     fs.write_file("/f", b"....").await.expect("write");

@@ -347,6 +347,96 @@ fn series(name: &str, value: Option<u32>) -> (String, Option<f64>) {
     (name.to_owned(), value.map(f64::from))
 }
 
+/// Keep a read open on one drive, as on a stalled secret volume.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn hold_token_read(files: &Files) -> std::fs::File {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let pipe = files.path("slow");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = files.path("a.token");
+    std::fs::rename(pipe, &path).unwrap();
+    // Opening the write end succeeds only once a reader has arrived.
+    let mut writer = None;
+    wait_until("the first drive to start reading", LIMIT, || {
+        writer = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .ok();
+        writer.is_some()
+    });
+    let mut writer = writer.unwrap();
+    writeln!(writer, "{OLD}").unwrap();
+    // Later reads will use this ordinary file. The outstanding read
+    // cannot complete until the pipe sees EOF.
+    files.write_tokens("a", &[OLD]);
+    writer
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn slow_token_file_does_not_hold_up_shutdown() {
+    let files = Files::new(&[]);
+    files.write_tokens("a", &[OLD]);
+    let mut node = files.start("single", json!({"drives": [drive("a", "a", memory())]}));
+    let writer = hold_token_read(&files);
+    node.server.signal(libc::SIGTERM);
+    assert!(node.server.wait_exit(Duration::from_secs(10)).success());
+    drop(writer);
+}
+
+/// A forced reload and a later timer tick must still reach another drive.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_token_file_does_not_hold_up_another_drive() {
+    let files = Files::new(&[]);
+    files.write_tokens("a", &[OLD]);
+    files.write_tokens("b", &[NEW]);
+    let node = files.start(
+        "independent",
+        json!({"drives": [drive("a", "a", memory()), drive("b", "b", memory())]}),
+    );
+    let writer = hold_token_read(&files);
+    files.write_tokens("b", &[NEWER]);
+    node.server.signal(libc::SIGHUP);
+    let rotations = || {
+        node.reloads()
+            .iter()
+            .filter(|r| r["drive"] == "b" && r["outcome"] == "reloaded")
+            .count()
+    };
+    wait_until("another drive to rotate", Duration::from_secs(5), || {
+        rotations() == 1
+    });
+    assert_eq!(node.stat("b", NEW).await, 401);
+    assert_eq!(node.stat("b", NEWER).await, 200);
+    assert_eq!(node.stat("a", OLD).await, 200);
+    assert_eq!(node.stat("a", NEWER).await, 401);
+    files.write_tokens("b", &[NEW]);
+    wait_until(
+        "another drive to rotate again",
+        Duration::from_secs(5),
+        || rotations() == 2,
+    );
+    assert_eq!(node.stat("b", NEW).await, 200);
+    assert_eq!(node.stat("b", NEWER).await, 401);
+    drop(writer);
+    wait_until("the first drive to catch up with SIGHUP", LIMIT, || {
+        node.reloads()
+            .iter()
+            .any(|r| r["drive"] == "a" && r["outcome"] == "unchanged")
+    });
+    node.stop();
+}
+
 /// On a server with `remote_sessions` a token file is rotated without a
 /// restart, for the file routes and the session routes together. A session
 /// belongs to the token that made it: the other token of the overlap does

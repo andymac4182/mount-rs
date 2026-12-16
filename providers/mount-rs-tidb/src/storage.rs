@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A conservative default below TiDB's default single-entry and packet
@@ -209,13 +210,14 @@ struct Database {
     deadline: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schema {
+    Metadata,
+    Blocks,
+}
+
 impl Database {
-    async fn connect(
-        url: &str,
-        options: TidbStorageOptions,
-        schema: &str,
-        ensure_metadata_row: bool,
-    ) -> Result<Self> {
+    async fn connect(url: &str, options: TidbStorageOptions, schema: Schema) -> Result<Self> {
         if url.trim().is_empty() {
             return Err(FsError::new(ErrorCode::Einval).with_message("TiDB URL must not be empty"));
         }
@@ -237,15 +239,7 @@ impl Database {
                 Box::pin(configure_pessimistic_session(connection, statement_timeout))
             },
         ));
-        Self::from_pool(
-            pool,
-            true,
-            statement_timeout,
-            options,
-            schema,
-            ensure_metadata_row,
-        )
-        .await
+        Self::from_pool(pool, true, statement_timeout, options, schema, None).await
     }
 
     async fn from_pool(
@@ -253,8 +247,8 @@ impl Database {
         owns_pool: bool,
         statement_timeout: Duration,
         options: TidbStorageOptions,
-        schema: &str,
-        ensure_metadata_row: bool,
+        schema: Schema,
+        ready: Option<&AtomicBool>,
     ) -> Result<Self> {
         options.validate()?;
         let database = Self {
@@ -271,11 +265,39 @@ impl Database {
             .session()
             .await
             .map_err(|error| db_error("connect to TiDB", error))?;
+        // Cache only successful DDL for this pool and this role. Concurrent
+        // cold opens can repeat the same idempotent setup as private pools.
+        // No opener waits on another task with a different SQL deadline.
+        if ready.is_none_or(|flag| !flag.load(Ordering::Acquire)) {
+            Self::initialize_schema(&mut connection, schema).await?;
+            if let Some(flag) = ready {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        if schema == Schema::Metadata {
+            connection
+                .exec_drop(
+                    "INSERT INTO mount_rs_tidb_metadata
+                        (volume_key, revision, namespace, owner, fence, expires)
+                     VALUES (?, 0, NULL, NULL, 0, 0)
+                     ON DUPLICATE KEY UPDATE volume_key=volume_key",
+                    (&database.volume_key,),
+                )
+                .await
+                .map_err(|error| db_error("initialize TiDB metadata row", error))?;
+        }
+        Ok(database)
+    }
+
+    async fn initialize_schema(connection: &mut Session, schema: Schema) -> Result<()> {
         connection
-            .query_drop(schema)
+            .query_drop(match schema {
+                Schema::Metadata => METADATA_SCHEMA,
+                Schema::Blocks => BLOCK_SCHEMA,
+            })
             .await
             .map_err(|error| db_error("initialize TiDB schema", error))?;
-        if ensure_metadata_row {
+        if schema == Schema::Metadata {
             connection
                 .query_drop(INODE_SCHEMA)
                 .await
@@ -295,23 +317,13 @@ impl Database {
                     .await
                     .map_err(|error| db_error("upgrade TiDB metadata schema", error))?;
             }
-            connection
-                .exec_drop(
-                    "INSERT INTO mount_rs_tidb_metadata
-                        (volume_key, revision, namespace, owner, fence, expires)
-                     VALUES (?, 0, NULL, NULL, 0, 0)
-                     ON DUPLICATE KEY UPDATE volume_key=volume_key",
-                    (&database.volume_key,),
-                )
-                .await
-                .map_err(|error| db_error("initialize TiDB metadata row", error))?;
         } else {
             connection
                 .query_drop(BLOCK_AUTHORITY_SCHEMA)
                 .await
                 .map_err(|error| db_error("initialize TiDB block authority schema", error))?;
         }
-        Ok(database)
+        Ok(())
     }
 
     /// Lease a pooled connection whose every round trip is bounded.
@@ -355,13 +367,20 @@ impl Database {
     }
 }
 
+struct SharedPool {
+    connections: Pool,
+    metadata_ready: AtomicBool,
+    blocks_ready: AtomicBool,
+}
+
 /// Explicitly owned connection pool shared by multiple volume-scoped stores.
 /// No process-global cache or credential-based implicit sharing is used.
 /// The owner must close this pool after all its filesystems have shut down.
 /// Closing an individual borrowed store is a no-op and does not disconnect peers.
+/// Recreate the pool after an external schema change or database replacement.
 #[derive(Clone)]
 pub struct TidbStorePool {
-    pool: std::sync::Arc<Pool>,
+    pool: std::sync::Arc<SharedPool>,
     /// Applied server-side to every session of this pool, and client-side to
     /// each borrowed store that does not choose its own value.
     statement_timeout: Duration,
@@ -401,7 +420,7 @@ fn shared_pool_options(url: &str, max_connections: usize) -> Result<(OptsBuilder
         .with_inactive_connection_ttl(Duration::from_secs(30))
         .with_reset_connection(false);
     Ok((
-        OptsBuilder::from_opts(opts)
+        with_keepalive(opts)
             .pool_opts(pool_opts)
             .after_connect(move |connection| {
                 Box::pin(configure_pessimistic_session(connection, statement_timeout))
@@ -420,7 +439,11 @@ impl TidbStorePool {
     pub fn new(url: &str, max_connections: usize) -> Result<Self> {
         let (opts, statement_timeout) = shared_pool_options(url, max_connections)?;
         Ok(Self {
-            pool: std::sync::Arc::new(Pool::new(opts)),
+            pool: std::sync::Arc::new(SharedPool {
+                connections: Pool::new(opts),
+                metadata_ready: AtomicBool::new(false),
+                blocks_ready: AtomicBool::new(false),
+            }),
             statement_timeout,
         })
     }
@@ -428,12 +451,12 @@ impl TidbStorePool {
     pub async fn metadata(&self, options: TidbStorageOptions) -> Result<TidbMetadataStore> {
         Ok(TidbMetadataStore(
             Database::from_pool(
-                self.pool.as_ref().clone(),
+                self.pool.connections.clone(),
                 false,
                 self.statement_timeout,
                 options,
-                METADATA_SCHEMA,
-                true,
+                Schema::Metadata,
+                Some(&self.pool.metadata_ready),
             )
             .await?,
         ))
@@ -442,12 +465,12 @@ impl TidbStorePool {
     pub async fn blocks(&self, options: TidbStorageOptions) -> Result<TidbBlockStore> {
         Ok(TidbBlockStore(
             Database::from_pool(
-                self.pool.as_ref().clone(),
+                self.pool.connections.clone(),
                 false,
                 self.statement_timeout,
                 options,
-                BLOCK_SCHEMA,
-                false,
+                Schema::Blocks,
+                Some(&self.pool.blocks_ready),
             )
             .await?,
         ))
@@ -457,7 +480,7 @@ impl TidbStorePool {
     pub async fn close(&self) -> Result<()> {
         bounded(
             client_deadline(self.statement_timeout),
-            self.pool.as_ref().clone().disconnect(),
+            self.pool.connections.clone().disconnect(),
         )
         .await
         .map_err(|error| db_error("close shared TiDB connection pool", error))
@@ -479,7 +502,7 @@ impl TidbMetadataStore {
 
     pub async fn connect_with_options(url: &str, options: TidbStorageOptions) -> Result<Self> {
         Ok(Self(
-            Database::connect(url, options, METADATA_SCHEMA, true).await?,
+            Database::connect(url, options, Schema::Metadata).await?,
         ))
     }
 
@@ -504,9 +527,7 @@ impl TidbBlockStore {
     }
 
     pub async fn connect_with_options(url: &str, options: TidbStorageOptions) -> Result<Self> {
-        Ok(Self(
-            Database::connect(url, options, BLOCK_SCHEMA, false).await?,
-        ))
+        Ok(Self(Database::connect(url, options, Schema::Blocks).await?))
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -3205,6 +3226,32 @@ mod tests {
             Opts::from(with_keepalive(chosen)).tcp_keepalive(),
             Some(Duration::from_secs(5))
         );
+        for (url, idle) in [
+            ("mysql://localhost/test", KEEPALIVE_IDLE),
+            (
+                "mysql://localhost/test?tcp_keepalive=5000",
+                Duration::from_secs(5),
+            ),
+        ] {
+            let (opts, _) = shared_pool_options(url, 4).unwrap();
+            assert_eq!(Opts::from(opts).tcp_keepalive(), Some(idle));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_schema_state_is_local_to_the_owner_and_role() {
+        let first = TidbStorePool::new("mysql://localhost/test", 1).unwrap();
+        let clone = first.clone();
+        let other = TidbStorePool::new("mysql://localhost/test", 1).unwrap();
+        assert!(!first.pool.metadata_ready.load(Ordering::Acquire));
+        first.pool.metadata_ready.store(true, Ordering::Release);
+        assert!(clone.pool.metadata_ready.load(Ordering::Acquire));
+        assert!(!clone.pool.blocks_ready.load(Ordering::Acquire));
+        assert!(!other.pool.metadata_ready.load(Ordering::Acquire));
+        first.close().await.unwrap();
+        assert!(clone.blocks(TidbStorageOptions::default()).await.is_err());
+        assert!(!clone.pool.blocks_ready.load(Ordering::Acquire));
+        other.close().await.unwrap();
     }
 
     #[test]

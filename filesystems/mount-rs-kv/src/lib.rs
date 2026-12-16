@@ -223,6 +223,22 @@ impl std::ops::Deref for OpenEntry {
     }
 }
 
+/// The caller holds the save turn while this guard exists. New writes set
+/// their own dirty bit, so an acknowledgement must never clear that bit.
+struct PendingSave<'a>(Option<&'a OpenEntry>);
+
+impl Drop for PendingSave<'_> {
+    fn drop(&mut self) {
+        // A dropped store future can have an unknown outcome. Keep the
+        // current buffer available to a later sync or last close.
+        if let Some(entry) = self.0
+            && let Ok(mut file) = entry.lock()
+        {
+            file.dirty = true;
+        }
+    }
+}
+
 /// The attribute and empty-directory tables, as one immutable value. A
 /// change builds the next value (sharing all but the touched branches with
 /// the last) and publishes it with a compare-and-swap, so a rename moves a
@@ -1733,30 +1749,30 @@ where
         self.inner
             .resolve_file(&path, "truncate", &mut scope)
             .await?;
-        if let Some(entry) = self.inner.open_file(&path) {
-            {
-                let mut file = entry
-                    .lock()
-                    .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("truncate"))?;
-                resize_bytes(&mut file.data, length, "truncate")?;
+        // Take a reference just like open. A buffer can leave the table
+        // after a lookup, or be written, saved and removed while the
+        // store is answering a read. acquire retries both races.
+        let entry = self
+            .inner
+            .acquire(&path, (length == 0).then(Vec::new), "truncate")
+            .await?;
+        let (changed, last) = {
+            let mut file = entry
+                .lock()
+                .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("truncate"))?;
+            let result = resize_bytes(&mut file.data, length, "truncate");
+            if result.is_ok() {
                 file.dirty = true;
             }
-            self.inner.touch(&path, "truncate")?;
-            let refs = entry
-                .lock()
-                .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("truncate"))?
-                .refs;
-            if refs == 0 {
-                return self.inner.flush_and_remove_closed(&entry).await;
-            }
-            return Ok(());
+            // No suspension between joining and giving back our reference.
+            file.refs -= 1;
+            (result, file.refs == 0)
+        };
+        if last {
+            return changed.and(self.inner.flush_and_remove_closed(&entry).await);
         }
-        if length == 0 {
-            return self.inner.write_value(&path, &[], "truncate").await;
-        }
-        let mut data = self.inner.read_value(&path, "truncate").await?;
-        resize_bytes(&mut data, length, "truncate")?;
-        self.inner.write_value(&path, &data, "truncate").await
+        changed?;
+        self.inner.touch(&path, "truncate")
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
@@ -2144,12 +2160,9 @@ where
             file.dirty = false;
             (file.path.clone(), file.data.clone())
         };
-        if let Err(error) = self.write_value(&snapshot.0, &snapshot.1, "fsync").await {
-            if let Ok(mut file) = entry.lock() {
-                file.dirty = true;
-            }
-            return Err(error);
-        }
+        let mut pending = PendingSave(Some(entry));
+        self.write_value(&snapshot.0, &snapshot.1, "fsync").await?;
+        pending.0 = None;
         Ok(())
     }
 
@@ -2177,6 +2190,7 @@ mod tests {
         /// its first look at `closed`, before it takes the entry's lock:
         /// the one place a whole close can fit between the two.
         static AFTER_BEGIN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+        static AFTER_READ: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     }
 
     pub(super) fn after_begin() {
@@ -2214,7 +2228,11 @@ mod tests {
             &self,
             key: &str,
         ) -> std::result::Result<Option<Vec<u8>>, Self::Error> {
-            Ok(self.bytes(key))
+            let value = self.bytes(key);
+            if let Some(hook) = AFTER_READ.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+            Ok(value)
         }
 
         async fn set_item_raw(
@@ -2269,6 +2287,42 @@ mod tests {
         let fs = create_unstorage_driver(store.clone(), UnstorageOptions::default());
         let handle = now(fs.open("/f", "r+", 0)).expect("open");
         (store, fs, handle)
+    }
+
+    #[test]
+    fn path_truncate_retries_a_read_overtaken_by_an_open_write_close() {
+        let store = Store::default();
+        now(store.set_item_raw("f", b"old!".to_vec())).expect("seed");
+        let fs = create_unstorage_driver(store.clone(), UnstorageOptions::default());
+        let writer = fs.clone();
+        AFTER_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let other = now(writer.open("/f", "r+", 0)).expect("open");
+                now(other.write(b"new!", Some(0))).expect("write");
+                now(other.close()).expect("close");
+            }));
+        });
+        now(fs.truncate("/f", 2)).expect("truncate");
+        assert!(AFTER_READ.with(|slot| slot.borrow().is_none()));
+        assert_eq!(store.bytes("f").as_deref(), Some(b"ne".as_slice()));
+        assert!(!fs.inner.has_open_file("/f"));
+    }
+
+    #[test]
+    fn failed_path_truncate_releases_its_reference() {
+        let (store, fs, handle) = open_seeded();
+        assert_eq!(
+            now(fs.truncate("/f", u64::MAX)).unwrap_err().code,
+            ErrorCode::Efbig
+        );
+        now(handle.close()).expect("close");
+        assert!(!fs.inner.has_open_file("/f"));
+        assert_eq!(store.bytes("f"), Some(vec![0]));
+        assert_eq!(
+            now(fs.truncate("/f", u64::MAX)).unwrap_err().code,
+            ErrorCode::Efbig
+        );
+        assert!(!fs.inner.has_open_file("/f"));
     }
 
     /// The whole close runs after the write's first look at `closed` and

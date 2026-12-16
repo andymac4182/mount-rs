@@ -56,6 +56,8 @@ events! {
     InodeConflict => "provider.inode.cas_conflict",
     InodeReturned => "provider.inode_returned_bytes",
     InodeSerialized => "provider.inode_serialized_bytes",
+    DataAdmissionWait => "service.data_admission_wait",
+    ControlAdmissionWait => "service.control_admission_wait",
 }
 
 #[derive(Default)]

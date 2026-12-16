@@ -7,19 +7,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::{Future, poll_fn};
+use std::hash::{BuildHasher, RandomState};
 use std::pin::Pin;
-use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use arc_swap::ArcSwap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_core::Stream;
 use md5::{Digest as Md5Digest, Md5};
 use mount_rs_core::append_log::AppendLog;
+use mount_rs_core::turn_cell::TurnCell;
 use mount_rs_core::turn_gate::{OwnedTurnLockGuard, TurnLock};
 use mount_rs_core::{
     FileType, FsDriver, MkdirOptions, Stats,
@@ -29,7 +30,7 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::protocol::{
     self, ByteRange, ListObjectsXml, ListPartsXml, ListedObject, ListedPart, MAX_PART_SIZE,
@@ -88,24 +89,51 @@ struct StreamWriteRequest<'a> {
     max_body_bytes: usize,
     exclusive: bool,
     create_parent: bool,
-    cleanup_on_error: bool,
-    staging_quota: Option<StagingQuota>,
+    staging_quota: &'a mut StagingQuota,
 }
 
-#[derive(Debug, Clone, Copy)]
+// One slot per backing driver in this session. Hold the async turn only
+// while joining the current group or measuring files left from earlier
+// uploads. Never keep it while waiting for a client to send its body.
+type StagingSlots = TurnCell<HashMap<usize, Arc<TurnLock<Weak<AtomicU64>>>>>;
+const WRITE_SHARDS: usize = 64;
+
 struct StagingQuota {
     limit: u64,
-    used: u64,
-    replaced: u64,
+    used: Arc<AtomicU64>,
+    charged: u64,
+}
+
+fn reserve_bytes(used: &AtomicU64, limit: u64, extra: u64) -> S3Result<()> {
+    used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        used.checked_add(extra).filter(|&n| n <= limit)
+    })
+    .map(|_| ())
+    .map_err(|_| S3Failure::s3("SlowDown"))
 }
 
 impl StagingQuota {
-    fn allows(self, position: u64, additional: u64) -> bool {
-        self.used
-            .saturating_sub(self.replaced)
-            .saturating_add(position)
-            .saturating_add(additional)
-            <= self.limit
+    fn reserve(&mut self, length: u64) -> S3Result<()> {
+        let extra = length.saturating_sub(self.charged);
+        reserve_bytes(&self.used, self.limit, extra)?;
+        self.charged += extra;
+        Ok(())
+    }
+
+    fn extend(&mut self, size: usize) -> S3Result<()> {
+        self.reserve(
+            self.charged
+                .checked_add(size as u64)
+                .ok_or_else(|| S3Failure::s3("SlowDown"))?,
+        )
+    }
+
+    // Only after publication to a public key or confirmed cleanup. A
+    // completed part still occupies staging space. Leaving its charge
+    // in the counter is conservative until the last upload leaves and
+    // the next group measures actual storage again.
+    fn release(self) {
+        self.used.fetch_sub(self.charged, Ordering::AcqRel);
     }
 }
 
@@ -115,134 +143,71 @@ struct RequestTicket {
     answered: AtomicBool,
 }
 
-/// One key's gate and the number of requests using it: waiting for the
-/// gate or holding it.
+/// Only holders and waiters for the very same path share a publication
+/// gate. Taking the bucket briefly lets registration and removal update
+/// the same entry without copying the full map on every write.
+#[derive(Default)]
 struct ConditionalPutEntry {
     gate: Arc<TurnLock<()>>,
-    /// [`CONDITIONAL_PUT_ENTRY_DEAD`] once the last user has left. That is
-    /// final: a dead entry is only ever removed, so a request that finds one
-    /// starts a new entry instead of joining a gate nobody else will see.
-    users: AtomicUsize,
+    users: usize,
 }
 
-const CONDITIONAL_PUT_ENTRY_DEAD: usize = usize::MAX;
+// Keep the driver identity separate. Formatting it into a string
+// would allocate a second copy of the path on every write.
+type PublicationKey = (usize, Arc<str>);
+type ConditionalPutEntries = HashMap<PublicationKey, ConditionalPutEntry>;
 
-type ConditionalPutEntries = HashMap<String, Arc<ConditionalPutEntry>>;
-
-/// The gates of the keys with a conditional PUT in flight. The map is
-/// replaced whole, so finding a key's gate takes no lock; it only holds keys
-/// in use, so a replacement copies a handful of pointers.
 struct ConditionalPutLockRegistry {
-    locks: ArcSwap<ConditionalPutEntries>,
+    hash: RandomState,
+    locks: Box<[TurnCell<ConditionalPutEntries>]>,
 }
 
 impl ConditionalPutLockRegistry {
     fn new() -> Self {
         Self {
-            locks: ArcSwap::from_pointee(HashMap::new()),
+            hash: RandomState::new(),
+            locks: (0..WRITE_SHARDS).map(|_| TurnCell::default()).collect(),
         }
     }
 
-    async fn acquire(self: &Arc<Self>, key: String) -> ConditionalPutLockGuard {
-        // The registration leaves the entry again if this future is dropped
-        // while it waits for the gate.
-        let registration = self.register(key);
-        let gate = Arc::clone(&registration.entry.gate).lock_owned().await;
+    fn shard(&self, key: &PublicationKey) -> &TurnCell<ConditionalPutEntries> {
+        &self.locks[self.hash.hash_one(key) as usize % self.locks.len()]
+    }
+
+    async fn acquire(self: &Arc<Self>, key: PublicationKey) -> ConditionalPutLockGuard {
+        let gate = {
+            let mut locks = self.shard(&key).lock_recovered();
+            let entry = locks.entry(key.clone()).or_default();
+            entry.users += 1;
+            Arc::clone(&entry.gate)
+        };
+        // Register before awaiting. Cancellation while waiting gives
+        // back this request's count, just like dropping a held guard.
+        let registration = ConditionalPutLockRegistration {
+            registry: self.clone(),
+            key,
+        };
+        let gate = gate.lock_owned().await;
         ConditionalPutLockGuard {
             _gate: gate,
             _registration: registration,
         }
     }
-
-    /// Count this request into the key's entry, creating the entry when the
-    /// key has none.
-    fn register(self: &Arc<Self>, key: String) -> ConditionalPutLockRegistration {
-        let mut fresh: Option<Arc<ConditionalPutEntry>> = None;
-        loop {
-            let current = self.locks.load_full();
-            if let Some(entry) = current.get(&key) {
-                let joined =
-                    entry
-                        .users
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |users| {
-                            (users != CONDITIONAL_PUT_ENTRY_DEAD).then(|| users + 1)
-                        });
-                if joined.is_ok() {
-                    return ConditionalPutLockRegistration {
-                        registry: Arc::clone(self),
-                        entry: Arc::clone(entry),
-                        key,
-                    };
-                }
-                // Its last user is still on the way to removing it.
-                self.remove_dead(&key, entry);
-                continue;
-            }
-            // Publish an entry already counting this request. It is only
-            // ever added to the snapshot it was absent from, so there is at
-            // most one live entry for a key.
-            let entry = Arc::clone(fresh.get_or_insert_with(|| {
-                Arc::new(ConditionalPutEntry {
-                    gate: Arc::new(TurnLock::new(())),
-                    users: AtomicUsize::new(1),
-                })
-            }));
-            let mut next = ConditionalPutEntries::clone(&current);
-            next.insert(key.clone(), Arc::clone(&entry));
-            let previous = self.locks.compare_and_swap(&current, Arc::new(next));
-            if Arc::ptr_eq(&previous, &current) {
-                return ConditionalPutLockRegistration {
-                    registry: Arc::clone(self),
-                    entry,
-                    key,
-                };
-            }
-        }
-    }
-
-    /// One user leaves `entry`. The last one out marks it dead, unless a
-    /// request joined in between, and then takes it out of the map.
-    fn release(&self, key: &str, entry: &Arc<ConditionalPutEntry>) {
-        if entry.users.fetch_sub(1, Ordering::SeqCst) == 1
-            && entry
-                .users
-                .compare_exchange(
-                    0,
-                    CONDITIONAL_PUT_ENTRY_DEAD,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                )
-                .is_ok()
-        {
-            self.remove_dead(key, entry);
-        }
-    }
-
-    fn remove_dead(&self, key: &str, entry: &Arc<ConditionalPutEntry>) {
-        self.locks.rcu(|current| {
-            if !current
-                .get(key)
-                .is_some_and(|published| Arc::ptr_eq(published, entry))
-            {
-                return Arc::clone(current);
-            }
-            let mut next = ConditionalPutEntries::clone(current);
-            next.remove(key);
-            Arc::new(next)
-        });
-    }
 }
 
-/// One request's count in a key's entry.
 struct ConditionalPutLockRegistration {
     registry: Arc<ConditionalPutLockRegistry>,
-    key: String,
-    entry: Arc<ConditionalPutEntry>,
+    key: PublicationKey,
 }
 
 impl Drop for ConditionalPutLockRegistration {
     fn drop(&mut self) {
-        self.registry.release(&self.key, &self.entry);
+        let mut locks = self.registry.shard(&self.key).lock_recovered();
+        let entry = locks.get_mut(&self.key).expect("registered publication");
+        entry.users -= 1;
+        if entry.users == 0 {
+            locks.remove(&self.key);
+        }
     }
 }
 
@@ -261,6 +226,7 @@ struct StagedPathCleanup {
     driver: Arc<dyn FsDriver>,
     path: String,
     armed: bool,
+    quota: Option<StagingQuota>,
 }
 
 impl StagedPathCleanup {
@@ -269,13 +235,36 @@ impl StagedPathCleanup {
             driver,
             path: path.into(),
             armed: true,
+            quota: None,
+        }
+    }
+
+    fn charged(mut self, quota: StagingQuota) -> Self {
+        self.quota = Some(quota);
+        self
+    }
+
+    async fn remove(driver: &dyn FsDriver, path: &str, quota: &mut Option<StagingQuota>) {
+        let removed = match driver.unlink(path).await {
+            Ok(()) => true,
+            Err(error) => error.code == mount_rs_core::ErrorCode::Enoent,
+        };
+        if removed && let Some(allocation) = quota.take() {
+            allocation.release();
         }
     }
 
     async fn cleanup_now(&mut self) {
         if self.armed {
-            let _ = self.driver.unlink(&self.path).await;
+            Self::remove(self.driver.as_ref(), &self.path, &mut self.quota).await;
             self.armed = false;
+        }
+    }
+
+    fn published(&mut self) {
+        self.disarm();
+        if let Some(allocation) = self.quota.take() {
+            allocation.release();
         }
     }
 
@@ -294,8 +283,9 @@ impl Drop for StagedPathCleanup {
         };
         let driver = Arc::clone(&self.driver);
         let path = self.path.clone();
+        let mut quota = self.quota.take();
         runtime.spawn(async move {
-            let _ = driver.unlink(&path).await;
+            Self::remove(driver.as_ref(), &path, &mut quota).await;
         });
     }
 }
@@ -611,9 +601,11 @@ pub struct S3Session {
     stats: Arc<StatCounters>,
     stream_request_bytes: Arc<AtomicU64>,
     stream_response_bytes: Arc<AtomicU64>,
+    buffered_input: Arc<AtomicU64>,
     assertions: Arc<AppendLog<String>>,
     next_request_id: Arc<AtomicU64>,
     conditional_put_locks: Arc<ConditionalPutLockRegistry>,
+    staging: Arc<[StagingSlots]>,
 }
 
 impl S3Session {
@@ -656,9 +648,11 @@ impl S3Session {
             stats: Arc::new(StatCounters::new()),
             stream_request_bytes: Arc::new(AtomicU64::new(0)),
             stream_response_bytes: Arc::new(AtomicU64::new(0)),
+            buffered_input: Arc::new(AtomicU64::new(0)),
             assertions: Arc::new(AppendLog::new()),
             next_request_id: Arc::new(AtomicU64::new(1)),
             conditional_put_locks: Arc::new(ConditionalPutLockRegistry::new()),
+            staging: (0..WRITE_SHARDS).map(|_| StagingSlots::default()).collect(),
         }
     }
 
@@ -889,9 +883,11 @@ impl S3Session {
                 | Operation::UploadPart { .. }
         );
         if !streamable {
-            let buffered = collect_request_body(&mut body, self.options.max_body_bytes).await?;
+            let buffered =
+                collect_request_body(&mut body, self.options.max_body_bytes, &self.buffered_input)
+                    .await?;
             return self
-                .dispatch(head, &buffered)
+                .dispatch(head, &buffered.bytes)
                 .await
                 .map(S3StreamResponse::from);
         }
@@ -1135,16 +1131,60 @@ impl S3Session {
         self.stats.operations[operation_index(operation)].fetch_add(1, Ordering::Relaxed);
     }
 
-    async fn acquire_conditional_put_lock(
+    // Aliases of the very same driver in this session share a gate.
+    async fn publication(
         &self,
+        driver: &Arc<dyn FsDriver>,
+        target: &ObjectTarget,
+    ) -> ConditionalPutLockGuard {
+        let key = (
+            Arc::as_ptr(driver).cast::<()>() as usize,
+            Arc::from(target.path.as_str()),
+        );
+        self.conditional_put_locks.acquire(key).await
+    }
+
+    async fn check_put(
+        &self,
+        driver: &Arc<dyn FsDriver>,
         target: &ObjectTarget,
         headers: &[HeaderEntry],
-    ) -> Option<ConditionalPutLockGuard> {
-        if !has_put_conditionals(headers) {
-            return None;
+    ) -> S3Result<ConditionalPutLockGuard> {
+        let guard = self.publication(driver, target).await;
+        if has_put_conditionals(headers) {
+            let existing = match driver.stat(&target.path).await {
+                Ok(stats) => Some(stats),
+                Err(error) if error.code == mount_rs_core::ErrorCode::Enoent => None,
+                Err(error) => return Err(S3Failure::Fs(error)),
+            };
+            check_put_conditionals(existing.as_ref(), headers)?;
         }
-        let key = format!("{}\0{}", target.bucket, target.path);
-        Some(self.conditional_put_locks.acquire(key).await)
+        Ok(guard)
+    }
+
+    async fn staging_quota(
+        &self,
+        driver: &Arc<dyn FsDriver>,
+        length: u64,
+    ) -> S3Result<StagingQuota> {
+        let id = Arc::as_ptr(driver).cast::<()>() as usize;
+        let index = self.conditional_put_locks.hash.hash_one(id) as usize % self.staging.len();
+        let slot = Arc::clone(self.staging[index].lock_recovered().entry(id).or_default());
+        let mut current = slot.lock().await;
+        let used = if let Some(used) = current.upgrade() {
+            used
+        } else {
+            let used = Arc::new(AtomicU64::new(staging_usage_bytes(driver).await?));
+            *current = Arc::downgrade(&used);
+            used
+        };
+        let mut quota = StagingQuota {
+            limit: self.options.multipart_staging_max_bytes,
+            used,
+            charged: 0,
+        };
+        quota.reserve(length)?;
+        Ok(quota)
     }
 
     async fn list_buckets(&self) -> S3Result<S3Response> {
@@ -1172,53 +1212,11 @@ impl S3Session {
         head: &S3RequestHead,
         is_head: bool,
     ) -> S3Result<S3Response> {
-        let stats = driver.stat(&target.path).await.map_err(S3Failure::Fs)?;
-        let is_directory = stats.file_type() == FileType::Directory;
-        if target.directory != is_directory || (!target.directory && !stats.is_file()) {
-            return Err(S3Failure::s3("NoSuchKey"));
-        }
-        let etag = object_etag(&stats);
-        if let Some(status) = evaluate_get_conditionals(&stats, &etag, &head.headers, &head.method)
-        {
-            let mut response = S3Response::empty(status);
-            response
-                .headers
-                .extend(object_conditional_headers(&etag, stats.mtime_ms));
-            return Ok(response);
-        }
-        let mut selected_range = None;
-        if let Some(raw_range) = header_value(&head.headers, "range") {
-            let range = protocol::parse_range(&raw_range, stats.size);
-            if let Some(if_range) = header_value(&head.headers, "if-range") {
-                if if_range_matches(&if_range, &etag, stats.mtime_ms) {
-                    selected_range = range;
-                }
-            } else {
-                selected_range = range;
-            }
-            if range.is_none() && header_value(&head.headers, "if-range").is_none() {
-                return Ok(S3Response::empty(416)
-                    .header("content-range", format!("bytes */{}", stats.size)));
-            }
-        }
-        let status = if selected_range.is_some() { 206 } else { 200 };
-        let mut response = S3Response::empty(status);
-        response.headers.extend(protocol::object_headers(
-            &etag,
-            if target.directory { 0 } else { stats.size },
-            stats.mtime_ms,
-            selected_range,
-            stats.size,
-        ));
-        if !is_head && !target.directory {
-            response.body = read_bytes_range(
-                driver,
-                &target.path,
-                selected_range,
-                stats.size,
-                self.options.read_chunk_bytes,
-            )
-            .await?;
+        let (mut response, body) = Self::prepare_get(&driver, target, head, is_head).await?;
+        if let Some((file, range)) = body {
+            response.body = file
+                .read_range(range, self.options.read_chunk_bytes)
+                .await?;
         }
         Ok(response)
     }
@@ -1230,19 +1228,58 @@ impl S3Session {
         head: &S3RequestHead,
         is_head: bool,
     ) -> S3Result<S3StreamResponse> {
+        let (response, body) = Self::prepare_get(&driver, target, head, is_head).await?;
+        Ok(S3StreamResponse {
+            status: response.status,
+            headers: response.headers,
+            body: body.map(|(file, range)| {
+                S3StreamBody::Stream(stream_file(file, range, self.options.read_chunk_bytes))
+            }),
+        })
+    }
+
+    // Both transports must select the range and evaluate conditions against
+    // the same open version they will actually read. Do this before sending
+    // headers, even when a background task will stream the body.
+    async fn prepare_get(
+        driver: &Arc<dyn FsDriver>,
+        target: &ObjectTarget,
+        head: &S3RequestHead,
+        is_head: bool,
+    ) -> S3Result<(S3Response, Option<(ReadFile, ByteRange)>)> {
         let stats = driver.stat(&target.path).await.map_err(S3Failure::Fs)?;
+        if is_head || target.directory || !stats.is_file() || stats.size == 0 {
+            let (headers, _) = Self::get_headers(target, head, &stats)?;
+            return Ok((headers, None));
+        }
+        let (file, stats) = ReadFile::open(driver, &target.path).await?;
+        match Self::get_headers(target, head, &stats) {
+            Ok((headers, Some(range))) => Ok((headers, Some((file, range)))),
+            other => {
+                let close = file.close().await;
+                let (headers, _) = other?;
+                close?;
+                Ok((headers, None))
+            }
+        }
+    }
+
+    fn get_headers(
+        target: &ObjectTarget,
+        head: &S3RequestHead,
+        stats: &Stats,
+    ) -> S3Result<(S3Response, Option<ByteRange>)> {
         let is_directory = stats.file_type() == FileType::Directory;
         if target.directory != is_directory || (!target.directory && !stats.is_file()) {
             return Err(S3Failure::s3("NoSuchKey"));
         }
-        let etag = object_etag(&stats);
-        if let Some(status) = evaluate_get_conditionals(&stats, &etag, &head.headers, &head.method)
-        {
-            return Ok(S3StreamResponse {
-                status,
-                headers: object_conditional_headers(&etag, stats.mtime_ms),
-                body: None,
-            });
+        let etag = object_etag(stats);
+        if let Some(status) = evaluate_get_conditionals(stats, &etag, &head.headers, &head.method) {
+            let mut response = S3Response::empty(status);
+            response
+                .headers
+                .extend(object_conditional_headers(&etag, stats.mtime_ms));
+            return Ok((response, None));
         }
         let mut selected_range = None;
         if let Some(raw_range) = header_value(&head.headers, "range") {
@@ -1255,40 +1292,31 @@ impl S3Session {
                 selected_range = range;
             }
             if range.is_none() && header_value(&head.headers, "if-range").is_none() {
-                return Ok(S3StreamResponse {
-                    status: 416,
-                    headers: vec![(
-                        "content-range".to_owned(),
-                        format!("bytes */{}", stats.size),
-                    )],
-                    body: None,
-                });
+                return Ok((
+                    S3Response::empty(416)
+                        .header("content-range", format!("bytes */{}", stats.size)),
+                    None,
+                ));
             }
         }
         let status = if selected_range.is_some() { 206 } else { 200 };
-        let mut response = S3StreamResponse {
-            status,
-            headers: protocol::object_headers(
-                &etag,
-                if target.directory { 0 } else { stats.size },
-                stats.mtime_ms,
-                selected_range,
-                stats.size,
-            ),
-            body: None,
+        let mut response = S3Response::empty(status);
+        response.headers.extend(protocol::object_headers(
+            &etag,
+            if target.directory { 0 } else { stats.size },
+            stats.mtime_ms,
+            selected_range,
+            stats.size,
+        ));
+        let body = if target.directory || stats.size == 0 {
+            None
+        } else {
+            Some(selected_range.unwrap_or(ByteRange {
+                start: 0,
+                end: stats.size - 1,
+            }))
         };
-        if !is_head && !target.directory && stats.size > 0 {
-            let range_size = selected_range.map_or(stats.size, |range| range.end - range.start + 1);
-            let start = selected_range.map_or(0, |range| range.start);
-            response.body = Some(S3StreamBody::Stream(stream_file(
-                driver,
-                &target.path,
-                start,
-                range_size,
-                self.options.read_chunk_bytes,
-            )));
-        }
-        Ok(response)
+        Ok((response, body))
     }
 
     async fn put_object(
@@ -1302,11 +1330,7 @@ impl S3Session {
         if !aws_chunked_body(&head.headers) {
             validate_declared_length(&head.headers, body.len())?;
         }
-        let _conditional_lock = self
-            .acquire_conditional_put_lock(target, &head.headers)
-            .await;
-        let existing = driver.stat(&target.path).await.ok();
-        check_put_conditionals(existing.as_ref(), &head.headers)?;
+        let _publication = self.check_put(&driver, target, &head.headers).await?;
         let body = decode_request_body(
             &head.headers,
             body,
@@ -1344,7 +1368,7 @@ impl S3Session {
             &driver,
             &target.path,
             &body,
-            existing.is_none() && check_create_only(&head.headers),
+            check_create_only(&head.headers),
         )
         .await?;
         if let Some(mtime) = requested_mtime {
@@ -1365,17 +1389,17 @@ impl S3Session {
         body: S3RequestBody,
         verified: Option<&sigv4::VerifiedRequest>,
     ) -> S3Result<S3StreamResponse> {
-        let _conditional_lock = self
-            .acquire_conditional_put_lock(target, &head.headers)
-            .await;
         reap_staging(
             &driver,
             self.options.multipart_staging_ttl_ms,
             self.current_now_ms(),
         )
         .await?;
-        let existing = driver.stat(&target.path).await.ok();
-        check_put_conditionals(existing.as_ref(), &head.headers)?;
+        // Refuse a stale request before accepting its body. Release the
+        // gate before any client wait and check again at publication.
+        if has_put_conditionals(&head.headers) {
+            drop(self.check_put(&driver, target, &head.headers).await?);
+        }
         let requested_mtime =
             parse_meta_mtime(header_value(&head.headers, "x-amz-meta-mtime").as_deref());
         if target.directory {
@@ -1387,6 +1411,7 @@ impl S3Session {
                 self.options.credentials.as_ref(),
             )
             .await?;
+            let _publication = self.check_put(&driver, target, &head.headers).await?;
             driver
                 .mkdir(
                     &target.path,
@@ -1413,11 +1438,10 @@ impl S3Session {
         // before the final rename. A rename cannot create a missing parent and
         // nested object keys are valid S3 keys.
         ensure_parent(&driver, &target.path).await?;
-        let staging_quota =
-            staging_quota(&driver, self.options.multipart_staging_max_bytes, None).await?;
-        let exclusive = existing.is_none() && check_create_only(&head.headers);
+        let quota = self.staging_quota(&driver, 0).await?;
         let staging_path = format!("/{STREAMING_STAGING_PREFIX}{}", new_upload_id());
-        let mut cleanup = StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone());
+        let mut cleanup =
+            StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
         let write_result = write_stream_body(StreamWriteRequest {
             driver: &driver,
             path: &staging_path,
@@ -1428,32 +1452,25 @@ impl S3Session {
             max_body_bytes: self.options.max_body_bytes,
             exclusive: false,
             create_parent: true,
-            cleanup_on_error: true,
-            staging_quota: Some(staging_quota),
+            staging_quota: cleanup.quota.as_mut().expect("streaming PUT has a quota"),
         })
         .await;
         if let Err(error) = write_result {
             cleanup.cleanup_now().await;
             return Err(error);
         }
-        if exclusive {
-            match driver.stat(&target.path).await {
-                Ok(_) => {
-                    cleanup.cleanup_now().await;
-                    return Err(S3Failure::s3("PreconditionFailed"));
-                }
-                Err(error) if error.code == mount_rs_core::ErrorCode::Enoent => {}
-                Err(error) => {
-                    cleanup.cleanup_now().await;
-                    return Err(S3Failure::Fs(error));
-                }
+        let _publication = match self.check_put(&driver, target, &head.headers).await {
+            Ok(guard) => guard,
+            Err(error) => {
+                cleanup.cleanup_now().await;
+                return Err(error);
             }
-        }
+        };
         if let Err(error) = driver.rename(&staging_path, &target.path).await {
             cleanup.cleanup_now().await;
             return Err(S3Failure::Fs(error));
         }
-        cleanup.disarm();
+        cleanup.published();
         if let Some(mtime) = requested_mtime {
             apply_mtime(&driver, &target.path, mtime).await?;
         }
@@ -1471,6 +1488,7 @@ impl S3Session {
         driver: Arc<dyn FsDriver>,
         target: &ObjectTarget,
     ) -> S3Result<S3Response> {
+        let _publication = self.publication(&driver, target).await;
         let stats = match driver.stat(&target.path).await {
             Ok(stats) => stats,
             Err(error)
@@ -1609,9 +1627,13 @@ impl S3Session {
             source_stats.mtime_ms
         };
         let staging_path = format!("/{STREAMING_STAGING_PREFIX}{}", new_upload_id());
+        let quota = self
+            .staging_quota(&destination_driver, source_stats.size)
+            .await?;
         let mut cleanup =
-            StagedPathCleanup::new(Arc::clone(&destination_driver), staging_path.clone());
-        let copy_result: S3Result<()> = async {
+            StagedPathCleanup::new(Arc::clone(&destination_driver), staging_path.clone())
+                .charged(quota);
+        let copy_result: S3Result<ConditionalPutLockGuard> = async {
             let destination_handle = destination_driver
                 .open(&staging_path, "w", 0o666)
                 .await
@@ -1622,6 +1644,7 @@ impl S3Session {
                 &source.path,
                 &destination_handle,
                 source_stats.size,
+                &source_etag,
                 self.options.read_chunk_bytes,
                 &mut destination_position,
             )
@@ -1629,17 +1652,22 @@ impl S3Session {
             let close_result = destination_handle.close().await.map_err(S3Failure::Fs);
             copy_result.and(close_result)?;
             apply_mtime(&destination_driver, &staging_path, mtime).await?;
+            let guard = self.publication(&destination_driver, destination).await;
             destination_driver
                 .rename(&staging_path, &destination.path)
                 .await
-                .map_err(S3Failure::Fs)
+                .map_err(S3Failure::Fs)?;
+            Ok(guard)
         }
         .await;
-        if let Err(error) = copy_result {
-            cleanup.cleanup_now().await;
-            return Err(error);
-        }
-        cleanup.disarm();
+        let _publication = match copy_result {
+            Ok(guard) => guard,
+            Err(error) => {
+                cleanup.cleanup_now().await;
+                return Err(error);
+            }
+        };
+        cleanup.published();
         durability_barrier(&destination_driver).await?;
         let destination_stats = destination_driver
             .stat(&destination.path)
@@ -1757,7 +1785,13 @@ impl S3Session {
             self.current_now_ms(),
         )
         .await?;
-        ensure_staging_capacity(&driver, self.options.multipart_staging_max_bytes, None, 0).await?;
+        let manifest = UploadManifest {
+            key: target.key.clone(),
+            mtime_ms: parse_meta_mtime(header_value(&head.headers, "x-amz-meta-mtime").as_deref()),
+        };
+        let bytes = serde_json::to_vec(&manifest)
+            .map_err(|error| S3Failure::Internal(error.to_string()))?;
+        let _quota = self.staging_quota(&driver, bytes.len() as u64).await?;
         let upload_id = new_upload_id();
         let directory = upload_directory(&upload_id);
         driver
@@ -1770,22 +1804,13 @@ impl S3Session {
             )
             .await
             .map_err(S3Failure::Fs)?;
-        let manifest = UploadManifest {
-            key: target.key.clone(),
-            mtime_ms: parse_meta_mtime(header_value(&head.headers, "x-amz-meta-mtime").as_deref()),
-        };
-        let bytes = serde_json::to_vec(&manifest)
-            .map_err(|error| S3Failure::Internal(error.to_string()))?;
-        write_bytes(
+        if let Err(error) = write_bytes(
             &driver,
             &format!("{directory}/{MANIFEST_NAME}"),
             &bytes,
             false,
         )
-        .await?;
-        if let Err(error) =
-            ensure_staging_capacity(&driver, self.options.multipart_staging_max_bytes, None, 0)
-                .await
+        .await
         {
             let _ = remove_tree(&driver, &directory).await;
             return Err(error);
@@ -1829,16 +1854,11 @@ impl S3Session {
         }
         let path = part_path(upload_id, part_number);
         require_atomic_rename(&driver)?;
-        ensure_staging_capacity(
-            &driver,
-            self.options.multipart_staging_max_bytes,
-            None,
-            body.len() as u64,
-        )
-        .await?;
+        let quota = self.staging_quota(&driver, body.len() as u64).await?;
         ensure_upload_not_finalizing(&driver, upload_id).await?;
         let staging_path = part_staging_path(upload_id);
-        let mut cleanup = StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone());
+        let mut cleanup =
+            StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
         let result: S3Result<()> = async {
             write_bytes(&driver, &staging_path, &body, true).await?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
@@ -1889,13 +1909,13 @@ impl S3Session {
         let path = part_path(upload_id, part_number);
         require_atomic_rename(&driver)?;
         let staging_path = part_staging_path(upload_id);
-        let staging_quota =
-            staging_quota(&driver, self.options.multipart_staging_max_bytes, None).await?;
+        let quota = self.staging_quota(&driver, 0).await?;
         let max_part_bytes = self
             .options
             .max_body_bytes
             .min(usize::try_from(MAX_PART_SIZE).unwrap_or(usize::MAX));
-        let mut cleanup = StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone());
+        let mut cleanup =
+            StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
         let result: S3Result<()> = async {
             write_stream_body(StreamWriteRequest {
                 driver: &driver,
@@ -1907,8 +1927,7 @@ impl S3Session {
                 max_body_bytes: max_part_bytes,
                 exclusive: true,
                 create_parent: false,
-                cleanup_on_error: true,
-                staging_quota: Some(staging_quota),
+                staging_quota: cleanup.quota.as_mut().expect("streamed part has a quota"),
             })
             .await?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
@@ -1969,15 +1988,9 @@ impl S3Session {
         // Validate before creating the destination's parent. The TypeScript
         // gateway creates that parent lazily only once assembly is ready, so
         // malformed or invalid completes do not leave empty object dirs.
-        let preflight_parts = multipart_parts(&driver, upload_id, &requested).await?;
-        let preflight_size = multipart_parts_size(&preflight_parts);
-        ensure_staging_capacity(
-            &driver,
-            self.options.multipart_staging_max_bytes,
-            None,
-            preflight_size,
-        )
-        .await?;
+        let preflight_size =
+            multipart_parts_size(&multipart_parts(&driver, upload_id, &requested).await?);
+        let quota = self.staging_quota(&driver, preflight_size).await?;
         require_atomic_rename(&driver)?;
         ensure_parent(&driver, &target.path).await?;
         // Reserve the completion inode before claiming the persisted terminal
@@ -1989,7 +2002,6 @@ impl S3Session {
             upload_directory(upload_id),
             new_upload_id()
         );
-        let mut staging_cleanup = StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone());
         let reservation =
             driver
                 .open(&staging_path, "wx", 0o666)
@@ -2000,47 +2012,51 @@ impl S3Session {
                     }
                     _ => S3Failure::Fs(error),
                 })?;
+        let mut staging_cleanup =
+            StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
         if let Err(error) = reservation.close().await {
             staging_cleanup.cleanup_now().await;
             return Err(S3Failure::Fs(error));
         }
-        let marker = match claim_multipart_finalization(&driver, upload_id, &target.key).await {
-            Ok(marker) => marker,
-            Err(error) => {
-                staging_cleanup.cleanup_now().await;
-                return Err(error);
-            }
-        };
-        let mut marker_cleanup = StagedPathCleanup::new(Arc::clone(&driver), marker.clone());
+        let mut marker_cleanup =
+            match claim_multipart_finalization(&driver, upload_id, &target.key).await {
+                Ok(cleanup) => cleanup,
+                Err(error) => {
+                    staging_cleanup.cleanup_now().await;
+                    return Err(error);
+                }
+            };
         let result: S3Result<S3Response> = async {
             let manifest = read_manifest(&driver, upload_id, &target.key).await?;
             let parts = multipart_parts(&driver, upload_id, &requested).await?;
             let assembled_size = multipart_parts_size(&parts);
-            ensure_staging_capacity(
-                &driver,
-                self.options.multipart_staging_max_bytes,
-                None,
-                assembled_size,
-            )
-            .await?;
+            staging_cleanup
+                .quota
+                .as_mut()
+                .expect("assembly has a quota")
+                .reserve(assembled_size)?;
             require_atomic_rename(&driver)?;
             // Assemble through a private staging file instead of collecting all
             // parts into one Vec. This bounds memory by read_chunk_bytes and keeps
             // the existing destination unchanged if a part read or metadata update
             // fails before the final rename.
-            let assemble_result: S3Result<()> = async {
+            let assemble_result: S3Result<ConditionalPutLockGuard> = async {
                 let destination = driver
                     .open(&staging_path, "r+", 0o666)
                     .await
                     .map_err(S3Failure::Fs)?;
                 let mut position = 0_u64;
                 let copy_result: S3Result<()> = async {
-                    for (path, size) in &parts {
+                    // A replacement can already be past its marker check.
+                    // Verify the opened inode against the requested ETag,
+                    // even if the new part has exactly the same size.
+                    for part in &parts {
                         copy_file_between_drivers(
                             &driver,
-                            path,
+                            &part.path,
                             &destination,
-                            *size,
+                            part.size,
+                            &part.etag,
                             self.options.read_chunk_bytes,
                             &mut position,
                         )
@@ -2054,17 +2070,22 @@ impl S3Session {
                 if let Some(mtime) = manifest.mtime_ms {
                     apply_mtime(&driver, &staging_path, mtime).await?;
                 }
+                let guard = self.publication(&driver, target).await;
                 driver
                     .rename(&staging_path, &target.path)
                     .await
-                    .map_err(S3Failure::Fs)
+                    .map_err(S3Failure::Fs)?;
+                Ok(guard)
             }
             .await;
-            if let Err(error) = assemble_result {
-                staging_cleanup.cleanup_now().await;
-                return Err(error);
-            }
-            staging_cleanup.disarm();
+            let _publication = match assemble_result {
+                Ok(guard) => guard,
+                Err(error) => {
+                    staging_cleanup.cleanup_now().await;
+                    return Err(error);
+                }
+            };
+            staging_cleanup.published();
             let stats = driver.stat(&target.path).await.map_err(S3Failure::Fs)?;
             remove_tree(&driver, &upload_directory(upload_id)).await?;
             durability_barrier(&driver).await?;
@@ -2102,8 +2123,8 @@ impl S3Session {
             self.current_now_ms(),
         )
         .await?;
-        let marker = claim_multipart_finalization(&driver, upload_id, &target.key).await?;
-        let mut marker_cleanup = StagedPathCleanup::new(Arc::clone(&driver), marker);
+        let mut marker_cleanup =
+            claim_multipart_finalization(&driver, upload_id, &target.key).await?;
         if let Err(error) = remove_tree(&driver, &upload_directory(upload_id)).await {
             marker_cleanup.cleanup_now().await;
             return Err(error);
@@ -2214,14 +2235,46 @@ async fn next_request_body(body: &mut S3RequestBody) -> Option<Result<Vec<u8>, S
     poll_fn(|context| body.as_mut().poll_next(context)).await
 }
 
-async fn collect_request_body(body: &mut S3RequestBody, max_bytes: usize) -> S3Result<Vec<u8>> {
-    let mut output = Vec::new();
+// Keep the charge until dispatch has finished with the input, including
+// while it waits on a driver. Cancellation and all error exits release it.
+struct CollectedBody<'a> {
+    bytes: Vec<u8>,
+    used: &'a AtomicU64,
+    charged: usize,
+}
+
+impl Drop for CollectedBody<'_> {
+    fn drop(&mut self) {
+        if self.charged != 0 {
+            self.used.fetch_sub(self.charged as u64, Ordering::AcqRel);
+        }
+    }
+}
+
+async fn collect_request_body<'a>(
+    body: &mut S3RequestBody,
+    max_bytes: usize,
+    used: &'a AtomicU64,
+) -> S3Result<CollectedBody<'a>> {
+    let mut output = CollectedBody {
+        bytes: Vec::new(),
+        used,
+        charged: 0,
+    };
     while let Some(chunk) = next_request_body(body).await {
         let chunk = chunk.map_err(|_| S3Failure::s3("IncompleteBody"))?;
-        if output.len().saturating_add(chunk.len()) > max_bytes {
+        if chunk.len() > max_bytes - output.charged {
             return Err(S3Failure::s3("EntityTooLarge"));
         }
-        output.extend_from_slice(&chunk);
+        if !chunk.is_empty() {
+            reserve_bytes(used, max_bytes as u64, chunk.len() as u64)?;
+            output.charged += chunk.len();
+            output
+                .bytes
+                .try_reserve(chunk.len())
+                .map_err(|_| S3Failure::s3("SlowDown"))?;
+            output.bytes.extend_from_slice(&chunk);
+        }
     }
     Ok(output)
 }
@@ -2335,11 +2388,7 @@ fn object_etag(stats: &Stats) -> String {
         stats.dev, stats.ino, stats.size, stats.mtime_ms
     );
     let digest = Sha256::digest(input.as_bytes());
-    let hex = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!("{}-1", &hex[..32])
+    format!("{}-1", sigv4::hex_lower(&digest[..16]))
 }
 
 fn object_location(head: &S3RequestHead, bucket: &str, key: &str) -> String {
@@ -2385,7 +2434,7 @@ fn part_staging_path(upload_id: &str) -> String {
 fn new_upload_id() -> String {
     let mut bytes = [0_u8; 16];
     rand::rng().fill(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    sigv4::hex_lower(&bytes)
 }
 
 fn is_upload_id(value: &str) -> bool {
@@ -2393,58 +2442,6 @@ fn is_upload_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
-fn enforce_staging_quota(
-    quota: Option<StagingQuota>,
-    position: u64,
-    additional: u64,
-) -> S3Result<()> {
-    if quota.is_some_and(|quota| !quota.allows(position, additional)) {
-        return Err(S3Failure::s3("SlowDown"));
-    }
-    Ok(())
-}
-
-async fn staging_quota(
-    driver: &Arc<dyn FsDriver>,
-    limit: u64,
-    replacement_path: Option<&str>,
-) -> S3Result<StagingQuota> {
-    let used = staging_usage_bytes(driver).await?;
-    let replaced = match replacement_path {
-        Some(path) => match driver.stat(path).await {
-            Ok(stats) if stats.is_file() => stats.size,
-            Ok(_) => 0,
-            Err(error)
-                if matches!(
-                    error.code,
-                    mount_rs_core::ErrorCode::Enoent | mount_rs_core::ErrorCode::Enotdir
-                ) =>
-            {
-                0
-            }
-            Err(error) => return Err(S3Failure::Fs(error)),
-        },
-        None => 0,
-    };
-    let quota = StagingQuota {
-        limit,
-        used,
-        replaced,
-    };
-    enforce_staging_quota(Some(quota), 0, 0)?;
-    Ok(quota)
-}
-
-async fn ensure_staging_capacity(
-    driver: &Arc<dyn FsDriver>,
-    limit: u64,
-    replacement_path: Option<&str>,
-    incoming: u64,
-) -> S3Result<()> {
-    let quota = staging_quota(driver, limit, replacement_path).await?;
-    enforce_staging_quota(Some(quota), 0, incoming)
 }
 
 async fn staging_usage_bytes(driver: &Arc<dyn FsDriver>) -> S3Result<u64> {
@@ -2684,20 +2681,10 @@ async fn write_bytes(
         .open(path, flags, 0o666)
         .await
         .map_err(S3Failure::Fs)?;
-    let mut offset = 0_u64;
-    while offset < bytes.len() as u64 {
-        let written = handle
-            .write(&bytes[offset as usize..], Some(offset))
-            .await
-            .map_err(S3Failure::Fs)?;
-        if written == 0 {
-            let _ = handle.close().await;
-            return Err(S3Failure::s3("InternalError"));
-        }
-        offset += written as u64;
-    }
-    handle.close().await.map_err(S3Failure::Fs)?;
-    Ok(())
+    let mut position = 0;
+    let write_result = write_stream_chunk(&handle, &mut position, bytes).await;
+    let close_result = handle.close().await.map_err(S3Failure::Fs);
+    write_result.and(close_result)
 }
 
 async fn open_stream_handle(
@@ -2751,19 +2738,24 @@ async fn copy_file_between_drivers(
     source_path: &str,
     destination: &Arc<dyn mount_rs_core::FileHandle>,
     size: u64,
+    expected_tag: &str,
     chunk_bytes: usize,
     destination_position: &mut u64,
 ) -> S3Result<()> {
-    let source = source_driver
-        .open(source_path, "r", 0)
-        .await
-        .map_err(S3Failure::Fs)?;
-    let mut buffer = vec![0_u8; chunk_bytes.max(1)];
+    let (source, stats) = ReadFile::open(source_driver, source_path).await?;
     let mut source_position = 0_u64;
     let copy_result: S3Result<()> = async {
+        // The key can change between checking the copy source and
+        // opening it. Never copy a prefix of the replacement under
+        // the previous object's preconditions and byte reservation.
+        if !stats.is_file() || stats.size != size || object_etag(&stats) != expected_tag {
+            return Err(S3Failure::s3("OperationAborted"));
+        }
+        let mut buffer = vec![0_u8; size.min(chunk_bytes.max(1) as u64) as usize];
         while source_position < size {
             let requested = (size - source_position).min(buffer.len() as u64) as usize;
             let count = source
+                .handle()
                 .read(&mut buffer[..requested], Some(source_position))
                 .await
                 .map_err(S3Failure::Fs)?;
@@ -2779,7 +2771,7 @@ async fn copy_file_between_drivers(
         Ok(())
     }
     .await;
-    let close_result = source.close().await.map_err(S3Failure::Fs);
+    let close_result = source.close().await;
     copy_result.and(close_result)
 }
 
@@ -2859,7 +2851,6 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
         max_body_bytes,
         exclusive,
         create_parent,
-        cleanup_on_error,
         staging_quota,
     } = request;
     let chunked = aws_chunked_body(headers);
@@ -2908,7 +2899,7 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
                     if payload.is_empty() {
                         continue;
                     }
-                    enforce_staging_quota(staging_quota, position, payload.len() as u64)?;
+                    staging_quota.extend(payload.len())?;
                     if handle.is_none() {
                         handle =
                             Some(open_stream_handle(driver, path, exclusive, create_parent).await?);
@@ -2933,7 +2924,7 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
                 if payload.is_empty() {
                     continue;
                 }
-                enforce_staging_quota(staging_quota, position, payload.len() as u64)?;
+                staging_quota.extend(payload.len())?;
                 if handle.is_none() {
                     handle =
                         Some(open_stream_handle(driver, path, exclusive, create_parent).await?);
@@ -2957,17 +2948,12 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
         Ok(())
     }
     .await;
-    let opened = handle.is_some();
     let close_result = if let Some(handle) = handle {
         handle.close().await.map_err(S3Failure::Fs)
     } else {
         Ok(())
     };
-    let result = operation.and(close_result).map(|()| position);
-    if result.is_err() && cleanup_on_error && opened {
-        let _ = driver.unlink(path).await;
-    }
-    result
+    operation.and(close_result).map(|()| position)
 }
 
 async fn consume_stream_body(
@@ -3036,43 +3022,90 @@ async fn consume_stream_body(
     Ok(())
 }
 
-async fn read_bytes_range(
-    driver: Arc<dyn FsDriver>,
-    path: &str,
-    range: Option<ByteRange>,
-    size: u64,
-    chunk_bytes: usize,
-) -> S3Result<Vec<u8>> {
-    let handle = driver.open(path, "r", 0).await.map_err(S3Failure::Fs)?;
-    let start = range.map_or(0, |range| range.start);
-    let end = range.map_or(size.saturating_sub(1), |range| range.end);
-    let expected = if size == 0 || end < start {
-        0
-    } else {
-        end - start + 1
-    };
-    let mut output = Vec::with_capacity(expected.min(usize::MAX as u64) as usize);
-    let mut position = start;
-    while position <= end && expected > 0 {
-        let remaining = (end - position + 1).min(chunk_bytes.max(1) as u64);
-        let mut buffer = vec![0_u8; remaining as usize];
-        let count = handle
-            .read(&mut buffer, Some(position))
-            .await
-            .map_err(S3Failure::Fs)?;
-        if count == 0 {
-            break;
+/// Keep the open handle owned across awaits, including cancellation while
+/// preparing headers, reading into memory, or waiting for a body consumer.
+struct ReadFile(Option<Arc<dyn mount_rs_core::FileHandle>>);
+
+impl ReadFile {
+    async fn open(driver: &Arc<dyn FsDriver>, path: &str) -> S3Result<(Self, Stats)> {
+        let handle = driver.open(path, "r", 0).await.map_err(S3Failure::Fs)?;
+        let file = Self(Some(handle));
+        match file.download_stats().await {
+            Ok(stats) => Ok((file, stats)),
+            Err(error) => {
+                let _ = file.close().await;
+                Err(error)
+            }
         }
-        output.extend_from_slice(&buffer[..count]);
-        position += count as u64;
     }
-    handle.close().await.map_err(S3Failure::Fs)?;
-    Ok(output)
+
+    fn handle(&self) -> &dyn mount_rs_core::FileHandle {
+        self.0.as_deref().expect("open download")
+    }
+
+    async fn download_stats(&self) -> S3Result<Stats> {
+        match self
+            .handle()
+            .pin_read_version()
+            .await
+            .map_err(S3Failure::Fs)?
+        {
+            Some(stats) => Ok(stats),
+            None => self.handle().stat().await.map_err(S3Failure::Fs),
+        }
+    }
+
+    async fn close(mut self) -> S3Result<()> {
+        let result = self.handle().close().await;
+        self.0 = None;
+        result.map_err(S3Failure::Fs)
+    }
+
+    async fn read_range(self, range: ByteRange, chunk_bytes: usize) -> S3Result<Vec<u8>> {
+        let read_result = async {
+            let expected = usize::try_from(range.end - range.start + 1)
+                .map_err(|_| S3Failure::s3("InternalError"))?;
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(expected)
+                .map_err(|_| S3Failure::s3("InternalError"))?;
+            let mut filled = 0;
+            while filled < expected {
+                let wanted = (expected - filled).min(chunk_bytes.max(1));
+                output.resize(filled + wanted, 0);
+                let count = self
+                    .handle()
+                    .read(&mut output[filled..], Some(range.start + filled as u64))
+                    .await
+                    .map_err(S3Failure::Fs)?;
+                if count == 0 || count > wanted {
+                    return Err(S3Failure::s3("InternalError"));
+                }
+                filled += count;
+            }
+            Ok(output)
+        }
+        .await;
+        let close = self.close().await;
+        let output = read_result?;
+        close?;
+        Ok(output)
+    }
+}
+
+impl Drop for ReadFile {
+    fn drop(&mut self) {
+        if let (Some(handle), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        {
+            runtime.spawn(async move {
+                let _ = handle.close().await;
+            });
+        }
+    }
 }
 
 struct FileBodyStream {
     receiver: mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
-    cancel: Option<oneshot::Sender<()>>,
 }
 
 impl Stream for FileBodyStream {
@@ -3083,45 +3116,26 @@ impl Stream for FileBodyStream {
     }
 }
 
-impl Drop for FileBodyStream {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            let _ = cancel.send(());
-        }
-    }
+pub(crate) fn response_length_error(expected: u64, produced: u64) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        format!("S3 response body out of frame: declared {expected} bytes and produced {produced}"),
+    )
 }
 
-fn stream_file(
-    driver: Arc<dyn FsDriver>,
-    path: &str,
-    start: u64,
-    length: u64,
-    chunk_bytes: usize,
-) -> S3ResponseBodyStream {
+fn stream_file(file: ReadFile, range: ByteRange, chunk_bytes: usize) -> S3ResponseBodyStream {
     let (sender, receiver) = mpsc::channel(1);
-    let (cancel, mut cancelled) = oneshot::channel();
-    let path = path.to_owned();
     tokio::spawn(async move {
-        let handle = match driver.open(&path, "r", 0).await {
-            Ok(handle) => handle,
-            Err(error) => {
-                let _ = sender
-                    .send(Err(std::io::Error::other(error.to_string())))
-                    .await;
-                return;
-            }
-        };
-        let mut position = start;
+        let handle = file.handle();
+        let mut position = range.start;
+        let length = range.end - range.start + 1;
         let mut remaining = length;
         while remaining > 0 {
             let read_length = remaining.min(chunk_bytes.max(1) as u64) as usize;
             let mut buffer = vec![0_u8; read_length];
             let result = tokio::select! {
-                _ = &mut cancelled => None,
-                result = handle.read(&mut buffer, Some(position)) => Some(result),
-            };
-            let Some(result) = result else {
-                break;
+                _ = sender.closed() => break,
+                result = handle.read(&mut buffer, Some(position)) => result,
             };
             let count = match result {
                 Ok(count) => count,
@@ -3133,6 +3147,9 @@ fn stream_file(
                 }
             };
             if count == 0 {
+                let _ = sender
+                    .send(Err(response_length_error(length, length - remaining)))
+                    .await;
                 break;
             }
             if count > buffer.len() {
@@ -3150,12 +3167,9 @@ fn stream_file(
                 break;
             }
         }
-        let _ = handle.close().await;
+        let _ = file.close().await;
     });
-    Box::pin(FileBodyStream {
-        receiver,
-        cancel: Some(cancel),
-    })
+    Box::pin(FileBodyStream { receiver })
 }
 
 async fn apply_mtime(driver: &Arc<dyn FsDriver>, path: &str, mtime_ms: i64) -> S3Result<()> {
@@ -4424,11 +4438,17 @@ fn chunk_signature(signing: &ChunkSigning<'_>, previous: &str, payload_hash: &st
     )
 }
 
+struct CheckedPart {
+    path: String,
+    size: u64,
+    etag: String,
+}
+
 async fn multipart_parts(
     driver: &Arc<dyn FsDriver>,
     upload_id: &str,
     requested: &[(u32, String)],
-) -> S3Result<Vec<(String, u64)>> {
+) -> S3Result<Vec<CheckedPart>> {
     let mut previous = 0_u32;
     let mut parts = Vec::with_capacity(requested.len());
     for (index, (number, etag)) in requested.iter().enumerate() {
@@ -4447,28 +4467,33 @@ async fn multipart_parts(
                 S3Failure::Fs(error)
             }
         })?;
-        if !stats.is_file() || unquote_etag(etag) != object_etag(&stats) {
+        let etag = unquote_etag(etag);
+        if !stats.is_file() || etag != object_etag(&stats) {
             return Err(S3Failure::s3("InvalidPart"));
         }
         if index + 1 < requested.len() && stats.size < MIN_PART_SIZE {
             return Err(S3Failure::s3("EntityTooSmall"));
         }
-        parts.push((path, stats.size));
+        parts.push(CheckedPart {
+            path,
+            size: stats.size,
+            etag,
+        });
     }
     Ok(parts)
 }
 
-fn multipart_parts_size(parts: &[(String, u64)]) -> u64 {
+fn multipart_parts_size(parts: &[CheckedPart]) -> u64 {
     parts
         .iter()
-        .fold(0_u64, |total, (_, size)| total.saturating_add(*size))
+        .fold(0_u64, |total, part| total.saturating_add(part.size))
 }
 
 async fn claim_multipart_finalization(
     driver: &Arc<dyn FsDriver>,
     upload_id: &str,
     key: &str,
-) -> S3Result<String> {
+) -> S3Result<StagedPathCleanup> {
     let _ = read_manifest(driver, upload_id, key).await?;
     let marker = format!("{}/{FINALIZATION_MARKER}", upload_directory(upload_id));
     let handle = driver.open(&marker, "wx", 0o600).await.map_err(|error| {
@@ -4483,8 +4508,14 @@ async fn claim_multipart_finalization(
             S3Failure::Fs(error)
         }
     })?;
-    handle.close().await.map_err(S3Failure::Fs)?;
-    Ok(marker)
+    // Only the successful exclusive creator owns the marker. Arm
+    // cleanup before close, which can fail or be cancelled.
+    let mut cleanup = StagedPathCleanup::new(Arc::clone(driver), marker);
+    if let Err(error) = handle.close().await {
+        cleanup.cleanup_now().await;
+        return Err(S3Failure::Fs(error));
+    }
+    Ok(cleanup)
 }
 
 async fn ensure_upload_not_finalizing(driver: &Arc<dyn FsDriver>, upload_id: &str) -> S3Result<()> {
@@ -4512,34 +4543,33 @@ async fn read_manifest(
         return Err(S3Failure::s3("NoSuchUpload"));
     }
     let path = format!("{}/{MANIFEST_NAME}", upload_directory(upload_id));
-    let size = driver
-        .stat(&path)
+    let bytes = async {
+        let (file, stats) = ReadFile::open(driver, &path).await?;
+        if stats.size == 0 {
+            file.close().await?;
+            return Err(S3Failure::s3("NoSuchUpload"));
+        }
+        file.read_range(
+            ByteRange {
+                start: 0,
+                end: stats.size - 1,
+            },
+            DEFAULT_READ_CHUNK,
+        )
         .await
-        .map_err(|error| match error {
-            error
-                if matches!(
-                    error.code,
-                    mount_rs_core::ErrorCode::Enoent | mount_rs_core::ErrorCode::Enotdir
-                ) =>
-            {
-                S3Failure::s3("NoSuchUpload")
-            }
-            error => S3Failure::Fs(error),
-        })?
-        .size;
-    let bytes = read_bytes_range(driver.clone(), &path, None, size, DEFAULT_READ_CHUNK)
-        .await
-        .map_err(|error| match error {
-            S3Failure::Fs(ref fs_error)
-                if matches!(
-                    fs_error.code,
-                    mount_rs_core::ErrorCode::Enoent | mount_rs_core::ErrorCode::Enotdir
-                ) =>
-            {
-                S3Failure::s3("NoSuchUpload")
-            }
-            other => other,
-        })?;
+    }
+    .await
+    .map_err(|error| match error {
+        S3Failure::Fs(ref fs_error)
+            if matches!(
+                fs_error.code,
+                mount_rs_core::ErrorCode::Enoent | mount_rs_core::ErrorCode::Enotdir
+            ) =>
+        {
+            S3Failure::s3("NoSuchUpload")
+        }
+        other => other,
+    })?;
     let manifest: UploadManifest =
         serde_json::from_slice(&bytes).map_err(|_| S3Failure::s3("NoSuchUpload"))?;
     if manifest.key != key {
@@ -4577,6 +4607,7 @@ fn sigv4_error(failure: SigV4Failure, presigned: bool) -> protocol::S3Error {
 mod tests {
     use super::*;
     use mount_rs_core::{ErrorCode, FileHandle, FsError, Result as FsResult, Stats};
+    use std::sync::atomic::AtomicUsize;
 
     /// Many requests take the gates of a few keys, some giving up while
     /// they wait. A key's gate never has two holders, and every entry is gone
@@ -4601,7 +4632,7 @@ mod tests {
             tasks.push(tokio::spawn(async move {
                 for round in 0..ROUNDS {
                     let index = (task * 5 + round) % KEYS;
-                    let key = format!("bucket/key-{index}");
+                    let key: PublicationKey = (0, format!("bucket/key-{index}").into());
                     if (task + round) % 7 == 0 {
                         // Poll the acquire once and drop it: a request
                         // cancelled while it waits, or just after it got in.
@@ -4637,9 +4668,10 @@ mod tests {
         }
         assert!(held.load(Ordering::SeqCst) > 0);
         assert!(
-            registry.locks.load().is_empty(),
-            "entries were left behind: {:?}",
-            registry.locks.load().keys().collect::<Vec<_>>()
+            registry
+                .locks
+                .iter()
+                .all(|map| map.lock_recovered().is_empty())
         );
     }
 
@@ -4648,29 +4680,39 @@ mod tests {
     #[tokio::test]
     async fn conditional_put_entries_are_shared_while_used_and_retired_after() {
         let registry = Arc::new(ConditionalPutLockRegistry::new());
-        let first = registry.acquire("k".to_owned()).await;
-        let entry = Arc::clone(&first._registration.entry);
-        let mut second = std::pin::pin!(registry.acquire("k".to_owned()));
+        let key: PublicationKey = (0, Arc::from("k"));
+        let first = registry.acquire(key.clone()).await;
+        let shard = registry.shard(&key);
+        let first_gate = Arc::clone(&shard.lock_recovered()[&key].gate);
+        let mut second = std::pin::pin!(registry.acquire(key.clone()));
         assert!(
             poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
                 .await
                 .is_pending(),
             "the gate admitted a second holder"
         );
-        assert_eq!(entry.users.load(Ordering::SeqCst), 2);
+        assert_eq!(shard.lock_recovered()[&key].users, 2);
         drop(first);
-        assert_eq!(registry.locks.load().len(), 1, "the waiter keeps the entry");
-        let second = second.await;
-        assert!(Arc::ptr_eq(&second._registration.entry, &entry));
-        drop(second);
-        assert!(registry.locks.load().is_empty());
         assert_eq!(
-            entry.users.load(Ordering::SeqCst),
-            CONDITIONAL_PUT_ENTRY_DEAD
+            shard.lock_recovered()[&key].users,
+            1,
+            "the waiter keeps the entry"
+        );
+        let second = second.await;
+        assert!(Arc::ptr_eq(&shard.lock_recovered()[&key].gate, &first_gate));
+        drop(second);
+        assert!(
+            registry
+                .locks
+                .iter()
+                .all(|map| map.lock_recovered().is_empty())
         );
 
-        let third = registry.acquire("k".to_owned()).await;
-        assert!(!Arc::ptr_eq(&third._registration.entry, &entry));
+        let _third = registry.acquire(key.clone()).await;
+        assert!(!Arc::ptr_eq(
+            &shard.lock_recovered()[&key].gate,
+            &first_gate
+        ));
     }
     use mount_rs_memfs::MemoryFs;
 

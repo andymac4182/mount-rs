@@ -151,6 +151,29 @@ fn authorization_signature(authorization: &str) -> &str {
         .expect("SigV4 authorization signature")
 }
 
+struct ControlledBody(tokio::sync::mpsc::Receiver<Vec<u8>>);
+
+impl Stream for ControlledBody {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|next| next.map(Ok))
+    }
+}
+
+fn controlled_body() -> (tokio::sync::mpsc::Sender<Vec<u8>>, Pin<Box<ControlledBody>>) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    (sender, Box::pin(ControlledBody(receiver)))
+}
+
+async fn expect_waiting<T>(mut request: Pin<&mut impl Future<Output = T>>) {
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+}
+
 struct PendingBody {
     first: Option<Vec<u8>>,
     first_polled: Arc<Notify>,
@@ -1277,6 +1300,163 @@ async fn invalid_multipart_complete_releases_finalization_claim_for_retry() {
 }
 
 #[tokio::test]
+async fn staged_conditional_put_rechecks_the_key_after_the_body_arrives() {
+    let driver = MemoryFs::empty();
+    let session = S3Session::new(driver.clone());
+    let other = session.clone();
+    for streamed in [false, true] {
+        let path = "/mountx/file";
+        let seed = session.handle(request("PUT", path, b"seed", &[])).await;
+        let tag = header(&seed, "etag").unwrap();
+        let (sender, body) = controlled_body();
+        let head = S3RequestHead::new("PUT", path)
+            .with_header("content-length", "4")
+            .with_header("if-match", &tag);
+        let mut earlier = Box::pin(session.handle_request_stream(head, body));
+        expect_waiting(earlier.as_mut()).await;
+        sender.try_send(b"la".to_vec()).unwrap();
+        expect_waiting(earlier.as_mut()).await;
+        wait_for_root_staging(&driver).await;
+
+        // A slow client must not hold the publication gate. A buffered
+        // writer and another streaming writer can each win this race.
+        let status = timeout(Duration::from_secs(2), async {
+            if streamed {
+                other
+                    .handle_request_stream(
+                        S3RequestHead::new("PUT", path).with_header("content-length", "6"),
+                        Box::pin(ReadyBody {
+                            body: Some(b"second".to_vec()),
+                        }),
+                    )
+                    .await
+                    .status
+            } else {
+                other
+                    .handle(request("PUT", path, b"second", &[]))
+                    .await
+                    .status
+            }
+        })
+        .await
+        .expect("a pending body held the key");
+        assert_eq!(status, 200);
+        sender.try_send(b"te".to_vec()).unwrap();
+        drop(sender);
+        assert_eq!(earlier.await.status, 412);
+        assert_eq!(driver.read_file("/file").await.unwrap(), b"second");
+        wait_for_no_root_staging(&driver).await;
+    }
+}
+
+#[tokio::test]
+async fn buffered_control_requests_share_a_limit_and_release_on_cancellation() {
+    let xml = b"<Delete><Object><Key>old</Key></Object></Delete>";
+    let fs = MemoryFs::empty();
+    fs.write_file("/old", b"keep").await.unwrap();
+    let session = S3Session::new_with_options(
+        fs.clone(),
+        S3SessionOptions {
+            max_body_bytes: xml.len(),
+            ..Default::default()
+        },
+    );
+    let peer = session.clone();
+    let head = || {
+        S3RequestHead::new("POST", "/mountx?delete")
+            .with_header("content-length", xml.len().to_string())
+    };
+    let delete = || {
+        peer.handle_request_stream(
+            head(),
+            Box::pin(ReadyBody {
+                body: Some(xml.to_vec()),
+            }),
+        )
+    };
+    let (sender, body) = controlled_body();
+    sender.try_send(xml[..1].to_vec()).unwrap();
+    let mut first = Box::pin(session.handle_request_stream(head(), body));
+    expect_waiting(first.as_mut()).await;
+    assert_eq!(delete().await.status, 503);
+    assert_eq!(fs.read_file("/old").await.unwrap(), b"keep");
+    drop(first);
+    assert_eq!(delete().await.status, 200);
+    assert!(fs.stat("/old").await.is_err());
+    // A failed parse also returns the entire charge.
+    assert_eq!(
+        peer.handle_request_stream(
+            head(),
+            Box::pin(ReadyBody {
+                body: Some(vec![b'!'; xml.len()])
+            })
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(delete().await.status, 200);
+}
+
+#[tokio::test]
+async fn overlapping_streams_reserve_bytes_across_aliases_until_cleanup() {
+    let fs = Arc::new(MemoryFs::empty());
+    let shared: Arc<dyn FsDriver> = fs.clone();
+    let independent: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
+    let session = S3Session::from_buckets_with_options(
+        [
+            ("one".into(), shared.clone()),
+            ("alias".into(), shared),
+            ("other".into(), independent),
+        ],
+        S3SessionOptions {
+            multipart_staging_max_bytes: 64,
+            ..Default::default()
+        },
+    );
+    let clone = session.clone();
+    let head = |path: &str, n: u64| {
+        S3RequestHead::new("PUT", path).with_header("content-length", n.to_string())
+    };
+    let (tx, body) = controlled_body();
+    let mut first = Box::pin(session.handle_request_stream(head("/one/a", 64), body));
+    let (tx2, body2) = controlled_body();
+    let mut second = Box::pin(clone.handle_request_stream(head("/alias/b", 48), body2));
+    let (waiting, third_body) = controlled_body();
+    let mut third = Box::pin(session.handle_request_stream(head("/one/c", 64), third_body));
+    // All three initial scans would see an empty root.
+    expect_waiting(first.as_mut()).await;
+    expect_waiting(second.as_mut()).await;
+    expect_waiting(third.as_mut()).await;
+    tx.try_send(vec![1; 48]).unwrap();
+    expect_waiting(first.as_mut()).await;
+    tx2.try_send(vec![2; 48]).unwrap();
+    drop(tx2);
+    assert_eq!(second.await.status, 503);
+    assert!(fs.stat("/b").await.is_err());
+    let send = |path: &'static str, n: usize| {
+        session.handle_request_stream(
+            head(path, n as u64),
+            Box::pin(ReadyBody {
+                body: Some(vec![0; n]),
+            }),
+        )
+    };
+    assert_eq!(send("/other/d", 64).await.status, 200);
+    assert_eq!(send("/alias/e", 17).await.status, 503);
+    assert_eq!(send("/one/f", 16).await.status, 200);
+    // Published bytes can be reused while the first upload is pending.
+    assert_eq!(send("/alias/g", 16).await.status, 200);
+    drop(first);
+    wait_for_no_root_staging(&fs).await;
+    waiting.try_send(vec![3; 64]).unwrap();
+    drop(waiting);
+    assert_eq!(third.await.status, 200);
+    assert_eq!(fs.read_file("/c").await.unwrap(), vec![3; 64]);
+    assert!(fs.stat("/a").await.is_err());
+}
+
+#[tokio::test]
 async fn cancelled_streaming_put_removes_private_staging_and_request_ticket() {
     let driver = MemoryFs::empty();
     let session = Arc::new(S3Session::new(driver.clone()));
@@ -1552,6 +1732,7 @@ struct FaultOnReadFs {
 struct FaultOnReadHandle {
     inner: Arc<dyn FileHandle>,
     fail_next_read: Arc<AtomicBool>,
+    fail_close_after: Option<Arc<Notify>>,
 }
 
 #[async_trait]
@@ -1578,7 +1759,12 @@ impl FileHandle for FaultOnReadHandle {
     }
 
     async fn close(&self) -> FsResult<()> {
-        self.inner.close().await
+        self.inner.close().await?;
+        if let Some(signal) = &self.fail_close_after {
+            signal.notified().await;
+            return Err(mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Eio));
+        }
+        Ok(())
     }
 }
 
@@ -1613,6 +1799,7 @@ impl FsDriver for FaultOnReadFs {
         Ok(Arc::new(FaultOnReadHandle {
             inner,
             fail_next_read: Arc::clone(&self.fail_next_read),
+            fail_close_after: None,
         }))
     }
 
@@ -2777,6 +2964,7 @@ impl FsDriver for ShortReadFs {
 
 #[derive(Clone)]
 struct ConditionalPutRaceSignals {
+    replace_before_read: Arc<AtomicBool>,
     armed: Arc<AtomicBool>,
     target_stats: Arc<AtomicUsize>,
     target_opens: Arc<AtomicUsize>,
@@ -2790,6 +2978,7 @@ struct ConditionalPutRaceSignals {
 impl ConditionalPutRaceSignals {
     fn new() -> Self {
         Self {
+            replace_before_read: Arc::new(AtomicBool::new(false)),
             armed: Arc::new(AtomicBool::new(false)),
             target_stats: Arc::new(AtomicUsize::new(0)),
             target_opens: Arc::new(AtomicUsize::new(0)),
@@ -2839,6 +3028,26 @@ impl FsDriver for ConditionalPutRaceFs {
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> FsResult<Arc<dyn FileHandle>> {
+        if path == self.target
+            && flags == "r"
+            && self
+                .signals
+                .replace_before_read
+                .swap(false, Ordering::SeqCst)
+        {
+            self.inner
+                .write_file("/other-inode", b"replacement")
+                .await?;
+            self.inner.rename("/other-inode", path).await?;
+        }
+        if path == self.target && flags == "wx" && path.ends_with("/.finalizing") {
+            let inner = self.inner.open(path, flags, mode).await?;
+            return Ok(Arc::new(FaultOnReadHandle {
+                inner,
+                fail_next_read: Arc::default(),
+                fail_close_after: Some(self.signals.release_first_open.clone()),
+            }));
+        }
         if self.signals.armed.load(Ordering::SeqCst)
             && path == self.target
             && flags.contains('w')
@@ -2850,9 +3059,153 @@ impl FsDriver for ConditionalPutRaceFs {
         self.inner.open(path, flags, mode).await
     }
 
+    async fn unlink(&self, path: &str) -> FsResult<()> {
+        self.inner.unlink(path).await
+    }
+
+    async fn rmdir(&self, path: &str) -> FsResult<()> {
+        self.inner.rmdir(path).await
+    }
+
     async fn rename(&self, old_path: &str, new_path: &str) -> FsResult<()> {
         self.inner.rename(old_path, new_path).await
     }
+}
+
+#[tokio::test]
+async fn multipart_publication_rejects_a_replaced_part_of_the_same_length() {
+    let inner = MemoryFs::empty();
+    inner.write_file("/output", b"kept").await.unwrap();
+    let seed = S3Session::new(inner.clone());
+    let initiated = seed
+        .handle(request("POST", "/mountx/output?uploads", [], &[]))
+        .await;
+    let id = xml_field(&initiated.body, "UploadId");
+    let url = format!("/mountx/output?uploadId={id}");
+    let part = seed
+        .handle(request(
+            "PUT",
+            &format!("{url}&partNumber=1"),
+            b"first value",
+            &[],
+        ))
+        .await;
+    let tag = header(&part, "etag").unwrap();
+    let doc = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{tag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let signals = ConditionalPutRaceSignals::new();
+    let path = format!("/.mountx-multipart/{id}/part-1");
+    let session = S3Session::new(ConditionalPutRaceFs {
+        inner: inner.clone(),
+        target: path.clone(),
+        signals: signals.clone(),
+    });
+    signals.replace_before_read.store(true, Ordering::SeqCst);
+    let reply = session
+        .handle(request("POST", &url, doc.as_bytes(), &[]))
+        .await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(inner.read_file("/output").await.unwrap(), b"kept");
+    assert_eq!(inner.read_file(&path).await.unwrap(), b"replacement");
+    assert_eq!(
+        seed.handle(request("DELETE", &url, [], &[])).await.status,
+        204
+    );
+}
+
+#[tokio::test]
+async fn multipart_publication_releases_the_marker_after_close_error_or_cancellation() {
+    for cancel in [false, true] {
+        let inner = MemoryFs::empty();
+        let seed = S3Session::new(inner.clone());
+        let initiated = seed
+            .handle(request("POST", "/mountx/output?uploads", [], &[]))
+            .await;
+        let id = xml_field(&initiated.body, "UploadId");
+        let url = format!("/mountx/output?uploadId={id}");
+        let marker = format!("/.mountx-multipart/{id}/.finalizing");
+        let signals = ConditionalPutRaceSignals::new();
+        let session = S3Session::new(ConditionalPutRaceFs {
+            inner: inner.clone(),
+            target: marker.clone(),
+            signals: signals.clone(),
+        });
+        let mut abort = Box::pin(session.handle(request("DELETE", &url, [], &[])));
+        expect_waiting(abort.as_mut()).await;
+        assert!(inner.stat(&marker).await.is_ok());
+        if cancel {
+            drop(abort);
+        } else {
+            signals.release_first_open.notify_one();
+            assert_eq!(abort.await.status, 500);
+        }
+        timeout(Duration::from_secs(2), async {
+            while inner.stat(&marker).await.is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("finalization marker remained after close");
+        assert_eq!(
+            seed.handle(request("DELETE", &url, [], &[])).await.status,
+            204
+        );
+    }
+}
+
+#[tokio::test]
+async fn changed_copy_source_cannot_publish_a_prefix_of_another_object() {
+    let signals = ConditionalPutRaceSignals::new();
+    let inner = MemoryFs::empty();
+    inner.write_file("/source", b"old").await.unwrap();
+    inner.write_file("/dest", b"kept").await.unwrap();
+    let session = S3Session::new(ConditionalPutRaceFs {
+        inner: inner.clone(),
+        target: "/source".into(),
+        signals: signals.clone(),
+    });
+    signals.replace_before_read.store(true, Ordering::SeqCst);
+    let result = session
+        .handle(request(
+            "PUT",
+            "/mountx/dest",
+            b"",
+            &[("x-amz-copy-source", "/mountx/source")],
+        ))
+        .await;
+    assert_eq!(result.status, 409);
+    assert_eq!(inner.read_file("/dest").await.unwrap(), b"kept");
+    assert_eq!(inner.read_file("/source").await.unwrap(), b"replacement");
+    wait_for_no_root_staging(&inner).await;
+}
+
+#[tokio::test]
+async fn unconditional_writer_waits_for_an_ongoing_key_check() {
+    let signals = ConditionalPutRaceSignals::new();
+    let inner = MemoryFs::empty();
+    let session = S3Session::new(ConditionalPutRaceFs {
+        inner: inner.clone(),
+        target: "/key".into(),
+        signals: signals.clone(),
+    });
+    let path = "/mountx/key";
+    let seeded = session.handle(request("PUT", path, b"seed", &[])).await;
+    let tag = header(&seeded, "etag").unwrap();
+    signals.arm();
+    let mut first =
+        Box::pin(session.handle(request("PUT", path, b"changed", &[("if-match", &tag)])));
+    expect_waiting(first.as_mut()).await;
+    assert_eq!(signals.target_stats.load(Ordering::SeqCst), 1);
+    let mut plain = Box::pin(session.handle(request("PUT", path, b"last", &[])));
+    expect_waiting(plain.as_mut()).await;
+    assert_eq!(signals.target_stats.load(Ordering::SeqCst), 1);
+    assert_eq!(signals.target_opens.load(Ordering::SeqCst), 0);
+    signals.release_first_stat.notify_one();
+    signals.release_first_open.notify_one();
+    assert_eq!(first.await.status, 200);
+    assert_eq!(plain.await.status, 200);
+    assert_eq!(inner.read_file("/key").await.unwrap(), b"last");
 }
 
 #[tokio::test]
@@ -3522,6 +3875,7 @@ async fn http_server_closes_download_handle_before_first_body_chunk() {
 
 #[tokio::test]
 async fn http_server_close_allows_inflight_response_to_finish() {
+    use std::future::{Future, poll_fn};
     let memory = MemoryFs::empty();
     let payload = vec![0x52; 2 * 1024 * 1024];
     let handle = memory
@@ -3553,6 +3907,30 @@ async fn http_server_close_allows_inflight_response_to_finish() {
         .await
         .expect("response entered parked read");
 
+    // No caller may run session cleanup while this response still owns
+    // the connection. Cancel both waits and complete the drain below.
+    {
+        let mut first = std::pin::pin!(server.close());
+        assert!(
+            poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        let mut concurrent = std::pin::pin!(server.close());
+        assert!(
+            poll_fn(|cx| Poll::Ready(concurrent.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+    {
+        let mut retry = std::pin::pin!(server.close());
+        assert!(
+            poll_fn(|cx| Poll::Ready(retry.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
     let mut raw = Vec::new();
     let response = async {
         stream.read_to_end(&mut raw).await.expect("read response");
@@ -3633,6 +4011,90 @@ async fn http_server_close_aborts_stalled_response_at_drain_deadline() {
     })
     .await
     .expect("stalled connection was dropped after close");
+}
+
+#[tokio::test]
+async fn session_get_rejects_early_eof_only_when_it_intersects_the_requested_bytes() {
+    let inner = MemoryFs::empty();
+    inner.write_file("/short.bin", b"abcdef").await.unwrap();
+    let session = S3Session::new(ShortReadFs {
+        inner,
+        path: "/short.bin".to_owned(),
+        deliver: 3,
+    });
+    let path = "/mountx/short.bin";
+    let valid = session
+        .handle(request("GET", path, [], &[("range", "bytes=1-2")]))
+        .await;
+    assert_eq!(valid.status, 206);
+    assert_eq!(valid.body, b"bc");
+
+    for headers in [&[][..], &[("range", "bytes=1-3")]] {
+        let response = session.handle(request("GET", path, [], headers)).await;
+        assert_eq!(response.status, 500);
+        assert_eq!(xml_field(&response.body, "Code"), "InternalError");
+    }
+}
+
+#[tokio::test]
+async fn stream_download_holds_the_selected_version_from_headers_to_eof() {
+    let fs = MemoryFs::empty();
+    let session = S3Session::new_with_options(
+        fs.clone(),
+        S3SessionOptions {
+            read_chunk_bytes: 2,
+            ..Default::default()
+        },
+    );
+    fs.write_file("/data", b"first version").await.unwrap();
+    let get = request("GET", "/mountx/data", [], &[("range", "bytes=1-10")]);
+    let response = session
+        .handle_request_stream(get.head, Box::pin(ReadyBody { body: None }))
+        .await;
+    assert_eq!(response.status, 206);
+    assert!(
+        response
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-range") && v == "bytes 1-10/13")
+    );
+    let Some(mount_rs_s3::S3StreamBody::Stream(mut stream)) = response.body else {
+        panic!("expected a file stream");
+    };
+    fs.write_file("/data", b"next").await.unwrap();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        bytes.extend(chunk.unwrap());
+    }
+    assert_eq!(bytes, b"irst versi");
+    let current = session
+        .handle(request("GET", "/mountx/data", [], &[]))
+        .await;
+    assert_eq!(current.body, b"next");
+}
+
+#[tokio::test]
+async fn session_stream_reports_truncation_after_the_last_valid_bytes() {
+    let inner = MemoryFs::empty();
+    inner.write_file("/short.bin", b"abcdef").await.unwrap();
+    let session = S3Session::new(ShortReadFs {
+        inner,
+        path: "/short.bin".to_owned(),
+        deliver: 3,
+    });
+    let request = request("GET", "/mountx/short.bin", [], &[("range", "bytes=1-3")]);
+    let response = session
+        .handle_request_stream(request.head, Box::pin(ReadyBody { body: None }))
+        .await;
+    assert_eq!(response.status, 206);
+    let Some(mount_rs_s3::S3StreamBody::Stream(mut stream)) = response.body else {
+        panic!("expected a file stream");
+    };
+    let bytes = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+    assert_eq!(bytes.unwrap().unwrap(), b"bc");
+    let next = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
+    let error = next.expect("truncated response").unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
 }
 
 #[tokio::test]

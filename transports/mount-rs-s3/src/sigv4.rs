@@ -179,7 +179,7 @@ pub(crate) fn sha256_hex_digest(digest: impl AsRef<[u8]>) -> String {
     hex_lower(digest.as_ref())
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

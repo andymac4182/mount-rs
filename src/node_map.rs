@@ -22,6 +22,25 @@ const MAX_LEVELS: u32 = 11;
 
 type Entry = (InodeId, NodeMetadata);
 
+/// One version of an inode. Holding it keeps only this leaf alive, even
+/// if the rest of the namespace changes during a long download.
+#[derive(Clone)]
+pub struct NodeSnapshot(Arc<Entry>);
+
+impl From<NodeMetadata> for NodeSnapshot {
+    fn from(node: NodeMetadata) -> Self {
+        Self(Arc::new((node.stats.ino, node)))
+    }
+}
+
+impl std::ops::Deref for NodeSnapshot {
+    type Target = NodeMetadata;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.1
+    }
+}
+
 #[derive(Clone)]
 enum Slot {
     Branch(Arc<Branch>),
@@ -119,6 +138,12 @@ impl NodeMap {
         self.entry(*key).map(|entry| &entry.1)
     }
 
+    /// Retain one immutable node without copying its extents.
+    pub fn snapshot_node(&self, key: &InodeId) -> Option<NodeSnapshot> {
+        self.entry(*key)
+            .map(|entry| NodeSnapshot(Arc::clone(entry)))
+    }
+
     pub fn contains_key(&self, key: &InodeId) -> bool {
         self.entry(*key).is_some()
     }
@@ -201,32 +226,40 @@ impl NodeMap {
         newer: &Self,
         mut visit: impl FnMut(InodeId, Option<&NodeMetadata>, Option<&NodeMetadata>) -> bool,
     ) -> bool {
+        // The usual case needs no traversal stack.
+        if self.levels == newer.levels {
+            return Arc::ptr_eq(&self.root, &newer.root)
+                || differ(Some(&self.root), Some(&newer.root), 0, &mut visit);
+        }
         // Bring both roots to the same height: a taller map keeps the
         // shorter one's range under its first child.
-        let empty = Arc::<Branch>::default();
-        let (mut before, mut after) = (&self.root, &newer.root);
+        // A missing first child is just an empty branch for this walk.
+        // Borrow it like every other branch.
+        let empty = Branch::default();
+        let (mut before, mut after) = (self.root.as_ref(), newer.root.as_ref());
         let (mut before_levels, mut after_levels) = (self.levels, newer.levels);
-        let mut skipped = Vec::new();
+        let is_before = before_levels > after_levels;
+        let mut skipped = [None; MAX_LEVELS as usize - 1];
         while before_levels != after_levels {
-            let (tall, levels, is_before) = if before_levels > after_levels {
-                (&mut before, &mut before_levels, true)
+            let (tall, levels) = if is_before {
+                (&mut before, &mut before_levels)
             } else {
-                (&mut after, &mut after_levels, false)
+                (&mut after, &mut after_levels)
             };
             // Everything beside the first child exists on one side only.
             // Those inodes are larger than any shared one, so they are
             // visited last; the shallowest level holds the smallest of them.
-            skipped.push((&***tall, *levels, is_before));
+            skipped[*levels as usize - 1] = Some(*tall);
             *tall = match tall.get(0) {
                 Some(Slot::Branch(child)) => child,
                 _ => &empty,
             };
             *levels -= 1;
         }
-        if !Arc::ptr_eq(before, after) && !differ(Some(before), Some(after), 0, &mut visit) {
+        if !std::ptr::eq(before, after) && !differ(Some(before), Some(after), 0, &mut visit) {
             return false;
         }
-        for (branch, _, is_before) in skipped.into_iter().rev() {
+        for branch in skipped.into_iter().flatten() {
             let (before, after) = if is_before {
                 (Some(branch), None)
             } else {
@@ -253,7 +286,10 @@ impl NodeMap {
 
     pub fn iter(&self) -> Iter<'_> {
         Iter {
-            stack: vec![self.root.slots.iter()],
+            slots: self.root.slots.iter(),
+            // No heap storage for a single-level tree. At most one
+            // unfinished parent per level on the way to a leaf.
+            parents: Vec::with_capacity(self.levels as usize),
             remaining: self.len,
         }
     }
@@ -340,7 +376,8 @@ fn remove_below(branch: &mut Branch, key: InodeId, level: u32) -> Option<Arc<Ent
 
 /// Inodes in ascending order.
 pub struct Iter<'a> {
-    stack: Vec<std::slice::Iter<'a, Slot>>,
+    slots: std::slice::Iter<'a, Slot>,
+    parents: Vec<&'a [Slot]>,
     remaining: usize,
 }
 
@@ -349,15 +386,16 @@ impl<'a> Iterator for Iter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            match self.stack.last_mut()?.next() {
+            match self.slots.next() {
                 Some(Slot::Leaf(entry)) => {
                     self.remaining -= 1;
                     return Some((&entry.0, &entry.1));
                 }
-                Some(Slot::Branch(branch)) => self.stack.push(branch.slots.iter()),
-                None => {
-                    self.stack.pop();
+                Some(Slot::Branch(branch)) => {
+                    self.parents.push(self.slots.as_slice());
+                    self.slots = branch.slots.iter();
                 }
+                None => self.slots = self.parents.pop()?.iter(),
             }
         }
     }
@@ -552,6 +590,21 @@ mod tests {
     }
 
     #[test]
+    fn a_download_shares_one_leaf_and_survives_change_and_removal() {
+        let mut nodes = NodeMap::from([(42, node(8)), (43, node(9))]);
+        let root = Arc::downgrade(&nodes.root);
+        let other = Arc::downgrade(nodes.entry(43).unwrap());
+        let pinned = nodes.snapshot_node(&42).unwrap();
+        assert!(std::ptr::eq(&*pinned, &nodes[&42]));
+        nodes.get_mut(&42).unwrap().stats.size = 3;
+        assert_eq!(nodes.remove(&42).unwrap().stats.size, 3);
+        assert!(nodes.snapshot_node(&42).is_none());
+        drop(nodes);
+        assert!(root.upgrade().is_none() && other.upgrade().is_none());
+        assert_eq!(pinned.stats.size, 8);
+    }
+
+    #[test]
     fn a_clone_shares_everything_until_one_side_changes_an_inode() {
         let original: NodeMap = (0..10_000).map(|key| (key, node(key))).collect();
         let mut changed = original.clone();
@@ -576,6 +629,29 @@ mod tests {
         assert!(reader.get_mut(&999_999).is_none());
         assert!(reader.remove(&999_999).is_none());
         assert!(Arc::ptr_eq(&original.root, &reader.root));
+    }
+
+    #[test]
+    fn differences_handle_a_missing_low_subtree_and_stop_on_the_first_change() {
+        let small = NodeMap::from([(1, node(7)), (42, node(8))]);
+        let high = NodeMap::from([(1 << 48, node(9)), (u64::MAX, node(10))]);
+        for (a, b) in [(&small, &high), (&high, &small)] {
+            let mut seen = Vec::new();
+            assert!(a.differences(b, |key, old, new| {
+                assert_eq!(old, a.get(&key));
+                assert_eq!(new, b.get(&key));
+                seen.push(key);
+                true
+            }));
+            assert_eq!(seen, [1, 42, 1 << 48, u64::MAX]);
+            let mut count = 0;
+            assert!(!a.differences(b, |key, _, _| {
+                assert_eq!(key, 1);
+                count += 1;
+                false
+            }));
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]

@@ -3,13 +3,13 @@
 //! A split-store drive knows when it has lost its storage: its lease worker
 //! talks to it all the time. A `host` drive and a `sqlite` drive talk to
 //! theirs only when a request does, so an idle one whose directory or
-//! database file has gone would stay ready. One thread per such drive looks
+//! database file has gone would stay ready. A small set of workers checks them
 //! every [`INTERVAL`], off the request path, and `/readyz` reads what it
 //! last found. A look still out after [`TIMEOUT`] (a mount that has stopped
 //! answering) counts as a failure for as long as it stays out.
 //!
-//! The thread is a plain one, not a task of the runtime's blocking pool:
-//! the runtime waits for that pool when the process ends, and a look that
+//! The workers run outside the runtime blocking pool.
+//! The runtime waits for that pool when the process ends, and a look that
 //! never returns must not keep the process from exiting.
 
 use std::io::Write;
@@ -31,7 +31,7 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) enum Storage {
     /// The root of a `host` drive: it must be a directory that can be opened.
     Directory(PathBuf),
-    /// The database of a `sqlite` drive: it must be a file that can be opened.
+    /// The database of a `sqlite` drive must be a readable regular file.
     File(PathBuf),
 }
 
@@ -40,37 +40,42 @@ impl Storage {
         match self {
             Self::Directory(path) => std::fs::read_dir(path).map(drop),
             Self::File(path) => {
-                if std::fs::File::open(path)?.metadata()?.is_file() {
-                    Ok(())
-                } else {
-                    Err(std::io::Error::other("not a regular file"))
+                if !std::fs::metadata(path)?.is_file() {
+                    return Err(std::io::Error::other("not a regular file"));
                 }
+                // Closing even an unrelated descriptor for this file on
+                // Unix can release the process's SQLite record locks.
+                #[cfg(unix)]
+                {
+                    use rustix::fs::{Access, AtFlags, CWD, accessat};
+                    accessat(CWD, path, Access::READ_OK, AtFlags::EACCESS)?;
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                std::fs::File::open(path).map(drop)
             }
         }
     }
 }
 
+const MAX_WORKERS: usize = 8;
+
 struct Found {
-    /// Counted from here, so that a time fits an atomic.
     origin: Instant,
     unreachable: AtomicBool,
-    /// When the look now out began, in milliseconds after `origin` plus
-    /// one; zero while none is out.
-    looking_since: AtomicU64,
+    // Scheduled time of the next check, measured from origin. An overdue
+    // check counts even when every worker is blocked on other mounts.
+    due_ms: AtomicU64,
     timeout: Duration,
-    stop: AtomicBool,
 }
 
 impl Found {
     fn health(&self) -> Result<(), FsError> {
-        let since = self.looking_since.load(Ordering::Acquire);
-        if since != 0 {
-            let began = self.origin + Duration::from_millis(since - 1);
-            if began.elapsed() > self.timeout {
-                return Err(
-                    FsError::new(ErrorCode::Eio).with_message("the drive's storage did not answer")
-                );
-            }
+        let due = self.origin + Duration::from_millis(self.due_ms.load(Ordering::Acquire));
+        if due.elapsed() > self.timeout {
+            return Err(
+                FsError::new(ErrorCode::Eio).with_message("the drive's storage did not answer")
+            );
         }
         if self.unreachable.load(Ordering::Acquire) {
             return Err(
@@ -81,20 +86,68 @@ impl Found {
     }
 }
 
-/// The thread that looks, and what it last found. Dropping it stops the
-/// thread at its next look.
-pub(crate) struct StorageCheck {
+struct Probe {
+    storage: Storage,
     found: Arc<Found>,
-    thread: std::thread::Thread,
+    checking: AtomicBool,
+    report: Box<dyn Fn(bool, Option<String>, Duration) + Send + Sync>,
 }
 
-impl StorageCheck {
-    /// Start looking at `storage` for the drive `drive`. Each change of
-    /// what is found, and each look that took longer than [`TIMEOUT`], is
-    /// written to stderr as one `http_drive_storage` line.
-    pub(crate) fn start(drive: &str, storage: Storage) -> std::io::Result<Self> {
+impl Probe {
+    fn check(&self, now: u64, next: u64, look: impl FnOnce(&Storage) -> std::io::Result<()>) {
+        // Workers scan the same drives. Never wait behind another worker's
+        // syscall, and never send a second check while one is still out.
+        if self.found.due_ms.load(Ordering::Acquire) > now
+            || self.checking.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        if self.found.due_ms.load(Ordering::Acquire) <= now {
+            let began = Instant::now();
+            let looked = look(&self.storage);
+            let took = began.elapsed();
+            let unreachable = looked.is_err();
+            let changed = self.found.unreachable.swap(unreachable, Ordering::AcqRel) != unreachable;
+            // A late syscall has just supplied a fresh answer. Let the
+            // next scan pick it up without reporting the old timeout.
+            let finished = self.found.origin.elapsed().as_millis() as u64;
+            self.found
+                .due_ms
+                .store(next.max(finished), Ordering::Release);
+            if changed || took > self.found.timeout {
+                (self.report)(
+                    !unreachable,
+                    looked.err().map(|error| error.kind().to_string()),
+                    took,
+                );
+            }
+        }
+        self.checking.store(false, Ordering::Release);
+    }
+}
+
+/// Collect checks during startup. All probes share one clock and the
+/// workers wake once per interval, independent of the number of drives.
+pub(crate) struct StorageChecks {
+    origin: Instant,
+    probes: Vec<Probe>,
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::Thread>,
+}
+
+impl StorageChecks {
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            probes: Vec::new(),
+            stop: Arc::default(),
+            threads: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, drive: &str, storage: Storage) -> HealthCheck {
         let drive = drive.to_owned();
-        Self::start_with(storage, INTERVAL, TIMEOUT, move |reachable, error, took| {
+        self.add_with(storage, TIMEOUT, move |reachable, error, took| {
             let record = serde_json::json!({
                 "event": "http_drive_storage",
                 "drive": drive,
@@ -106,59 +159,70 @@ impl StorageCheck {
         })
     }
 
-    fn start_with(
+    fn add_with(
+        &mut self,
         storage: Storage,
-        interval: Duration,
         timeout: Duration,
-        report: impl Fn(bool, Option<String>, Duration) + Send + 'static,
-    ) -> std::io::Result<Self> {
+        report: impl Fn(bool, Option<String>, Duration) + Send + Sync + 'static,
+    ) -> HealthCheck {
         let found = Arc::new(Found {
-            origin: Instant::now(),
+            origin: self.origin,
             unreachable: AtomicBool::new(false),
-            looking_since: AtomicU64::new(0),
+            due_ms: AtomicU64::new(0),
             timeout,
-            stop: AtomicBool::new(false),
         });
-        let state = Arc::clone(&found);
-        let thread = std::thread::Builder::new()
-            .name("http-storage-check".to_owned())
-            .spawn(move || {
-                while !state.stop.load(Ordering::Acquire) {
-                    let began = Instant::now();
-                    let since = began.duration_since(state.origin).as_millis() as u64 + 1;
-                    state.looking_since.store(since, Ordering::Release);
-                    let looked = storage.look();
-                    let took = began.elapsed();
-                    let unreachable = looked.is_err();
-                    let changed =
-                        state.unreachable.swap(unreachable, Ordering::AcqRel) != unreachable;
-                    state.looking_since.store(0, Ordering::Release);
-                    if changed || took > state.timeout {
-                        report(
-                            !unreachable,
-                            looked.err().map(|error| error.kind().to_string()),
-                            took,
-                        );
-                    }
-                    std::thread::park_timeout(interval);
-                }
-            })?
-            .thread()
-            .clone();
-        Ok(Self { found, thread })
+        self.probes.push(Probe {
+            storage,
+            found: found.clone(),
+            checking: AtomicBool::new(false),
+            report: Box::new(report),
+        });
+        Arc::new(move || found.health())
     }
 
-    /// The check `/readyz` runs: what was last found, read from memory.
-    pub(crate) fn health_check(&self) -> HealthCheck {
-        let found = Arc::clone(&self.found);
-        Arc::new(move || found.health())
+    pub fn start(&mut self) -> std::io::Result<()> {
+        self.start_with(INTERVAL)
+    }
+
+    fn start_with(&mut self, interval: Duration) -> std::io::Result<()> {
+        let probes = Arc::new(std::mem::take(&mut self.probes));
+        let origin = self.origin;
+        let start = origin.elapsed().as_millis() as u64;
+        let step = (interval.as_millis() as u64).max(1);
+        for probe in probes.iter() {
+            probe.found.due_ms.store(start, Ordering::Release);
+        }
+        for _ in 0..probes.len().min(MAX_WORKERS) {
+            let probes = probes.clone();
+            let stop = self.stop.clone();
+            let worker = std::thread::Builder::new()
+                .name("http-storage-check".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let now = origin.elapsed().as_millis() as u64;
+                        let next = now + step - (now - start) % step;
+                        for probe in probes.iter() {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            probe.check(now, next, Storage::look);
+                        }
+                        let wake = origin + Duration::from_millis(next);
+                        std::thread::park_timeout(wake.saturating_duration_since(Instant::now()));
+                    }
+                })?;
+            self.threads.push(worker.thread().clone());
+        }
+        Ok(())
     }
 }
 
-impl Drop for StorageCheck {
+impl Drop for StorageChecks {
     fn drop(&mut self) {
-        self.found.stop.store(true, Ordering::Release);
-        self.thread.unpark();
+        self.stop.store(true, Ordering::Release);
+        for worker in &self.threads {
+            worker.unpark();
+        }
     }
 }
 
@@ -172,13 +236,14 @@ mod tests {
 
     type Changes = mpsc::Receiver<(bool, Duration)>;
 
-    fn watch(storage: Storage, timeout: Duration) -> (StorageCheck, Changes) {
+    fn watch(storage: Storage, timeout: Duration) -> (StorageChecks, HealthCheck, Changes) {
         let (changes, seen) = mpsc::channel();
-        let check = StorageCheck::start_with(storage, QUICK, timeout, move |reachable, _, took| {
+        let mut check = StorageChecks::new();
+        let health = check.add_with(storage, timeout, move |reachable, _, took| {
             let _ = changes.send((reachable, took));
-        })
-        .expect("thread");
-        (check, seen)
+        });
+        check.start_with(QUICK).expect("thread");
+        (check, health, seen)
     }
 
     fn quiet(seen: &Changes) {
@@ -190,8 +255,7 @@ mod tests {
         let parent = tempfile::tempdir().expect("tempdir");
         let root = parent.path().join("root");
         std::fs::create_dir(&root).expect("root");
-        let (check, seen) = watch(Storage::Directory(root.clone()), TIMEOUT);
-        let health = check.health_check();
+        let (_check, health, seen) = watch(Storage::Directory(root.clone()), TIMEOUT);
         assert!(health().is_ok(), "a drive that has just opened is ready");
         quiet(&seen);
         assert!(health().is_ok());
@@ -217,8 +281,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let database = directory.path().join("drive.db");
         std::fs::write(&database, b"x").expect("database");
-        let (check, seen) = watch(Storage::File(database.clone()), TIMEOUT);
-        let health = check.health_check();
+        let (_check, health, seen) = watch(Storage::File(database.clone()), TIMEOUT);
         quiet(&seen);
         assert!(health().is_ok());
 
@@ -239,17 +302,63 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_look_that_does_not_return_is_a_failure_while_it_is_out() {
-        // Opening a FIFO for reading waits for a writer: storage that
-        // does not answer.
-        let directory = tempfile::tempdir().expect("tempdir");
-        let fifo = directory.path().join("fifo");
-        let name = std::ffi::CString::new(fifo.to_str().expect("path")).expect("name");
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fn snapshot_probe_preserves_the_process_writer_lock() {
+        // SQLite in this process remembers its own locks. Only a separate
+        // process will notice if an unrelated close has released one.
+        const CHILD: &str = "MOUNT_RS_TEST_SNAPSHOT_LOCK_PATH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.busy_timeout(Duration::ZERO).unwrap();
+            let error = db.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            println!("writer still locked");
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("snapshot.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE data(id); BEGIN IMMEDIATE")
+            .unwrap();
+        Storage::File(path.clone()).look().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage_check::tests::snapshot_probe_preserves_the_process_writer_lock",
+                "--nocapture",
+            ])
+            .env(CHILD, path)
+            .output()
+            .unwrap();
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("writer still locked"),
+            "competing process: {output:?}"
+        );
+    }
 
+    #[test]
+    fn a_look_that_does_not_return_is_a_failure_while_it_is_out() {
+        let (changes, seen) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        let mut checks = StorageChecks::new();
         let timeout = QUICK * 10;
-        let (check, seen) = watch(Storage::File(fifo.clone()), timeout);
-        let health = check.health_check();
+        let health = checks.add_with(Storage::File("test".into()), timeout, move |up, _, took| {
+            changes.send((up, took)).unwrap();
+        });
+        let probe = checks.probes.pop().unwrap();
+        let check = std::thread::spawn(move || {
+            probe.check(0, 0, |_| {
+                entered.send(()).unwrap();
+                stalled.recv_timeout(PATIENCE).unwrap();
+                Err(std::io::Error::other("unreachable"))
+            });
+        });
+        started.recv_timeout(PATIENCE).unwrap();
         // Not yet: the look has not been out for long enough.
         assert!(health().is_ok());
         std::thread::sleep(timeout * 3);
@@ -257,38 +366,110 @@ mod tests {
         assert!(stalled.to_string().contains("did not answer"), "{stalled}");
         assert!(seen.try_recv().is_err(), "the look has not returned");
 
-        // The storage answers. The look returns, late, and with the news
-        // that a FIFO is not a database.
-        let writer = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&fifo)
-            .expect("writer");
+        release.send(()).unwrap();
+        check.join().unwrap();
         let (reachable, took) = seen.recv_timeout(PATIENCE).expect("the look returned");
         assert!(!reachable);
         assert!(took > timeout, "{took:?}");
         let refused = health().expect_err("not a file");
         assert!(refused.to_string().contains("unreachable"), "{refused}");
+    }
 
-        // Stop the thread while its looks still return.
-        drop(check);
-        std::thread::sleep(QUICK * 10);
-        drop(writer);
+    #[test]
+    fn a_busy_worker_does_not_hide_a_change_on_another_of_a_thousand_drives() {
+        let root = tempfile::tempdir().unwrap();
+        let mut checks = StorageChecks::new();
+        let (started, blocked) = mpsc::channel();
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let release = gate.clone();
+        let _blocked_health = checks.add_with(
+            Storage::File(root.path().join("missing")),
+            TIMEOUT,
+            move |_, _, _| {
+                started.send(()).unwrap();
+                release.wait();
+            },
+        );
+        let mut healthy = Vec::new();
+        for _ in 1..999 {
+            healthy.push(checks.add_with(
+                Storage::Directory(root.path().to_owned()),
+                TIMEOUT,
+                |_, _, _| {},
+            ));
+        }
+        let last = root.path().join("last");
+        let (changed, seen) = mpsc::channel();
+        let health = checks.add_with(Storage::File(last.clone()), TIMEOUT, move |up, _, _| {
+            let _ = changed.send(up);
+        });
+        checks.start_with(QUICK).unwrap();
+        assert_eq!(checks.threads.len(), MAX_WORKERS);
+        blocked.recv_timeout(PATIENCE).unwrap();
+        assert!(!seen.recv_timeout(PATIENCE).unwrap());
+        assert!(health().is_err());
+        std::fs::write(last, b"ok").unwrap();
+        assert!(seen.recv_timeout(PATIENCE).unwrap());
+        assert!(health().is_ok());
+        assert!(healthy.iter().all(|probe| probe().is_ok()));
+        gate.wait();
+    }
+
+    #[test]
+    fn an_overdue_check_fails_closed_until_a_worker_visits_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut checks = StorageChecks::new();
+        let (entered, blocked) = mpsc::channel();
+        let gate = Arc::new(std::sync::Barrier::new(MAX_WORKERS + 1));
+        for _ in 0..MAX_WORKERS {
+            let entered = entered.clone();
+            let release = gate.clone();
+            let _ = checks.add_with(
+                Storage::File(root.path().join("missing")),
+                TIMEOUT,
+                move |_, _, _| {
+                    entered.send(()).unwrap();
+                    release.wait();
+                },
+            );
+        }
+        let health = checks.add_with(
+            Storage::Directory(root.path().to_owned()),
+            QUICK * 10,
+            |_, _, _| {},
+        );
+        checks.start_with(QUICK).unwrap();
+        for _ in 0..MAX_WORKERS {
+            blocked.recv_timeout(PATIENCE).unwrap();
+        }
+        std::thread::sleep(QUICK * 12);
+        let overdue = health();
+        gate.wait();
+        assert!(overdue.unwrap_err().to_string().contains("did not answer"));
+        let deadline = Instant::now() + PATIENCE;
+        while health().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "the queued probe did not recover"
+            );
+            std::thread::sleep(QUICK);
+        }
     }
 
     #[test]
     fn dropping_the_check_stops_its_thread() {
         let directory = tempfile::tempdir().expect("tempdir");
         let (changes, seen) = mpsc::channel::<()>();
-        let check = StorageCheck::start_with(
+        let mut check = StorageChecks::new();
+        let _health = check.add_with(
             Storage::Directory(directory.path().to_owned()),
-            Duration::from_secs(3600),
             TIMEOUT,
             move |_, _, _| {
                 // Held by the thread: the channel closes when it ends.
                 let _ = &changes;
             },
-        )
-        .expect("thread");
+        );
+        check.start_with(Duration::from_secs(3600)).expect("thread");
         std::thread::sleep(QUICK * 5);
         drop(check);
         assert_eq!(

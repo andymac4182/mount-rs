@@ -780,6 +780,37 @@ impl FsDriver for InstrumentedDriver {
             .await
     }
 
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        self.telemetry
+            .observe_fs(
+                "core",
+                "stat",
+                Some(path),
+                self.inner.stat_with_content_tag(path),
+            )
+            .await
+    }
+
+    async fn read_file_snapshot(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<mount_rs_core::FileReadSnapshot>> {
+        let result = self
+            .telemetry
+            .observe_fs(
+                "core",
+                "read_file_snapshot",
+                Some(path),
+                self.inner.read_file_snapshot(path, max_bytes),
+            )
+            .await?;
+        if let Some(file) = &result {
+            self.telemetry.record_bytes("read", file.bytes.len() as u64);
+        }
+        Ok(result)
+    }
+
     async fn content_tag(&self, path: &str) -> Result<Option<String>> {
         self.telemetry
             .observe_fs(
@@ -816,6 +847,22 @@ impl FsDriver for InstrumentedDriver {
                 "readdir_bounded",
                 Some(path),
                 self.inner.readdir_bounded(path, max_entries),
+            )
+            .await
+    }
+
+    async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: mount_rs_core::DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.telemetry
+            .observe_fs(
+                "core",
+                "readdir_page_bounded",
+                Some(path),
+                self.inner.readdir_page_bounded(path, max_entries, page),
             )
             .await
     }
@@ -1027,6 +1074,10 @@ struct InstrumentedFileHandle {
 
 #[async_trait]
 impl FileHandle for InstrumentedFileHandle {
+    fn write_requires_completion(&self) -> bool {
+        self.inner.write_requires_completion()
+    }
+
     fn fd(&self) -> Option<u64> {
         self.inner.fd()
     }
@@ -1068,6 +1119,12 @@ impl FileHandle for InstrumentedFileHandle {
     async fn content_tag(&self) -> Result<Option<String>> {
         self.telemetry
             .observe_fs("core.handle", "content_tag", None, self.inner.content_tag())
+            .await
+    }
+
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        self.telemetry
+            .observe_fs("core.handle", "stat", None, self.inner.pin_read_version())
             .await
     }
 

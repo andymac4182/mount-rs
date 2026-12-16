@@ -3,8 +3,6 @@ use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use async_trait::async_trait;
 use mount_rs_core::FsDriver;
-
-struct WorkloadAuthenticator;
 use mount_rs_remote_protocol::binary::{self, IoRequest};
 use mount_rs_remote_protocol::{
     Message, Operation, OperationName, PROTOCOL_VERSION, read_frame, write_frame,
@@ -18,6 +16,8 @@ use mount_rs_service::{
     server::{Authenticator, RemoteServer},
 };
 use serde_json::{Value, json};
+
+pub struct WorkloadAuthenticator;
 
 #[async_trait]
 impl Authenticator for WorkloadAuthenticator {
@@ -102,13 +102,25 @@ pub async fn setup_with_left(
     dispatcher
         .register("isolated", "left", left)
         .map_err(|_| "wire setup failed (redacted)")?;
-    bind_dispatcher(dispatcher, directory).await
+    let (server, config, _, directory) =
+        bind_dispatcher(dispatcher, directory, Arc::new(WorkloadAuthenticator)).await?;
+    Ok((server, client_endpoint(&config)?, directory))
 }
+
+// The raw wire load uses a Quinn config. RemoteConnection builds its
+// own config from the same trust roots.
+pub type BoundServer = (
+    RemoteServer,
+    quinn::ClientConfig,
+    rustls::RootCertStore,
+    tempfile::TempDir,
+);
 
 async fn bind_dispatcher(
     dispatcher: DriveDispatcher,
     directory: tempfile::TempDir,
-) -> Result<(RemoteServer, quinn::Endpoint, tempfile::TempDir), String> {
+    authenticator: Arc<dyn Authenticator>,
+) -> Result<BoundServer, String> {
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])
         .map_err(|_| "wire setup failed (redacted)")?;
     let cert_der = certificate.cert.der().clone();
@@ -123,20 +135,13 @@ async fn bind_dispatcher(
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| "wire setup failed (redacted)")?
-    .with_root_certificates(roots)
+    .with_root_certificates(roots.clone())
     .with_no_client_auth();
     tls.alpn_protocols = vec![b"mount-rs/2".to_vec()];
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|_| "wire setup failed (redacted)")?,
     ));
-    let mut endpoint = quinn::Endpoint::client(
-        "127.0.0.1:0"
-            .parse()
-            .map_err(|_| "wire setup failed (redacted)")?,
-    )
-    .map_err(|_| "wire setup failed (redacted)")?;
-    endpoint.set_default_client_config(config);
     let max_connections = std::env::var("MOUNT_RS_REMOTE_SATURATION_CONNECTION_LIMIT")
         .map(|value| value.parse().map_err(|_| "invalid connection limit"))
         .unwrap_or(Ok(128))?;
@@ -147,17 +152,56 @@ async fn bind_dispatcher(
         vec![cert_der.clone()],
         key_der.into(),
         Arc::new(dispatcher),
-        Arc::new(WorkloadAuthenticator),
+        authenticator,
         mount_rs_service::server::RemoteServerOptions { max_connections },
     )
     .await
     .map_err(|_| "wire setup failed (redacted)")?;
-    Ok((server, endpoint, directory))
+    Ok((server, config, roots, directory))
+}
+
+pub fn client_endpoint(config: &quinn::ClientConfig) -> Result<quinn::Endpoint, String> {
+    let mut endpoint = quinn::Endpoint::client(([127, 0, 0, 1], 0).into())
+        .map_err(|_| "client socket setup failed")?;
+    endpoint.set_default_client_config(config.clone());
+    Ok(endpoint)
 }
 
 pub async fn setup_with_drives(
     drivers: Vec<Arc<dyn FsDriver>>,
 ) -> Result<(RemoteServer, quinn::Endpoint, tempfile::TempDir), String> {
+    let drives = drivers
+        .into_iter()
+        .map(|driver| TestDrive {
+            driver,
+            definition: None,
+        })
+        .collect();
+    let (server, config, _, directory) =
+        setup_with_drives_and_auth(drives, false, |_| Arc::new(WorkloadAuthenticator)).await?;
+    Ok((server, client_endpoint(&config)?, directory))
+}
+
+pub struct TestDrive {
+    pub driver: Arc<dyn FsDriver>,
+    /// When present, include the full configuration in the catalog and
+    /// check the registered definition on every RPC, as serve-remote does.
+    pub definition: Option<Value>,
+}
+
+pub fn drive_location(index: usize, separate_partitions: bool) -> (String, String) {
+    if separate_partitions {
+        (format!("p-{index}"), "home".into())
+    } else {
+        ("load".into(), format!("sandbox-{index}"))
+    }
+}
+
+pub async fn setup_with_drives_and_auth(
+    drivers: Vec<TestDrive>,
+    separate_partitions: bool,
+    authenticate: impl FnOnce(Arc<SqliteCatalog>) -> Arc<dyn Authenticator>,
+) -> Result<BoundServer, String> {
     let directory = tempfile::tempdir().map_err(|e| e.to_string())?;
     let catalog = Arc::new(
         SqliteCatalog::open(directory.path().join("catalog.sqlite"))
@@ -169,39 +213,50 @@ pub async fn setup_with_drives(
         "load-policy".into(),
         json!({"issuer":"https://load.example.com","audiences":["mount-rs"]}),
     );
-    let mut drives = BTreeMap::new();
-    for i in 0..drivers.len() {
-        let name = format!("sandbox-{i}");
-        drives.insert(
+    for (i, drive) in drivers.iter().enumerate() {
+        let (partition_id, name) = drive_location(i, separate_partitions);
+        let partition = snapshot
+            .partitions
+            .entry(partition_id.clone())
+            .or_insert_with(|| PartitionDefinition {
+                drives: BTreeMap::new(),
+            });
+        partition.drives.insert(
             name.clone(),
             DriveDefinition {
-                driver: json!({"kind":"tidb-test","sandbox":i}),
+                driver: drive
+                    .definition
+                    .clone()
+                    .unwrap_or_else(|| json!({"kind":"tidb-test","sandbox":i})),
             },
         );
         snapshot.grants.insert(
-            name.clone(),
+            format!("sandbox-{i}"),
             GrantDefinition {
-                partition_id: "load".into(),
+                partition_id,
                 policy_id: "load-policy".into(),
                 drives: BTreeMap::from([(name, Permission::Write)]),
                 claim_conditions: BTreeMap::from([("/sandbox_id".into(), i.to_string())]),
             },
         );
     }
-    snapshot
-        .partitions
-        .insert("load".into(), PartitionDefinition { drives });
     catalog
         .compare_and_swap(0, snapshot)
         .await
         .map_err(|_| "catalog publication failed")?;
+    let authenticator = authenticate(catalog.clone());
     let mut dispatcher = DriveDispatcher::new(catalog);
-    for (i, driver) in drivers.into_iter().enumerate() {
-        dispatcher
-            .register("load", &format!("sandbox-{i}"), driver)
-            .map_err(|_| "drive registration failed")?;
+    for (i, drive) in drivers.into_iter().enumerate() {
+        let (partition, name) = drive_location(i, separate_partitions);
+        match drive.definition {
+            Some(definition) => {
+                dispatcher.register_definition(&partition, &name, definition, drive.driver)
+            }
+            None => dispatcher.register(&partition, &name, drive.driver),
+        }
+        .map_err(|_| "drive registration failed")?;
     }
-    bind_dispatcher(dispatcher, directory).await
+    bind_dispatcher(dispatcher, directory, authenticator).await
 }
 
 pub async fn connect_sandbox(
@@ -227,7 +282,7 @@ async fn connect_partition(
     connect_token(endpoint, address, partition, "load-token").await
 }
 
-async fn connect_token(
+pub async fn connect_token(
     endpoint: &quinn::Endpoint,
     address: SocketAddr,
     partition: &str,

@@ -967,6 +967,10 @@ impl<B: BlockStore + ?Sized + 'static> BlockStore for DiskCachedBlockStore<B> {
     fn durable(&self) -> bool {
         self.backing.durable()
     }
+    fn put_includes_flush_barrier(&self) -> bool {
+        // A disk fill only copies a put the backing store has acknowledged.
+        self.backing.put_includes_flush_barrier()
+    }
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
         let guard = self.io.clone().read_owned().await;
         // Puts and flushes go straight to the backing store, which keeps

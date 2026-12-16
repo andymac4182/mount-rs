@@ -229,7 +229,9 @@ impl BlockStoreDecorator for DriveCacheDecorator {
             }
             StoreConfig::Pglite { .. } => IntegrityPolicy::PgliteMd5,
             StoreConfig::Memory
+            | StoreConfig::LocalJournal { .. }
             | StoreConfig::Sqlite { .. }
+            | StoreConfig::SqliteShared { .. }
             | StoreConfig::Local { .. }
             | StoreConfig::LocalWithWriteBudget { .. }
             // SlateDB is metadata-only; block opening rejects it before decoration.

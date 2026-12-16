@@ -5,16 +5,28 @@ mod io_diagnostics;
 mod owner;
 mod storage;
 pub use io_diagnostics::{connection_page_diagnostics, sqlite_io_diagnostics};
+pub use owner::SqliteWorkerPool;
 pub use storage::{SqliteBlockStore, SqliteMetadataStore};
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
-use mount_rs_core::{LoadedSnapshot, Result, StateStore, backend_error, snapshot_conflict};
+use mount_rs_core::{
+    ErrorCode, FsError, LoadedSnapshot, Result, StateStore, backend_error, snapshot_conflict,
+};
 use mount_rs_persist::PersistedFs;
 use rusqlite::{Connection, params};
+
+/// Report exhausted space separately from other write failures. Match
+/// the SQLite result code only. Neither failure is a busy retry.
+fn write_error(error: rusqlite::Error) -> FsError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+        FsError::new(ErrorCode::Enospc).with_message(error.to_string())
+    } else {
+        backend_error(error)
+    }
+}
 
 fn ensure_parent_directory(path: &Path) -> Result<()> {
     let Some(parent) = path
@@ -33,10 +45,10 @@ fn ensure_parent_directory(path: &Path) -> Result<()> {
 
 #[derive(Clone)]
 pub struct SqliteStore {
-    /// The thread that owns the connection (see `owner`). Every operation
-    /// is one job sent to it; jobs run one at a time in arrival order, and
-    /// a caller waits for its durable commit without holding a runtime
-    /// thread. Dropping the last clone waits for the connection to close.
+    /// The owner of the connection (see `owner`). Jobs run one at a time
+    /// in arrival order. A pooled save that could not commit can yield
+    /// and submit a new attempt. Version checks run on every attempt.
+    /// Dropping the last clone waits for the connection to close.
     owner: Arc<owner::Owner>,
 }
 
@@ -45,17 +57,26 @@ impl SqliteStore {
         let path = path.as_ref();
         ensure_parent_directory(path)?;
         let connection = Connection::open(path).map_err(backend_error)?;
-        Self::from_connection(connection)
+        Self::from_connection(connection, None)
+    }
+
+    pub fn open_with_pool(path: impl AsRef<Path>, pool: &SqliteWorkerPool) -> Result<Self> {
+        let path = path.as_ref();
+        ensure_parent_directory(path)?;
+        Self::from_connection(Connection::open(path).map_err(backend_error)?, Some(pool))
     }
 
     pub fn in_memory() -> Result<Self> {
-        Self::from_connection(Connection::open_in_memory().map_err(backend_error)?)
+        Self::from_connection(Connection::open_in_memory().map_err(backend_error)?, None)
     }
 
-    fn from_connection(connection: Connection) -> Result<Self> {
+    fn from_connection(connection: Connection, pool: Option<&SqliteWorkerPool>) -> Result<Self> {
         connection
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(storage::DEFAULT_BUSY_TIMEOUT)
             .map_err(backend_error)?;
+        if let Some(pool) = pool {
+            pool.configure(&connection)?;
+        }
         connection
             .execute_batch(
                 "PRAGMA synchronous = FULL;
@@ -91,8 +112,26 @@ impl SqliteStore {
                 .map_err(backend_error)?;
         }
         Ok(Self {
-            owner: owner::Owner::start(connection)?,
+            owner: owner::Owner::start_on(connection, pool)?,
         })
+    }
+
+    async fn write_snapshot(
+        &self,
+        snapshot: Vec<u8>,
+        write: impl Fn(&Connection, &[u8]) -> rusqlite::Result<usize> + Send + 'static,
+    ) -> Result<usize> {
+        storage::write_owned(
+            &self.owner,
+            snapshot,
+            move |connection, _, bytes| {
+                let changed = write(connection, &bytes).map_err(write_error)?;
+                Ok((bytes, changed))
+            },
+            |(bytes, _)| bytes,
+            |(_, changed)| (None, changed),
+        )
+        .await
     }
 }
 
@@ -128,21 +167,18 @@ impl StateStore for SqliteStore {
     }
 
     async fn save(&self, snapshot: Vec<u8>) -> Result<()> {
-        self.owner
-            .run(move |state| {
-                state
-                    .connection
-                    .execute(
-                        "INSERT INTO mount_rs_state (id, revision, snapshot) VALUES (1, 1, ?1)
-             ON CONFLICT(id) DO UPDATE SET
-                revision = mount_rs_state.revision + 1,
-                snapshot = excluded.snapshot",
-                        params![snapshot],
-                    )
-                    .map_err(backend_error)?;
-                Ok(())
-            })
-            .await?
+        self.write_snapshot(snapshot, |connection, bytes| {
+            connection
+                .prepare_cached(
+                    "INSERT INTO mount_rs_state (id, revision, snapshot) VALUES (1, 1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET
+                    revision = mount_rs_state.revision + 1,
+                    snapshot = excluded.snapshot",
+                )?
+                .execute(params![bytes])
+        })
+        .await?;
+        Ok(())
     }
 
     async fn save_versioned(&self, snapshot: Vec<u8>, expected_version: &str) -> Result<String> {
@@ -157,28 +193,28 @@ impl StateStore for SqliteStore {
             .ok_or_else(|| backend_error("SQLite snapshot revision overflow"))?;
         // The comparison and the write are one statement in one job.
         let changed = self
-            .owner
-            .run(move |state| {
+            .write_snapshot(snapshot, move |connection, bytes| {
                 if expected == 0 {
-                    state.connection.execute(
-                        "INSERT INTO mount_rs_state (id, revision, snapshot) VALUES (1, 1, ?1)
+                    connection
+                        .prepare_cached(
+                            "INSERT INTO mount_rs_state (id, revision, snapshot) VALUES (1, 1, ?1)
                  ON CONFLICT(id) DO UPDATE SET
                     revision = 1,
                     snapshot = excluded.snapshot
                  WHERE mount_rs_state.revision = 0",
-                        params![snapshot],
-                    )
+                        )?
+                        .execute(params![bytes])
                 } else {
-                    state.connection.execute(
-                        "UPDATE mount_rs_state
+                    connection
+                        .prepare_cached(
+                            "UPDATE mount_rs_state
                      SET revision = ?1, snapshot = ?2
                      WHERE id = 1 AND revision = ?3",
-                        params![next, snapshot, expected],
-                    )
+                        )?
+                        .execute(params![next, bytes, expected])
                 }
-                .map_err(backend_error)
             })
-            .await??;
+            .await?;
         if changed != 1 {
             return Err(snapshot_conflict("SQLite"));
         }
@@ -234,10 +270,76 @@ mod tests {
 
     struct TemporaryDatabase(std::path::PathBuf);
 
+    pub(super) fn remove_test_database(path: &Path) -> std::io::Result<()> {
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        if let Err(error) = std::fs::remove_file(journal)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error);
+        }
+        std::fs::remove_file(path)
+    }
+
     impl Drop for TemporaryDatabase {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+            let _ = remove_test_database(&self.0);
         }
+    }
+
+    #[test]
+    fn capacity_exhaustion_does_not_advance_a_snapshot_revision() {
+        for wal in [false, true] {
+            let path = TemporaryDatabase(unique_database_path());
+            let pool = SqliteWorkerPool::for_databases(1, 2, wal).unwrap();
+            let store = SqliteStore::open_with_pool(&path.0, &pool).unwrap();
+            block_on(store.save(b"saved".to_vec())).unwrap();
+            store
+                .owner
+                .run_blocking(|state| {
+                    state
+                        .connection
+                        .execute_batch("PRAGMA max_page_count=1")
+                        .unwrap();
+                })
+                .unwrap();
+            let error = block_on(store.save_versioned(vec![7; 128 * 1024], "1")).unwrap_err();
+            drop(store);
+            let reopened = SqliteStore::open_with_pool(&path.0, &pool).unwrap();
+            let loaded = block_on(reopened.load_versioned()).unwrap();
+            assert_eq!(loaded.version, "1");
+            assert_eq!(loaded.snapshot.unwrap(), b"saved");
+            assert!(error.is(ErrorCode::Enospc), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_pooled_snapshot_save_rechecks_the_revision_after_a_busy_commit() {
+        let path = TemporaryDatabase(unique_database_path());
+        let pool = SqliteWorkerPool::new(1).unwrap();
+        let store = SqliteStore::open_with_pool(&path.0, &pool).unwrap();
+        block_on(store.save(b"old".to_vec())).unwrap();
+        let reader = Connection::open(&path.0).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM mount_rs_state")
+            .unwrap();
+        let mut pending = Box::pin(store.save_versioned(b"late".to_vec(), "1"));
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        assert_eq!(block_on(store.load()).unwrap().unwrap(), b"old");
+        assert!(pending.as_mut().poll(&mut context).is_pending());
+        reader.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            block_on(store.save_versioned(b"current".to_vec(), "1")).unwrap(),
+            "2"
+        );
+        assert_eq!(
+            block_on(pending).unwrap_err().to_string(),
+            snapshot_conflict("SQLite").to_string()
+        );
+        let loaded = block_on(store.load_versioned()).unwrap();
+        assert_eq!(loaded.version, "2");
+        assert_eq!(loaded.snapshot.unwrap(), b"current");
     }
 
     #[test]

@@ -28,6 +28,11 @@ const BLOCK_ID_PREFIX: char = 'b';
 const LEGACY_BLOCK_ID_HEX_CHARS: usize = 32;
 const CONTENT_BLOCK_ID_HEX_CHARS: usize = 64;
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
+// Allow up to eight independent ranges per read. Limit the extra GETs
+// across all stores in this process. When busy, use the original serial
+// path immediately, without queueing behind unrelated clients.
+const READ_GROUP: usize = 8;
+static EXTRA_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
 const MAX_CACHE_ENTRIES: usize = 4096;
 const CONCURRENT_PROBE_NAME: &str = "_mount-rs-concurrent-probe-v1";
 const CONCURRENT_PROBE_BYTES: &[u8] = b"mount-rs:object-store:concurrent-preflight:v1\n";
@@ -394,10 +399,13 @@ impl ObjectStoreBlockStoreStatsState {
     }
 
     fn error(&self, started: Instant, error: &object_store::Error) {
-        increment(&self.errors);
-        let elapsed_ms = elapsed_ms(started);
-        add(&self.duration_ms_total, elapsed_ms);
-        update_max(&self.duration_ms_max, elapsed_ms);
+        self.logical_error(started);
+        self.remote_error(error);
+    }
+
+    // Count provider errors once per attempt, including a GET shared
+    // between readers. Each caller records its own logical result.
+    fn remote_error(&self, error: &object_store::Error) {
         if has_retry_exhaustion_marker(error) {
             increment(&self.retry_exhausted);
         }
@@ -511,8 +519,14 @@ struct CachedObject {
     linked: (u64, u64),
 }
 
+// A miss shares its provider request with other readers of the same
+// immutable block. Each caller still checks its own range. A cancelled
+// initializer releases the cell so a waiting reader can take its place.
+type Download = tokio::sync::OnceCell<Result<bytes::Bytes>>;
+
 #[derive(Default)]
 struct ObjectStoreBlockCacheState {
+    downloads: HashMap<String, std::sync::Weak<Download>>,
     entries: HashMap<String, CachedObject>,
     /// Eviction order by (epoch of last known use, link sequence). Hits do
     /// not write here; eviction re-files entries hit since they were linked.
@@ -524,6 +538,22 @@ struct ObjectStoreBlockCacheState {
 }
 
 impl ObjectStoreBlockCacheState {
+    fn download(&mut self, id: &str) -> Arc<Download> {
+        if let Some(existing) = self.downloads.get(id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        // Only callers keep a download alive. Prune abandoned slots at
+        // capacity and serve excess requests without retaining their data.
+        if self.downloads.len() >= MAX_CACHE_ENTRIES {
+            self.downloads.retain(|_, cell| cell.strong_count() > 0);
+        }
+        let new = Arc::new(Download::new());
+        if self.downloads.len() < MAX_CACHE_ENTRIES {
+            self.downloads.insert(id.to_owned(), Arc::downgrade(&new));
+        }
+        new
+    }
+
     fn take(&mut self, id: &str) -> Option<Arc<HotObject>> {
         let entry = self.entries.remove(id)?;
         self.recency.remove(&entry.linked);
@@ -630,7 +660,11 @@ impl ObjectStoreBlockCache {
     /// Runs `read` on a cached block: from the table when it is published
     /// there, otherwise through the index.
     #[inline]
-    fn read<R>(&self, id: &str, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    fn read<R>(
+        &self,
+        id: &str,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> std::result::Result<R, Arc<Download>> {
         let epoch = self.epoch.load(Ordering::Relaxed) | 1;
         for slot in self.window(id) {
             let hot = slot.load();
@@ -638,19 +672,47 @@ impl ObjectStoreBlockCache {
                 && hot.id == id
             {
                 hot.touch(epoch);
-                return Some(read(&hot.bytes));
+                return Ok(read(&hot.bytes));
             }
         }
-        let bytes = self.with(|state| {
-            let entry = state.entries.get(id)?;
-            entry.hot.touch(epoch);
-            Some(Arc::clone(&entry.hot.bytes))
-        })??;
-        Some(read(&bytes))
+        let bytes = self
+            .with(|state| {
+                let Some(entry) = state.entries.get(id) else {
+                    return Err(state.download(id));
+                };
+                entry.hot.touch(epoch);
+                Ok(Arc::clone(&entry.hot.bytes))
+            })
+            .unwrap_or_else(|| Err(Arc::default()))?;
+        Ok(read(&bytes))
     }
 
+    #[cfg(test)]
     fn get(&self, id: &str) -> Option<Vec<u8>> {
-        self.read(id, <[u8]>::to_vec)
+        self.read(id, <[u8]>::to_vec).ok()
+    }
+
+    fn finish_download(&self, id: &str, slot: &Arc<Download>, result: &Result<bytes::Bytes>) {
+        // Allocate outside the index. A slice returned by a provider can
+        // retain a larger object, so keep only the exact block in the cache.
+        let cached = result
+            .as_ref()
+            .ok()
+            .filter(|b| b.len() <= MAX_CACHE_BYTES)
+            .map(|b| Arc::<[u8]>::from(b.as_ref()));
+        let _retired = self.with(|state| {
+            // A later put or remove may have invalidated this download
+            // while the provider was reading it. Never resurrect that entry.
+            if !state
+                .downloads
+                .get(id)
+                .is_some_and(|current| current.ptr_eq(&Arc::downgrade(slot)))
+            {
+                return None;
+            }
+            state.downloads.remove(id);
+            cached.map(|bytes| self.file(state, id.to_owned(), bytes))
+        });
     }
 
     fn insert(&self, id: &str, bytes: &[u8]) {
@@ -670,6 +732,7 @@ impl ObjectStoreBlockCache {
         payload: Arc<[u8]>,
     ) -> Vec<Arc<HotObject>> {
         let mut retired = Vec::new();
+        state.downloads.remove(&id);
         retired.extend(state.take(&id));
         while state.entries.len() >= MAX_CACHE_ENTRIES
             || state.bytes.saturating_add(payload.len()) > MAX_CACHE_BYTES
@@ -728,6 +791,7 @@ impl ObjectStoreBlockCache {
 
     fn remove(&self, id: &str) {
         let retired = self.with(|state| {
+            state.downloads.remove(id);
             let retired = state.take(id);
             retired.iter().for_each(|hot| self.retract(hot));
             retired
@@ -895,7 +959,9 @@ impl InFlightPut {
     }
 
     fn finish(&self, result: InFlightPutResult) {
-        let _ = self.result.send(Some(result));
+        // A caller can hold a slot reference and still be about to
+        // subscribe. Retain the result even with no receivers yet.
+        self.result.send_replace(Some(result));
     }
 }
 
@@ -1109,7 +1175,65 @@ impl ObjectStoreBlockStore {
 
     fn object_path(&self, id: &BlockId) -> Result<ObjectPath> {
         validate_block_id(id)?;
-        Ok(ObjectPath::from(format!("{}/{}", self.prefix, id.0)))
+        Ok(self.path_for_valid_id(id))
+    }
+
+    fn path_for_valid_id(&self, id: &BlockId) -> ObjectPath {
+        ObjectPath::from(format!("{}/{}", self.prefix, id.0))
+    }
+
+    // Both paths serve the requested slice directly from verified bytes.
+    // A cold range read still checks the full content digest before copying.
+    async fn read_block<T>(
+        &self,
+        id: &BlockId,
+        mut read: impl FnMut(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        validate_block_id(id)?;
+        let started = self.stats.start(BlockOperation::Get);
+        let slot = match self.cache.read(&id.0, |bytes| (bytes.len(), read(bytes))) {
+            Ok((length, result)) => {
+                self.stats.cache_hit();
+                self.stats.success(started, length as u64, 0);
+                return result;
+            }
+            Err(slot) => slot,
+        };
+        let fetched = slot
+            .get_or_init(|| async {
+                let result = self.download(id).await;
+                self.cache.finish_download(&id.0, &slot, &result);
+                result
+            })
+            .await;
+        match fetched {
+            Ok(bytes) => {
+                self.stats.success(started, bytes.len() as u64, 0);
+                read(bytes)
+            }
+            Err(error) => {
+                self.stats.logical_error(started);
+                Err(error.clone())
+            }
+        }
+    }
+
+    async fn download(&self, id: &BlockId) -> Result<bytes::Bytes> {
+        let path = self.path_for_valid_id(id);
+        let result = self.store.get(&path).await.map_err(|error| {
+            self.stats.remote_error(&error);
+            map_get_error(error)
+        })?;
+        let bytes = result.bytes().await.map_err(|error| {
+            self.stats.remote_error(&error);
+            backend_error(format!("read object-store block: {error}"))
+        })?;
+        if id.0.len() == 1 + CONTENT_BLOCK_ID_HEX_CHARS && block_id(&bytes) != id.0 {
+            return Err(FsError::backend(
+                "object-store content-addressed block digest mismatch",
+            ));
+        }
+        Ok(bytes)
     }
 
     fn claim_put(&self, id: &str) -> InFlightPutClaim {
@@ -1283,57 +1407,37 @@ impl BlockStore for ObjectStoreBlockStore {
     }
 
     async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
-        self.object_path(id)?;
-        // A cached block serves the range without copying the whole block.
-        if let Some((length, copied)) = self.cache.read(&id.0, |bytes| {
-            (
-                bytes.len(),
-                mount_rs_core::storage::copy_block_range(bytes, offset, buffer),
-            )
-        }) {
-            // Counted only on a hit: a miss is counted by `get` below.
-            let started = self.stats.start(BlockOperation::Get);
-            self.stats.cache_hit();
-            self.stats.success(started, length as u64, 0);
-            return copied;
+        self.read_block(id, |bytes| {
+            mount_rs_core::storage::copy_block_range(bytes, offset, buffer)
+        })
+        .await
+    }
+
+    fn read_batch_size(&self) -> usize {
+        READ_GROUP
+    }
+
+    async fn read_batch(&self, reads: &mut [mount_rs_core::storage::BlockRead<'_>]) -> Result<()> {
+        for group in reads.chunks_mut(READ_GROUP) {
+            let extra = group.len() - 1;
+            if extra > 0
+                && let Ok(_spare) = EXTRA_READS.try_acquire_many(extra as u32)
+            {
+                let pending = group
+                    .iter_mut()
+                    .map(|range| self.read_into(range.id, range.offset, range.buffer));
+                futures_util::future::try_join_all(pending).await?;
+            } else {
+                for range in group {
+                    self.read_into(range.id, range.offset, range.buffer).await?;
+                }
+            }
         }
-        let bytes = self.get(id).await?;
-        mount_rs_core::storage::copy_block_range(&bytes, offset, buffer)
+        Ok(())
     }
 
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
-        let path = self.object_path(id)?;
-        let started = self.stats.start(BlockOperation::Get);
-        if let Some(bytes) = self.cache.get(&id.0) {
-            self.stats.cache_hit();
-            self.stats.success(started, bytes.len() as u64, 0);
-            return Ok(bytes);
-        }
-        let result = match self.store.get(&path).await {
-            Ok(result) => result,
-            Err(error) => {
-                self.stats.error(started, &error);
-                return Err(map_get_error(error));
-            }
-        };
-        match result.bytes().await {
-            Ok(bytes) => {
-                if id.0.len() == 1 + CONTENT_BLOCK_ID_HEX_CHARS && block_id(&bytes) != id.0 {
-                    self.cache.remove(&id.0);
-                    self.stats.logical_error(started);
-                    return Err(FsError::backend(
-                        "object-store content-addressed block digest mismatch",
-                    ));
-                }
-                self.cache.insert(&id.0, &bytes);
-                self.stats.success(started, bytes.len() as u64, 0);
-                Ok(bytes.to_vec())
-            }
-            Err(error) => {
-                self.stats.error(started, &error);
-                Err(backend_error(format!("read object-store block: {error}")))
-            }
-        }
+        self.read_block(id, |bytes| Ok(bytes.to_vec())).await
     }
 
     /// \`put_opts\` does not return until the object store has accepted the
@@ -1346,13 +1450,16 @@ impl BlockStore for ObjectStoreBlockStore {
     async fn delete(&self, id: &BlockId) -> Result<()> {
         let path = self.object_path(id)?;
         let started = self.stats.start(BlockOperation::Delete);
-        if let Err(error) = self.store.head(&path).await {
-            self.stats.error(started, &error);
-            return Err(map_not_found(error));
+        let deletion = async {
+            self.store.head(&path).await?;
+            self.store.delete(&path).await
         }
-        match self.store.delete(&path).await {
+        .await;
+        if matches!(deletion, Ok(()) | Err(object_store::Error::NotFound { .. })) {
+            self.cache.remove(&id.0);
+        }
+        match deletion {
             Ok(()) => {
-                self.cache.remove(&id.0);
                 self.stats.success(started, 0, 0);
                 Ok(())
             }
@@ -1496,13 +1603,7 @@ fn map_get_error(error: object_store::Error) -> FsError {
 }
 
 fn block_id(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut encoded = String::with_capacity(1 + CONTENT_BLOCK_ID_HEX_CHARS);
-    encoded.push(BLOCK_ID_PREFIX);
-    for byte in digest {
-        encoded.push_str(&format!("{byte:02x}"));
-    }
-    encoded
+    format!("{BLOCK_ID_PREFIX}{:x}", Sha256::digest(bytes))
 }
 
 #[cfg(test)]
@@ -1517,6 +1618,8 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Barrier;
+
+    mod reads;
 
     #[derive(Debug)]
     struct PreEpochListStore {
@@ -1599,6 +1702,9 @@ mod tests {
     #[derive(Debug)]
     struct InterceptStore {
         inner: Arc<InMemory>,
+        get_calls: AtomicUsize,
+        get_delay: Duration,
+        get_gate: Option<tokio::sync::Semaphore>,
         put_calls: AtomicUsize,
         marker_create_calls: AtomicUsize,
         non_atomic_create: bool,
@@ -1620,6 +1726,9 @@ mod tests {
         ) -> Self {
             Self {
                 inner,
+                get_calls: AtomicUsize::new(0),
+                get_delay: Duration::ZERO,
+                get_gate: None,
                 put_calls: AtomicUsize::new(0),
                 marker_create_calls: AtomicUsize::new(0),
                 non_atomic_create,
@@ -1732,7 +1841,18 @@ mod tests {
                     });
                 }
             }
-            self.inner.get_opts(location, options).await
+            let head = options.head;
+            let result = self.inner.get_opts(location, options).await;
+            if !head {
+                self.get_calls.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &self.get_gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                if !self.get_delay.is_zero() {
+                    tokio::time::sleep(self.get_delay).await;
+                }
+            }
+            result
         }
 
         async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
@@ -2207,6 +2327,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_put_subscriber_observes_the_actual_completion() {
+        let (store, _, _) = stores().await;
+        for success in [true, false] {
+            let InFlightPutClaim::Leader(leader) = store.claim_put("bshared") else {
+                panic!("first claim should start an upload");
+            };
+            // A second caller found the matching entry and was preempted
+            // before subscribe(). At this point there are no receivers.
+            let observed = Arc::clone(&leader.entry);
+            leader.finish(if success {
+                Ok(())
+            } else {
+                Err(FsError::new(ErrorCode::Enospc))
+            });
+            let late = observed.subscribe();
+            drop(observed);
+            let result = wait_for_inflight_put(late).await;
+            if success {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().is(ErrorCode::Enospc));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn canceled_put_claim_releases_followers() {
         let (store, _, _) = stores().await;
         let id = "bcanceled";
@@ -2348,6 +2494,45 @@ mod tests {
         assert_eq!(matching.stats().successes, 32);
         assert_eq!(conflicting.stats().conditional_conflicts, 16);
         assert_eq!(conflicting.stats().errors, 16);
+    }
+
+    #[tokio::test]
+    async fn range_reads_verify_the_entire_block_before_modifying_the_buffer() {
+        let backing = Arc::new(InMemory::new());
+        let store = ObjectStoreBlockStore::new(backing.clone(), "volume/blocks", true).unwrap();
+        let id = store.put(b"abc").await.unwrap();
+        assert_eq!(
+            id.0,
+            "bba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let path = store.object_path(&id).unwrap();
+        store.cache.remove(&id.0);
+        backing
+            .put(&path, PutPayload::from(b"abd".to_vec()))
+            .await
+            .unwrap();
+        let mut range = [42; 2];
+        assert!(
+            store
+                .read_into(&id, 0, &mut range)
+                .await
+                .unwrap_err()
+                .is(ErrorCode::Eio)
+        );
+        assert_eq!(range, [42; 2]);
+
+        backing
+            .put(&path, PutPayload::from(b"abc".to_vec()))
+            .await
+            .unwrap();
+        store.read_into(&id, 0, &mut range).await.unwrap();
+        assert_eq!(&range, b"ab");
+        store.read_into(&id, 1, &mut range).await.unwrap();
+        assert_eq!(&range, b"bc");
+        let stats = store.stats();
+        assert_eq!(stats.cache_hits, 1);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.bytes_read, 6);
     }
 
     #[tokio::test]

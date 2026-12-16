@@ -9,6 +9,7 @@ use mount_rs_core::{
     GuardedMutationResult, GuardedRead, GuardedReadResult, MkdirOptions, PathIdentity, Stats,
     StatsFs,
 };
+use mount_rs_remote_protocol::inline::{self, OpenReadResult};
 use mount_rs_remote_protocol::{Operation, OperationName};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ pub struct RemoteFsDriver {
     guarded_mutations: bool,
     stable_inode_ids: bool,
     utimens: bool,
+    inline_file_io: bool,
 }
 
 impl RemoteFsDriver {
@@ -58,6 +60,7 @@ impl RemoteFsDriver {
             .get("utimens")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let inline_file_io = value.get("inline_file_io").and_then(Value::as_bool) == Some(true);
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
@@ -67,6 +70,7 @@ impl RemoteFsDriver {
             guarded_mutations,
             stable_inode_ids,
             utimens,
+            inline_file_io,
         })
     }
 
@@ -76,6 +80,22 @@ impl RemoteFsDriver {
         body: Value,
     ) -> mount_rs_core::Result<T> {
         call(&self.connection, &self.drive_id, name, body).await
+    }
+
+    fn handle(&self, id: u64) -> Arc<dyn FileHandle> {
+        Arc::new(RemoteHandle {
+            connection: Arc::clone(&self.connection),
+            drive_id: self.drive_id.clone(),
+            id,
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    fn invalid_file_response(&self) -> FsError {
+        // A malformed reply may leave an unidentifiable open handle or
+        // an ambiguous write. Terminate the session and never replay.
+        self.connection.close();
+        FsError::new(ErrorCode::Eproto)
     }
 }
 
@@ -149,6 +169,15 @@ struct RemoteHandle {
     closed: AtomicBool,
 }
 
+impl Drop for RemoteHandle {
+    fn drop(&mut self) {
+        if !*self.closed.get_mut() {
+            self.connection
+                .abandon_handle(std::mem::take(&mut self.drive_id), self.id);
+        }
+    }
+}
+
 impl RemoteHandle {
     async fn call<T: DeserializeOwned>(
         &self,
@@ -212,13 +241,10 @@ impl FileHandle for RemoteHandle {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Err(FsError::new(ErrorCode::Ebadf));
         }
-        call(
-            &self.connection,
-            &self.drive_id,
-            OperationName::HandleClose,
-            json!({"handle":self.id}),
-        )
-        .await
+        self.connection
+            .close_handle(&self.drive_id, self.id)
+            .await
+            .map_err(fs_error)
     }
 }
 
@@ -278,12 +304,7 @@ impl FsDriver for RemoteFsDriver {
                     .get("handle")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| FsError::new(ErrorCode::Eproto))?;
-                let handle: Arc<dyn FileHandle> = Arc::new(RemoteHandle {
-                    connection: Arc::clone(&self.connection),
-                    drive_id: self.drive_id.clone(),
-                    id,
-                    closed: AtomicBool::new(false),
-                });
+                let handle = self.handle(id);
                 Ok(GuardedMutationResult::Opened { handle, identity })
             }
             _ => Err(FsError::new(ErrorCode::Eproto)),
@@ -321,6 +342,56 @@ impl FsDriver for RemoteFsDriver {
         }
         Ok(entries)
     }
+    async fn read_file(&self, path: &str) -> mount_rs_core::Result<Vec<u8>> {
+        let (handle, prefix) = if self.inline_file_io {
+            let reply = self
+                .connection
+                .request(
+                    &self.drive_id,
+                    Operation {
+                        name: OperationName::OpenRead,
+                        body: json!({"path":path}),
+                    },
+                )
+                .await
+                .map_err(fs_error)?;
+            let decode =
+                |text: &str| inline::decode(text).map_err(|_| self.invalid_file_response());
+            match serde_json::from_value(reply).map_err(|_| self.invalid_file_response())? {
+                OpenReadResult::Complete(data) => return decode(&data),
+                OpenReadResult::More {
+                    handle,
+                    data_base64,
+                } => (self.handle(handle.get()), decode(&data_base64)?),
+            }
+        } else {
+            (self.open(path, "r", 0).await?, Vec::new())
+        };
+        mount_rs_core::driver::read_file_from_handle(handle, path, prefix).await
+    }
+
+    async fn write_file(&self, path: &str, data: &[u8]) -> mount_rs_core::Result<()> {
+        if !self.inline_file_io || data.len() > inline::MAX_BYTES {
+            return mount_rs_core::driver::write_file_through_handle(self, path, data).await;
+        }
+        let encoded = inline::encode(data).map_err(|_| FsError::new(ErrorCode::Einval))?;
+        let reply = self
+            .connection
+            .request(
+                &self.drive_id,
+                Operation {
+                    name: OperationName::Write,
+                    body: json!({"path":path, "data_base64":encoded}),
+                },
+            )
+            .await
+            .map_err(fs_error)?;
+        if !reply.is_null() {
+            return Err(self.invalid_file_response());
+        }
+        Ok(())
+    }
+
     async fn open(
         &self,
         path: &str,
@@ -333,12 +404,7 @@ impl FsDriver for RemoteFsDriver {
                 json!({"path":path,"flags":flags,"mode":mode}),
             )
             .await?;
-        Ok(Arc::new(RemoteHandle {
-            connection: Arc::clone(&self.connection),
-            drive_id: self.drive_id.clone(),
-            id,
-            closed: AtomicBool::new(false),
-        }))
+        Ok(self.handle(id))
     }
     async fn open_flags(
         &self,
@@ -352,12 +418,7 @@ impl FsDriver for RemoteFsDriver {
                 json!({"path":path,"flags":flags,"mode":mode}),
             )
             .await?;
-        Ok(Arc::new(RemoteHandle {
-            connection: Arc::clone(&self.connection),
-            drive_id: self.drive_id.clone(),
-            id,
-            closed: AtomicBool::new(false),
-        }))
+        Ok(self.handle(id))
     }
     async fn mkdir(
         &self,
@@ -472,6 +533,12 @@ mod tests {
     struct FakeTransport {
         seen: Mutex<Vec<Operation>>,
         guards: bool,
+        inline: Option<Value>,
+        bad_write_reply: bool,
+        stall_read: bool,
+        closed: tokio::sync::Notify,
+        positions: Mutex<Vec<u64>>,
+        writes: Mutex<Vec<usize>>,
     }
 
     #[async_trait]
@@ -494,6 +561,9 @@ mod tests {
                         value["stable_inode_ids"] = json!(true);
                         value["utimens"] = json!(true);
                     }
+                    if self.inline.is_some() {
+                        value["inline_file_io"] = json!(true);
+                    }
                     value
                 }
                 OperationName::Stat => {
@@ -504,13 +574,152 @@ mod tests {
                 }
                 OperationName::GuardedMutation => json!({"kind":"applied"}),
                 OperationName::Open => json!(7),
+                OperationName::OpenRead => self.inline.clone().expect("unsupported extension"),
+                OperationName::Write if self.bad_write_reply => json!("unexpected"),
                 _ => Value::Null,
             };
+            let close = operation.name == OperationName::HandleClose;
             self.seen.lock().unwrap().push(operation);
+            if close {
+                self.closed.notify_one();
+            }
             Ok(Message::Response {
                 request_id,
                 result: Ok(response),
             })
+        }
+
+        async fn read(
+            &self,
+            _id: u64,
+            request: &mount_rs_remote_protocol::binary::IoRequest<&str>,
+            buffer: &mut [u8],
+        ) -> Result<usize, ClientError> {
+            assert_eq!(request.handle, 7);
+            let pos = request.position.unwrap();
+            self.positions.lock().unwrap().push(pos);
+            if self.stall_read {
+                std::future::pending::<()>().await;
+            }
+            let bytes = &b"abc"[pos as usize..];
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        async fn write(
+            &self,
+            _id: u64,
+            request: &mount_rs_remote_protocol::binary::IoRequest<&str>,
+            data: &[u8],
+        ) -> Result<usize, ClientError> {
+            assert_eq!((request.handle, request.position), (7, Some(0)));
+            self.writes.lock().unwrap().push(data.len());
+            Ok(data.len())
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_file_read_releases_the_unreturned_handle_once() {
+        for advertised in [false, true] {
+            let transport = Arc::new(FakeTransport {
+                inline: advertised.then(|| json!({"more":{"handle":7,"data_base64":"YWI="}})),
+                stall_read: true,
+                ..Default::default()
+            });
+            let connection = RemoteConnection::from_transport(transport.clone());
+            let driver = RemoteFsDriver::new(connection, "drive".into())
+                .await
+                .unwrap();
+            tokio::select! {
+                biased;
+                _ = driver.read_file("/a") => panic!("read completed"),
+                _ = std::future::ready(()) => {}
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                transport.closed.notified(),
+            )
+            .await
+            .unwrap();
+            driver.stat("/next").await.unwrap();
+            let seen = transport.seen.lock().unwrap();
+            assert_eq!(seen.len(), 4);
+            assert_eq!(seen[2].name, OperationName::HandleClose);
+            assert_eq!(seen[2].body, json!({"handle":7}));
+            assert_eq!(seen[3].name, OperationName::Stat);
+        }
+    }
+
+    #[tokio::test]
+    async fn file_operations_require_negotiation_and_resume_on_the_original_handle() {
+        for advertised in [false, true] {
+            let transport = Arc::new(FakeTransport {
+                inline: advertised.then(|| json!({"more":{"handle":7,"data_base64":"YWI="}})),
+                ..Default::default()
+            });
+            let connection = RemoteConnection::from_transport(transport.clone());
+            let volume = mount_rs_core::Loopback::new(
+                RemoteFsDriver::new(connection, "drive".into())
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(volume.read_file("/a").await.unwrap(), b"abc");
+            assert_eq!(
+                *transport.positions.lock().unwrap(),
+                [if advertised { 2 } else { 0 }, 3]
+            );
+            let limit = inline::MAX_BYTES;
+            volume.write_file("/a", &vec![0xff; limit]).await.unwrap();
+            volume
+                .write_file("/a", &vec![0xff; limit + 1])
+                .await
+                .unwrap();
+            let seen = transport.seen.lock().unwrap();
+            let writes = transport.writes.lock().unwrap();
+            assert_eq!(seen[2].name, OperationName::HandleClose);
+            if advertised {
+                assert_eq!(seen[1].name, OperationName::OpenRead);
+                assert_eq!(seen[3].name, OperationName::Write);
+                assert_eq!(
+                    inline::decode(seen[3].body["data_base64"].as_str().unwrap()).unwrap(),
+                    vec![0xff; limit]
+                );
+                assert_eq!(*writes, [limit + 1]);
+            } else {
+                assert_eq!(seen[1].name, OperationName::Open);
+                assert_eq!(seen[3].name, OperationName::Open);
+                assert_eq!(*writes, [limit, limit + 1]);
+            }
+            assert_eq!(seen[seen.len() - 2].name, OperationName::Open);
+            assert_eq!(seen.last().unwrap().name, OperationName::HandleClose);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_inline_replies_invalidate_the_session_without_fallback() {
+        for reply in [
+            json!({"complete":"!"}),
+            json!({"more":{"handle":0,"data_base64":""}}),
+            Value::Null,
+        ] {
+            let bad_write_reply = reply.is_null();
+            let transport = Arc::new(FakeTransport {
+                inline: Some(reply),
+                bad_write_reply,
+                ..Default::default()
+            });
+            let connection = RemoteConnection::from_transport(transport.clone());
+            let driver = RemoteFsDriver::new(connection, "drive".into())
+                .await
+                .unwrap();
+            let failure = if bad_write_reply {
+                driver.write_file("/a", b"x").await.unwrap_err()
+            } else {
+                driver.read_file("/a").await.unwrap_err()
+            };
+            assert_eq!(failure.code, ErrorCode::Eproto);
+            assert!(driver.stat("/a").await.is_err());
+            assert_eq!(transport.seen.lock().unwrap().len(), 2);
         }
     }
 

@@ -423,6 +423,134 @@ fn percentile(sorted: &[u64], fraction: f64) -> u64 {
     sorted[((sorted.len() - 1) as f64 * fraction) as usize]
 }
 
+/// Compare the default full-block implementation of read_into to the
+/// SQLite implementation. Count pager misses separately from timing.
+#[test]
+#[ignore = "local SQLite range read comparison"]
+fn sqlite_range_reads() {
+    for size in [4096, 16384, 65536, 1048576] {
+        let path = crate::tests::unique_database_path();
+        let blocks = SqliteBlockStore::open(&path).unwrap();
+        blocks
+            .0
+            .with(|db| db.execute_batch("PRAGMA cache_size=-256").unwrap());
+        let data: Vec<Vec<u8>> = (0..16)
+            .map(|n| {
+                (0..size / 4096)
+                    .flat_map(|page| payload(n * 256 + page))
+                    .collect()
+            })
+            .collect();
+        let ids: Vec<_> = data
+            .iter()
+            .map(|bytes| run(blocks.put(bytes)).unwrap())
+            .collect();
+        let lengths = BTreeSet::from([64, 4096, size.min(65536), size]);
+        for length in lengths {
+            let iterations = if size > 65536 { 256 } else { 1024 };
+            let mut dest = vec![0; length];
+            for trial in 1..=6 {
+                for direct in [trial % 2 == 0, trial % 2 != 0] {
+                    let mut read = |i: usize| {
+                        let slot = i % ids.len();
+                        let offset = match i % 3 {
+                            0 => 0,
+                            1 => (size - length) / 2,
+                            _ => size - length,
+                        };
+                        if direct {
+                            run(blocks.read_into(&ids[slot], offset, &mut dest)).unwrap();
+                        } else {
+                            let bytes = run(blocks.get(&ids[slot])).unwrap();
+                            copy_block_range(&bytes, offset, &mut dest).unwrap();
+                        }
+                        assert_eq!(dest, &data[slot][offset..offset + length]);
+                    };
+                    for i in 0..ids.len() {
+                        read(i);
+                    }
+                    let mut times = Vec::with_capacity(iterations);
+                    let begin = Instant::now();
+                    for i in 0..iterations {
+                        let start = Instant::now();
+                        read(i);
+                        times.push(start.elapsed().as_nanos() as u64);
+                    }
+                    let elapsed = begin.elapsed().as_secs_f64();
+                    // A late slice can traverse more overflow pages than
+                    // a prefix. Keep the distribution by position too.
+                    let [first, middle, last] = [0, 1, 2].map(|index| {
+                        let mut group: Vec<_> =
+                            times.iter().copied().skip(index).step_by(3).collect();
+                        group.sort_unstable();
+                        group[(group.len() - 1) / 2]
+                    });
+                    times.sort_unstable();
+                    let observer = Observer::new(&blocks.0);
+                    observer.reset();
+                    for i in 0..48 {
+                        read(i);
+                    }
+                    let pages = observer.pager(false);
+                    println!(
+                        "SQLITE_RANGE {}",
+                        serde_json::json!({
+                            "block_bytes":size, "read_bytes":length, "trial":trial, "direct":direct,
+                            "operations":iterations,"seconds":elapsed,"iops":iterations as f64/elapsed,
+                            "p50_ns":times[iterations/2 - 1],"p99_ns":times[(iterations*99).div_ceil(100)-1],
+                            "first_p50_ns":first, "middle_p50_ns":middle, "last_p50_ns":last,
+                            "pager_misses":pages["cache_misses"],"probes":48,
+                        })
+                    );
+                }
+            }
+        }
+        drop(blocks);
+        crate::tests::remove_test_database(&path).unwrap();
+    }
+}
+
+/// Keep the transaction size fixed to separate SQLite pager work from
+/// variations in how many HTTP requests reach the owner at the same time.
+#[test]
+#[ignore = "opt-in SQLite block pager benchmark, writes 256 MiB"]
+fn grouped_block_pager_work() {
+    const BATCHES: usize = 128;
+    const BLOCKS: usize = 128;
+    const BYTES: usize = 16 * 1024;
+    let path = crate::tests::unique_database_path();
+    let store = SqliteBlockStore::open(&path).unwrap();
+    let batch: Vec<_> = (0..BLOCKS)
+        .map(|i| QueuedPut {
+            bytes: vec![i as u8; BYTES],
+            alone: false,
+            answer: owner::reply().0,
+        })
+        .collect();
+    let mut ids = Vec::with_capacity(BATCHES * BLOCKS);
+    phase(
+        "grouped_block_pager_work",
+        BATCHES * BLOCKS,
+        BATCHES * BLOCKS * BYTES,
+        &[Observer::new(&store.0)],
+        || {
+            store.0.with(|connection| {
+                for _ in 0..BATCHES {
+                    ids.extend(SqliteBlockStore::put_once_on(connection, &batch).unwrap());
+                }
+            });
+        },
+    );
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), BATCHES * BLOCKS);
+    drop(store);
+    let reopened = SqliteBlockStore::open(&path).unwrap();
+    for (i, group) in ids.chunks_exact(BLOCKS).enumerate() {
+        assert_eq!(run(reopened.get(&group[i])).unwrap(), batch[i].bytes);
+    }
+    drop(reopened);
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Durable puts from several callers at once, and gets with and without
 /// puts in progress. Uses only `put` and `get`, so it measures whatever
 /// arranges the group commit.

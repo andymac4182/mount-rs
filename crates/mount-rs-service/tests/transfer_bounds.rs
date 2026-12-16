@@ -44,6 +44,9 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(limits: RemoteTransferLimits) -> Self {
+        Self::with_first_window(limits, None).await
+    }
+    async fn with_first_window(limits: RemoteTransferLimits, window: Option<u32>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let catalog = Arc::new(
             SqliteCatalog::open(directory.path().join("catalog.sqlite"))
@@ -105,13 +108,19 @@ impl Fixture {
         .with_root_certificates(roots)
         .with_no_client_auth();
         tls.alpn_protocols = vec![b"mount-rs/2".to_vec()];
-        let config = quinn::ClientConfig::new(Arc::new(
+        let mut config = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
         ));
         let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(config);
+        endpoint.set_default_client_config(config.clone());
+        if let Some(window) = window {
+            let mut transport = quinn::TransportConfig::default();
+            transport.stream_receive_window(window.into());
+            transport.max_idle_timeout(Some(Duration::from_secs(60).try_into().unwrap()));
+            config.transport_config(Arc::new(transport));
+        }
         let connection = endpoint
-            .connect(server.local_addr(), "localhost")
+            .connect_with(config, server.local_addr(), "localhost")
             .unwrap()
             .await
             .unwrap();
@@ -160,6 +169,62 @@ impl Fixture {
         self.endpoint.close(0_u32.into(), b"done");
         self.server.close().await;
     }
+}
+
+#[tokio::test]
+async fn a_stalled_hello_reply_cannot_hold_the_last_control_slot_indefinitely() {
+    let mut f = Fixture::with_first_window(
+        RemoteTransferLimits {
+            active_control_operations: 1,
+            ..RemoteTransferLimits::default()
+        },
+        Some(1),
+    )
+    .await;
+    let (mut send, mut recv) = f.connection.open_bi().await.unwrap();
+    write_frame(
+        &mut send,
+        &Message::ClientHello {
+            version: 2,
+            partition_id: "red".into(),
+            bearer: "token".into(),
+        },
+    )
+    .await
+    .unwrap();
+    send.finish().unwrap();
+    // The first byte proves the server reached the send. Leave the
+    // rest blocked on stream credit, well before the idle timeout.
+    tokio::time::timeout(Duration::from_secs(3), recv.read_exact(&mut [0]))
+        .await
+        .unwrap()
+        .unwrap();
+    // Use real time here. Jumping the clock while processing ACKs also
+    // changes the transport's RTT samples and retransmission timers.
+    let error = tokio::time::timeout(Duration::from_secs(15), f.connection.closed())
+        .await
+        .expect("server kept the blocked handshake alive");
+    assert!(matches!(
+        error,
+        quinn::ConnectionError::ApplicationClosed(_)
+    ));
+    drop(send);
+    drop(recv);
+    f.connection = tokio::time::timeout(
+        Duration::from_secs(3),
+        f.endpoint
+            .connect(f.server.local_addr(), "localhost")
+            .unwrap(),
+    )
+    .await
+    .expect("new connection stalled")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), f.hello())
+        .await
+        .expect("new hello stalled");
+    tokio::time::timeout(Duration::from_secs(3), f.close())
+        .await
+        .expect("shutdown stalled");
 }
 
 #[tokio::test]

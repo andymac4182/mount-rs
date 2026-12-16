@@ -1001,6 +1001,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "bytes",
  "crossbeam-queue",
  "futures-util",
  "mount-rs-core",

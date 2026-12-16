@@ -6,14 +6,15 @@
 #[path = "direct_io_benchmark.rs"]
 mod direct_io_benchmark;
 
-use super::owner::{self, Owner, Settle, State};
+use super::owner::{self, Owner, Settle, SqliteWorkerPool, State};
+use super::write_error;
 use async_trait::async_trait;
 use mount_rs_core::diagnostics::profile::{self, Event};
 use mount_rs_core::storage::{
-    BlockId, BlockStore, CheckoutRequest, ConcurrentBackingId, ConcurrentModeState,
+    BlockId, BlockRead, BlockStore, CheckoutRequest, ConcurrentBackingId, ConcurrentModeState,
     DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState, DirectoryGrant,
     InodeMetadataSnapshot, InodeModeState, InodeVersion, LoadedInode, LoadedMetadata,
-    MetadataStore, Namespace, NodeMetadata, WriterLease, decode_inode_namespace,
+    MetadataStore, Namespace, NodeMetadata, WriterLease, copy_block_range, decode_inode_namespace,
     validate_node_kind,
 };
 #[cfg(unix)]
@@ -54,8 +55,13 @@ const INODE_CONDITIONAL_SQL: &str = "SELECT m.write_mode,m.backing_id,m.owner,m.
                  FROM mount_rs_metadata m INDEXED BY mount_rs_inode_authority LEFT JOIN mount_rs_inode_guards g ON g.inode=?1
                  WHERE m.id=1";
 const CONCURRENT_FENCE_SENTINEL: i64 = i64::MAX;
+pub(super) const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SQLITE_BUSY_RETRIES: usize = 16;
 const SQLITE_BUSY_RETRY_BUDGET: Duration = Duration::from_secs(30);
+// A locked file must relinquish its worker between attempts.
+// Allow more short attempts within the same elapsed-time budget.
+const POOLED_BUSY_TIMEOUT: Duration = Duration::from_millis(5);
+const MAX_POOLED_BUSY_RETRIES: usize = 256;
 #[cfg(unix)]
 const CONCURRENT_PUBLISH_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -75,13 +81,138 @@ fn sqlite_busy_known_noncommit(
         })
 }
 
-async fn sqlite_busy_backoff(attempt: usize) {
-    let window = 250_u64 << attempt.min(6);
+async fn sqlite_busy_backoff(attempt: usize, pooled: bool) {
+    let (max_shift, max_delay_us) = if pooled { (9, 200_000) } else { (6, 20_000) };
+    let window = 250_u64 << attempt.min(max_shift);
     let tick = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| u64::from(duration.subsec_nanos()));
     let jitter = (tick ^ (attempt as u64).wrapping_mul(0x9e3779b97f4a7c15)) % window;
-    async_io::Timer::after(Duration::from_micros((window + jitter).min(20_000))).await;
+    async_io::Timer::after(Duration::from_micros((window + jitter).min(max_delay_us))).await;
+}
+
+// Only use the short busy timeout where a failed attempt can be proved
+// not to have committed. Restore the connection's normal policy before
+// any other job runs, including on ordinary errors.
+fn short_wait<T>(
+    connection: &mut Connection,
+    operation: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    connection
+        .busy_timeout(POOLED_BUSY_TIMEOUT)
+        .map_err(backend_error)?;
+    let result = operation(connection);
+    connection
+        .busy_timeout(DEFAULT_BUSY_TIMEOUT)
+        .map_err(backend_error)?;
+    result
+}
+
+enum Attempt<I, O> {
+    Done(O),
+    Locked(I, FsError),
+}
+
+// Release the connection and its worker before backing off. Only a
+// read or a provably uncommitted write can return Locked. Each new
+// attempt rechecks any preconditions against the current database.
+async fn retry_locked<I, O>(
+    mut input: I,
+    submit: impl Fn(I) -> owner::Reply<Result<Attempt<I, O>>>,
+) -> Result<O> {
+    let start = Instant::now();
+    let mut attempt = 0;
+    loop {
+        match submit(input).await?? {
+            Attempt::Done(output) => return Ok(output),
+            Attempt::Locked(data, error) => {
+                if start.elapsed() >= DEFAULT_BUSY_TIMEOUT {
+                    return Err(error);
+                }
+                input = data;
+                sqlite_busy_backoff(attempt, true).await;
+                if start.elapsed() >= DEFAULT_BUSY_TIMEOUT {
+                    return Err(error);
+                }
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Run one fenced publication or snapshot save. Only the pooled path
+/// needs explicit transaction boundaries around single-statement writes.
+/// Keep the input available on a busy BEGIN or rolled-back COMMIT.
+fn write_once<I, T>(
+    connection: &mut Connection,
+    pooled: bool,
+    input: I,
+    apply: impl FnOnce(&Connection, I) -> Result<T>,
+    recover: fn(T) -> I,
+) -> Result<Attempt<I, T>> {
+    if !connection.is_autocommit() {
+        return Err(backend_error("unfinished SQLite transaction before write"));
+    }
+    if !pooled {
+        return apply(connection, input).map(Attempt::Done);
+    }
+    short_wait(connection, |connection| {
+        let tx = match connection.transaction_with_behavior(TransactionBehavior::Immediate) {
+            Ok(tx) => tx,
+            Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                return Ok(Attempt::Locked(input, backend_error(error)));
+            }
+            Err(error) => return Err(write_error(error)),
+        };
+        let prepared = apply(&tx, input)?;
+        match tx.commit() {
+            Ok(()) => Ok(Attempt::Done(prepared)),
+            Err(error)
+                if connection.is_autocommit()
+                    && error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                Ok(Attempt::Locked(recover(prepared), backend_error(error)))
+            }
+            Err(error) => Err(write_error(error)),
+        }
+    })
+}
+
+/// An attempt runs to completion in one job even if its caller disappears.
+/// A retry is a fresh conditional write after waiting off the worker.
+pub(super) async fn write_owned<I, T, O>(
+    owner: &Owner,
+    input: I,
+    apply: impl Fn(&Connection, Option<super::changes::Published>, I) -> Result<T> + Send + 'static,
+    recover: fn(T) -> I,
+    finish: fn(T) -> (Option<super::changes::Published>, O),
+) -> Result<O>
+where
+    I: Send + 'static,
+    T: 'static,
+    O: Send + 'static,
+{
+    let pooled = owner.is_pooled();
+    retry_locked((input, apply), |(input, apply)| {
+        owner.run(move |state| {
+            let outcome = write_once(
+                &mut state.connection,
+                pooled,
+                input,
+                |conn, data| apply(conn, state.published.take(), data),
+                recover,
+            )?;
+            match outcome {
+                Attempt::Done(prepared) => {
+                    let (published, output) = finish(prepared);
+                    state.published = published;
+                    Ok(Attempt::Done(output))
+                }
+                Attempt::Locked(input, error) => Ok(Attempt::Locked((input, apply), error)),
+            }
+        })
+    })
+    .await
 }
 
 #[cfg(target_os = "macos")]
@@ -271,6 +402,11 @@ fn require_local_concurrent_backing(
     require_linux_file_mount_status(&file, kind)
 }
 
+enum Schema {
+    Metadata,
+    Blocks,
+}
+
 #[derive(Clone)]
 struct Database {
     /// The thread that owns the connection (see `owner`). Everything done
@@ -413,7 +549,7 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf> {
 }
 
 impl Database {
-    fn open(path: Option<&Path>, schema: &str) -> Result<Self> {
+    fn open(path: Option<&Path>, schema: Schema, pool: Option<&SqliteWorkerPool>) -> Result<Self> {
         if let Some(path) = path {
             super::ensure_parent_directory(path)?;
         }
@@ -499,25 +635,38 @@ impl Database {
             None
         };
         connection
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(DEFAULT_BUSY_TIMEOUT)
             .map_err(backend_error)?;
+        if let Some(pool) = pool {
+            match schema {
+                Schema::Metadata => pool.configure(&connection)?,
+                Schema::Blocks => pool.configure_blocks(&connection)?,
+            }
+        }
         connection
             .execute_batch("PRAGMA synchronous=FULL;")
             .map_err(backend_error)?;
-        connection.execute_batch(schema).map_err(backend_error)?;
         // Empty paths and :memory: are not durable even when passed to open().
         let durable = connection.path().is_some_and(|path| !path.is_empty());
-        let owner = Owner::start(connection)?;
+        let owner = Owner::start_on(connection, pool)?;
         super::io_diagnostics::register(&owner)?;
-        Ok(Self {
+        let database = Self {
             owner,
-            namespace_changes: schema == METADATA_SCHEMA,
+            namespace_changes: matches!(schema, Schema::Metadata),
             durable,
             #[cfg(unix)]
             opened_file,
             #[cfg(unix)]
             local_file_qualified: Arc::new(AtomicBool::new(false)),
-        })
+        };
+        // Create the base tables in the same transaction as the migration
+        // and compatibility checks. A rejected schema leaves no new tables
+        // or triggers, and a new database only syncs one schema commit.
+        database.run_blocking_unfolded(|connection| match schema {
+            Schema::Metadata => initialize_version_schema(&database, connection),
+            Schema::Blocks => initialize_block_schema(&database, connection),
+        })?;
+        Ok(database)
     }
 
     #[cfg(unix)]
@@ -632,28 +781,10 @@ impl Database {
             .await?
     }
 
-    /// `run`, ahead of the jobs that are queued and have not started (see
-    /// `Owner::run_first`). For reads.
-    async fn run_first<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let namespace_changes = self.namespace_changes;
-        self.owner
-            .run_first(move |state| {
-                Self::fold(namespace_changes, state)?;
-                work(&mut state.connection)
-            })
-            .await?
-    }
-
     /// Runs `work` as one job on the connection as it is. For the
-    /// operations that understand change rows (`publish`, `load`,
+    /// operations that understand change rows (`load`,
     /// `load_if_changed`), which also get the namespace last stored or
-    /// loaded here, and the ones that never look at the namespace or its
-    /// revision (renewing and releasing the writer lease, `flush`).
-    /// Acquiring the lease folds: a new writer then starts from a store
-    /// without rows, and only the lease holder adds any.
+    /// loaded here, and for `flush`.
     async fn run_unfolded<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection, &mut Option<super::changes::Published>) -> Result<T>
@@ -667,6 +798,7 @@ impl Database {
 
     /// `run` for callers that are not async: blocks the calling thread
     /// until the job has finished. `work` may borrow from the caller.
+    #[cfg(test)]
     fn run_blocking<T: Send>(
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T> + Send,
@@ -913,7 +1045,7 @@ fn fold_namespace_changes(connection: &Connection) -> Result<()> {
     let pending: bool = connection
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM mount_rs_namespace_changes)")
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
-        .map_err(backend_error)?;
+        .map_err(write_error)?;
     if !pending {
         return Ok(());
     }
@@ -927,7 +1059,7 @@ fn fold_namespace_changes(connection: &Connection) -> Result<()> {
     if outermost {
         connection
             .execute_batch("BEGIN IMMEDIATE")
-            .map_err(backend_error)?;
+            .map_err(write_error)?;
     }
     let folded = in_savepoint(connection, || {
         let stored = StoredNamespace::read(connection, None)?;
@@ -941,13 +1073,13 @@ fn fold_namespace_changes(connection: &Connection) -> Result<()> {
         let document = serde_json::to_string(&namespace).map_err(backend_error)?;
         connection
             .execute_batch(CLEAR_NAMESPACE_CHANGES)
-            .map_err(backend_error)?;
+            .map_err(write_error)?;
         let changed = connection
             .execute(
                 "UPDATE mount_rs_metadata SET namespace=?1, revision=?2 WHERE id=1",
                 params![document, stored.revision],
             )
-            .map_err(backend_error)?;
+            .map_err(write_error)?;
         if changed != 1 {
             return Err(incompatible_schema("the metadata row is missing"));
         }
@@ -955,7 +1087,7 @@ fn fold_namespace_changes(connection: &Connection) -> Result<()> {
     });
     if outermost {
         let finish = if folded.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        let finished = connection.execute_batch(finish).map_err(backend_error);
+        let finished = connection.execute_batch(finish).map_err(write_error);
         return folded.and(finished);
     }
     folded
@@ -1114,14 +1246,11 @@ fn require_authority_primary_key(connection: &Connection) -> Result<()> {
     }
 }
 
-fn initialize_block_schema(database: &Database) -> Result<()> {
-    database.run_blocking(|connection| initialize_block_schema_on(database, connection))
-}
-
-fn initialize_block_schema_on(database: &Database, connection: &mut Connection) -> Result<()> {
+fn initialize_block_schema(database: &Database, connection: &mut Connection) -> Result<()> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(backend_error)?;
+    tx.execute_batch(BLOCK_SCHEMA).map_err(backend_error)?;
     let table = "mount_rs_block_authority";
     let columns = table_columns(&tx, table)?
         .ok_or_else(|| incompatible_schema("SQLite block authority table is missing"))?;
@@ -1231,14 +1360,11 @@ fn initialize_block_schema_on(database: &Database, connection: &mut Connection) 
     tx.commit().map_err(backend_error)
 }
 
-fn initialize_version_schema(database: &Database) -> Result<()> {
-    database.run_blocking_unfolded(|connection| initialize_version_schema_on(database, connection))
-}
-
-fn initialize_version_schema_on(database: &Database, connection: &mut Connection) -> Result<()> {
+fn initialize_version_schema(database: &Database, connection: &mut Connection) -> Result<()> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(backend_error)?;
+    tx.execute_batch(METADATA_SCHEMA).map_err(backend_error)?;
     // Opening does not fold: the process opening may be a standby, and the
     // rows belong to whoever holds the writer lease. While a row exists the
     // stored schema version is raised by `NAMESPACE_CHANGES_VERSION_RAISE`
@@ -1809,19 +1935,48 @@ fn load_volume_id(database: &Database) -> Result<VolumeId> {
 pub struct SqliteMetadataStore(Database, VolumeId);
 
 impl SqliteMetadataStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let database = Database::open(Some(path.as_ref()), METADATA_SCHEMA)?;
-        let store = Self::from_database(database)?;
-        Ok(store)
-    }
-    pub fn in_memory() -> Result<Self> {
-        Self::from_database(Database::open(None, METADATA_SCHEMA)?)
+    pub fn open_with_pool(path: impl AsRef<Path>, pool: &SqliteWorkerPool) -> Result<Self> {
+        Self::connect(Some(path.as_ref()), Some(pool))
     }
 
-    fn from_database(database: Database) -> Result<Self> {
-        initialize_version_schema(&database)?;
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::connect(Some(path.as_ref()), None)
+    }
+    pub fn in_memory() -> Result<Self> {
+        Self::connect(None, None)
+    }
+
+    fn connect(path: Option<&Path>, pool: Option<&SqliteWorkerPool>) -> Result<Self> {
+        let database = Database::open(path, Schema::Metadata, pool)?;
         let volume_id = load_volume_id(&database)?;
         Ok(Self(database, volume_id))
+    }
+
+    /// Keep each lease change in one immediate transaction. A busy attempt
+    /// that yielded its worker must check the exact token and the database
+    /// clock again. Renewing or releasing a lease preserves the cached
+    /// namespace. A successful acquisition folds the previous owner's rows.
+    async fn change_lease<T: Send + 'static>(
+        &self,
+        change: impl Fn(&Connection, &mut Option<super::changes::Published>) -> Result<T>
+        + Send
+        + 'static,
+    ) -> Result<T> {
+        write_owned(
+            &self.0.owner,
+            (),
+            move |connection, mut published, ()| {
+                let transaction = immediate_unless_active(connection)?;
+                let value = change(connection, &mut published)?;
+                if let Some(transaction) = transaction {
+                    transaction.commit().map_err(write_error)?;
+                }
+                Ok((published, value))
+            },
+            |_| (),
+            std::convert::identity,
+        )
+        .await
     }
 
     /// The current namespace, or `None` when its revision is still `known`.
@@ -1865,18 +2020,99 @@ impl SqliteMetadataStore {
 #[derive(Clone)]
 pub struct SqliteBlockStore(Database, Arc<PutGroup>);
 
+const GET_BLOCK: &str = "SELECT bytes FROM mount_rs_blocks WHERE id=?1";
+// length(blob) can inspect the record without reading all its overflow
+// pages. Only materialize a small block or a mostly complete read. For a
+// small slice of a large block, return the rowid and open a read-only
+// incremental blob while this SELECT still holds the same read snapshot.
+const GET_RANGE: &str = "SELECT rowid,
+    CASE WHEN length(bytes)>?2 AND typeof(bytes)='blob' THEN NULL ELSE bytes END
+    FROM mount_rs_blocks WHERE id=?1";
+const READ_BATCH_BLOCKS: usize = 8;
+const READ_BATCH_BYTES: usize = 256 * 1024;
+
+struct ReadRange {
+    id: BlockId,
+    offset: usize,
+    length: usize,
+}
+
+// A multi-block request normally needs whole chunks. Keep its simple
+// lookup below, and use incremental I/O for individual slices.
+fn read_range_row(
+    connection: &Connection,
+    row: &Row<'_>,
+    offset: usize,
+    length: usize,
+) -> rusqlite::Result<Result<Vec<u8>>> {
+    use rusqlite::types::ValueRef;
+    let end = offset.saturating_add(length);
+    let invalid =
+        || FsError::new(ErrorCode::Eio).with_message("block extent exceeds immutable block length");
+    match row.get_ref(1)? {
+        ValueRef::Blob(bytes) => Ok(bytes
+            .get(offset..end)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(invalid)),
+        ValueRef::Null => {
+            let blob = connection.blob_open(
+                rusqlite::MAIN_DB,
+                c"mount_rs_blocks",
+                c"bytes",
+                row.get(0)?,
+                true,
+            )?;
+            if end > blob.len() {
+                return Ok(Err(invalid()));
+            }
+            let mut output = vec![0; length];
+            blob.read_at_exact(&mut output, offset)?;
+            blob.close()?;
+            Ok(Ok(output))
+        }
+        _ => Ok(Err(FsError::new(ErrorCode::Eio).with_syscall("get block"))),
+    }
+}
+
+// The owner must never hold a pointer into the caller's buffer. Copy only
+// the requested slices out of SQLite and scatter on the awaiting task.
+fn read_ranges(connection: &Connection, ranges: &[ReadRange]) -> rusqlite::Result<Result<Vec<u8>>> {
+    let mut output = vec![0; ranges.iter().map(|range| range.length).sum()];
+    let mut remaining = output.as_mut_slice();
+    let tx = connection.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(GET_BLOCK)?;
+        for range in ranges {
+            let (destination, rest) = remaining.split_at_mut(range.length);
+            let copied = stmt.query_row([&range.id.0], |row| {
+                Ok(match row.get_ref(0)? {
+                    rusqlite::types::ValueRef::Blob(bytes) => {
+                        copy_block_range(bytes, range.offset, destination)
+                    }
+                    _ => Err(FsError::new(ErrorCode::Eio).with_syscall("get block")),
+                })
+            })?;
+            if let Err(error) = copied {
+                return Ok(Err(error));
+            }
+            remaining = rest;
+        }
+    }
+    tx.commit()?;
+    Ok(Ok(output))
+}
+
 /// Puts waiting to share a transaction.
 ///
 /// Every put is durable when it returns, which costs a commit, and commits
 /// on one connection run one at a time, on the connection's thread. A put
-/// leaves its bytes here and sends that thread a job; the job takes
-/// everything that is here when it runs, commits it in one transaction and
-/// answers each put. So the puts that arrive during one commit share the
-/// next, and the jobs sent by the ones already answered find nothing left.
+/// leaves its bytes here and sends the worker a job. The job takes a
+/// batch, commits it in one transaction and answers each put. If it
+/// empties the queue, the other jobs can finish without touching SQLite.
 ///
-/// There is no turn to take: the thread's queue is the order. A read is
-/// sent to run ahead of the jobs still queued, so it waits for the commit
-/// that is running and not for the ones behind it.
+/// Priority reads can pass queued writes, but cannot interrupt a commit.
+/// After a read, serve follow-up reads and limit the next batch. A large
+/// write-only backlog can still share a single commit.
 ///
 /// Callers that put in a loop come back a moment after they are answered.
 /// A commit that started the instant the first of them returned would hold
@@ -1887,36 +2123,65 @@ pub struct SqliteBlockStore(Database, Arc<PutGroup>);
 /// fraction of what that commit took.
 #[derive(Default)]
 struct PutGroup {
+    pooled: bool,
     queued: crossbeam_queue::SegQueue<QueuedPut>,
-    /// How many puts were in flight when the last shared transaction
-    /// committed, and how long it took. Written only on the connection's
-    /// thread, and only a hint: nothing depends on its being current.
-    in_flight: std::sync::atomic::AtomicUsize,
-    last_commit_nanos: std::sync::atomic::AtomicU64,
 }
 
-/// The longest a job waits for more puts, as a divisor of the time the
-/// last shared commit took, and in absolute terms.
-const PUT_GATHER_DIVISOR: u64 = 4;
-const PUT_GATHER_LIMIT: Duration = Duration::from_micros(250);
+// Yield after this much input when serving reads. A single block can
+// cross the byte threshold. Bound the work for tiny and empty blocks too.
+const MIXED_PUT_BYTES: usize = 640 * 1024;
+const MIXED_PUT_BLOCKS: usize = 64;
+
+#[derive(Default)]
+pub(super) struct PutHints {
+    expected: usize,
+    gather_puts: Duration,
+    gather_reads: Duration,
+}
+
+impl PutHints {
+    /// Write-only turns spin briefly for returning writers. If a read
+    /// overlapped the puts, use a timed receive instead. A full batch
+    /// already has work waiting, while small blocks can use a longer
+    /// read turn to assemble a batch. Never extend the wait on a slow
+    /// commit or wait to group a single oversized block.
+    fn after_commit(elapsed: Duration, expected: usize, committed: usize, full: bool) -> Self {
+        let quarter = elapsed / 4;
+        let gather_reads = if full && committed == 1 {
+            Duration::ZERO
+        } else if full {
+            (quarter * 3).min(Duration::from_micros(875))
+        } else {
+            let factor = (expected / 2).clamp(1, 8) as u32;
+            quarter
+                .saturating_mul(factor)
+                .min(Duration::from_micros(1250))
+        };
+        Self {
+            expected,
+            gather_puts: quarter.min(Duration::from_micros(250)),
+            gather_reads,
+        }
+    }
+}
 
 impl PutGroup {
-    /// Waits for as many puts as were last in flight. Returns at once when
-    /// nothing is queued, when that many already are, or when commits are
-    /// too quick for waiting to save anything.
-    fn gather(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let expected = self.in_flight.load(Relaxed);
-        let queued = self.queued.len();
-        if queued == 0 || queued >= expected {
-            return;
+    /// Return whether the next batch should make room for reads. With only
+    /// writes, return as soon as the previous number in flight is queued.
+    fn gather(&self, state: &mut State) -> bool {
+        if state.gather_reads(state.puts.gather_reads) {
+            return true;
         }
-        let wait = Duration::from_nanos(self.last_commit_nanos.load(Relaxed) / PUT_GATHER_DIVISOR)
-            .min(PUT_GATHER_LIMIT);
+        let expected = state.puts.expected;
+        if self.queued.len() >= expected {
+            return false;
+        }
+        let wait = state.puts.gather_puts;
         let started = Instant::now();
         while self.queued.len() < expected && started.elapsed() < wait {
             std::hint::spin_loop();
         }
+        false
     }
 }
 
@@ -1953,14 +2218,30 @@ struct CommitQueued {
 
 impl CommitQueued {
     fn run(mut self, state: &mut State) {
+        if self.group.queued.is_empty() {
+            self.ran = true;
+            return;
+        }
+        // If a priority read panics during gathering, Drop must still
+        // release the queued puts before the owner is poisoned.
+        let mixed = self.group.gather(state);
         self.ran = true;
-        self.group.gather();
-        let (mut shared, mut alone) = (Vec::new(), Vec::new());
+        let mut shared = Vec::new();
+        let mut alone = None;
+        let mut remaining = MIXED_PUT_BYTES;
         while let Some(put) = self.group.queued.pop() {
             if put.alone {
-                alone.push(put);
-            } else {
-                shared.push(put);
+                // Each retry needs a private transaction and can take
+                // another full busy wait. Give other drives and reads
+                // a turn after one. Every remaining put has its own job
+                // to continue draining this queue.
+                alone = Some(put);
+                break;
+            }
+            remaining = remaining.saturating_sub(put.bytes.len());
+            shared.push(put);
+            if mixed && (remaining == 0 || shared.len() == MIXED_PUT_BLOCKS) {
+                break;
             }
         }
         // Each transaction stores all of its blocks or none, and its puts
@@ -1968,22 +2249,34 @@ impl CommitQueued {
         // not their callers still wait. If this unwinds, the puts it had
         // taken are dropped unanswered and the connection is poisoned.
         if !shared.is_empty() {
-            use std::sync::atomic::Ordering::Relaxed;
             let started = Instant::now();
-            let stored = SqliteBlockStore::store(self.namespace_changes, state, &shared);
-            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let stored = self.store(state, &shared);
             // Counted before the answers go out, so that a caller that
             // comes straight back is not counted twice.
-            let in_flight = shared.len() + self.group.queued.len();
-            self.group.in_flight.store(in_flight, Relaxed);
-            self.group.last_commit_nanos.store(nanos, Relaxed);
+            state.puts = PutHints::after_commit(
+                started.elapsed(),
+                shared.len() + self.group.queued.len(),
+                shared.len(),
+                remaining == 0 || shared.len() >= MIXED_PUT_BLOCKS,
+            );
             SqliteBlockStore::answer(shared, stored);
         }
-        for put in alone {
+        if let Some(put) = alone {
             let put = vec![put];
-            let stored = SqliteBlockStore::store(self.namespace_changes, state, &put);
+            let stored = self.store(state, &put);
             SqliteBlockStore::answer(put, stored);
         }
+    }
+
+    fn store(&self, state: &mut State, puts: &[QueuedPut]) -> Result<Vec<BlockId>> {
+        Database::fold(self.namespace_changes, state)?;
+        let connection = &mut state.connection;
+        if !self.group.pooled {
+            return SqliteBlockStore::put_once_on(connection, puts);
+        }
+        short_wait(connection, |connection| {
+            SqliteBlockStore::put_once_on(connection, puts)
+        })
     }
 }
 
@@ -1996,16 +2289,24 @@ impl Drop for CommitQueued {
 }
 
 impl SqliteBlockStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_database(Database::open(Some(path.as_ref()), BLOCK_SCHEMA)?)
-    }
-    pub fn in_memory() -> Result<Self> {
-        Self::from_database(Database::open(None, BLOCK_SCHEMA)?)
+    pub fn open_with_pool(path: impl AsRef<Path>, pool: &SqliteWorkerPool) -> Result<Self> {
+        Self::connect(Some(path.as_ref()), Some(pool))
     }
 
-    fn from_database(database: Database) -> Result<Self> {
-        initialize_block_schema(&database)?;
-        Ok(Self(database, Arc::default()))
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::connect(Some(path.as_ref()), None)
+    }
+    pub fn in_memory() -> Result<Self> {
+        Self::connect(None, None)
+    }
+
+    fn connect(path: Option<&Path>, pool: Option<&SqliteWorkerPool>) -> Result<Self> {
+        let database = Database::open(path, Schema::Blocks, pool)?;
+        let group = PutGroup {
+            pooled: database.owner.is_pooled(),
+            ..Default::default()
+        };
+        Ok(Self(database, Arc::new(group)))
     }
 
     /// Queues `bytes` for the next transaction and waits for the answer
@@ -2026,16 +2327,6 @@ impl SqliteBlockStore {
         };
         self.0.owner.submit(move |state| job.run(state));
         reply.await
-    }
-
-    /// Stores `puts` in one transaction: all of them, or none.
-    fn store(
-        namespace_changes: bool,
-        state: &mut State,
-        puts: &[QueuedPut],
-    ) -> Result<Vec<BlockId>> {
-        Database::fold(namespace_changes, state)?;
-        Self::put_once_on(&mut state.connection, puts)
     }
 
     /// Tells each of `puts` what became of their transaction. Contention
@@ -2065,19 +2356,50 @@ impl SqliteBlockStore {
         }
     }
 
-    fn get_once(connection: &Connection, id: &BlockId) -> Result<Vec<u8>> {
-        connection
-            .query_row(
-                "SELECT bytes FROM mount_rs_blocks WHERE id=?1",
-                params![id.0],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(backend_error)?
-            .ok_or_else(|| FsError::new(ErrorCode::Enoent).with_syscall("get block"))
+    async fn read_blocks<I: Send + 'static, T: Send + 'static>(
+        &self,
+        input: I,
+        query: fn(&Connection, &I) -> rusqlite::Result<T>,
+    ) -> Result<T> {
+        // A reader can be blocked by an exclusive lock on a rollback
+        // journal database. Keep even the reserved reader available.
+        let pooled = self.1.pooled;
+        let namespace_changes = self.0.namespace_changes;
+        retry_locked(input, |input| {
+            let group = self.1.clone();
+            self.0.owner.run_first(move |state| {
+                Database::fold(namespace_changes, state)?;
+                let result = if pooled {
+                    short_wait(&mut state.connection, |connection| {
+                        Ok(query(connection, &input))
+                    })?
+                } else {
+                    query(&state.connection, &input)
+                };
+                if !group.queued.is_empty() {
+                    state.note_competing_read();
+                }
+                match result {
+                    Ok(bytes) => Ok(Attempt::Done(bytes)),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        Err(FsError::new(ErrorCode::Enoent).with_syscall("get block"))
+                    }
+                    Err(error)
+                        if pooled
+                            && error.sqlite_error_code()
+                                == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+                    {
+                        Ok(Attempt::Locked(input, backend_error(error)))
+                    }
+                    Err(error) => Err(backend_error(error)),
+                }
+            })
+        })
+        .await
     }
 
     fn put_once_on(connection: &mut Connection, blocks: &[QueuedPut]) -> Result<Vec<BlockId>> {
+        let mut trace = mount_rs_core::diagnostics::RequestTrace::new("sqlite", "put_batch");
         let was_autocommit = connection.is_autocommit();
         let transaction = match connection.transaction_with_behavior(TransactionBehavior::Immediate)
         {
@@ -2085,38 +2407,51 @@ impl SqliteBlockStore {
             Err(error) => {
                 return Err(
                     sqlite_busy_known_noncommit(&error, was_autocommit, "put block")
-                        .unwrap_or_else(|| backend_error(error)),
+                        .unwrap_or_else(|| write_error(error)),
                 );
             }
         };
-        let mut ids = Vec::with_capacity(blocks.len());
-        for waiting in blocks {
-            let bytes = &waiting.bytes;
-            // Database-generated random identities avoid accidental aliasing when
-            // namespaces use distinct block databases. Collisions fail, never overwrite.
-            let id: String = transaction
+        let mut ids: Vec<BlockId> = Vec::with_capacity(blocks.len());
+        {
+            let mut generate = transaction
                 .prepare_cached("SELECT lower(hex(randomblob(32)))")
-                .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
-                .map_err(backend_error)?;
-            let inserted = transaction
+                .map_err(write_error)?;
+            let mut insert = transaction
                 .prepare_cached("INSERT INTO mount_rs_blocks(id,bytes) VALUES(?1,?2)")
-                .and_then(|mut statement| statement.execute(params![id, bytes]))
-                .map_err(backend_error)?;
-            if inserted != 1 {
-                return Err(FsError::new(ErrorCode::Eio)
-                    .with_syscall("put block")
-                    .with_message("SQLite block insert was not applied"));
+                .map_err(write_error)?;
+            for waiting in blocks {
+                let mut id: String = generate
+                    .query_row([], |row| row.get(0))
+                    .map_err(write_error)?;
+                // Cluster this transaction's inserts in the primary key index.
+                // Scattering them across the tree journals many more old pages
+                // as the database grows. Share the first two random bytes and
+                // keep 30 independently random bytes per block. A collision
+                // still fails the entire transaction without overwriting data.
+                if let Some(first) = ids.first() {
+                    id.replace_range(..4, &first.0[..4]);
+                }
+                let inserted = insert
+                    .execute(params![id, waiting.bytes])
+                    .map_err(write_error)?;
+                if inserted != 1 {
+                    return Err(FsError::new(ErrorCode::Eio)
+                        .with_syscall("put block")
+                        .with_message("SQLite block insert was not applied"));
+                }
+                ids.push(BlockId(id));
             }
-            ids.push(BlockId(id));
         }
+        trace.stage("inserted", format_args!("blocks={}", blocks.len()));
         if let Err(error) = transaction.commit() {
             return Err(sqlite_busy_known_noncommit(
                 &error,
                 connection.is_autocommit(),
                 "put block",
             )
-            .unwrap_or_else(|| backend_error(error)));
+            .unwrap_or_else(|| write_error(error)));
         }
+        trace.finish(format_args!("blocks={}", blocks.len()));
         Ok(ids)
     }
 }
@@ -2139,21 +2474,30 @@ fn stale() -> FsError {
     FsError::new(ErrorCode::Estale).with_syscall("metadata lease")
 }
 
+/// Multi-statement operations need an immediate transaction unless
+/// write_once has already opened one. Either way the connection stays
+/// exclusively owned by this job through the commit or rollback.
+fn immediate_unless_active(connection: &Connection) -> Result<Option<rusqlite::Transaction<'_>>> {
+    connection
+        .is_autocommit()
+        .then(|| rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate))
+        .transpose()
+        .map_err(write_error)
+}
+
 /// Why a plain publication's conditional statement changed nothing. The
 /// statement is the successful-path CAS; only this exceptional path needs a
 /// read, to tell a lost lease from a revision conflict.
 fn publish_refusal(
-    connection: &mut Connection,
+    connection: &Connection,
     lease: &WriterLease,
     fence: i64,
     expires: i64,
     expected: i64,
 ) -> FsError {
-    let mut classify = || -> Result<FsError> {
-        let tx = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(backend_error)?;
-        let (valid, actual_revision): (bool, i64) = tx
+    let classify = || -> Result<FsError> {
+        let _tx = immediate_unless_active(connection)?;
+        let (valid, actual_revision): (bool, i64) = connection
             .query_row(
                 &format!(
                     "SELECT write_mode IS NULL AND owner=?1 AND fence=?2 AND expires=?3 AND expires>{NOW},
@@ -3337,127 +3681,103 @@ impl MetadataStore for SqliteMetadataStore {
         let namespace_changes = self.0.namespace_changes;
         // Not folded first: an attempt that finds the lease held must leave
         // the holder's rows alone.
-        self.0
-            .run_unfolded(move |connection, published| {
-                let owner = owner.as_str();
-                let tx = connection
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(backend_error)?;
-                let changed = tx
-                    .execute(&sql, params![owner, ttl])
-                    .map_err(backend_error)?;
-                if changed > 1 {
-                    return Err(backend_error(
-                        "SQLite writer acquisition changed multiple rows",
-                    ));
-                }
-                if changed == 1 && namespace_changes {
-                    // The lease is this caller's once the transaction
-                    // commits, and it commits with the rows folded or not at
-                    // all: the new writer starts from a plain document.
-                    *published = None;
-                    fold_namespace_changes(&tx)?;
-                }
-                let lease = if changed == 1 {
-                    let (fence, expires_at_ms): (u64, u64) = tx
-                        .query_row(
-                            "SELECT fence, expires FROM mount_rs_metadata WHERE id=1 AND owner=?1",
-                            params![owner],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .map_err(backend_error)?;
-                    Some(WriterLease {
-                        owner: owner.to_owned(),
-                        fence,
-                        expires_at_ms,
-                    })
-                } else {
-                    None
-                };
-                let mode: Option<String> = if lease.is_none() {
-                    tx.query_row(
-                        "SELECT write_mode FROM mount_rs_metadata WHERE id=1",
-                        [],
-                        |row| row.get(0),
+        self.change_lease(move |tx, published| {
+            let owner = owner.as_str();
+            let changed = tx.execute(&sql, params![owner, ttl]).map_err(write_error)?;
+            if changed > 1 {
+                return Err(backend_error(
+                    "SQLite writer acquisition changed multiple rows",
+                ));
+            }
+            if changed == 1 && namespace_changes {
+                // The lease is this caller's once the transaction
+                // commits, and it commits with the rows folded or not at
+                // all: the new writer starts from a plain document.
+                *published = None;
+                fold_namespace_changes(tx)?;
+            }
+            if changed == 1 {
+                let (fence, expires_at_ms): (u64, u64) = tx
+                    .query_row(
+                        "SELECT fence, expires FROM mount_rs_metadata WHERE id=1 AND owner=?1",
+                        params![owner],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
-                    .map_err(backend_error)?
-                } else {
-                    None
-                };
-                tx.commit().map_err(backend_error)?;
-                if let Some(lease) = lease {
-                    return Ok(lease);
-                }
-                if mode.is_some() {
-                    return Err(FsError::new(ErrorCode::Ebusy)
-                        .with_syscall("acquire writer")
-                        .with_message("SQLite volume is in concurrent write mode"));
-                }
-                Err(FsError::new(ErrorCode::Eagain).with_syscall("acquire writer"))
-            })
-            .await
+                    .map_err(write_error)?;
+                return Ok(WriterLease {
+                    owner: owner.to_owned(),
+                    fence,
+                    expires_at_ms,
+                });
+            }
+            let mode: Option<String> = tx
+                .query_row(
+                    "SELECT write_mode FROM mount_rs_metadata WHERE id=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(write_error)?;
+            if mode.is_some() {
+                return Err(FsError::new(ErrorCode::Ebusy)
+                    .with_syscall("acquire writer")
+                    .with_message("SQLite volume is in concurrent write mode"));
+            }
+            Err(FsError::new(ErrorCode::Eagain).with_syscall("acquire writer"))
+        })
+        .await
     }
 
     async fn renew_writer(&self, lease: &WriterLease, ttl: Duration) -> Result<WriterLease> {
         let ttl = ttl_ms(ttl)?;
         let (fence, expires) = lease_numbers(lease)?;
         let lease = lease.clone();
-        self.0.run_unfolded(move |connection, _published| {
-            let lease = &lease;
         let sql = format!(
             "UPDATE mount_rs_metadata SET expires={NOW}+?4
             WHERE id=1 AND write_mode IS NULL AND owner=?1 AND fence=?2 AND expires=?3 AND expires>{NOW}
               AND ?4<=9223372036854775807-{NOW}"
         );
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(backend_error)?;
-        let changed = tx
-            .execute(&sql, params![lease.owner, fence, expires, ttl])
-            .map_err(backend_error)?;
-        if changed > 1 {
-            return Err(backend_error("SQLite writer renewal changed multiple rows"));
-        }
-        let expiry: Option<u64> = if changed == 1 {
-            Some(
-                tx.query_row(
+        self.change_lease(move |tx, _published| {
+            let changed = tx
+                .execute(&sql, params![lease.owner, fence, expires, ttl])
+                .map_err(write_error)?;
+            if changed == 0 {
+                return Err(stale());
+            }
+            if changed > 1 {
+                return Err(backend_error("SQLite writer renewal changed multiple rows"));
+            }
+            let expires_at_ms = tx
+                .query_row(
                     "SELECT expires FROM mount_rs_metadata WHERE id=1 AND owner=?1 AND fence=?2",
                     params![lease.owner, fence],
                     |row| row.get(0),
                 )
-                .map_err(backend_error)?,
-            )
-        } else {
-            None
-        };
-        tx.commit().map_err(backend_error)?;
-        let expiry = expiry.ok_or_else(stale)?;
-        Ok(WriterLease {
-            expires_at_ms: expiry,
-            ..lease.clone()
+                .map_err(write_error)?;
+            Ok(WriterLease {
+                expires_at_ms,
+                ..lease.clone()
+            })
         })
-        }).await
+        .await
     }
 
     async fn release_writer(&self, lease: &WriterLease) -> Result<()> {
         let (fence, expires) = lease_numbers(lease)?;
         let lease = lease.clone();
-        self.0.run_unfolded(move |connection, _published| {
-            let lease = &lease;
-        let changed = connection
-            .execute(
-                &format!(
-                    "UPDATE mount_rs_metadata SET owner=NULL, expires=0
+        let sql = format!(
+            "UPDATE mount_rs_metadata SET owner=NULL, expires=0
             WHERE id=1 AND write_mode IS NULL AND owner=?1 AND fence=?2 AND expires=?3 AND expires>{NOW}"
-                ),
-                params![lease.owner, fence, expires],
-            )
-            .map_err(backend_error)?;
-        if changed != 1 {
-            return Err(stale());
-        }
-        Ok(())
-        }).await
+        );
+        self.change_lease(move |tx, _published| {
+            let changed = tx
+                .execute(&sql, params![lease.owner, fence, expires])
+                .map_err(write_error)?;
+            if changed != 1 {
+                return Err(stale());
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn publish(
@@ -3476,14 +3796,14 @@ impl MetadataStore for SqliteMetadataStore {
         // One job from taking the copy to putting the new one back: the
         // copy always describes what this connection stored, whether or
         // not the caller is still waiting when the statement commits.
-        self.0
-            .run_unfolded(move |connection, published| {
+        write_owned(
+            &self.0.owner,
+            namespace,
+            move |connection, published, namespace| {
                 let lease = &lease;
                 // What this connection stored or loaded at the expected revision, if
                 // it did: the publication is then the difference from it.
-                let mut prior = published
-                    .take()
-                    .filter(|prior| prior.revision == expected_revision);
+                let mut prior = published.filter(|prior| prior.revision == expected_revision);
                 let append = match &prior {
                     Some(prior) => super::changes::encode(prior, &namespace)?
                         .filter(|append| prior.appends(append.row.len())),
@@ -3517,31 +3837,31 @@ impl MetadataStore for SqliteMetadataStore {
                                     base
                                 ])
                             })
-                            .map_err(backend_error)
+                            .map_err(write_error)
                     };
                     let changed = if append.dead.is_empty() {
-                        // One autocommit statement, as for a whole document.
+                        // One statement, as for a whole document.
                         insert(connection)?
                     } else {
                         // The rows this one supersedes go in the same transaction.
-                        let transaction = connection
-                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                            .map_err(backend_error)?;
-                        let changed = insert(&transaction)?;
+                        let transaction = immediate_unless_active(connection)?;
+                        let changed = insert(connection)?;
                         if changed == 1 {
                             {
-                                let mut delete = transaction
+                                let mut delete = connection
                                     .prepare_cached(
                                         "DELETE FROM mount_rs_namespace_changes WHERE revision=?1",
                                     )
-                                    .map_err(backend_error)?;
+                                    .map_err(write_error)?;
                                 for revision in &append.dead {
                                     delete
                                         .execute(params![*revision as i64])
-                                        .map_err(backend_error)?;
+                                        .map_err(write_error)?;
                                 }
                             }
-                            transaction.commit().map_err(backend_error)?;
+                            if let Some(transaction) = transaction {
+                                transaction.commit().map_err(write_error)?;
+                            }
                         }
                         changed
                     };
@@ -3551,8 +3871,7 @@ impl MetadataStore for SqliteMetadataStore {
                         prior.log.stored(next as u64, append);
                         prior.revision = next as u64;
                         prior.namespace = namespace;
-                        *published = Some(prior);
-                        return Ok(next as u64);
+                        return Ok(prior);
                     }
                     // Refused. The whole-document path below finds out why, and
                     // stores the document if the only reason is that the rows are
@@ -3580,28 +3899,21 @@ impl MetadataStore for SqliteMetadataStore {
                                 expires
                             ])
                         })
-                        .map_err(backend_error)
+                        .map_err(write_error)
                 };
                 let changed = if prior.as_ref().is_some_and(|prior| prior.log.is_empty()) {
-                    // The successful publication path is one fenced conditional UPDATE.
-                    // SQLite makes a single autocommit statement atomic and durable under
-                    // the configured synchronous policy, so avoid opening and committing
-                    // a second explicit transaction for the common case. A zero-row
-                    // result opens the Immediate transaction only for the locked
-                    // stale/revision classification below.
+                    // Dedicated owners keep the single autocommit statement.
                     publish(connection, expected)?
                 } else {
                     // There are change rows, or there may be (this connection has
                     // not seen the stored namespace at this revision). The document
                     // replaces them, in one transaction.
-                    let transaction = connection
-                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                        .map_err(backend_error)?;
+                    let transaction = immediate_unless_active(connection)?;
                     // With rows, the current revision is the last row's and the
                     // metadata row still holds the document's. Compare the first
                     // here, and let the conditional statement match the second once
                     // the rows are gone: nothing else can write in between.
-                    let (document_revision, current): (i64, i64) = transaction
+                    let (document_revision, current): (i64, i64) = connection
                         .query_row(
                             &format!(
                                 "SELECT revision, {CURRENT_REVISION} FROM mount_rs_metadata
@@ -3610,33 +3922,46 @@ impl MetadataStore for SqliteMetadataStore {
                             [],
                             |row| Ok((row.get(0)?, row.get(1)?)),
                         )
-                        .map_err(backend_error)?;
+                        .map_err(write_error)?;
                     let changed = if current == expected {
-                        transaction
+                        connection
                             .execute_batch(CLEAR_NAMESPACE_CHANGES)
-                            .map_err(backend_error)?;
-                        publish(&transaction, document_revision)?
+                            .map_err(write_error)?;
+                        publish(connection, document_revision)?
                     } else {
                         0
                     };
-                    if changed == 1 {
-                        transaction.commit().map_err(backend_error)?;
+                    if changed == 1
+                        && let Some(transaction) = transaction
+                    {
+                        transaction.commit().map_err(write_error)?;
+                    }
+                    if changed != 1 && current == expected {
+                        // Under the writer lock, a refused CAS at exactly
+                        // this revision is stale or unexplained. The
+                        // enclosing transaction must roll back any clears.
+                        return Err(stale());
                     }
                     changed
                 };
                 if changed != 1 {
                     return Err(publish_refusal(connection, lease, fence, expires, expected));
                 }
-                *published = Some(super::changes::Published {
+                Ok(super::changes::Published {
                     revision: next as u64,
                     base_revision: next as u64,
                     base_bytes: document.len(),
                     log: super::changes::Log::new(&namespace),
                     namespace,
-                });
-                Ok(next as u64)
-            })
-            .await
+                })
+            },
+            |prepared| prepared.namespace,
+            |published| {
+                let revision = published.revision;
+                (Some(published), revision)
+            },
+        )
+        .await
     }
 
     async fn publish_bound_if_revision(
@@ -4735,6 +5060,13 @@ impl BlockStore for SqliteBlockStore {
         self.0.durable
     }
 
+    fn put_includes_flush_barrier(&self) -> bool {
+        // The owner replies only after the transaction commits with FULL
+        // synchronous durability. A queued flush would just check autocommit
+        // after possibly waiting for the next, unrelated transaction.
+        true
+    }
+
     async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
         self.require_concurrent_local_backing()?;
         #[cfg(unix)]
@@ -4858,8 +5190,12 @@ impl BlockStore for SqliteBlockStore {
                         started = Instant::now();
                         continue;
                     }
-                    if attempt + 1 == MAX_SQLITE_BUSY_RETRIES
-                        || started.elapsed() >= SQLITE_BUSY_RETRY_BUDGET
+                    let max_attempts = if self.1.pooled {
+                        MAX_POOLED_BUSY_RETRIES
+                    } else {
+                        MAX_SQLITE_BUSY_RETRIES
+                    };
+                    if attempt + 1 == max_attempts || started.elapsed() >= SQLITE_BUSY_RETRY_BUDGET
                     {
                         return Err(error.with_message(
                             "SQLite block writer remained busy after bounded retries",
@@ -4868,7 +5204,7 @@ impl BlockStore for SqliteBlockStore {
                     // Waited here, not on the connection's thread: the
                     // connection is free between attempts, for its other
                     // jobs and for another writer to finish.
-                    sqlite_busy_backoff(attempt).await;
+                    sqlite_busy_backoff(attempt, self.1.pooled).await;
                     attempt += 1;
                 }
             }
@@ -4876,10 +5212,67 @@ impl BlockStore for SqliteBlockStore {
     }
 
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
-        let id = id.clone();
-        self.0
-            .run_first(move |connection| Self::get_once(connection, &id))
-            .await
+        self.read_blocks(id.clone(), |connection, id| {
+            connection
+                .prepare_cached(GET_BLOCK)?
+                .query_row([&id.0], |row| row.get(0))
+        })
+        .await
+    }
+
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        let range = ReadRange {
+            id: id.clone(),
+            offset,
+            length: buffer.len(),
+        };
+        let bytes = self
+            .read_blocks(range, |db, range| {
+                let threshold = range.length.saturating_mul(2).max(16 * 1024);
+                db.prepare_cached(GET_RANGE)?
+                    .query_row(params![range.id.0, threshold], |row| {
+                        read_range_row(db, row, range.offset, range.length)
+                    })
+            })
+            .await??;
+        buffer.copy_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn read_batch_size(&self) -> usize {
+        READ_BATCH_BLOCKS
+    }
+
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        for batch in reads.chunks_mut(READ_BATCH_BLOCKS) {
+            let bytes = batch
+                .iter()
+                .fold(0usize, |n, r| n.saturating_add(r.buffer.len()));
+            if batch.len() == 1 || bytes > READ_BATCH_BYTES {
+                for read in batch {
+                    self.read_into(read.id, read.offset, read.buffer).await?;
+                }
+                continue;
+            }
+            let ranges: Vec<_> = batch
+                .iter()
+                .map(|r| ReadRange {
+                    id: r.id.clone(),
+                    offset: r.offset,
+                    length: r.buffer.len(),
+                })
+                .collect();
+            let result = self
+                .read_blocks(ranges, |db, ranges| read_ranges(db, ranges))
+                .await??;
+            let mut remaining = result.as_slice();
+            for read in batch {
+                let (data, rest) = remaining.split_at(read.buffer.len());
+                read.buffer.copy_from_slice(data);
+                remaining = rest;
+            }
+        }
+        Ok(())
     }
 
     async fn flush(&self) -> Result<()> {
@@ -5077,6 +5470,7 @@ mod verification {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::remove_test_database;
     use super::*;
     // The parent imports these on Unix only.
     #[cfg(not(unix))]
@@ -6589,6 +6983,19 @@ mod tests {
             .unwrap();
         drop(connection);
         assert!(SqliteBlockStore::open(&path).is_err());
+        let connection = Connection::open(&path).unwrap();
+        assert!(
+            table_columns(&connection, "mount_rs_blocks")
+                .unwrap()
+                .is_none()
+        );
+        let rows: i64 = connection
+            .query_row("SELECT count(*) FROM mount_rs_block_authority", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 2);
+        drop(connection);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -8345,6 +8752,361 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_slices_cover_overflow_pages_and_validate_even_empty_ranges() {
+        let store = SqliteBlockStore::in_memory().unwrap();
+        let data: Vec<u8> = (0..131075).map(|i| (i % 251) as u8).collect();
+        let id = run(store.put(&data)).unwrap();
+        for (offset, len) in [
+            (0, 0),
+            (data.len(), 0),
+            (0, 1),
+            (4090, 16),
+            (64000, 4096),
+            (data.len() - 7, 7),
+            (1, data.len() / 2),
+            (0, data.len()),
+        ] {
+            let mut bytes = vec![0xFF; len];
+            run(store.read_into(&id, offset, &mut bytes)).unwrap();
+            assert_eq!(bytes, data[offset..offset + len]);
+        }
+        for (offset, len) in [(data.len(), 1), (data.len() + 1, 0), (usize::MAX, 3)] {
+            let mut bytes = vec![0xFF; len];
+            assert!(
+                run(store.read_into(&id, offset, &mut bytes))
+                    .unwrap_err()
+                    .is(ErrorCode::Eio)
+            );
+            assert_eq!(bytes, vec![0xFF; len]);
+            assert!(store.0.with(|db| db.is_autocommit()));
+        }
+        let small = run(store.put(b"abc")).unwrap();
+        let (mut tail, mut head) = ([0; 17], [0; 3]);
+        run(store.read_batch(&mut [
+            BlockRead {
+                id: &id,
+                offset: data.len() - 17,
+                buffer: &mut tail,
+            },
+            BlockRead {
+                id: &small,
+                offset: 0,
+                buffer: &mut head,
+            },
+        ]))
+        .unwrap();
+        assert_eq!(tail, data[data.len() - 17..]);
+        assert_eq!(&head, b"abc");
+        store.0.with(|db| {
+            db.execute(
+                "UPDATE mount_rs_blocks SET bytes=printf('%070000d', 3) WHERE id=?1",
+                [&id.0],
+            )
+            .unwrap();
+        });
+        assert!(
+            run(store.read_into(&id, 0, &mut head))
+                .unwrap_err()
+                .is(ErrorCode::Eio)
+        );
+        run(store.delete(&id)).unwrap();
+        assert!(
+            run(store.read_into(&id, 0, &mut []))
+                .unwrap_err()
+                .is(ErrorCode::Enoent)
+        );
+    }
+
+    #[test]
+    fn sqlite_range_cannot_read_a_reused_rowid_from_a_later_transaction() {
+        let path = crate::tests::unique_database_path();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        db.execute_batch(BLOCK_SCHEMA).unwrap();
+        db.execute(
+            "INSERT INTO mount_rs_blocks(rowid,id,bytes) VALUES(7,'old',?1)",
+            [vec![11_u8; 65536]],
+        )
+        .unwrap();
+        let other = Connection::open(&path).unwrap();
+        let dest = db
+            .query_row(GET_RANGE, params!["old", 16384], |row| {
+                assert!(matches!(row.get_ref(1)?, rusqlite::types::ValueRef::Null));
+                other.execute(
+                    "INSERT OR REPLACE INTO mount_rs_blocks(rowid,id,bytes) VALUES(7,'new',?1)",
+                    [vec![22_u8; 65536]],
+                )?;
+                read_range_row(&db, row, 65504, 32)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(dest, [11; 32]);
+        assert!(db.is_autocommit());
+        let dest = db
+            .query_row(GET_RANGE, params!["new", 16384], |row| {
+                read_range_row(&db, row, 65504, 32)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(dest, [22; 32]);
+        drop(other);
+        drop(db);
+        remove_test_database(&path).unwrap();
+    }
+
+    #[test]
+    fn range_batches_validate_every_block_and_release_the_read_transaction() {
+        let store = SqliteBlockStore::in_memory().unwrap();
+        let a = run(store.put(b"abc")).unwrap();
+        let b = run(store.put(b"012345")).unwrap();
+        let mut chunks = [[0; 2]; READ_BATCH_BLOCKS + 3];
+        let mut reads: Vec<_> = chunks
+            .iter_mut()
+            .enumerate()
+            .map(|(i, buf)| BlockRead {
+                id: if i % 2 == 0 { &a } else { &b },
+                offset: if i % 2 == 0 { 1 } else { 3 },
+                buffer: buf,
+            })
+            .collect();
+        run(store.read_batch(&mut reads)).unwrap();
+        for (i, read) in reads.iter().enumerate() {
+            assert_eq!(read.buffer, if i % 2 == 0 { b"bc" } else { b"34" });
+        }
+        for offset in [5, usize::MAX] {
+            reads[3].offset = offset;
+            assert!(
+                run(store.read_batch(&mut reads))
+                    .unwrap_err()
+                    .is(ErrorCode::Eio)
+            );
+            assert!(store.0.with(|c| c.is_autocommit()));
+        }
+        reads[3].offset = 3;
+        run(store.delete(&b)).unwrap();
+        assert!(
+            run(store.read_batch(&mut reads))
+                .unwrap_err()
+                .is(ErrorCode::Enoent)
+        );
+        assert!(store.0.with(|c| c.is_autocommit()));
+        assert_eq!(run(store.get(&a)).unwrap(), b"abc");
+        run(store.read_batch(&mut [])).unwrap();
+    }
+
+    #[test]
+    fn cancelling_a_queued_range_read_never_writes_the_callers_buffers() {
+        let store = SqliteBlockStore::in_memory().unwrap();
+        let id = run(store.put(b"data")).unwrap();
+        let mut first = [0; 2];
+        let mut last = [0; 2];
+        let release = hold_connection(&store.0);
+        {
+            let mut reads = [
+                BlockRead {
+                    id: &id,
+                    offset: 0,
+                    buffer: &mut first,
+                },
+                BlockRead {
+                    id: &id,
+                    offset: 2,
+                    buffer: &mut last,
+                },
+            ];
+            let mut pending = Box::pin(store.read_batch(&mut reads));
+            assert!(!poll_once(&mut pending));
+        }
+        release.send(()).unwrap();
+        run(store.flush()).unwrap();
+        assert_eq!((first, last), ([0; 2], [0; 2]));
+        assert!(store.0.with(|c| c.is_autocommit()));
+    }
+
+    #[test]
+    fn pooled_reads_yield_when_a_different_process_holds_an_exclusive_lock() {
+        let pool = SqliteWorkerPool::new(1).unwrap();
+        let path = super::super::tests::unique_database_path();
+        let other_path = path.with_extension("independent.db");
+        let store = SqliteBlockStore::open_with_pool(&path, &pool).unwrap();
+        let other = SqliteBlockStore::open_with_pool(&other_path, &pool).unwrap();
+        let id = run(store.put(b"original")).unwrap();
+        let other_id = run(other.put(b"independent")).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let release = hold_connection(&other.0);
+        let mut get = Box::pin(store.get(&id));
+        assert!(!poll_once(&mut get));
+        release.send(()).unwrap();
+        let start = Instant::now();
+        assert_eq!(run(other.get(&other_id)).unwrap(), b"independent");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!poll_once(&mut get));
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(run(get).unwrap(), b"original");
+        assert!(run(store.get(&other_id)).unwrap_err().is(ErrorCode::Enoent));
+
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let release = hold_connection(&other.0);
+        let mut first = [0; 4];
+        let mut last = [0; 3];
+        let mut reads = [
+            BlockRead {
+                id: &id,
+                offset: 0,
+                buffer: &mut first,
+            },
+            BlockRead {
+                id: &id,
+                offset: 5,
+                buffer: &mut last,
+            },
+        ];
+        let mut pending = Box::pin(store.read_batch(&mut reads));
+        assert!(!poll_once(&mut pending));
+        release.send(()).unwrap();
+        let start = Instant::now();
+        assert_eq!(run(other.get(&other_id)).unwrap(), b"independent");
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(!poll_once(&mut pending));
+        holder.execute_batch("ROLLBACK").unwrap();
+        run(pending).unwrap();
+        assert_eq!(&first, b"orig");
+        assert_eq!(&last, b"nal");
+        drop((holder, store, other));
+        remove_test_database(&path).unwrap();
+        remove_test_database(&other_path).unwrap();
+    }
+
+    #[test]
+    fn pooled_lease_attempts_yield_and_recheck_the_token_before_renewal() {
+        fn while_locked<F: Future>(
+            holder: &Connection,
+            other: &SqliteBlockStore,
+            lock: &str,
+            operation: F,
+        ) -> std::pin::Pin<Box<F>> {
+            holder.execute_batch(lock).unwrap();
+            let release = hold_connection(&other.0);
+            let mut pending = Box::pin(operation);
+            assert!(!poll_once(&mut pending));
+            release.send(()).unwrap();
+            let start = Instant::now();
+            run(other.put(b"independent")).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(3), "{lock}");
+            assert!(!poll_once(&mut pending));
+            holder.execute_batch("ROLLBACK").unwrap();
+            pending
+        }
+        let pool = SqliteWorkerPool::new(1).unwrap();
+        let path = super::super::tests::unique_database_path();
+        let other_path = path.with_extension("independent.db");
+        let store = SqliteMetadataStore::open_with_pool(&path, &pool).unwrap();
+        let other = SqliteBlockStore::open_with_pool(&other_path, &pool).unwrap();
+        let holder = Connection::open(&path).unwrap();
+        let ttl = Duration::from_secs(60);
+        let acquire = while_locked(
+            &holder,
+            &other,
+            "BEGIN IMMEDIATE",
+            store.acquire_writer("first", ttl),
+        );
+        let lease = run(acquire).unwrap();
+        let renew = while_locked(
+            &holder,
+            &other,
+            "BEGIN; SELECT * FROM mount_rs_metadata",
+            store.renew_writer(&lease, ttl),
+        );
+        let renewed = run(renew).unwrap();
+        assert_eq!(renewed.fence, lease.fence);
+        assert!(renewed.expires_at_ms > lease.expires_at_ms);
+        let late = while_locked(
+            &holder,
+            &other,
+            "BEGIN IMMEDIATE",
+            store.renew_writer(&renewed, ttl),
+        );
+        let release = while_locked(
+            &holder,
+            &other,
+            "BEGIN IMMEDIATE",
+            store.release_writer(&renewed),
+        );
+        run(release).unwrap();
+        let successor = run(store.acquire_writer("second", ttl)).unwrap();
+        assert!(run(late).unwrap_err().is(ErrorCode::Estale));
+        run(store.release_writer(&successor)).unwrap();
+        drop((holder, store, other));
+        remove_test_database(&path).unwrap();
+        remove_test_database(&other_path).unwrap();
+    }
+
+    #[test]
+    fn pooled_block_retries_give_another_drive_a_turn_between_transactions() {
+        let pool = SqliteWorkerPool::new(1).unwrap();
+        let blocks = SqliteBlockStore::open_with_pool(":memory:", &pool).unwrap();
+        let other = SqliteBlockStore::open_with_pool(":memory:", &pool).unwrap();
+        let release = hold_connection(&other.0);
+        // Simulate the separate transaction attempts after a contended
+        // group. Queue all retries before the other connection's next job.
+        let payloads: Vec<_> = (0..32).map(|i| vec![i]).collect();
+        let mut puts = Vec::new();
+        for bytes in &payloads {
+            let mut attempt = Box::pin(blocks.put_queued(bytes.clone(), true));
+            assert!(!poll_once(&mut attempt));
+            puts.push(attempt);
+        }
+        let group = blocks.1.clone();
+        let pending = other.0.owner.run(move |_| group.queued.len());
+        release.send(()).unwrap();
+        assert_eq!(run(pending).unwrap(), payloads.len() - 1);
+        for put in puts {
+            assert!(matches!(run(put).unwrap(), PutOutcome::Stored(_)));
+        }
+        assert_eq!(block_rows(&blocks), payloads);
+    }
+
+    #[test]
+    fn pooled_puts_yield_to_other_databases_during_begin_and_commit_contention() {
+        let pool = SqliteWorkerPool::new(1).unwrap();
+        for held in ["BEGIN IMMEDIATE", "BEGIN; SELECT * FROM mount_rs_blocks"] {
+            let path = super::super::tests::unique_database_path();
+            let other = path.with_extension("independent.db");
+            let blocked = SqliteBlockStore::open_with_pool(&path, &pool).unwrap();
+            let available = SqliteBlockStore::open_with_pool(&other, &pool).unwrap();
+            let holder = Connection::open(&path).unwrap();
+            holder.execute_batch(held).unwrap();
+
+            // Two connections, one worker. Queue the locked one first.
+            let release = hold_connection(&available.0);
+            let mut put = Box::pin(blocked.put(b"once"));
+            assert!(!poll_once(&mut put));
+            let start = Instant::now();
+            release.send(()).unwrap();
+            let id = run(available.put(b"other")).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(3), "{held}");
+            assert_eq!(run(available.get(&id)).unwrap(), b"other");
+            assert!(!poll_once(&mut put));
+            let timeout: i64 = blocked.0.with(|connection| {
+                assert!(connection.is_autocommit());
+                connection
+                    .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+                    .unwrap()
+            });
+            assert_eq!(timeout, DEFAULT_BUSY_TIMEOUT.as_millis() as i64);
+            assert!(block_rows(&blocked).is_empty());
+            holder.execute_batch("ROLLBACK").unwrap();
+            let id = run(put).unwrap();
+            assert_eq!(run(blocked.get(&id)).unwrap(), b"once");
+            assert_eq!(block_rows(&blocked), [b"once".to_vec()]);
+            drop((holder, blocked, available));
+            remove_test_database(&path).unwrap();
+            remove_test_database(&other).unwrap();
+        }
+    }
+
+    #[test]
     fn block_put_bounds_persistent_writer_lock_without_acknowledgement() {
         let path = super::super::tests::unique_database_path();
         let blocks = SqliteBlockStore::open(&path).unwrap();
@@ -8647,17 +9409,19 @@ mod tests {
             )
             .unwrap();
         assert_eq!(version_table_columns, 1);
-        let schema_version_table_exists: bool = connection
+        let partial_migration: bool = connection
             .query_row(
                 "SELECT EXISTS(
                      SELECT 1 FROM sqlite_master
-                     WHERE type='table' AND name='mount_rs_schema_versions'
+                     WHERE name IN ('mount_rs_schema_versions', 'mount_rs_namespace_changes',
+                                    'mount_rs_namespace_change_recorded',
+                                    'mount_rs_namespace_changes_unfolded')
                  )",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(!schema_version_table_exists);
+        assert!(!partial_migration);
         drop(connection);
         std::fs::remove_file(path).unwrap();
     }
@@ -9159,6 +9923,276 @@ mod tests {
     }
 
     #[test]
+    fn block_max_bytes_bounds_only_the_selected_store_in_whole_pages() {
+        for wal in [false, true] {
+            let pool = SqliteWorkerPool::for_databases(2, 2000, wal).unwrap();
+            assert!(pool.with_block_max_bytes(511).is_err());
+            let page = if wal { 16384 } else { 4096 };
+            let limit = 8 * page + page - 1;
+            let capped = pool.with_block_max_bytes(limit).unwrap();
+            assert!(pool != capped);
+            let custom = if wal {
+                let first = capped.with_block_page_bytes(page as usize).unwrap();
+                assert!(
+                    first
+                        == pool
+                            .with_block_page_bytes(page as usize)
+                            .unwrap()
+                            .with_block_max_bytes(limit)
+                            .unwrap()
+                );
+                first
+            } else {
+                capped.clone()
+            };
+            let path = super::super::tests::unique_database_path();
+            let meta = path.with_extension("meta.db");
+            let plain = path.with_extension("plain.db");
+            let capacity = |db: &Database| {
+                db.with(|connection| {
+                    connection
+                        .query_row("PRAGMA max_page_count", [], |r| r.get::<_, u64>(0))
+                        .unwrap()
+                })
+            };
+            let blocks = SqliteBlockStore::open_with_pool(&path, &custom).unwrap();
+            let metadata = SqliteMetadataStore::open_with_pool(&meta, &custom).unwrap();
+            let other = SqliteBlockStore::open_with_pool(&plain, &pool).unwrap();
+            assert_eq!(capacity(&blocks.0), 8);
+            assert!(capacity(&metadata.0) > 8);
+            assert!(capacity(&other.0) > 8);
+            let old = run(blocks.put(b"previous")).unwrap();
+            let data = vec![0x1f; 256 * 1024];
+            let err = run(blocks.put(&data)).unwrap_err();
+            assert!(err.is(ErrorCode::Enospc), "{err}");
+            let neighbor = run(other.put(&data)).unwrap();
+            assert_eq!(run(other.get(&neighbor)).unwrap(), data);
+            drop((other, metadata, blocks));
+            assert!(std::fs::metadata(&path).unwrap().len() <= limit);
+
+            // Reopen without explicitly requesting the original page size.
+            let reopened = SqliteBlockStore::open_with_pool(&path, &capped).unwrap();
+            assert_eq!(capacity(&reopened.0), 8);
+            assert_eq!(run(reopened.get(&old)).unwrap(), b"previous");
+            drop(reopened);
+            let before = std::fs::read(&path).unwrap();
+            for bytes in [page - 1, page] {
+                let too_small = pool.with_block_max_bytes(bytes).unwrap();
+                let Err(error) = SqliteBlockStore::open_with_pool(&path, &too_small) else {
+                    panic!("database larger than the configured limit");
+                };
+                assert!(error.is(ErrorCode::Einval), "{error}");
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            let raised = pool.with_block_max_bytes(u64::MAX).unwrap();
+            let recovered = SqliteBlockStore::open_with_pool(&path, &raised).unwrap();
+            let id = run(recovered.put(&data)).unwrap();
+            assert_eq!(run(recovered.get(&id)).unwrap(), data);
+            drop(recovered);
+            for db in [path, meta, plain] {
+                remove_test_database(&db).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_block_pages_are_local_to_one_handle_and_survive_reopen() {
+        let pool = SqliteWorkerPool::for_databases(2, 2, true).unwrap();
+        for invalid in [0, 256, 513, 4095, 65537, 131072] {
+            assert!(pool.with_block_page_bytes(invalid).is_err());
+        }
+        assert!(
+            SqliteWorkerPool::new(1)
+                .unwrap()
+                .with_block_page_bytes(16384)
+                .is_err()
+        );
+        let custom = pool.with_block_page_bytes(16384).unwrap();
+        assert!(pool != custom);
+        assert!(custom == pool.with_block_page_bytes(16384).unwrap());
+        let path = super::super::tests::unique_database_path();
+        let meta = path.with_extension("meta.db");
+        let plain = path.with_extension("plain.db");
+        let settings = |db: &Database| {
+            db.with(|connection| {
+                ["page_size", "wal_autocheckpoint", "synchronous"].map(|name| {
+                    connection
+                        .query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, usize>(0))
+                        .unwrap()
+                })
+            })
+        };
+        let blocks = SqliteBlockStore::open_with_pool(&path, &custom).unwrap();
+        let metadata = SqliteMetadataStore::open_with_pool(&meta, &custom).unwrap();
+        let other = SqliteBlockStore::open_with_pool(&plain, &pool).unwrap();
+        assert_eq!(settings(&blocks.0), [16384, 256, 2]);
+        assert_eq!(settings(&metadata.0), settings(&other.0));
+        assert_ne!(settings(&other.0)[0], 16384);
+        let payload = vec![0xa5; 131072];
+        let id = run(blocks.put(&payload)).unwrap();
+        drop((blocks, metadata, other));
+        let mismatch = pool.with_block_page_bytes(8192).unwrap();
+        let Err(error) = SqliteBlockStore::open_with_pool(&path, &mismatch) else {
+            panic!("existing layout changed");
+        };
+        assert!(error.is(ErrorCode::Einval), "{error}");
+        let reopened = SqliteBlockStore::open_with_pool(&path, &custom).unwrap();
+        assert_eq!(settings(&reopened.0), [16384, 256, 2]);
+        assert_eq!(run(reopened.get(&id)).unwrap(), payload);
+        drop(reopened);
+        let implicit = SqliteBlockStore::open_with_pool(&path, &pool).unwrap();
+        assert_eq!(settings(&implicit.0)[0], 16384);
+        assert_eq!(run(implicit.get(&id)).unwrap(), payload);
+        drop(implicit);
+        for db in [path, meta, plain] {
+            remove_test_database(&db).unwrap();
+        }
+    }
+
+    #[test]
+    fn explicit_block_pages_reject_an_incompatible_file_before_switching_to_wal() {
+        let path = super::super::tests::unique_database_path();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("PRAGMA page_size=8192; CREATE TABLE original(id INTEGER); INSERT INTO original VALUES(7)").unwrap();
+        drop(db);
+        let pool = SqliteWorkerPool::for_databases(2, 2000, true)
+            .unwrap()
+            .with_block_page_bytes(16384)
+            .unwrap();
+        let Err(error) = SqliteBlockStore::open_with_pool(&path, &pool) else {
+            panic!("incompatible block page size was accepted");
+        };
+        assert!(error.is(ErrorCode::Einval), "{error}");
+        let db = Connection::open(&path).unwrap();
+        let mode: String = db
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let tables: usize = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 1);
+        let value: i64 = db
+            .query_row("SELECT id FROM original", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
+        drop(db);
+        remove_test_database(&path).unwrap();
+    }
+
+    #[test]
+    fn explicit_block_pages_keep_staggered_checkpoints_within_the_byte_budget() {
+        for (databases, bytes, expected) in [
+            (64, 8192, 307..=512),
+            (2000, 16384, 96..=159),
+            (2000, 65536, 39..=64),
+            (2000, 512, 96..=159),
+        ] {
+            let pool = SqliteWorkerPool::for_databases(2, databases, true)
+                .unwrap()
+                .with_block_page_bytes(bytes)
+                .unwrap();
+            let path = super::super::tests::unique_database_path();
+            let blocks = SqliteBlockStore::open_with_pool(&path, &pool).unwrap();
+            let (size, pages): (usize, usize) = blocks.0.with(|connection| {
+                (
+                    connection
+                        .query_row("PRAGMA page_size", [], |row| row.get(0))
+                        .unwrap(),
+                    connection
+                        .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+                        .unwrap(),
+                )
+            });
+            assert_eq!(size, bytes);
+            assert!(expected.contains(&pages), "{pages} pages of {bytes} bytes");
+            assert!(pages * bytes <= 4 * 1024 * 1024);
+            drop(blocks);
+            remove_test_database(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn pooled_stores_keep_full_durability_fencing_and_the_configured_journal() {
+        for wal in [false, true] {
+            let pool = SqliteWorkerPool::for_databases(2, 2000, wal).unwrap();
+            let path = super::super::tests::unique_database_path();
+            let block_path = path.with_extension("blocks.db");
+            let metadata = SqliteMetadataStore::open_with_pool(&path, &pool).unwrap();
+            let blocks = SqliteBlockStore::open_with_pool(&block_path, &pool).unwrap();
+            for db in [&metadata.0, &blocks.0] {
+                let (mode, sync, cache, checkpoint) = db
+                    .with(|connection| -> rusqlite::Result<_> {
+                        let mode = connection
+                            .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
+                        let sync = connection
+                            .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))?;
+                        let cache = connection
+                            .query_row("PRAGMA cache_size", [], |row| row.get::<_, i64>(0))?;
+                        let checkpoint =
+                            connection.query_row("PRAGMA wal_autocheckpoint", [], |row| {
+                                row.get::<_, i64>(0)
+                            })?;
+                        Ok((mode, sync, cache, checkpoint))
+                    })
+                    .unwrap();
+                assert_eq!(mode, if wal { "wal" } else { "truncate" });
+                assert_eq!(sync, 2);
+                assert_eq!(cache, -256);
+                assert!((96..160).contains(&checkpoint));
+            }
+            let lease = run(metadata.acquire_writer("original", Duration::from_secs(60))).unwrap();
+            let competitor = SqliteMetadataStore::open_with_pool(&path, &pool).unwrap();
+            assert!(
+                run(competitor.acquire_writer("second", Duration::from_secs(60)))
+                    .unwrap_err()
+                    .is(ErrorCode::Eagain)
+            );
+            let id = run(blocks.put(b"durable")).unwrap();
+            assert_eq!(run(metadata.publish(0, &lease, namespace())).unwrap(), 1);
+            run(metadata.release_writer(&lease)).unwrap();
+            let next = run(competitor.acquire_writer("second", Duration::from_secs(60))).unwrap();
+            assert!(next.fence > lease.fence);
+            assert!(
+                run(metadata.publish(1, &lease, namespace()))
+                    .unwrap_err()
+                    .is(ErrorCode::Estale)
+            );
+            run(competitor.release_writer(&next)).unwrap();
+            drop((metadata, blocks, competitor, pool));
+            // A rollback connection uses TRUNCATE only for its own
+            // lifetime. Reopening a WAL database without an explicit
+            // request must never convert it back to rollback mode.
+            let normal = SqliteWorkerPool::new(2).unwrap();
+            for path in [&path, &block_path] {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                let mode = || {
+                    connection
+                        .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                        .unwrap()
+                };
+                assert_eq!(mode(), if wal { "wal" } else { "delete" });
+                normal.configure(&connection).unwrap();
+                assert_eq!(mode(), if wal { "wal" } else { "truncate" });
+                assert!(connection.is_autocommit());
+            }
+            let reopened = SqliteMetadataStore::open(&path).unwrap();
+            assert_eq!(run(reopened.load()).unwrap().revision, 1);
+            let blocks = SqliteBlockStore::open(&block_path).unwrap();
+            assert_eq!(run(blocks.get(&id)).unwrap(), b"durable");
+            drop((reopened, blocks));
+            remove_test_database(&path).unwrap();
+            remove_test_database(&block_path).unwrap();
+        }
+        let pool = SqliteWorkerPool::for_databases(1, 1, true).unwrap();
+        assert!(SqliteMetadataStore::open_with_pool(":memory:", &pool).is_err());
+    }
+
+    #[test]
     fn separate_files_reopen_and_independent_connections_enforce_one_writer() {
         let path = super::super::tests::unique_database_path();
         let block_path = path.with_extension("blocks.db");
@@ -9267,6 +10301,114 @@ mod tests {
             })
             .unwrap();
         serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn capacity_exhaustion_preserves_the_published_revision_and_its_changes() {
+        for wal in [false, true] {
+            let pool = SqliteWorkerPool::for_databases(1, 2, wal).unwrap();
+            let path = super::super::tests::unique_database_path();
+            let store = SqliteMetadataStore::open_with_pool(&path, &pool).unwrap();
+            let lease = run(store.acquire_writer("writer", Duration::from_secs(60))).unwrap();
+            let mut prior = wide_namespace(64);
+            run(store.publish(0, &lease, prior.clone())).unwrap();
+            prior.nodes.get_mut(&(prior.root + 1)).unwrap().stats.size = 23;
+            run(store.publish(1, &lease, prior.clone())).unwrap();
+            assert_eq!(change_rows(&store), 1);
+            // Refuse growth on this one connection, without filling the
+            // host disk. The replacement must roll back clearing the log.
+            store.0.with_unfolded(|connection| {
+                connection.execute_batch("PRAGMA max_page_count=1").unwrap();
+            });
+            let error = run(store.publish(2, &lease, wide_namespace(512))).unwrap_err();
+            assert_eq!(change_rows(&store), 1);
+            // Even releasing the lease can need space to rewrite the
+            // metadata row. Restore capacity before trying to shut down.
+            store.0.with_unfolded(|connection| {
+                assert!(connection.is_autocommit());
+                connection
+                    .execute_batch("PRAGMA max_page_count=1000000")
+                    .unwrap();
+            });
+            run(store.release_writer(&lease)).unwrap();
+            drop(store);
+            let reopened = SqliteMetadataStore::open_with_pool(&path, &pool).unwrap();
+            let loaded = run(reopened.load()).unwrap();
+            assert_eq!(loaded.revision, 2);
+            assert_eq!(loaded.namespace.unwrap().nodes, prior.nodes);
+            drop(reopened);
+            remove_test_database(&path).unwrap();
+            assert!(error.is(ErrorCode::Enospc), "{error}");
+        }
+    }
+
+    #[test]
+    fn pooled_publication_rechecks_revision_and_lease_after_losing_a_lock() {
+        let pool = SqliteWorkerPool::new(1).unwrap();
+        let other_path = super::super::tests::unique_database_path();
+        let other = SqliteBlockStore::open_with_pool(&other_path, &pool).unwrap();
+        for action in ["resume", "conflict", "takeover", "cancel"] {
+            let path = super::super::tests::unique_database_path();
+            let store = SqliteMetadataStore::open_with_pool(&path, &pool).unwrap();
+            let lease = run(store.acquire_writer("writer", Duration::from_secs(60))).unwrap();
+            let original = wide_namespace(64);
+            let mut changed = original.clone();
+            changed
+                .nodes
+                .get_mut(&(changed.root + 1))
+                .unwrap()
+                .stats
+                .size = 23;
+            run(store.publish(0, &lease, original.clone())).unwrap();
+            let holder = Connection::open(&path).unwrap();
+            let sql = if action == "conflict" {
+                "BEGIN IMMEDIATE"
+            } else {
+                // Allow the change-row INSERT, but refuse COMMIT.
+                "BEGIN; SELECT * FROM mount_rs_metadata"
+            };
+            holder.execute_batch(sql).unwrap();
+            let mut publish = Box::pin(store.publish(1, &lease, changed.clone()));
+            assert!(!poll_once(&mut publish));
+            let start = Instant::now();
+            run(other.put(b"independent")).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(3));
+            assert!(!poll_once(&mut publish));
+            assert_eq!(change_rows(&store), 0);
+            holder.execute_batch("ROLLBACK").unwrap();
+            let mut expected = original;
+            let revision = match action {
+                "resume" => {
+                    assert_eq!(run(publish).unwrap(), 2);
+                    expected = changed;
+                    2
+                }
+                "conflict" => {
+                    run(store.publish(1, &lease, expected.clone())).unwrap();
+                    assert!(run(publish).unwrap_err().is(ErrorCode::Eagain));
+                    2
+                }
+                "takeover" => {
+                    run(store.release_writer(&lease)).unwrap();
+                    run(store.acquire_writer("next", Duration::from_secs(60))).unwrap();
+                    assert!(run(publish).unwrap_err().is(ErrorCode::Estale));
+                    1
+                }
+                _ => {
+                    drop(publish);
+                    1
+                }
+            };
+            drop((holder, store));
+            let reopened = SqliteMetadataStore::open(&path).unwrap();
+            let loaded = run(reopened.load()).unwrap();
+            assert_eq!(loaded.revision, revision);
+            assert_eq!(loaded.namespace.unwrap().nodes, expected.nodes);
+            drop(reopened);
+            remove_test_database(&path).unwrap();
+        }
+        drop(other);
+        remove_test_database(&other_path).unwrap();
     }
 
     #[test]
@@ -9804,15 +10946,174 @@ mod tests {
     }
 
     #[test]
+    fn read_turns_follow_demand_and_stay_bounded_after_a_slow_commit() {
+        let commit = Duration::from_micros(400);
+        let hints = PutHints::after_commit(commit, 2, 2, false);
+        assert_eq!(hints.gather_reads, Duration::from_micros(100));
+        assert_eq!(hints.gather_puts, Duration::from_micros(100));
+        let hints = PutHints::after_commit(commit, 32, 16, false);
+        assert_eq!(hints.gather_reads, Duration::from_micros(800));
+        let full = PutHints::after_commit(commit, 32, 16, true);
+        assert_eq!(full.gather_reads, Duration::from_micros(300));
+        let slow = PutHints::after_commit(Duration::MAX, 64, 32, false);
+        assert_eq!(slow.gather_puts, Duration::from_micros(250));
+        assert_eq!(slow.gather_reads, Duration::from_micros(1250));
+        let full = PutHints::after_commit(Duration::MAX, 64, 32, true);
+        assert_eq!(full.gather_reads, Duration::from_micros(875));
+        let single = PutHints::after_commit(Duration::MAX, 32, 1, true);
+        assert!(single.gather_reads.is_zero());
+    }
+
+    #[test]
+    fn read_pressure_bounds_a_commit_and_leaves_the_rest_for_their_jobs() {
+        for (read, retry, bytes, count, expected) in [
+            (false, false, 1, MIXED_PUT_BLOCKS + 1, MIXED_PUT_BLOCKS + 1),
+            (true, false, 1, MIXED_PUT_BLOCKS + 1, MIXED_PUT_BLOCKS),
+            (true, false, MIXED_PUT_BYTES / 2, 4, 2),
+            (true, false, MIXED_PUT_BYTES + 1, 2, 1),
+            (false, true, 1, 4, 1),
+        ] {
+            let store = SqliteBlockStore::in_memory().unwrap();
+            // A read that finished before the puts must not split them.
+            let missing = BlockId("missing".into());
+            assert_eq!(
+                run(store.get(&missing)).unwrap_err().code,
+                ErrorCode::Enoent
+            );
+            let release = hold_connection(&store.0);
+            let payloads: Vec<_> = (0..count).map(|i| vec![i as u8; bytes]).collect();
+            let mut puts = payloads.iter().map(|data| {
+                let mut put = Box::pin(store.put_queued(data.clone(), retry));
+                assert!(!poll_once(&mut put));
+                put
+            });
+            // Inspect the rows between the first and second jobs. All
+            // puts are in the shared queue before the first job starts.
+            let first = puts.next().unwrap();
+            let committed = store.0.owner.run(|state| {
+                state
+                    .connection
+                    .query_row("SELECT count(*) FROM mount_rs_blocks", [], |r| {
+                        r.get::<_, usize>(0)
+                    })
+                    .unwrap()
+            });
+            let rest: Vec<_> = puts.collect();
+            // The first commit has no previous timing sample. A priority
+            // read should still count even with a zero gathering interval.
+            let mut priority = Box::pin(store.get(&missing));
+            if read {
+                assert!(!poll_once(&mut priority));
+            }
+            release.send(()).unwrap();
+            if read {
+                assert_eq!(run(priority).unwrap_err().code, ErrorCode::Enoent);
+            }
+            assert_eq!(run(committed).unwrap(), expected);
+            for put in std::iter::once(first).chain(rest) {
+                assert!(matches!(run(put).unwrap(), PutOutcome::Stored(_)));
+            }
+            assert_eq!(block_rows(&store), payloads);
+        }
+    }
+
+    #[test]
+    fn grouped_puts_keep_distinct_ids_and_are_visible_without_a_flush_job() {
+        let path = super::super::tests::unique_database_path();
+        let store = SqliteBlockStore::open(&path).unwrap();
+        assert!(store.put_includes_flush_barrier());
+        let reader = SqliteBlockStore::open(&path).unwrap();
+        let payloads: Vec<_> = (0..16).map(|byte| vec![byte; 16384]).collect();
+        let release = hold_connection(&store.0);
+        let puts = queue_puts(&store, &payloads);
+        release.send(()).unwrap();
+        let ids: Vec<_> = puts
+            .into_iter()
+            .map(|put| put.join().unwrap().unwrap())
+            .collect();
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), payloads.len());
+        for (id, bytes) in ids.iter().zip(&payloads) {
+            assert_eq!(id.0.len(), 64);
+            assert!(
+                id.0.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+            assert_eq!(&id.0[..4], &ids[0].0[..4]);
+            assert_eq!(&run(reader.get(id)).unwrap(), bytes);
+        }
+        // Explicit sync must still reach the connection and detect errors.
+        store
+            .0
+            .with(|connection| connection.execute_batch("BEGIN").unwrap());
+        assert_eq!(run(store.flush()).unwrap_err().code, ErrorCode::Eio);
+        store
+            .0
+            .with(|connection| connection.execute_batch("ROLLBACK").unwrap());
+        run(store.flush()).unwrap();
+        drop(reader);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn capacity_exhaustion_fails_the_entire_batch_and_leaves_the_worker_usable() {
+        for wal in [false, true] {
+            let pool = SqliteWorkerPool::for_databases(1, 2, wal).unwrap();
+            let path = super::super::tests::unique_database_path();
+            let other_path = path.with_extension("other.db");
+            let store = SqliteBlockStore::open_with_pool(&path, &pool).unwrap();
+            let other = SqliteBlockStore::open_with_pool(&other_path, &pool).unwrap();
+            let old = run(store.put(b"saved")).unwrap();
+            store
+                .0
+                .with(|db| db.execute_batch("PRAGMA max_page_count=1"))
+                .unwrap();
+            let release = hold_connection(&store.0);
+            // Queue the large write last so the transaction must undo
+            // earlier inserts if it runs out of space.
+            let large = vec![7; 128 * 1024];
+            let mut puts: Vec<_> = (0..31).map(|_| Box::pin(store.put(b"tiny"))).collect();
+            puts.push(Box::pin(store.put(&large)));
+            for put in &mut puts {
+                assert!(!poll_once(put));
+            }
+            release.send(()).unwrap();
+            let errors: Vec<_> = puts.into_iter().map(|put| run(put).unwrap_err()).collect();
+            assert_eq!(block_rows(&store), [b"saved".to_vec()]);
+            assert_eq!(run(store.get(&old)).unwrap(), b"saved");
+            let independent = run(other.put(&large)).unwrap();
+            assert_eq!(run(other.get(&independent)).unwrap(), large);
+            store.0.with(|db| {
+                assert!(db.is_autocommit());
+                db.execute_batch("PRAGMA max_page_count=1000000").unwrap();
+            });
+            let new = run(store.put(&large)).unwrap();
+            drop((store, other));
+            let reopened = SqliteBlockStore::open_with_pool(&path, &pool).unwrap();
+            assert_eq!(run(reopened.get(&old)).unwrap(), b"saved");
+            assert_eq!(run(reopened.get(&new)).unwrap(), large);
+            assert_eq!(block_rows(&reopened).len(), 2);
+            drop(reopened);
+            remove_test_database(&path).unwrap();
+            remove_test_database(&other_path).unwrap();
+            for error in errors {
+                assert!(error.is(ErrorCode::Enospc), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn a_shared_commit_that_fails_acknowledges_no_put_and_stores_nothing() {
         let path = super::super::tests::unique_database_path();
         let store = SqliteBlockStore::open(&path).unwrap();
+        // A trigger can use SQLite's wording. It is still a constraint
+        // failure, not an exhausted disk or a reason to retry.
         store.0.with(|connection| {
             connection
                 .execute_batch(
                     "CREATE TRIGGER refuse_bad BEFORE INSERT ON mount_rs_blocks
                      WHEN NEW.bytes = x'626164'
-                     BEGIN SELECT RAISE(ABORT, 'refused block'); END",
+                     BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
                 )
                 .unwrap()
         });
@@ -9825,8 +11126,11 @@ mod tests {
             release.send(()).unwrap();
             for put in puts {
                 let error = put.join().unwrap().unwrap_err();
-                assert!(error.to_string().contains("refused block"), "{error}");
-                assert_ne!(error.code, ErrorCode::Eagain);
+                assert!(
+                    error.to_string().contains("database or disk is full"),
+                    "{error}"
+                );
+                assert_eq!(error.code, ErrorCode::Eio);
             }
             assert!(block_rows(&store).is_empty());
             assert!(store.0.with(|connection| connection.is_autocommit()));

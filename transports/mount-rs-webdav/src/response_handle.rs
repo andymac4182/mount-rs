@@ -29,6 +29,9 @@ impl ResponseHandle {
 }
 #[async_trait::async_trait]
 impl FileHandle for ResponseHandle {
+    fn write_requires_completion(&self) -> bool {
+        self.inner.write_requires_completion()
+    }
     fn fd(&self) -> Option<u64> {
         self.inner.fd()
     }
@@ -40,6 +43,10 @@ impl FileHandle for ResponseHandle {
     }
     async fn stat(&self) -> Result<Stats> {
         self.inner.stat().await
+    }
+
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        self.inner.pin_read_version().await
     }
     async fn truncate(&self, length: u64) -> Result<()> {
         self.inner.truncate(length).await

@@ -37,6 +37,16 @@ const DEFAULT_HTTP_DRIVE_SHUTDOWN_TIMEOUT_MS: u64 = 30_000;
 // Upload memory budget, as a multiple of `max_request_bytes`.
 const DEFAULT_HTTP_BUFFERED_UPLOAD_REQUESTS: usize = 4;
 const DEFAULT_HTTP_MAX_CONNECTIONS: usize = 256;
+pub(crate) const DEFAULT_SQLITE_WORKERS: usize = 8;
+// On the Linux HTTP load test eight concurrent database jobs left most
+// drives waiting for unrelated syncs. With 64 the tested WAL workload
+// peaked at both 256 and 1,000 drives. Keep the smaller pool elsewhere.
+// The runtime caps this at the number of configured databases.
+const DEFAULT_HTTP_SQLITE_WORKERS: usize = if cfg!(target_os = "linux") {
+    64
+} else {
+    DEFAULT_SQLITE_WORKERS
+};
 const DEFAULT_HTTP_REQUEST_TIMEOUT_MS: u64 = 30_000;
 
 /// Generate a process-and-instance-specific owner for writer fencing. A
@@ -73,6 +83,13 @@ pub enum StorageProvider {
     Memory,
     Local {
         path: PathBuf,
+    },
+    LocalJournal {
+        directory: PathBuf,
+        block_max_bytes: Option<u64>,
+        reuse_after_bytes: Option<u64>,
+        paired_checkpoints: bool,
+        expected_volume_id: Option<[u8; 16]>,
     },
     Sqlite {
         path: PathBuf,
@@ -123,6 +140,20 @@ impl fmt::Debug for StorageProvider {
         match self {
             Self::Memory => formatter.write_str("Memory"),
             Self::Local { path } => formatter.debug_struct("Local").field("path", path).finish(),
+            Self::LocalJournal {
+                directory,
+                block_max_bytes,
+                reuse_after_bytes,
+                paired_checkpoints,
+                expected_volume_id,
+            } => formatter
+                .debug_struct("LocalJournal")
+                .field("directory", directory)
+                .field("block_max_bytes", block_max_bytes)
+                .field("reuse_after_bytes", reuse_after_bytes)
+                .field("paired_checkpoints", paired_checkpoints)
+                .field("identity_required", &expected_volume_id.is_some())
+                .finish(),
             Self::Sqlite { path } => formatter
                 .debug_struct("Sqlite")
                 .field("path", path)
@@ -288,11 +319,20 @@ pub(crate) struct HttpServiceConfig {
     /// How often token files are looked at for a change, in seconds; zero
     /// reloads them on SIGHUP only.
     pub token_reload_seconds: u64,
+    /// Refuse a bearer token already in use by another local drive.
+    pub require_distinct_tokens: bool,
+    /// Reserve separate SQLite database and sidecar paths for each store.
+    pub require_distinct_sqlite_files: bool,
     /// The metrics listener; none unless configured.
     pub metrics: Option<MetricsConfig>,
     pub drives: Vec<HttpDriveConfig>,
+    pub sqlite_workers: usize,
+    /// Maximum independent SQLite drives opened in a startup batch.
+    pub sqlite_open_parallelism: usize,
+    pub sqlite_wal: bool,
     pub disk_cache_budget: Option<DiskCacheBudgetConfig>,
     pub tidb_metadata_pool_limit: Option<usize>,
+    pub tidb_block_pool_limit: Option<usize>,
     pub cache_report_interval_seconds: Option<u64>,
 }
 
@@ -403,6 +443,8 @@ pub(crate) struct HttpDriveConfig {
     pub id: String,
     pub token: TokenSource,
     pub driver: ConfigSpec,
+    pub sqlite_block_page_bytes: Option<usize>,
+    pub sqlite_block_max_bytes: Option<u64>,
 }
 
 /// The listener that serves `GET /metrics` (`http.metrics`). It is apart
@@ -740,9 +782,16 @@ fn parse_http(value: &Value, base_dir: &Path) -> Result<HttpServiceConfig, Confi
             "request_timeout_ms",
             "access_log",
             "token_reload_seconds",
+            "require_distinct_tokens",
+            "require_distinct_sqlite_files",
+            "require_distinct_tidb_keys",
             "metrics",
             "disk_cache_budget",
+            "sqlite_workers",
+            "sqlite_open_parallelism",
+            "sqlite_wal",
             "tidb_metadata_pool_limit",
+            "tidb_block_pool_limit",
             "cache_report_interval_seconds",
             "remote_sessions",
             "sessions",
@@ -856,20 +905,155 @@ fn parse_http(value: &Value, base_dir: &Path) -> Result<HttpServiceConfig, Confi
         ));
     }
     let mut ids = BTreeSet::new();
+    let require_distinct_sqlite_files =
+        optional_bool(object, "require_distinct_sqlite_files", "config.http")?.unwrap_or(false);
+    let mut sqlite_files = BTreeSet::new();
+    let mut journal_dirs = BTreeSet::new();
+    let mut journal_ids = BTreeSet::new();
+    let sqlite_wal = optional_bool(object, "sqlite_wal", "config.http")?.unwrap_or(false);
     let mut parsed_drives = Vec::with_capacity(drives.len());
     for (index, drive) in drives.iter().enumerate() {
         let path = format!("config.http.drives[{index}]");
         let parsed = parse_http_drive(drive, base_dir, &path)?;
+        if let Some(StorageProvider::LocalJournal {
+            directory,
+            expected_volume_id,
+            ..
+        }) = parsed.driver.storage.as_ref().map(|s| &s.metadata)
+        {
+            if !journal_dirs.insert(directory.clone()) {
+                return Err(ConfigError::at(
+                    &path,
+                    "each drive needs its own local journal directory",
+                ));
+            }
+            if expected_volume_id.is_some_and(|id| !journal_ids.insert(id)) {
+                return Err(ConfigError::at(
+                    &path,
+                    "each drive needs its own local journal volume ID",
+                ));
+            }
+        }
+        if parsed.sqlite_block_page_bytes.is_some() && !sqlite_wal {
+            return Err(ConfigError::at(
+                &format!("{path}.sqlite_block_page_bytes"),
+                "requires config.http.sqlite_wal",
+            ));
+        }
         if !ids.insert(parsed.id.clone()) {
             return Err(ConfigError::at(
                 &format!("{path}.id"),
                 "duplicates another configured drive id",
             ));
         }
+        // validate-config never probes storage. Startup also checks the
+        // resolved names and (on Unix) file identities.
+        if require_distinct_sqlite_files
+            && parsed
+                .driver
+                .sqlite_paths()
+                .flat_map(sqlite_file_names)
+                .any(|name| !sqlite_files.insert(name))
+        {
+            return Err(ConfigError::at(
+                &format!("{path}.driver"),
+                "require_distinct_sqlite_files forbids reusing a SQLite database or sidecar path",
+            ));
+        }
         parsed_drives.push(parsed);
+    }
+    if optional_bool(object, "require_distinct_tidb_keys", "config.http")?.unwrap_or(false) {
+        // Compare the exact binary keys in each table. Two different
+        // environment variables may still point at the same database.
+        // The metadata and block tables can share a key for one drive.
+        let mut metadata = BTreeSet::new();
+        let mut blocks = BTreeSet::new();
+        for (index, drive) in parsed_drives.iter().enumerate() {
+            if let Some(storage) = &drive.driver.storage {
+                for (role, store, seen) in [
+                    ("metadata", &storage.metadata, &mut metadata),
+                    ("blocks", &storage.blocks, &mut blocks),
+                ] {
+                    if let StorageProvider::Tidb { volume_key, .. } = store
+                        && !seen.insert(volume_key)
+                    {
+                        return Err(ConfigError::at(
+                            &format!(
+                                "config.http.drives[{index}].driver.storage.{role}.volume_key"
+                            ),
+                            "require_distinct_tidb_keys forbids sharing a TiDB volume key across drives in the same role",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    // Check after collecting every store. A token may belong to an
+    // earlier drive, or to a drive that doesn't use SQLite at all.
+    if !sqlite_files.is_empty() {
+        for (index, drive) in parsed_drives.iter().enumerate() {
+            if let TokenSource::File(path) = &drive.token
+                && sqlite_files.contains(path)
+            {
+                return Err(ConfigError::at(
+                    &format!("config.http.drives[{index}].token.file"),
+                    "require_distinct_sqlite_files forbids using a SQLite database or sidecar for a token file",
+                ));
+            }
+        }
     }
     if let Some(capacity) = object.get("cache_capacity") {
         validate_cache_capacity(capacity, &parsed_drives)?;
+    }
+    let sqlite_workers = object
+        .get("sqlite_workers")
+        .map(|value| positive_usize(value, "config.http.sqlite_workers"))
+        .transpose()?
+        .unwrap_or(DEFAULT_HTTP_SQLITE_WORKERS);
+    let width_key = "config.http.sqlite_open_parallelism";
+    let sqlite_open_parallelism = object
+        .get("sqlite_open_parallelism")
+        .map(|value| positive_usize(value, width_key))
+        .transpose()?
+        .unwrap_or(1);
+    if sqlite_open_parallelism > 1 {
+        // Opens use the blocking task pool until lease acquisition finishes.
+        // Bound startup even when the steady-state worker limit is high.
+        if sqlite_open_parallelism > 32 {
+            return Err(ConfigError::at(width_key, "must be between 1 and 32"));
+        }
+        if sqlite_open_parallelism > sqlite_workers {
+            return Err(ConfigError::at(width_key, "must not exceed sqlite_workers"));
+        }
+        if !require_distinct_sqlite_files {
+            return Err(ConfigError::at(
+                width_key,
+                "requires require_distinct_sqlite_files",
+            ));
+        }
+        // Concurrent opens may have persistent effects beyond a failing
+        // drive. Limit this opt-in to independent local SQLite stores.
+        if forwarding.as_ref().is_some_and(|f| f.failover.is_some())
+            || parsed_drives.is_empty()
+            || parsed_drives
+                .iter()
+                .any(|d| !d.driver.can_open_sqlite_in_parallel())
+        {
+            return Err(ConfigError::at(
+                width_key,
+                "requires local SQLite snapshots or independent SQLite split stores without failover",
+            ));
+        }
+    }
+    if sqlite_wal
+        && !parsed_drives
+            .iter()
+            .any(|drive| drive.driver.sqlite_connections() > 0)
+    {
+        return Err(ConfigError::at(
+            "config.http.sqlite_wal",
+            "requires a SQLite database",
+        ));
     }
     let remote_sessions = optional_bool(object, "remote_sessions", "config.http")?.unwrap_or(false);
     let file_token = parsed_drives
@@ -937,6 +1121,8 @@ fn parse_http(value: &Value, base_dir: &Path) -> Result<HttpServiceConfig, Confi
             };
             let reason = if storage.concurrent_writes || storage.delegated {
                 "requires exclusive ownership"
+            } else if matches!(storage.metadata, StorageProvider::LocalJournal { .. }) {
+                "requires shared storage and cannot use a local journal"
             } else if storage.metadata == StorageProvider::Memory {
                 "requires metadata storage that the other candidates share, not memory"
             } else {
@@ -970,11 +1156,21 @@ fn parse_http(value: &Value, base_dir: &Path) -> Result<HttpServiceConfig, Confi
         request_timeout_ms,
         access_log,
         token_reload_seconds,
+        require_distinct_tokens: optional_bool(object, "require_distinct_tokens", "config.http")?
+            .unwrap_or(false),
+        require_distinct_sqlite_files,
         metrics: object.get("metrics").map(parse_metrics).transpose()?,
         drives: parsed_drives,
+        sqlite_workers,
+        sqlite_open_parallelism,
+        sqlite_wal,
         tidb_metadata_pool_limit: object
             .get("tidb_metadata_pool_limit")
             .map(|v| positive_usize(v, "config.http.tidb_metadata_pool_limit"))
+            .transpose()?,
+        tidb_block_pool_limit: object
+            .get("tidb_block_pool_limit")
+            .map(|v| positive_usize(v, "config.http.tidb_block_pool_limit"))
             .transpose()?,
         cache_report_interval_seconds: object
             .get("cache_report_interval_seconds")
@@ -1395,7 +1591,17 @@ fn parse_http_drive(
     path: &str,
 ) -> Result<HttpDriveConfig, ConfigError> {
     let object = object(value, path)?;
-    reject_unknown(object, &["id", "token", "driver"], path)?;
+    reject_unknown(
+        object,
+        &[
+            "id",
+            "token",
+            "driver",
+            "sqlite_block_page_bytes",
+            "sqlite_block_max_bytes",
+        ],
+        path,
+    )?;
     let id = required_value_string(
         object
             .get("id")
@@ -1422,7 +1628,53 @@ fn parse_http_drive(
         ));
     }
     validate_spec(&driver)?;
-    Ok(HttpDriveConfig { id, token, driver })
+    let sqlite_blocks = match &driver.storage {
+        Some(storage) => matches!(storage.blocks, StorageProvider::Sqlite { .. }),
+        None => driver.blocks.is_some(),
+    };
+    for key in ["sqlite_block_page_bytes", "sqlite_block_max_bytes"] {
+        if object.contains_key(key) && !sqlite_blocks {
+            return Err(ConfigError::at(
+                &format!("{path}.{key}"),
+                "requires a splitstore with SQLite blocks",
+            ));
+        }
+    }
+    let sqlite_block_page_bytes = object
+        .get("sqlite_block_page_bytes")
+        .map(|value| {
+            let field = format!("{path}.sqlite_block_page_bytes");
+            let bytes = positive_usize(value, &field)?;
+            if !(512..=65536).contains(&bytes) || !bytes.is_power_of_two() {
+                return Err(ConfigError::at(
+                    &field,
+                    "must be a power of two from 512 to 65536",
+                ));
+            }
+            Ok(bytes)
+        })
+        .transpose()?;
+    let sqlite_block_max_bytes = object
+        .get("sqlite_block_max_bytes")
+        .map(|value| {
+            let field = format!("{path}.sqlite_block_max_bytes");
+            let bytes = positive_u64(value, &field)?;
+            if bytes < sqlite_block_page_bytes.unwrap_or(512) as u64 {
+                return Err(ConfigError::at(
+                    &field,
+                    "must allow at least one SQLite page",
+                ));
+            }
+            Ok(bytes)
+        })
+        .transpose()?;
+    Ok(HttpDriveConfig {
+        id,
+        token,
+        driver,
+        sqlite_block_page_bytes,
+        sqlite_block_max_bytes,
+    })
 }
 
 fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, ConfigError> {
@@ -1432,6 +1684,7 @@ fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, C
         &[
             "metadata",
             "blocks",
+            "local_journal",
             "chunk_size_bytes",
             "lease_ttl_ms",
             "concurrent_writes",
@@ -1448,22 +1701,93 @@ fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, C
         ],
         "config.driver.storage",
     )?;
-    let metadata = parse_provider(
-        object
-            .get("metadata")
-            .ok_or_else(|| ConfigError::at("config.driver.storage.metadata", "is missing"))?,
-        "config.driver.storage.metadata",
-        base_dir,
-        false,
-    )?;
-    let blocks = parse_provider(
-        object
-            .get("blocks")
-            .ok_or_else(|| ConfigError::at("config.driver.storage.blocks", "is missing"))?,
-        "config.driver.storage.blocks",
-        base_dir,
-        true,
-    )?;
+    let (metadata, blocks) = if let Some(spec) = object.get("local_journal") {
+        let path = "config.driver.storage.local_journal";
+        if !cfg!(unix) {
+            return Err(ConfigError::at(path, "requires Unix"));
+        }
+        if object.contains_key("metadata") || object.contains_key("blocks") {
+            return Err(ConfigError::at(
+                path,
+                "provides both metadata and blocks, omit the separate providers",
+            ));
+        }
+        let fields = self::object(spec, path)?;
+        reject_unknown(
+            fields,
+            &[
+                "directory",
+                "block_max_bytes",
+                "reuse_after_bytes",
+                "paired_checkpoints",
+                "expected_volume_id",
+            ],
+            path,
+        )?;
+        let directory = required_path(fields, "directory", path, base_dir)?;
+        let expected_volume_id = fields
+            .get("expected_volume_id")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .and_then(|s| u128::from_str_radix(s, 16).ok())
+                    .map(u128::to_be_bytes)
+                    .ok_or_else(|| {
+                        ConfigError::at(
+                            "config.driver.storage.local_journal.expected_volume_id",
+                            "must be 32 hexadecimal digits",
+                        )
+                    })
+            })
+            .transpose()?;
+        let block_max_bytes = fields
+            .get("block_max_bytes")
+            .map(|v| positive_u64(v, "config.driver.storage.local_journal.block_max_bytes"))
+            .transpose()?;
+        if block_max_bytes.is_some_and(|n| n < 8192) {
+            return Err(ConfigError::at(
+                path,
+                "block_max_bytes must be at least 8192",
+            ));
+        }
+        let reuse_after_bytes = fields
+            .get("reuse_after_bytes")
+            .map(|v| positive_u64(v, "config.driver.storage.local_journal.reuse_after_bytes"))
+            .transpose()?;
+        if reuse_after_bytes.is_some_and(|n| n < 4096) {
+            return Err(ConfigError::at(
+                path,
+                "reuse_after_bytes must be at least 4096",
+            ));
+        }
+        let store = StorageProvider::LocalJournal {
+            directory,
+            block_max_bytes,
+            reuse_after_bytes,
+            paired_checkpoints: optional_bool(fields, "paired_checkpoints", path)?.unwrap_or(false),
+            expected_volume_id,
+        };
+        (store.clone(), store)
+    } else {
+        let metadata = parse_provider(
+            object
+                .get("metadata")
+                .ok_or_else(|| ConfigError::at("config.driver.storage.metadata", "is missing"))?,
+            "config.driver.storage.metadata",
+            base_dir,
+            false,
+        )?;
+        let blocks = parse_provider(
+            object
+                .get("blocks")
+                .ok_or_else(|| ConfigError::at("config.driver.storage.blocks", "is missing"))?,
+            "config.driver.storage.blocks",
+            base_dir,
+            true,
+        )?;
+        (metadata, blocks)
+    };
     let chunk_size_bytes = object
         .get("chunk_size_bytes")
         .map(|value| positive_usize(value, "config.driver.storage.chunk_size_bytes"))
@@ -1504,6 +1828,21 @@ fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, C
         ));
     }
     let delegated = ownership.as_deref() == Some("shared");
+    if matches!(metadata, StorageProvider::LocalJournal { .. }) {
+        let path = "config.driver.storage.local_journal";
+        if concurrent_writes || writeback || inode_updates {
+            return Err(ConfigError::at(
+                path,
+                "requires synchronous single-owner writes, omit ownership_mode and concurrent writes",
+            ));
+        }
+        if chunk_size_bytes > 16 * 1024 * 1024 {
+            return Err(ConfigError::at(
+                path,
+                "chunk_size_bytes must be at most 16 MiB",
+            ));
+        }
+    }
     if inode_updates && (!concurrent_writes || delegated || writeback) {
         return Err(ConfigError::at(
             "config.driver.storage.inode_updates",
@@ -2255,7 +2594,52 @@ pub(crate) fn validate_resolved_options(options: &CliOptions) -> Result<(), Conf
     Ok(())
 }
 
+/// Include the names SQLite may use even if the sidecars are absent
+/// at startup or a database changes journal mode later.
+pub(crate) fn sqlite_file_names(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["", "-wal", "-shm", "-journal"]
+        .into_iter()
+        .map(move |suffix| {
+            let mut name = database.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        })
+}
+
 impl ConfigSpec {
+    fn can_open_sqlite_in_parallel(&self) -> bool {
+        match self.driver {
+            Some(DriverChoice::Sqlite) => true,
+            Some(DriverChoice::SplitStore) => {
+                self.sqlite_connections() == 2
+                    && self.storage.as_ref().is_none_or(|s| {
+                        !s.concurrent_writes
+                            && !s.delegated
+                            && !s.writeback
+                            && s.disk_cache.is_none()
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// Snapshot drivers use one connection. Each SQLite side of a split
+    /// store gets its own, even if the two paths happen to be identical.
+    pub(crate) fn sqlite_connections(&self) -> usize {
+        self.sqlite_paths().count()
+    }
+
+    pub(crate) fn sqlite_paths(&self) -> impl Iterator<Item = &Path> {
+        let paths = match &self.storage {
+            Some(storage) => [&storage.metadata, &storage.blocks].map(|provider| match provider {
+                StorageProvider::Sqlite { path } => Some(path.as_path()),
+                _ => None,
+            }),
+            None => [self.database.as_deref(), self.blocks.as_deref()],
+        };
+        paths.into_iter().flatten()
+    }
+
     pub(crate) fn to_options(&self) -> CliOptions {
         CliOptions {
             mountpoint: self.mountpoint.clone(),
@@ -4947,6 +5331,14 @@ mod tests {
         assert!(!http.http2_prior_knowledge);
         assert_eq!(http.drain_timeout_ms, 250);
         assert_eq!(http.max_connections, 12);
+        assert_eq!(
+            http.sqlite_workers,
+            if cfg!(target_os = "linux") { 64 } else { 8 }
+        );
+        assert!(!http.sqlite_wal);
+        assert!(!http.require_distinct_tokens);
+        assert_eq!(http.drives[0].driver.sqlite_connections(), 0);
+        assert_eq!(http.drives[1].driver.sqlite_connections(), 1);
         assert_eq!(http.request_timeout_ms, 750);
         assert_eq!(http.drives.len(), 2);
         assert_eq!(
@@ -4961,6 +5353,487 @@ mod tests {
             Some("/tmp/config/state/sqlite.db".into())
         );
         assert_eq!(http.drives[1].driver.root_uid, Some(501));
+    }
+
+    #[test]
+    fn distinct_tidb_keys_are_checked_without_reading_connection_secrets() {
+        let drive = |name: &str| {
+            serde_json::json!({
+                "id": name,
+                "token": {"env": "TEST_TOKEN"},
+                "driver": {"kind": "splitstore", "storage": {
+                    "metadata": {"kind": "tidb", "connection": {"env": "FIRST_SQL"}, "volume_key": name},
+                    "blocks": {"kind": "tidb", "connection": {"env": "SECOND_SQL"}, "volume_key": name}
+                }}
+            })
+        };
+        let mut http = serde_json::json!({
+            "require_distinct_tidb_keys": true,
+            "drives": [drive("a"),drive("b")],
+        });
+        let parse = |v: &Value| parse_http(v, Path::new("."));
+        assert_eq!(parse(&http).unwrap().drives.len(), 2);
+        for role in ["metadata", "blocks"] {
+            let mut aliased = http.clone();
+            let second = &mut aliased["drives"][1]["driver"]["storage"][role];
+            second["connection"]["env"] = "ALIAS_SQL".into();
+            second["volume_key"] = "a".into();
+            let err = parse(&aliased).unwrap_err();
+            assert!(
+                err.message()
+                    .contains(&format!("storage.{role}.volume_key")),
+                "{err}"
+            );
+            for drive in aliased["drives"].as_array_mut().unwrap() {
+                drive["driver"]["storage"][role]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("volume_key");
+            }
+            assert!(
+                parse(&aliased)
+                    .unwrap_err()
+                    .message()
+                    .contains("require_distinct_tidb_keys")
+            );
+            aliased
+                .as_object_mut()
+                .unwrap()
+                .remove("require_distinct_tidb_keys");
+            assert!(parse(&aliased).is_ok());
+        }
+        http["require_distinct_tidb_keys"] = "true".into();
+        assert!(parse(&http).is_err());
+    }
+
+    #[test]
+    fn distinct_tokens_requires_a_boolean_and_does_not_read_credentials_at_parse_time() {
+        let mut config = serde_json::json!({
+            "require_distinct_tokens": true,
+            "drives": [{"id":"a", "token":{"file":"not-read"}, "driver":{"kind":"memory"}}]
+        });
+        assert!(
+            parse_http(&config, Path::new("."))
+                .unwrap()
+                .require_distinct_tokens
+        );
+        config["require_distinct_tokens"] = "true".into();
+        assert!(
+            parse_http(&config, Path::new("."))
+                .unwrap_err()
+                .to_string()
+                .contains("require_distinct_tokens")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_journal_requires_a_private_pair_and_synchronous_ownership() {
+        use serde_json::json;
+        let root = Path::new("/tmp/config");
+        let value = json!({"local_journal":{"directory":"a","block_max_bytes":8192,"reuse_after_bytes":4096}});
+        let parsed = parse_storage(&value, root).unwrap();
+        assert_eq!(
+            parsed.metadata,
+            StorageProvider::LocalJournal {
+                directory: root.join("a"),
+                block_max_bytes: Some(8192),
+                reuse_after_bytes: Some(4096),
+                paired_checkpoints: false,
+                expected_volume_id: None,
+            }
+        );
+        assert_eq!(parsed.blocks, parsed.metadata);
+        assert!(!parsed.writeback && !parsed.concurrent_writes);
+        let paired = parse_storage(
+            &json!({"local_journal":{"directory":"b","paired_checkpoints":true}}),
+            root,
+        )
+        .unwrap();
+        assert_eq!(paired.blocks, paired.metadata);
+        assert!(matches!(
+            paired.metadata,
+            StorageProvider::LocalJournal {
+                paired_checkpoints: true,
+                ..
+            }
+        ));
+        for bad in [
+            json!({}),
+            json!({"directory":""}),
+            json!({"directory":"b","paired_checkpoints":1}),
+            json!({"directory":"b","paired_checkpoints":null}),
+            json!({"directory":"b","extra":5}),
+            json!({"directory":"b","block_max_bytes":8191}),
+            json!({"directory":"b","reuse_after_bytes":4095}),
+            json!({"directory":"b","reuse_after_bytes":null}),
+            json!({"directory":"b","expected_volume_id":null}),
+            json!({"directory":"b","expected_volume_id":123}),
+            json!({"directory":"b","expected_volume_id":"a"}),
+            json!({"directory":"b","expected_volume_id":"+0000000000000000000000000000000"}),
+            json!({"directory":"b","expected_volume_id":"z".repeat(32)}),
+        ] {
+            assert!(parse_storage(&json!({"local_journal":bad}), root).is_err())
+        }
+        for (key, v) in [
+            ("metadata", json!({"kind":"memory"})),
+            ("blocks", json!({"kind":"memory"})),
+            ("concurrent_writes", json!(true)),
+            ("ownership_mode", json!("exclusive")),
+            ("ownership_mode", json!("shared")),
+            ("inode_updates", json!(true)),
+            ("chunk_size_bytes", json!(16777217)),
+        ] {
+            let mut bad = value.clone();
+            bad[key] = v;
+            assert!(parse_storage(&bad, root).is_err(), "{key}");
+        }
+        let drive = |id: &str| json!({"id":id,"token":{"env":id},"driver":{"kind":"splitstore","storage":value}});
+        let mut cfg = json!({"drives":[drive("A"),drive("B")]});
+        assert!(
+            parse_http(&cfg, root)
+                .unwrap_err()
+                .message()
+                .contains("own local journal")
+        );
+        cfg["drives"][1]["driver"]["storage"]["local_journal"]["directory"] = json!("b");
+        assert!(parse_http(&cfg, root).is_ok());
+        for (i, name) in ["ab", "AB"].iter().enumerate() {
+            cfg["drives"][i]["driver"]["storage"]["local_journal"]["expected_volume_id"] =
+                json!(name.repeat(16));
+        }
+        assert!(
+            parse_http(&cfg, root)
+                .unwrap_err()
+                .message()
+                .contains("volume ID")
+        );
+        cfg["drives"][1]["driver"]["storage"]["local_journal"]["expected_volume_id"] =
+            json!("cd".repeat(16));
+        assert!(parse_http(&cfg, root).is_ok());
+    }
+
+    #[test]
+    fn distinct_sqlite_files_reserve_databases_and_sidecars_across_driver_shapes() {
+        let mut config = serde_json::json!({
+            "drives": [
+                {"id":"a", "token":{"env":"A"}, "driver":{
+                    "kind":"splitstore", "storage":{"metadata":{"kind":"sqlite","path":"meta.db"},
+                    "blocks":{"kind":"sqlite","path":"blocks.db"}}}},
+                {"id":"b", "token":{"env":"B"}, "driver":{"kind":"splitstore",
+                    "database":"other.db", "blocks":"other-blocks.db"}},
+                {"id":"c", "token":{"env":"C"}, "driver":{"kind":"sqlite","database":"blocks.db"}}
+            ]
+        });
+        let parse = |value: &Value| parse_http(value, Path::new("/tmp"));
+        assert!(!parse(&config).unwrap().require_distinct_sqlite_files);
+        config["require_distinct_sqlite_files"] = "yes".into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .message()
+                .contains("require_distinct_sqlite_files")
+        );
+        config["require_distinct_sqlite_files"] = true.into();
+        for file in [
+            "blocks.db",
+            "meta.db-wal",
+            "other.db-shm",
+            "other-blocks.db-journal",
+        ] {
+            config["drives"][2]["driver"]["database"] = file.into();
+            let error = parse(&config).unwrap_err();
+            assert!(error.message().contains("drives[2].driver"), "{error}");
+            assert!(
+                error.message().contains("require_distinct_sqlite_files"),
+                "{error}"
+            );
+        }
+        config["drives"][2]["driver"]["database"] = "snapshot.db".into();
+        assert!(parse(&config).unwrap().require_distinct_sqlite_files);
+        config["drives"][1]["driver"]["blocks"] = "other.db".into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .message()
+                .contains("drives[1].driver")
+        );
+    }
+
+    #[test]
+    fn distinct_sqlite_files_reserve_paths_against_token_files_in_either_order() {
+        let mut value = serde_json::json!({
+            "require_distinct_sqlite_files": true,
+            "drives": [
+                {"id":"a", "token":{"file":"secret"}, "driver":{"kind":"memory"}},
+                {"id":"b", "token":{"file":"secret"}, "driver":{"kind":"splitstore",
+                    "database":"meta.db","blocks":"blocks.db"}}
+            ]
+        });
+        let parse = |v: &Value| parse_http(v, Path::new("/tmp"));
+        // Token sharing is governed by require_distinct_tokens.
+        parse(&value).unwrap();
+        for index in [0, 1] {
+            for path in [
+                "meta.db",
+                "blocks.db-wal",
+                "meta.db-shm",
+                "blocks.db-journal",
+            ] {
+                value["drives"][index]["token"]["file"] = path.into();
+                let error = parse(&value).unwrap_err().to_string();
+                assert!(error.contains("require_distinct_sqlite_files"), "{error}");
+                assert!(
+                    error.contains(&format!("drives[{index}].token.file")),
+                    "{error}"
+                );
+            }
+            value["drives"][index]["token"]["file"] = "secret".into();
+            value["drives"].as_array_mut().unwrap().reverse();
+        }
+        value["require_distinct_sqlite_files"] = false.into();
+        value["drives"][1]["token"]["file"] = "meta.db".into();
+        parse(&value).unwrap();
+    }
+
+    #[test]
+    fn sqlite_open_parallelism_requires_independent_sqlite_drives_and_bounded_workers() {
+        let mut config = serde_json::json!({
+            "sqlite_workers": 4, "drives": [
+                {"id":"a", "token":{"env":"A"}, "driver":{"kind":"sqlite","database":"a.db"}},
+                {"id":"b", "token":{"env":"B"}, "driver":{"kind":"splitstore",
+                    "database":"meta-b.db","blocks":"blocks-b.db"}},
+                {"id":"c", "token":{"env":"C"}, "driver":{"kind":"splitstore",
+                    "storage":{"metadata":{"kind":"sqlite","path":"meta-c.db"},
+                               "blocks":{"kind":"sqlite","path":"blocks-c.db"}}}}
+            ]
+        });
+        let parse = |value: &Value| parse_http(value, Path::new("/tmp"));
+        assert_eq!(parse(&config).unwrap().sqlite_open_parallelism, 1);
+        config["sqlite_open_parallelism"] = 1.into();
+        assert_eq!(parse(&config).unwrap().sqlite_open_parallelism, 1);
+        config["sqlite_open_parallelism"] = 4.into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("require_distinct_sqlite_files")
+        );
+        config["require_distinct_sqlite_files"] = true.into();
+        for wal in [true, false] {
+            config["sqlite_wal"] = wal.into();
+            assert_eq!(parse(&config).unwrap().sqlite_open_parallelism, 4);
+        }
+        for width in [0.into(), (-1).into(), "2".into(), Value::Null, 5.into()] {
+            config["sqlite_open_parallelism"] = width;
+            assert!(
+                parse(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sqlite_open_parallelism")
+            );
+        }
+        config["sqlite_workers"] = 64.into();
+        config["sqlite_open_parallelism"] = 33.into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("sqlite_open_parallelism")
+        );
+        config["sqlite_open_parallelism"] = 4.into();
+        config["drives"][2]["driver"]["storage"]["blocks"] = serde_json::json!({"kind":"memory"});
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("sqlite_open_parallelism")
+        );
+        config["drives"][2]["driver"] = serde_json::json!({"kind":"memory"});
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("sqlite_open_parallelism")
+        );
+        config["sqlite_open_parallelism"] = 1.into();
+        parse(&config).unwrap();
+    }
+
+    #[test]
+    fn sqlite_block_page_bytes_is_per_drive_and_requires_sqlite_blocks_and_wal() {
+        let mut config = serde_json::json!({
+            "sqlite_wal": true,
+            "drives": [
+                {"id":"a", "token":{"env":"A"}, "sqlite_block_page_bytes":16384, "driver":{
+                    "kind":"splitstore", "storage":{"metadata":{"kind":"memory"},
+                    "blocks":{"kind":"sqlite","path":"blocks"}}}},
+                {"id":"b", "token":{"env":"B"}, "driver":{"kind":"splitstore",
+                    "database":"b.db", "blocks":"blocks.db"}},
+                {"id":"c", "token":{"env":"C"}, "driver":{"kind":"sqlite","database":"c.db"}}
+            ]
+        });
+        let parse = |value: &Value| parse_http(value, Path::new("/tmp"));
+        let http = parse(&config).unwrap();
+        assert_eq!(http.drives[0].sqlite_block_page_bytes, Some(16384));
+        assert_eq!(http.drives[1].sqlite_block_page_bytes, None);
+        config["drives"][1]["sqlite_block_page_bytes"] = 8192.into();
+        assert_eq!(
+            parse(&config).unwrap().drives[1].sqlite_block_page_bytes,
+            Some(8192)
+        );
+        for invalid in [
+            0.into(),
+            256.into(),
+            12345.into(),
+            131072.into(),
+            "8192".into(),
+            Value::Null,
+        ] {
+            config["drives"][0]["sqlite_block_page_bytes"] = invalid;
+            assert!(
+                parse(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("drives[0].sqlite_block_page_bytes")
+            );
+        }
+        config["drives"][0]["sqlite_block_page_bytes"] = 16384.into();
+        config["sqlite_wal"] = false.into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("requires config.http.sqlite_wal")
+        );
+        config["sqlite_wal"] = true.into();
+        config["drives"][2]["sqlite_block_page_bytes"] = 4096.into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("drives[2].sqlite_block_page_bytes")
+        );
+        config["drives"][0]["driver"]["storage"]["blocks"] = serde_json::json!({"kind":"memory"});
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("drives[0].sqlite_block_page_bytes")
+        );
+    }
+
+    #[test]
+    fn sqlite_block_max_bytes_only_applies_to_sqlite_blocks() {
+        let mut config = serde_json::json!({
+            "drives":[
+                {"id":"a", "token":{"env":"A"}, "driver":{"kind":"splitstore",
+                    "database":"meta.db","blocks":"blocks.db"}},
+                {"id":"b", "token":{"env":"B"}, "driver":{"kind":"sqlite","database":"b.db"}}
+            ]
+        });
+        let parse = |value: &Value| parse_http(value, Path::new("/tmp"));
+        assert_eq!(
+            parse(&config).unwrap().drives[0].sqlite_block_max_bytes,
+            None
+        );
+        for bad in [
+            Value::Null,
+            false.into(),
+            "4096".into(),
+            0.into(),
+            (-1).into(),
+            511.into(),
+        ] {
+            config["drives"][0]["sqlite_block_max_bytes"] = bad;
+            assert!(
+                parse(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("drives[0].sqlite_block_max_bytes")
+            );
+        }
+        config["drives"][0]["sqlite_block_max_bytes"] = (1_u64 << 35).into();
+        let http = parse(&config).unwrap();
+        assert_eq!(http.drives[0].sqlite_block_max_bytes, Some(1_u64 << 35));
+        assert_eq!(http.drives[1].sqlite_block_max_bytes, None);
+        config["sqlite_wal"] = true.into();
+        config["drives"][0]["sqlite_block_page_bytes"] = 16384.into();
+        config["drives"][0]["sqlite_block_max_bytes"] = 8192.into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("drives[0].sqlite_block_max_bytes")
+        );
+        config["drives"][0]["sqlite_block_max_bytes"] = 131072.into();
+        assert!(parse(&config).is_ok());
+        config["drives"][1]["sqlite_block_max_bytes"] = 131072.into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("drives[1].sqlite_block_max_bytes")
+        );
+    }
+
+    #[test]
+    fn sqlite_worker_and_wal_settings_are_checked_before_opening_drives() {
+        let mut config = serde_json::json!({
+            "sqlite_workers": 4, "sqlite_wal": true,
+            "drives": [
+                {"id":"a", "token":{"env":"A"}, "driver":{"kind":"splitstore",
+                    "storage":{"metadata":{"kind":"sqlite","path":"meta"},
+                               "blocks":{"kind":"sqlite","path":"blocks"}}}},
+                {"id":"b", "token":{"env":"B"}, "driver":{"kind":"splitstore",
+                    "database":"b.db","blocks":"blocks.db"}},
+                {"id":"c", "token":{"env":"C"}, "driver":{"kind":"splitstore",
+                    "storage":{"metadata":{"kind":"sqlite","path":"c.db"},
+                               "blocks":{"kind":"memory"}}}}
+            ]
+        });
+        let parse = |value: &Value| parse_http(value, Path::new("/tmp"));
+        let http = parse(&config).unwrap();
+        assert_eq!(http.sqlite_workers, 4);
+        assert!(http.sqlite_wal);
+        assert_eq!(
+            http.drives
+                .iter()
+                .map(|drive| drive.driver.sqlite_connections())
+                .collect::<Vec<_>>(),
+            [2, 2, 1]
+        );
+        for invalid in [
+            serde_json::json!(0),
+            serde_json::json!(-1),
+            serde_json::json!("8"),
+            Value::Null,
+        ] {
+            config["sqlite_workers"] = invalid;
+            assert!(
+                parse(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sqlite_workers")
+            );
+        }
+        config["sqlite_workers"] = 8.into();
+        config["sqlite_wal"] = "true".into();
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("sqlite_wal")
+        );
+        config["sqlite_wal"] = true.into();
+        config["drives"] =
+            serde_json::json!([{"id":"m","token":{"env":"M"},"driver":{"kind":"memory"}}]);
+        assert!(
+            parse(&config)
+                .unwrap_err()
+                .to_string()
+                .contains("sqlite_wal")
+        );
     }
 
     #[test]
@@ -5042,6 +5915,37 @@ mod tests {
         value["drive_shutdown_timeout"] = 30.into();
         let error = parse_http(&value, Path::new("/tmp")).unwrap_err();
         assert!(error.to_string().contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn http_tidb_pool_limits_are_positive_and_independent() {
+        let mut value = serde_json::json!({
+            "drives": [{"id":"memory", "token":{"env":"TEST_TOKEN"},
+                "driver":{"kind":"memory"}}]
+        });
+        let limits = |v: &Value| {
+            let c = parse_http(v, Path::new(".")).unwrap();
+            (c.tidb_metadata_pool_limit, c.tidb_block_pool_limit)
+        };
+        assert_eq!(limits(&value), (None, None));
+        value["tidb_metadata_pool_limit"] = 16.into();
+        assert_eq!(limits(&value), (Some(16), None));
+        value["tidb_block_pool_limit"] = 8.into();
+        assert_eq!(limits(&value), (Some(16), Some(8)));
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("tidb_metadata_pool_limit");
+        assert_eq!(limits(&value), (None, Some(8)));
+        for invalid in [0.into(), (-1).into(), 1.5.into(), "8".into(), Value::Null] {
+            value["tidb_block_pool_limit"] = invalid;
+            let error = parse_http(&value, Path::new(".")).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("config.http.tidb_block_pool_limit")
+            );
+        }
     }
 
     #[test]

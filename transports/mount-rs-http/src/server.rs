@@ -1,11 +1,14 @@
+use mount_rs_core::diagnostics::RequestTrace;
+use mount_rs_core::turn_cell::TurnCell;
 use mount_rs_core::turn_gate::{TurnLock, TurnLockGuard};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -28,7 +31,7 @@ use mount_rs_observability::Telemetry;
 use mount_rs_observability::extract_headers;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
@@ -45,6 +48,10 @@ pub const DEFAULT_READ_CHUNK_BYTES: usize = 64 * 1024;
 /// request that was accepted either finish or time out by itself.
 pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(35);
 pub const DEFAULT_MAX_CONNECTIONS: usize = 256;
+const MIN_LISTEN_BACKLOG: usize = 128;
+const MAX_LISTEN_BACKLOG: usize = 4096;
+const MAX_ACCEPT_TASKS: usize = 8;
+const CONNECTION_HANDOVER: Duration = Duration::from_millis(10);
 pub const DEFAULT_MAX_DIRECTORY_ENTRIES: usize = 100_000;
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The default upload memory budget, as a multiple of `max_request_bytes`.
@@ -375,17 +382,63 @@ pub struct AccessRecord<'a> {
     pub from_peer: bool,
 }
 
+/// What the HTTP body handed to the connection, independent of the status
+/// sent in the headers. This cannot tell if the peer received the bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DownloadOutcome {
+    /// The number of bytes matched the file or selected range.
+    Complete,
+    /// A timed-out file read reached the body consumer.
+    TimedOut,
+    /// The body reported another error, including unexpected EOF on read.
+    BodyError,
+    /// The body ended or was dropped with a length mismatch and no
+    /// observed error. This includes cancellation and shutdown.
+    Incomplete,
+}
+
+impl DownloadOutcome {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Complete,
+        Self::TimedOut,
+        Self::BodyError,
+        Self::Incomplete,
+    ];
+
+    /// Stable, low-cardinality label for access logs and counters.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::TimedOut => "timed_out",
+            Self::BodyError => "body_error",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
 /// Receives one [`AccessRecord`] per request.
 ///
 /// `record` runs on the request's task, as its response body is dropped: it
 /// must not block and should hand the line to something that writes it
 /// elsewhere.
 pub trait AccessLog: fmt::Debug + Send + Sync + 'static {
-    /// A request has arrived. Exactly one [`record`](Self::record) follows,
-    /// when the request is finished. Like `record` it must not block.
+    /// A request has arrived. Exactly one of `record` or `record_download`
+    /// follows when the request finishes. These callbacks must not block.
     fn begin(&self) {}
 
     fn record(&self, record: &AccessRecord<'_>);
+
+    /// A 200 or 206 file GET with a declared body length. The default
+    /// forwards to `record` so existing sinks see every request once.
+    fn record_download(
+        &self,
+        record: &AccessRecord<'_>,
+        _expected_bytes: u64,
+        _outcome: DownloadOutcome,
+    ) {
+        self.record(record);
+    }
 }
 
 /// HTTP listener and transport limits.
@@ -413,6 +466,11 @@ pub struct HttpServerOptions {
     /// Accept prior-knowledge HTTP/2 instead of HTTP/1.1 (default: false).
     pub http2_prior_knowledge: bool,
     pub drain_timeout: Duration,
+    /// Maximum active connections. Above 256, each accept loop can hold
+    /// one additional socket for up to 10 ms waiting for a vacated slot.
+    /// Also sets separate limits for outstanding file downloads and drive
+    /// publications. Includes pending closes and commits after disconnects.
+    /// Multiplexed streams share each budget.
     pub max_connections: usize,
     pub request_timeout: Duration,
     /// Memory that uploads being received may hold in total. A `PUT`
@@ -520,6 +578,8 @@ struct RequestConfig {
     read_chunk_bytes: usize,
     request_timeout: Duration,
     upload_budget: Arc<Semaphore>,
+    publications: Arc<Semaphore>,
+    download_handles: Arc<Semaphore>,
     control: RuntimeControl,
     access_log: Option<Arc<dyn AccessLog>>,
     ready_without_drives: bool,
@@ -631,6 +691,7 @@ pub struct HttpServer {
     /// still being served stops.
     stop_all: watch::Sender<bool>,
     accept_failures: Arc<AtomicU64>,
+    connection_rejections: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for HttpServer {
@@ -695,6 +756,8 @@ impl HttpServer {
                     read_chunk_bytes: options.read_chunk_bytes.max(1),
                     request_timeout: positive_duration(options.request_timeout),
                     upload_budget: Arc::new(Semaphore::new(upload_budget_units(upload_budget))),
+                    publications: Arc::new(Semaphore::new(options.max_connections.max(1))),
+                    download_handles: Arc::new(Semaphore::new(options.max_connections.max(1))),
                     control,
                     access_log: options.access_log,
                     ready_without_drives: options.ready_without_drives,
@@ -718,6 +781,7 @@ impl HttpServer {
             connection_permits: Arc::new(Semaphore::new(options.max_connections.max(1))),
             stop_all: watch::channel(false).0,
             accept_failures: Arc::new(AtomicU64::new(0)),
+            connection_rejections: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -855,6 +919,12 @@ impl HttpServer {
         self.accept_failures.load(Ordering::Relaxed)
     }
 
+    /// Accepted sockets closed before HTTP parsing because every connection
+    /// permit was in use. These never produce a request or an access log.
+    pub fn connection_rejections(&self) -> u64 {
+        self.connection_rejections.load(Ordering::Relaxed)
+    }
+
     pub async fn listen(&self) -> Result<(), HttpServerError> {
         if self.listener.get().is_some() {
             return Ok(());
@@ -866,11 +936,47 @@ impl HttpServer {
         let address = socket_address(&self.host, self.requested_port)
             .await
             .map_err(HttpServerError::Bind)?;
-        let listener = TcpListener::bind(address)
-            .await
-            .map_err(HttpServerError::Bind)?;
+        let capacity = self.connection_permits.available_permits();
+        let listener = bind_listener(address, capacity).map_err(HttpServerError::Bind)?;
         let port = listener.local_addr().map_err(HttpServerError::Io)?.port();
 
+        // When many drives reconnect together one accept task can get
+        // stuck behind the requests it just spawned. Drain the same
+        // listener concurrently, sharing one admission limit and one
+        // shutdown signal. Leave small servers on the single-task path.
+        let listener = Arc::new(listener);
+        let task = if capacity <= DEFAULT_MAX_CONNECTIONS {
+            tokio::spawn(self.accept_loop(listener, false))
+        } else {
+            let mut tasks = tokio::task::JoinSet::new();
+            let target = capacity.div_ceil(MIN_LISTEN_BACKLOG).min(MAX_ACCEPT_TASKS);
+            // Keep up to half the loops independent of the request workers.
+            // If the OS cannot start one, run the rest on the runtime.
+            for _ in 0..target / 2 {
+                let Ok(monitor) = independent_accept(self.accept_loop(Arc::clone(&listener), true))
+                else {
+                    break;
+                };
+                tasks.spawn(monitor);
+            }
+            for _ in tasks.len()..target {
+                tasks.spawn(self.accept_loop(Arc::clone(&listener), true));
+            }
+            // Propagate a failed accept task to the existing supervisor
+            // and abort its siblings. On shutdown all loops must finish.
+            tokio::spawn(async move {
+                tasks.join_all().await;
+            })
+        };
+        self.adopt_listener(task, Some(port));
+        Ok(())
+    }
+
+    fn accept_loop(
+        &self,
+        listener: Arc<TcpListener>,
+        concurrent: bool,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let state = Arc::clone(&self.state);
         let shutdown = Arc::clone(&self.shutdown);
         let counter = Arc::clone(&self.connections);
@@ -881,7 +987,8 @@ impl HttpServer {
         let http2_prior_knowledge = self.http2_prior_knowledge;
         let stop_all = self.stop_all.clone();
         let accept_failures = Arc::clone(&self.accept_failures);
-        let task = tokio::spawn(async move {
+        let connection_rejections = Arc::clone(&self.connection_rejections);
+        async move {
             loop {
                 if closing.load(Ordering::Acquire) != 0 {
                     break;
@@ -899,22 +1006,26 @@ impl HttpServer {
                     },
                 );
                 tokio::select! {
-                    _ = shutdown_notified => break,
+                    _ = &mut shutdown_notified => break,
                     (stream, _peer) = accepted => {
                         if stream.set_nodelay(tcp_nodelay).is_err() {
                             continue;
                         }
+                        let slot = connection_slot(
+                            &connection_permits, concurrent, state.config.request_timeout,
+                            shutdown_notified,
+                        ).await;
                         if closing.load(Ordering::Acquire) != 0 {
                             break;
                         }
-                        let Ok(permit) = Arc::clone(&connection_permits).try_acquire_owned()
-                        else {
+                        let Some(permit) = slot else {
+                            connection_rejections.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
                         let state = Arc::clone(&state);
                         let shutdown = Arc::clone(&shutdown);
                         let closing = Arc::clone(&closing);
-                        counter.fetch_add(1, Ordering::AcqRel);
+                        let at_accept = counter.fetch_add(1, Ordering::AcqRel) + 1;
                         let kill = Arc::new(Notify::new());
                         let mut stop_all = stop_all.subscribe();
                         let guard = ConnectionGuard {
@@ -923,6 +1034,9 @@ impl HttpServer {
                         };
                         tokio::spawn(async move {
                             let _permit = permit;
+                            if concurrent {
+                                guard.yield_to_accepts(at_accept).await;
+                            }
                             let _guard = guard;
                             let request_timeout = state.config.request_timeout;
                             let request_kill = ConnectionKill(Arc::clone(&kill));
@@ -940,7 +1054,18 @@ impl HttpServer {
                                 if let Some(handler) = &state.handler {
                                     handler.on_http_service_call(&mut request);
                                 }
-                                handle_request(request, Arc::clone(&state))
+                                // Hyper may run HTTP/2 streams on independent tasks.
+                                // Count the stream before it leaves the connection,
+                                // including the handoff of any disconnected commit.
+                                let stream = http2_prior_knowledge.then(|| TaskGuard::new(
+                                    Arc::clone(&state.config.control.background_tasks),
+                                    Arc::clone(&state.config.control.drained),
+                                ));
+                                let state = Arc::clone(&state);
+                                async move {
+                                    let _stream = stream;
+                                    handle_request(request, state).await
+                                }
                             });
                             let io = TokioIo::new(stream);
                             // Serve until the connection ends, the server
@@ -1002,9 +1127,7 @@ impl HttpServer {
                     }
                 }
             }
-        });
-        self.adopt_listener(task, Some(port));
-        Ok(())
+        }
     }
 
     /// Keep `task` as this server's listener, or abort it when a concurrent
@@ -1137,6 +1260,22 @@ struct ConnectionGuard {
     drained: Arc<Notify>,
 }
 
+impl ConnectionGuard {
+    // Give runnable accept tasks a chance before handling a first request.
+    // Keep yielding only while the connection count grows. Limit the work
+    // even if clients keep arriving. There is no timer or minimum batch.
+    async fn yield_to_accepts(&self, mut previous: usize) {
+        for _ in 0..MAX_ACCEPT_TASKS {
+            tokio::task::yield_now().await;
+            let live = self.counter.load(Ordering::Relaxed);
+            if live <= previous {
+                break;
+            }
+            previous = live;
+        }
+    }
+}
+
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::AcqRel);
@@ -1168,6 +1307,9 @@ impl Drop for TaskGuard {
 /// itself tracked by the server drain counter.
 struct FileCloseGuard {
     handle: Option<Arc<dyn FileHandle>>,
+    // A disconnect frees the socket before a slow driver frees the handle.
+    // Keep its slot even if cleanup passes to a different task.
+    download_slot: Option<OwnedSemaphorePermit>,
     background_tasks: Arc<AtomicUsize>,
     drained: Arc<Notify>,
 }
@@ -1176,6 +1318,7 @@ impl FileCloseGuard {
     fn new(handle: Arc<dyn FileHandle>, control: &RuntimeControl) -> Self {
         Self {
             handle: Some(handle),
+            download_slot: None,
             background_tasks: Arc::clone(&control.background_tasks),
             drained: Arc::clone(&control.drained),
         }
@@ -1190,31 +1333,45 @@ impl FileCloseGuard {
             return Ok(());
         };
         let result = handle.close().await;
-        if result.is_ok() {
+        // A download reports even a failed close to the client. The
+        // driver may already have consumed the handle on that error.
+        if result.is_ok() || self.download_slot.is_some() {
             self.handle = None;
         }
         result
+    }
+
+    // Empty and conditional GETs have no body producer. Keep the original
+    // close running if the request times out before the headers are sent.
+    async fn close_before_headers(mut self) -> Result<(), RequestError> {
+        self.spawn_close()
+            .ok_or_else(RequestError::server_closing)?
+            .await
+            .map_err(|_| RequestError::Fs(FsError::backend("file close task failed")))?
+            .map_err(RequestError::Fs)
+    }
+
+    fn spawn_close(&mut self) -> Option<tokio::task::JoinHandle<mount_rs_core::Result<()>>> {
+        let handle = self.handle.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let background_tasks = Arc::clone(&self.background_tasks);
+        let drained = Arc::clone(&self.drained);
+        // Reserve the drain slot before handing the task to Tokio.  If the
+        // request and the server close race, close() must see this cleanup
+        // even while the spawned future is still waiting in the scheduler.
+        let task = TaskGuard::new(background_tasks, drained);
+        let slot = self.download_slot.take();
+        Some(runtime.spawn(async move {
+            let _task = task;
+            let _slot = slot;
+            handle.close().await
+        }))
     }
 }
 
 impl Drop for FileCloseGuard {
     fn drop(&mut self) {
-        let Some(handle) = self.handle.take() else {
-            return;
-        };
-        let background_tasks = Arc::clone(&self.background_tasks);
-        let drained = Arc::clone(&self.drained);
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        // Reserve the drain slot before handing the task to Tokio.  If the
-        // request and the server close race, close() must see this cleanup
-        // even while the spawned future is still waiting in the scheduler.
-        let task = TaskGuard::new(background_tasks, drained);
-        runtime.spawn(async move {
-            let _task = task;
-            let _ = handle.close().await;
-        });
+        drop(self.spawn_close());
     }
 }
 
@@ -1373,26 +1530,26 @@ impl RequestError {
 }
 
 #[derive(Debug)]
-enum Route {
+enum Route<'a> {
     Health {
         readiness: bool,
     },
     Discovery,
     File {
-        drive: String,
+        drive: Cow<'a, str>,
         path: String,
     },
     Entries {
-        drive: String,
+        drive: Cow<'a, str>,
         path: String,
     },
     Metadata {
-        drive: String,
+        drive: Cow<'a, str>,
         path: String,
         kind: String,
     },
     Operation {
-        drive: String,
+        drive: Cow<'a, str>,
         operation: String,
     },
 }
@@ -1613,6 +1770,8 @@ async fn handle_request(
     ))
 }
 
+const FILE_ROUTE: &str = "/v1/drives/{id}/fs/{path}";
+
 /// The template of the route a request path names and, when the path names
 /// a configured drive, that drive's id. Decoding follows `parse_route`, so
 /// a request is labelled as it is routed.
@@ -1627,7 +1786,7 @@ fn describe_route<'a>(
     let Ok(segments) = decode_uri_segments(path) else {
         return ("invalid", None);
     };
-    let segment = |index: usize| segments.get(index).map(String::as_str);
+    let segment = |index: usize| segments.get(index).map(|s| s.as_ref());
     if segments.len() == 1 {
         return match segment(0) {
             Some("healthz") => ("/healthz", None),
@@ -1642,7 +1801,7 @@ fn describe_route<'a>(
         return ("/v1/drives", None);
     };
     let route = match (segment(3), segments.len()) {
-        (Some("fs"), _) => "/v1/drives/{id}/fs/{path}",
+        (Some("fs"), _) => FILE_ROUTE,
         (Some("entries"), _) => "/v1/drives/{id}/entries/{path}",
         (Some("stat"), _) => "/v1/drives/{id}/stat/{path}",
         (Some("lstat"), _) => "/v1/drives/{id}/lstat/{path}",
@@ -1678,6 +1837,8 @@ struct ObservedRequest {
     received: Arc<AtomicU64>,
     status: Option<u16>,
     sent: u64,
+    expected: Option<u64>,
+    body_error: Option<DownloadOutcome>,
     from_peer: bool,
 }
 
@@ -1713,6 +1874,8 @@ impl ObservedRequest {
             received,
             status: None,
             sent: 0,
+            expected: None,
+            body_error: None,
             from_peer,
         }))
     }
@@ -1724,13 +1887,25 @@ impl ObservedRequest {
             return response;
         };
         observed.status = Some(response.status().as_u16());
+        if observed.method == Method::GET
+            && observed.route == FILE_ROUTE
+            && matches!(
+                response.status(),
+                StatusCode::OK | StatusCode::PARTIAL_CONTENT
+            )
+        {
+            observed.expected = response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|length| length.to_str().ok()?.parse().ok());
+        }
         response.map(|inner| ObservedResponseBody { inner, observed }.boxed_unsync())
     }
 }
 
 impl Drop for ObservedRequest {
     fn drop(&mut self) {
-        self.log.record(&AccessRecord {
+        let record = AccessRecord {
             request_id: self.id.to_str().unwrap_or(""),
             method: self.method.as_str(),
             route: self.route,
@@ -1740,7 +1915,17 @@ impl Drop for ObservedRequest {
             bytes_in: self.received.load(Ordering::Relaxed),
             bytes_out: self.sent,
             from_peer: self.from_peer,
-        });
+        };
+        if let Some(expected) = self.expected {
+            let outcome = self.body_error.unwrap_or(if self.sent == expected {
+                DownloadOutcome::Complete
+            } else {
+                DownloadOutcome::Incomplete
+            });
+            self.log.record_download(&record, expected, outcome);
+        } else {
+            self.log.record(&record);
+        }
     }
 }
 
@@ -1793,10 +1978,23 @@ impl HttpBodyTrait for ObservedResponseBody {
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let frame = Pin::new(&mut self.inner).poll_frame(context);
-        if let Poll::Ready(Some(Ok(frame))) = &frame
-            && let Some(data) = frame.data_ref()
-        {
-            self.observed.sent += data.len() as u64;
+        match &frame {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    self.observed.sent += data.len() as u64;
+                }
+            }
+            Poll::Ready(Some(Err(error))) => {
+                let timed_out = error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut);
+                self.observed.body_error = Some(if timed_out {
+                    DownloadOutcome::TimedOut
+                } else {
+                    DownloadOutcome::BodyError
+                });
+            }
+            _ => {}
         }
         frame
     }
@@ -1858,19 +2056,139 @@ async fn handle_request_instrumented(
     Ok(handle_request_with_timeout(request, state).await)
 }
 
+// If the peer goes away with a commit in progress, dropping the
+// driver's future can leave the drive unable to tell whether the
+// revision was published. Keep polling *that same call* with its
+// original timeout, path lock, byte reservation and admission slot.
+// Never restart a request or finish receiving an abandoned upload.
+#[derive(Default)]
+struct Publication(AtomicU8);
+
+impl Publication {
+    const IDLE: u8 = 0;
+    const STARTED: u8 = 1;
+    const DISCONNECTED: u8 = 2;
+
+    fn disconnected(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::DISCONNECTED
+    }
+
+    // An open for writing can truncate a symlink's target, and each
+    // handle write can publish separately. Finish the submitted change
+    // but never take another piece of an abandoned upload, even if the
+    // piece is buffered. Only the drain task sees this error.
+    fn check_upload(&self) -> Result<(), RequestError> {
+        if self.disconnected() {
+            Err(RequestError::bad_request("upload cancelled"))
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn submit<T>(
+        &self,
+        config: &RequestConfig,
+        call: impl Future<Output = mount_rs_core::Result<T>>,
+    ) -> Result<T, RequestError> {
+        // A streamed PUT has no overall deadline. Include any slot wait
+        // in the original budget for the commit itself.
+        let result = tokio::time::timeout(config.request_timeout, async {
+            let _slot = reserve_budget(config, &config.publications, 1).await?;
+            self.0.store(Self::STARTED, Ordering::Release);
+            call.await.map_err(RequestError::Fs)
+        })
+        .await;
+        let _ = self.0.compare_exchange(
+            Self::STARTED,
+            Self::IDLE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        result.map_err(|_| RequestError::request_timeout())?
+    }
+}
+
+struct PendingPublication<'a, F: Future<Output = Response<HttpBody>> + Send + 'static> {
+    request: Option<Pin<Box<F>>>,
+    publication: Arc<Publication>,
+    control: &'a RuntimeControl,
+}
+
+impl<F: Future<Output = Response<HttpBody>> + Send + 'static> Drop for PendingPublication<'_, F> {
+    fn drop(&mut self) {
+        let Some(request) = self.request.take() else {
+            return;
+        };
+        // Do not poll a future again if its own poll panicked.
+        if std::thread::panicking()
+            || self.publication.0.load(Ordering::Acquire) != Publication::STARTED
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.publication
+            .0
+            .store(Publication::DISCONNECTED, Ordering::Release);
+        // Reserve before spawning, while the listener still counts the
+        // connection. Shutdown must see this even before the next poll.
+        let task = TaskGuard::new(
+            Arc::clone(&self.control.background_tasks),
+            Arc::clone(&self.control.drained),
+        );
+        runtime.spawn(async move {
+            let _task = task;
+            drop(request.await);
+        });
+    }
+}
+
 async fn handle_request_with_timeout(
     request: Request<HttpBody>,
     state: Arc<AppState>,
+) -> Response<HttpBody> {
+    if state.handler.is_some()
+        || !matches!(
+            *request.method(),
+            Method::PUT | Method::DELETE | Method::POST
+        )
+    {
+        return timed_request(request, state, None).await;
+    }
+    let publication = Arc::new(Publication::default());
+    let mut pending = PendingPublication {
+        request: Some(Box::pin(timed_request(
+            request,
+            Arc::clone(&state),
+            Some(publication.clone()),
+        ))),
+        publication,
+        control: &state.config.control,
+    };
+    let response = pending
+        .request
+        .as_mut()
+        .expect("request not yet returned")
+        .await;
+    pending.request = None;
+    response
+}
+
+async fn timed_request(
+    request: Request<HttpBody>,
+    state: Arc<AppState>,
+    publication: Option<Arc<Publication>>,
 ) -> Response<HttpBody> {
     // A streamed upload may take far longer than one request timeout. Its
     // body, drive writes and publication each have to make progress within
     // the timeout instead.
     if streams_upload(&request, state.config.max_request_bytes) {
-        return handle_request_uninstrumented(request, state).await;
+        return handle_request_uninstrumented(request, state, publication.as_deref()).await;
     }
     match tokio::time::timeout(
         state.config.request_timeout,
-        handle_request_uninstrumented(request, state),
+        handle_request_uninstrumented(request, state, publication.as_deref()),
     )
     .await
     {
@@ -1882,6 +2200,7 @@ async fn handle_request_with_timeout(
 async fn handle_request_uninstrumented(
     request: Request<HttpBody>,
     state: Arc<AppState>,
+    publication: Option<&Publication>,
 ) -> Response<HttpBody> {
     if state.config.control.closing.load(Ordering::Acquire) != 0 {
         return error_response(RequestError::server_closing());
@@ -1936,7 +2255,6 @@ async fn handle_request_uninstrumented(
         .registry
         .get(drive_id)
         .filter(|drive| authorized(&parts.headers, drive))
-        .cloned()
     else {
         return refuse(body, RequestError::unauthorized(), &state.config.control).await;
     };
@@ -1949,17 +2267,7 @@ async fn handle_request_uninstrumented(
 
     let result = match route {
         Route::File { path, .. } => {
-            let kill = parts.extensions.get::<ConnectionKill>().cloned();
-            handle_file(
-                parts.method,
-                parts.headers,
-                body,
-                drive,
-                path,
-                state.config.clone(),
-                kill,
-            )
-            .await
+            handle_file(parts, body, drive, path, &state.config, publication).await
         }
         Route::Metadata { path, kind, .. } => {
             handle_metadata(parts.method, drive, path, kind).await
@@ -1971,12 +2279,20 @@ async fn handle_request_uninstrumented(
                 parts.uri.query(),
                 drive,
                 path,
-                state.config.clone(),
+                &state.config,
             )
             .await
         }
         Route::Operation { operation, .. } => {
-            handle_operation(parts.method, body, drive, operation, state.config.clone()).await
+            handle_operation(
+                parts.method,
+                body,
+                drive,
+                operation,
+                &state.config,
+                publication,
+            )
+            .await
         }
         Route::Discovery | Route::Health { .. } => unreachable!(),
     };
@@ -1985,7 +2301,7 @@ async fn handle_request_uninstrumented(
 
 async fn handle_metadata(
     method: Method,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     path: String,
     kind: String,
 ) -> Result<Response<HttpBody>, RequestError> {
@@ -1993,24 +2309,14 @@ async fn handle_metadata(
         return Err(RequestError::method_not_allowed("GET, HEAD"));
     }
     let payload = match kind.as_str() {
-        "stat" => serde_json::to_vec(&drive.driver().stat(&path).await.map_err(RequestError::Fs)?),
-        "lstat" => serde_json::to_vec(
-            &drive
-                .driver()
-                .lstat(&path)
-                .await
-                .map_err(RequestError::Fs)?,
-        ),
-        "statfs" => serde_json::to_vec(
-            &drive
-                .driver()
-                .statfs(&path)
-                .await
-                .map_err(RequestError::Fs)?,
-        ),
+        "stat" => serde_json::to_vec(&drive.driver.stat(&path).await.map_err(RequestError::Fs)?),
+        "lstat" => serde_json::to_vec(&drive.driver.lstat(&path).await.map_err(RequestError::Fs)?),
+        "statfs" => {
+            serde_json::to_vec(&drive.driver.statfs(&path).await.map_err(RequestError::Fs)?)
+        }
         "readlink" => serde_json::to_vec(
             &drive
-                .driver()
+                .driver
                 .readlink(&path)
                 .await
                 .map_err(RequestError::Fs)?,
@@ -2092,28 +2398,32 @@ fn handle_health(
 }
 
 async fn handle_file(
-    method: Method,
-    headers: hyper::HeaderMap,
+    parts: hyper::http::request::Parts,
     body: HttpBody,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     path: String,
-    config: RequestConfig,
-    kill: Option<ConnectionKill>,
+    config: &RequestConfig,
+    publication: Option<&Publication>,
 ) -> Result<Response<HttpBody>, RequestError> {
-    match method {
-        Method::GET | Method::HEAD => {
+    match (parts.method, publication) {
+        (method @ (Method::GET | Method::HEAD), _) => {
+            let kill = parts.extensions.get::<ConnectionKill>().cloned();
             handle_file_read(
                 method == Method::HEAD,
-                &headers,
+                &parts.headers,
                 drive,
                 path,
-                config.clone(),
+                config,
                 kill,
             )
             .await
         }
-        Method::PUT => handle_file_write(&headers, body, drive, path, config).await,
-        Method::DELETE => handle_file_delete(&headers, drive, path, config).await,
+        (Method::PUT, Some(publication)) => {
+            handle_file_write(&parts.headers, body, drive, path, config, publication).await
+        }
+        (Method::DELETE, Some(publication)) => {
+            handle_file_delete(&parts.headers, drive, path, config, publication).await
+        }
         _ => Err(RequestError::method_not_allowed("GET, HEAD, PUT, DELETE")),
     }
 }
@@ -2121,32 +2431,59 @@ async fn handle_file(
 async fn handle_file_read(
     head: bool,
     headers: &hyper::HeaderMap,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     path: String,
-    config: RequestConfig,
+    config: &RequestConfig,
     kill: Option<ConnectionKill>,
 ) -> Result<Response<HttpBody>, RequestError> {
-    let lstat = drive
-        .driver()
-        .lstat(&path)
-        .await
-        .map_err(RequestError::Fs)?;
-    let stats = if lstat.is_symbolic_link() {
-        drive.driver().stat(&path).await.map_err(RequestError::Fs)?
+    // A one-frame read can return its bytes, size and validator together.
+    // Keep ranges and preconditions on the normal path so a request for
+    // headers or a slice never forces a full read. Leave directory and
+    // other requests free to proceed when all download slots are in use.
+    if !head
+        && !headers.contains_key(header::RANGE)
+        && !conditional::is_conditional(headers)
+        && let Some(file) = try_file_snapshot(drive, &path, config).await?
+    {
+        let length = file.stats.size;
+        if !file.stats.is_file()
+            || file.bytes.len() > config.read_chunk_bytes
+            || file.bytes.len() as u64 != length
+        {
+            return Err(RequestError::Fs(FsError::backend("invalid file snapshot")));
+        }
+        let etag = conditional::entity_tag(&file.stats, file.content_tag);
+        return file_response(StatusCode::OK, length, &etag)
+            .body(full_body(Bytes::from(file.bytes)))
+            .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")));
+    }
+    let (stats, head_tag) = if head {
+        // HEAD consumes no download slot. Ask for both headers in one
+        // lookup so a concurrent PUT cannot mix size and entity tag.
+        drive
+            .driver
+            .stat_with_content_tag(&path)
+            .await
+            .map_err(RequestError::Fs)?
     } else {
-        lstat
+        let lstat = drive.driver.lstat(&path).await.map_err(RequestError::Fs)?;
+        let stats = if lstat.is_symbolic_link() {
+            drive.driver.stat(&path).await.map_err(RequestError::Fs)?
+        } else {
+            lstat
+        };
+        (stats, None)
     };
     if stats.is_directory() {
-        let entries = list_directory(&drive, &path, config.max_directory_entries).await?;
-        let payload = serde_json::to_vec(&DirectoryPayload {
-            path: &path,
-            stats: &stats,
-            entries,
-        })
-        .map_err(|_| RequestError::Fs(FsError::backend("failed to encode directory metadata")))?;
-        if payload.len() > config.max_response_bytes {
-            return Err(RequestError::response_too_large());
-        }
+        let entries = list_directory(drive, &path, config.max_directory_entries).await?;
+        let payload = listing_json(
+            &DirectoryPayload {
+                path: &path,
+                stats: &stats,
+                entries,
+            },
+            config.max_response_bytes,
+        )?;
         return Ok(json_response(StatusCode::OK, Bytes::from(payload), head));
     }
     if stats.file_type() != FileType::File && stats.file_type() != FileType::Symlink {
@@ -2160,20 +2497,30 @@ async fn handle_file_read(
 
     // Bind representation metadata to the same open inode as the body. Path
     // metadata above only selects directory/special handling and can race rename.
-    let mut opened = if head {
+    let opened = if head {
         None
     } else {
-        Some(FileCloseGuard::new(
+        let slot = reserve_budget(config, &config.download_handles, 1).await?;
+        let mut guard = FileCloseGuard::new(
             drive
-                .driver()
+                .driver
                 .open(&path, "r", 0)
                 .await
                 .map_err(RequestError::Fs)?,
             &config.control,
-        ))
+        );
+        guard.download_slot = Some(slot);
+        Some(guard)
     };
     let stats = if let Some(guard) = &opened {
-        let stats = guard.handle().stat().await.map_err(RequestError::Fs)?;
+        // A single inode can be replaced in place between two response
+        // frames. Bind the length, ETag and every range to the same bytes
+        // on providers that can retain a version without delaying writers.
+        let handle = guard.handle();
+        let stats = match handle.pin_read_version().await.map_err(RequestError::Fs)? {
+            Some(stats) => stats,
+            None => handle.stat().await.map_err(RequestError::Fs)?,
+        };
         if !stats.is_file() {
             return Err(RequestError::Fs(FsError::new(if stats.is_directory() {
                 ErrorCode::Eisdir
@@ -2186,14 +2533,22 @@ async fn handle_file_read(
         stats
     };
     let content = match &opened {
-        Some(guard) => guard.handle().content_tag().await,
-        None => drive.driver().content_tag(&path).await,
-    }
-    .map_err(RequestError::Fs)?;
+        Some(guard) => guard
+            .handle()
+            .content_tag()
+            .await
+            .map_err(RequestError::Fs)?,
+        None => head_tag,
+    };
     let etag = conditional::entity_tag(&stats, content);
     match conditional::evaluate(headers, &Current::Tagged(etag.clone()), true) {
         Outcome::Proceed => {}
-        Outcome::NotModified => return Ok(not_modified(&etag)),
+        Outcome::NotModified => {
+            if let Some(guard) = opened {
+                guard.close_before_headers().await?;
+            }
+            return Ok(not_modified(&etag));
+        }
         Outcome::Failed => return Err(RequestError::precondition_failed()),
     }
 
@@ -2225,12 +2580,7 @@ async fn handle_file_read(
         None => (0, stats.size, StatusCode::OK, None),
     };
 
-    let mut builder = Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(header::CONTENT_LENGTH, length.to_string())
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::ETAG, &etag);
+    let mut builder = file_response(status, length, &etag);
     if let Some(content_range) = content_range {
         builder = builder.header(header::CONTENT_RANGE, content_range);
     }
@@ -2240,23 +2590,58 @@ async fn handle_file_read(
             .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")));
     }
 
-    let handle = opened
-        .as_mut()
-        .expect("GET opened handle")
-        .handle
-        .take()
-        .expect("GET handle ownership");
+    let guard = opened.expect("GET opened handle");
+    if length == 0 {
+        // No frame to delay. Resolve the close before sending a success.
+        guard.close_before_headers().await?;
+        return builder
+            .body(empty_body())
+            .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")));
+    }
     builder
         .body(stream_file(
-            handle,
+            guard,
             start,
             length,
             config.read_chunk_bytes,
             config.request_timeout,
             kill,
-            config.control,
+            config.control.clone(),
         ))
         .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")))
+}
+
+async fn try_file_snapshot(
+    drive: &DriveConfig,
+    path: &str,
+    config: &RequestConfig,
+) -> Result<Option<mount_rs_core::FileReadSnapshot>, RequestError> {
+    let Ok(_slot) = Arc::clone(&config.download_handles).try_acquire_owned() else {
+        return Ok(None);
+    };
+    // The outer request timeout bounds this read. A stalled provider
+    // should also release the slot as soon as shutdown begins. Only join
+    // the notification queue if the first poll actually needs to wait.
+    let shutdown = config.control.shutdown.notified();
+    if config.control.closing.load(Ordering::Acquire) != 0 {
+        return Err(RequestError::server_closing());
+    }
+    tokio::select! {
+        biased;
+        result = drive.driver.read_file_snapshot(path, config.read_chunk_bytes) => {
+            result.map_err(RequestError::Fs)
+        }
+        () = shutdown => Err(RequestError::server_closing()),
+    }
+}
+
+fn file_response(status: StatusCode, length: u64, etag: &str) -> hyper::http::response::Builder {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, length.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::ETAG, etag)
 }
 
 /// Replace a file with the request body, in one step.
@@ -2274,49 +2659,56 @@ async fn handle_file_read(
 async fn handle_file_write(
     headers: &hyper::HeaderMap,
     body: HttpBody,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     path: String,
-    config: RequestConfig,
+    config: &RequestConfig,
+    publication: &Publication,
 ) -> Result<Response<HttpBody>, RequestError> {
-    let preconditions = Preconditions::new(headers, &drive, &path);
+    let mut trace = RequestTrace::new("http", "file_write");
+    let preconditions = Preconditions::new(headers, drive, &path);
     // Refuse before receiving a body that could not be published. The
     // preconditions are checked again, under the path's write lock, just
     // before publishing.
-    preconditions
-        .check(drive.driver().as_ref(), &config)
-        .await?;
+    preconditions.check(drive.driver.as_ref(), config).await?;
     let declared = declared_length(headers);
-    let (source, permit) = if declared
-        .is_some_and(|length| length > config.max_request_bytes as u64)
-    {
-        // Streaming holds one write buffer, not the body.
-        let permit = reserve_upload_budget(&config, config.stream_buffer()).await?;
-        (
-            UploadSource::Stream(StreamedUpload::new(Vec::new(), body)),
-            permit,
-        )
-    } else {
-        // An upload with no declared length may grow to the request limit
-        // before it is known to need streaming.
-        let declared = declared.map(|length| length as usize);
-        let permit =
-            reserve_upload_budget(&config, declared.unwrap_or(config.max_request_bytes)).await?;
-        match read_body_or_spill(body, declared.unwrap_or(0), &config).await? {
-            Received::Whole(data) => (UploadSource::Whole(data), permit),
-            Received::Spilled { prefix, body } => (
-                UploadSource::Stream(StreamedUpload::new(prefix, body)),
+    let (source, permit) =
+        if declared.is_some_and(|length| length > config.max_request_bytes as u64) {
+            // Streaming holds one write buffer, not the body.
+            let permit = reserve_upload_budget(config, config.stream_buffer()).await?;
+            (
+                UploadSource::Stream(StreamedUpload::new(Vec::new(), body, declared)),
                 permit,
-            ),
-        }
-    };
+            )
+        } else {
+            // An upload with no declared length may grow to the request limit
+            // before it is known to need streaming.
+            let declared = declared.map(|length| length as usize);
+            let permit =
+                reserve_upload_budget(config, declared.unwrap_or(config.max_request_bytes)).await?;
+            trace.stage("reserved", format_args!(""));
+            (read_body_or_spill(body, declared, config).await?, permit)
+        };
+    trace.stage("received", format_args!(""));
     if config.control.closing.load(Ordering::Acquire) != 0 {
         return Err(RequestError::server_closing());
     }
-    let (written, lock) =
-        publish_upload(drive.driver(), &path, source, &preconditions, &config).await?;
+    let (written, lock) = publish_upload(
+        drive.driver(),
+        &path,
+        source,
+        &preconditions,
+        config,
+        publication,
+    )
+    .await?;
     drop(permit);
+    if publication.disconnected() {
+        // Nobody can use the response. Do not start an ETag lookup.
+        return Ok(empty_response(StatusCode::OK));
+    }
+    trace.stage("published", format_args!("bytes={written}"));
     // Read under the lock, so the tag is of this write and not a later one.
-    let etag = match current_state(drive.driver().as_ref(), &path, &config).await {
+    let etag = match current_state(drive.driver.as_ref(), &path, config).await {
         Ok(Current::Tagged(etag)) => Some(etag),
         _ => None,
     };
@@ -2330,6 +2722,7 @@ async fn handle_file_write(
     if let Some(value) = etag.and_then(|etag| header::HeaderValue::from_str(&etag).ok()) {
         response.headers_mut().insert(header::ETAG, value);
     }
+    trace.finish(format_args!("bytes={written}"));
     Ok(response)
 }
 
@@ -2337,16 +2730,14 @@ async fn handle_file_write(
 /// checking them and publishing one step for HTTP requests.
 struct Preconditions<'a> {
     headers: &'a hyper::HeaderMap,
-    drive: &'a str,
-    path: &'a str,
+    target: Arc<WriteTarget>,
 }
 
 impl<'a> Preconditions<'a> {
-    fn new(headers: &'a hyper::HeaderMap, drive: &'a DriveConfig, path: &'a str) -> Self {
+    fn new(headers: &'a hyper::HeaderMap, drive: &DriveConfig, path: &str) -> Self {
         Self {
             headers,
-            drive: &drive.id,
-            path,
+            target: write_target(&drive.id, path),
         }
     }
 
@@ -2359,7 +2750,7 @@ impl<'a> Preconditions<'a> {
         if !conditional::is_conditional(self.headers) {
             return Ok(());
         }
-        let current = current_state(driver, self.path, config).await?;
+        let current = current_state(driver, &self.target.path, config).await?;
         match conditional::evaluate(self.headers, &current, false) {
             Outcome::Proceed => Ok(()),
             Outcome::NotModified | Outcome::Failed => Err(RequestError::precondition_failed()),
@@ -2373,10 +2764,10 @@ impl<'a> Preconditions<'a> {
         &self,
         driver: &dyn FsDriver,
         config: &RequestConfig,
-    ) -> Result<TurnLockGuard<'static, ()>, RequestError> {
+    ) -> Result<TurnLockGuard<'_, ()>, RequestError> {
         let lock = tokio::time::timeout(
             positive_duration(config.request_timeout),
-            write_lock(self.drive, self.path).lock(),
+            self.target.gate.lock(),
         )
         .await
         .map_err(|_| RequestError::request_timeout())?;
@@ -2385,16 +2776,53 @@ impl<'a> Preconditions<'a> {
     }
 }
 
-/// One of a fixed set of locks, chosen by drive and path. Unrelated paths
-/// that share one only wait for each other's publication.
-fn write_lock(drive: &str, path: &str) -> &'static TurnLock<()> {
-    use std::hash::{Hash, Hasher};
-    const LOCKS: usize = 1024;
-    static WRITE_LOCKS: OnceLock<Vec<TurnLock<()>>> = OnceLock::new();
-    let table = WRITE_LOCKS.get_or_init(|| (0..LOCKS).map(|_| TurnLock::new(())).collect());
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (drive, path).hash(&mut hasher);
-    &table[(hasher.finish() % LOCKS as u64) as usize]
+/// Only writers to the same drive and path share a publication gate.
+/// The last request drops the gate and its strings, even on cancellation.
+struct WriteTarget {
+    drive: String,
+    path: String,
+    gate: TurnLock<()>,
+}
+
+#[derive(Default)]
+struct WriteBucket(TurnCell<Vec<Weak<WriteTarget>>>);
+
+impl WriteBucket {
+    // Hold the bucket only for lookup and insertion, never across driver I/O.
+    fn target(&self, drive: &str, path: &str) -> Arc<WriteTarget> {
+        let mut entries = self.0.lock_recovered();
+        let mut found = None;
+        entries.retain(|entry| {
+            let Some(target) = entry.upgrade() else {
+                return false;
+            };
+            if target.drive == drive && target.path == path {
+                found = Some(target);
+            }
+            true
+        });
+        found.unwrap_or_else(|| {
+            let target = Arc::new(WriteTarget {
+                drive: drive.to_owned(),
+                path: path.to_owned(),
+                gate: TurnLock::new(()),
+            });
+            entries.push(Arc::downgrade(&target));
+            target
+        })
+    }
+}
+
+fn write_target(drive: &str, path: &str) -> Arc<WriteTarget> {
+    use std::hash::{BuildHasher, RandomState};
+    static WRITE_LOCKS: OnceLock<(RandomState, Vec<WriteBucket>)> = OnceLock::new();
+    let (hasher, table) = WRITE_LOCKS.get_or_init(|| {
+        (
+            RandomState::new(),
+            (0..1024).map(|_| WriteBucket::default()).collect(),
+        )
+    });
+    table[hasher.hash_one((drive, path)) as usize % table.len()].target(drive, path)
 }
 
 /// What a write's preconditions are evaluated against: the file the path
@@ -2408,16 +2836,11 @@ async fn current_state(
         matches!(error, RequestError::Fs(error)
             if matches!(error.code, ErrorCode::Enoent | ErrorCode::Enotdir))
     };
-    let stats = match bounded(config, driver.stat(path)).await {
-        Ok(stats) => stats,
-        Err(error) if missing(&error) => return Ok(Current::Missing),
-        Err(error) => return Err(error),
-    };
-    if !stats.is_file() {
-        return Ok(Current::Untagged);
-    }
-    match bounded(config, driver.content_tag(path)).await {
-        Ok(content) => Ok(Current::Tagged(conditional::entity_tag(&stats, content))),
+    match bounded(config, driver.stat_with_content_tag(path)).await {
+        Ok((stats, content)) if stats.is_file() => {
+            Ok(Current::Tagged(conditional::entity_tag(&stats, content)))
+        }
+        Ok(_) => Ok(Current::Untagged),
         Err(error) if missing(&error) => Ok(Current::Missing),
         Err(error) => Err(error),
     }
@@ -2440,37 +2863,44 @@ enum UploadSource {
     Stream(StreamedUpload),
 }
 
-enum Received {
-    Whole(Vec<u8>),
-    Spilled { prefix: Vec<u8>, body: HttpBody },
-}
-
 /// Receive a body of up to `max_request_bytes`, or return what arrived so
 /// far with the rest of the body once it outgrows that.
 async fn read_body_or_spill(
     mut body: HttpBody,
-    expected_bytes: usize,
+    expected_bytes: Option<usize>,
     config: &RequestConfig,
-) -> Result<Received, RequestError> {
-    let mut bytes = Vec::with_capacity(expected_bytes.min(config.max_request_bytes));
+) -> Result<UploadSource, RequestError> {
+    let mut bytes = Vec::with_capacity(expected_bytes.unwrap_or(0));
     while let Some(frame) = next_upload_frame(&mut body, config).await? {
         let Ok(data) = frame.into_data() else {
             continue;
         };
-        bytes.extend_from_slice(&data);
-        if bytes.len() as u64 > config.max_upload_bytes {
+        let total = bytes.len().saturating_add(data.len());
+        if total as u64 > config.max_upload_bytes {
             drop(bytes);
             discard_body(body, &config.control).await;
             return Err(RequestError::body_too_large());
         }
-        if bytes.len() > config.max_request_bytes {
-            return Ok(Received::Spilled {
-                prefix: bytes,
-                body,
-            });
+        // Alternate transports can supply frames independently of the
+        // declared length, which is also this request's memory reservation.
+        if expected_bytes.is_some_and(|n| total > n) {
+            return Err(upload_length_mismatch());
         }
+        if total > config.max_request_bytes {
+            let mut stream = StreamedUpload::new(bytes, body, None);
+            stream.frame = data;
+            return Ok(UploadSource::Stream(stream));
+        }
+        append_bounded(&mut bytes, &data, config.max_request_bytes);
     }
-    Ok(Received::Whole(bytes))
+    if expected_bytes.is_some_and(|n| n != bytes.len()) {
+        return Err(upload_length_mismatch());
+    }
+    Ok(UploadSource::Whole(bytes))
+}
+
+fn upload_length_mismatch() -> RequestError {
+    RequestError::bad_request("upload body does not match Content-Length")
 }
 
 /// The next frame of an upload body, which must arrive within the request
@@ -2501,7 +2931,11 @@ async fn bounded<T>(
 struct StreamedUpload {
     /// Received but not yet handed out, or the piece last handed out.
     pending: Vec<u8>,
+    /// Unconsumed bytes of the current frame. A frame may cross several
+    /// write buffers, particularly when another transport supplies the body.
+    frame: Bytes,
     body: HttpBody,
+    expected: Option<u64>,
     /// Bytes handed out before `pending`.
     offset: u64,
     /// `pending` is the piece last handed out.
@@ -2510,10 +2944,12 @@ struct StreamedUpload {
 }
 
 impl StreamedUpload {
-    fn new(prefix: Vec<u8>, body: HttpBody) -> Self {
+    fn new(prefix: Vec<u8>, body: HttpBody, expected: Option<u64>) -> Self {
         Self {
             pending: prefix,
+            frame: Bytes::new(),
             body,
+            expected,
             offset: 0,
             handed: false,
             finished: false,
@@ -2521,7 +2957,10 @@ impl StreamedUpload {
     }
 
     fn whole(data: Vec<u8>) -> Self {
-        Self::new(data, empty_body())
+        Self {
+            finished: true,
+            ..Self::new(data, empty_body(), None)
+        }
     }
 
     /// The next piece of the upload, of about one write buffer, or `None`
@@ -2533,10 +2972,22 @@ impl StreamedUpload {
             self.handed = false;
         }
         let buffer = config.stream_buffer();
-        self.pending
-            .reserve(buffer.saturating_sub(self.pending.len()));
+        if !self.finished && self.pending.capacity() < buffer {
+            self.pending.reserve_exact(buffer - self.pending.len());
+        }
         while !self.finished && self.pending.len() < buffer {
+            if !self.frame.is_empty() {
+                let count = self.frame.len().min(buffer - self.pending.len());
+                self.pending.extend_from_slice(&self.frame.split_to(count));
+                continue;
+            }
             let Some(frame) = next_upload_frame(&mut self.body, config).await? else {
+                if self
+                    .expected
+                    .is_some_and(|n| n != self.offset + self.pending.len() as u64)
+                {
+                    return Err(upload_length_mismatch());
+                }
                 self.finished = true;
                 break;
             };
@@ -2550,7 +3001,10 @@ impl StreamedUpload {
                     discard_body(body, &config.control).await;
                     return Err(RequestError::body_too_large());
                 }
-                self.pending.extend_from_slice(&data);
+                if self.expected.is_some_and(|n| total > n) {
+                    return Err(upload_length_mismatch());
+                }
+                self.frame = data;
             }
         }
         if self.pending.is_empty() {
@@ -2567,10 +3021,11 @@ impl StreamedUpload {
         file: &dyn FileHandle,
         path: &str,
         config: &RequestConfig,
+        publication: &Publication,
     ) -> Result<u64, RequestError> {
         let mut offset = 0_u64;
         while let Some(piece) = self.next_piece(config).await? {
-            write_all_at(file, piece, offset, path, config).await?;
+            write_all_at(file, piece, offset, path, config, publication).await?;
             offset += piece.len() as u64;
         }
         Ok(offset)
@@ -2602,14 +3057,18 @@ async fn write_all_at(
     start: u64,
     path: &str,
     config: &RequestConfig,
+    publication: &Publication,
 ) -> Result<(), RequestError> {
     let mut written = 0;
     while written < data.len() {
-        let count = bounded(
-            config,
-            file.write(&data[written..], Some(start + written as u64)),
-        )
-        .await?;
+        let write = file.write(&data[written..], Some(start + written as u64));
+        let count = if file.write_requires_completion() {
+            let count = publication.submit(config, write).await?;
+            publication.check_upload()?;
+            count
+        } else {
+            bounded(config, write).await?
+        };
         if count == 0 || count > data.len() - written {
             return Err(RequestError::Fs(
                 FsError::new(ErrorCode::Eio)
@@ -2635,8 +3094,25 @@ async fn reserve_upload_budget(
     config: &RequestConfig,
     bytes: usize,
 ) -> Result<OwnedSemaphorePermit, RequestError> {
-    let units = upload_budget_units(bytes) as u32;
+    reserve_budget(
+        config,
+        &config.upload_budget,
+        upload_budget_units(bytes) as u32,
+    )
+    .await
+}
+
+async fn reserve_budget(
+    config: &RequestConfig,
+    budget: &Arc<Semaphore>,
+    units: u32,
+) -> Result<OwnedSemaphorePermit, RequestError> {
     let control = &config.control;
+    if control.closing.load(Ordering::Acquire) == 0
+        && let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(units)
+    {
+        return Ok(permit);
+    }
     let notified = control.shutdown.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
@@ -2647,8 +3123,8 @@ async fn reserve_upload_budget(
         _ = notified => Err(RequestError::server_closing()),
         // A streamed upload has no overall request timeout to end the wait.
         () = tokio::time::sleep(config.request_timeout) => Err(RequestError::request_timeout()),
-        permit = Arc::clone(&config.upload_budget).acquire_many_owned(units) => permit
-            .map_err(|_| RequestError::Fs(FsError::backend("upload budget unavailable"))),
+        permit = Arc::clone(budget).acquire_many_owned(units) => permit
+            .map_err(|_| RequestError::server_closing()),
     }
 }
 
@@ -2656,20 +3132,47 @@ async fn reserve_upload_budget(
 /// in one call when the body was received whole; a driver with a streamed
 /// whole-file write takes the body as it arrives; for any other the bytes go
 /// to a hidden sibling first.
-async fn publish_upload(
+async fn publish_upload<'a>(
     driver: Arc<dyn FsDriver>,
     path: &str,
     source: UploadSource,
-    preconditions: &Preconditions<'_>,
+    preconditions: &'a Preconditions<'_>,
     config: &RequestConfig,
-) -> Result<(usize, TurnLockGuard<'static, ()>), RequestError> {
+    publication: &Publication,
+) -> Result<(usize, TurnLockGuard<'a, ()>), RequestError> {
     if let UploadSource::Whole(data) = &source
         && driver.write_file_is_atomic()
     {
+        let mut trace = RequestTrace::new("http", "atomic_write");
         let lock = preconditions.lock(driver.as_ref(), config).await?;
-        bounded(config, driver.write_file(path, data)).await?;
+        trace.stage("locked", format_args!(""));
+        publication
+            .submit(config, driver.write_file(path, data))
+            .await?;
+        trace.finish(format_args!("bytes={}", data.len()));
         return Ok((data.len(), lock));
     }
+    // A staged upload owns a stream, a temporary file or several
+    // pending handle operations. Reserve their space only on this path.
+    Box::pin(publish_staged(
+        driver,
+        path,
+        source,
+        preconditions,
+        config,
+        publication,
+    ))
+    .await
+}
+
+async fn publish_staged<'a>(
+    driver: Arc<dyn FsDriver>,
+    path: &str,
+    source: UploadSource,
+    preconditions: &'a Preconditions<'_>,
+    config: &RequestConfig,
+    publication: &Publication,
+) -> Result<(usize, TurnLockGuard<'a, ()>), RequestError> {
     let existing = match bounded(config, driver.lstat(path)).await {
         Ok(stats) => Some(stats),
         Err(RequestError::Fs(error)) if error.code == ErrorCode::Enoent => None,
@@ -2683,15 +3186,7 @@ async fn publish_upload(
                     .with_path(path),
             ));
         }
-        if stats.is_symbolic_link() {
-            // Renaming over a link would replace the link, not what it
-            // names. Write through it in place, as before; this one case is
-            // not atomic.
-            let lock = preconditions.lock(driver.as_ref(), config).await?;
-            let written = write_through(driver.as_ref(), path, source, config).await?;
-            return Ok((written, lock));
-        }
-        if !stats.is_file() {
+        if !stats.is_file() && !stats.is_symbolic_link() {
             return Err(RequestError::Fs(
                 FsError::new(ErrorCode::Enxio)
                     .with_syscall("open")
@@ -2699,6 +3194,9 @@ async fn publish_upload(
             ));
         }
     }
+    // A streamed whole-file write follows the final link at commit.
+    // Opening its target with "w" here could truncate it before the
+    // first body frame, even if no commit is ever attempted.
     if let Some(write) = bounded(config, driver.begin_file_write(path)).await? {
         // The driver stores the body as it arrives and publishes it in one
         // step, without a sibling to write and rename.
@@ -2710,7 +3208,7 @@ async fn publish_upload(
         // As for a sibling: the body is stored, so check the preconditions
         // under the path's lock and publish while holding it.
         let lock = preconditions.lock(driver.as_ref(), config).await?;
-        let written = bounded(config, write.commit()).await?;
+        let written = publication.submit(config, write.commit()).await?;
         let written = usize::try_from(written).map_err(|_| {
             RequestError::Fs(
                 FsError::new(ErrorCode::Efbig)
@@ -2720,6 +3218,16 @@ async fn publish_upload(
         })?;
         return Ok((written, lock));
     }
+    if existing
+        .as_ref()
+        .is_some_and(|stats| stats.is_symbolic_link())
+    {
+        // Drivers without a streamed replacement still need the in-place
+        // fallback. A sibling rename would replace the link itself.
+        let lock = preconditions.lock(driver.as_ref(), config).await?;
+        let written = write_through(driver.as_ref(), path, source, config, publication).await?;
+        return Ok((written, lock));
+    }
     let mut sibling = SiblingGuard {
         sibling: Some(ActiveSibling::new(path)),
         driver: Arc::clone(&driver),
@@ -2727,14 +3235,19 @@ async fn publish_upload(
     };
     let name = sibling.path().to_owned();
     let result = async {
-        let written = write_sibling(driver.as_ref(), &name, source, config).await?;
+        let written = write_sibling(driver.as_ref(), &name, source, config, publication).await?;
         if let Some(stats) = &existing {
             // The replacement is a new file: keep the permissions the
             // previous one had where the driver can.
-            let _ = bounded(config, driver.chmod(&name, stats.mode & 0o7777)).await;
+            let _ = publication
+                .submit(config, driver.chmod(&name, stats.mode & 0o7777))
+                .await;
+            publication.check_upload()?;
         }
         let lock = preconditions.lock(driver.as_ref(), config).await?;
-        bounded(config, driver.rename(&name, path)).await?;
+        publication
+            .submit(config, driver.rename(&name, path))
+            .await?;
         Ok((written, lock))
     }
     .await;
@@ -2743,15 +3256,25 @@ async fn publish_upload(
             sibling.sibling = None;
             // Make the new name durable where the driver can sync a
             // directory; a driver that cannot has nothing more to offer.
-            if let Ok(directory) = bounded(config, driver.open(parent_path(path), "r", 0)).await {
+            if !publication.disconnected()
+                && let Ok(directory) = bounded(config, driver.open(parent_path(path), "r", 0)).await
+            {
                 let _ = bounded(config, directory.sync()).await;
                 let _ = bounded(config, directory.close()).await;
             }
             Ok((written, lock))
         }
         Err(error) => {
-            let _ = bounded(config, driver.unlink(&name)).await;
-            sibling.sibling = None;
+            // Leave cleanup to the tracked guard when a disconnected
+            // mutation has just completed or shutdown blocks admission.
+            if !publication.disconnected()
+                && matches!(
+                    publication.submit(config, driver.unlink(&name)).await,
+                    Ok(()) | Err(RequestError::Fs(_))
+                )
+            {
+                sibling.sibling = None;
+            }
             Err(error)
         }
     }
@@ -2763,13 +3286,18 @@ async fn write_through(
     path: &str,
     source: UploadSource,
     config: &RequestConfig,
+    publication: &Publication,
 ) -> Result<usize, RequestError> {
     match source {
         UploadSource::Whole(data) => {
-            bounded(config, driver.write_file(path, &data)).await?;
+            publication
+                .submit(config, driver.write_file(path, &data))
+                .await?;
             Ok(data.len())
         }
-        UploadSource::Stream(stream) => write_handle(driver, path, "w", stream, config).await,
+        UploadSource::Stream(stream) => {
+            write_handle(driver, path, "w", stream, config, publication).await
+        }
     }
 }
 
@@ -2779,12 +3307,13 @@ async fn write_sibling(
     sibling: &str,
     source: UploadSource,
     config: &RequestConfig,
+    publication: &Publication,
 ) -> Result<usize, RequestError> {
     let stream = match source {
         UploadSource::Whole(data) => StreamedUpload::whole(data),
         UploadSource::Stream(stream) => stream,
     };
-    write_handle(driver, sibling, "wx", stream, config).await
+    write_handle(driver, sibling, "wx", stream, config, publication).await
 }
 
 async fn write_handle(
@@ -2793,19 +3322,27 @@ async fn write_handle(
     flags: &str,
     stream: StreamedUpload,
     config: &RequestConfig,
+    publication: &Publication,
 ) -> Result<usize, RequestError> {
     let mut handle = FileCloseGuard::new(
-        bounded(config, driver.open(path, flags, 0o666)).await?,
+        publication
+            .submit(config, driver.open(path, flags, 0o666))
+            .await?,
         &config.control,
     );
+    publication.check_upload()?;
     let file = handle.handle();
     let written = async {
-        let written = stream.write_to(file.as_ref(), path, config).await?;
-        bounded(config, file.sync()).await?;
+        let written = stream
+            .write_to(file.as_ref(), path, config, publication)
+            .await?;
+        publication.submit(config, file.sync()).await?;
         Ok::<_, RequestError>(written)
     }
     .await;
-    let closed = bounded(config, handle.close()).await;
+    publication.check_upload()?;
+    let closed = publication.submit(config, handle.close()).await;
+    publication.check_upload()?;
     let written = written?;
     closed?;
     usize::try_from(written).map_err(|_| {
@@ -2913,7 +3450,7 @@ async fn list_directory(
     max_entries: usize,
 ) -> Result<Vec<mount_rs_core::DirEntry>, RequestError> {
     let mut entries = drive
-        .driver()
+        .driver
         .readdir_bounded(path, max_entries)
         .await
         .map_err(directory_listing_error)?;
@@ -2923,9 +3460,10 @@ async fn list_directory(
 
 async fn handle_file_delete(
     headers: &hyper::HeaderMap,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     path: String,
-    config: RequestConfig,
+    config: &RequestConfig,
+    publication: &Publication,
 ) -> Result<Response<HttpBody>, RequestError> {
     // Drives answer EBUSY here, which would reach the client as a 503 that
     // invites a retry. The refusal is permanent, so say so.
@@ -2934,28 +3472,24 @@ async fn handle_file_delete(
             "the drive root cannot be removed",
         ));
     }
-    let driver = drive.driver();
-    let _lock = Preconditions::new(headers, &drive, &path)
-        .lock(driver.as_ref(), &config)
-        .await?;
+    let driver = &drive.driver;
+    let preconditions = Preconditions::new(headers, drive, &path);
+    let _lock = preconditions.lock(driver.as_ref(), config).await?;
     let stats = driver.lstat(&path).await.map_err(RequestError::Fs)?;
     if stats.is_directory() {
-        match driver.rmdir(&path).await {
-            Err(error)
+        match publication.submit(config, driver.rmdir(&path)).await {
+            Err(RequestError::Fs(error))
                 if error.code == ErrorCode::Enotempty
-                    && remove_abandoned_siblings(
-                        driver.as_ref(),
-                        &path,
-                        config.max_directory_entries,
-                    )
-                    .await =>
+                    && !publication.disconnected()
+                    && remove_abandoned_siblings(driver.as_ref(), &path, config, publication)
+                        .await =>
             {
-                driver.rmdir(&path).await.map_err(RequestError::Fs)?;
+                publication.submit(config, driver.rmdir(&path)).await?;
             }
-            result => result.map_err(RequestError::Fs)?,
+            result => result?,
         }
     } else {
-        driver.unlink(&path).await.map_err(RequestError::Fs)?;
+        publication.submit(config, driver.unlink(&path)).await?;
     }
     Ok(empty_response(StatusCode::NO_CONTENT))
 }
@@ -2963,8 +3497,16 @@ async fn handle_file_delete(
 /// A directory that lists as empty may still hold temporary siblings left
 /// by a process that stopped mid-upload; no client can name them, so remove
 /// them here. Returns whether the directory is worth another `rmdir`.
-async fn remove_abandoned_siblings(driver: &dyn FsDriver, path: &str, max_entries: usize) -> bool {
-    let Ok(entries) = driver.readdir_bounded(path, max_entries).await else {
+async fn remove_abandoned_siblings(
+    driver: &dyn FsDriver,
+    path: &str,
+    config: &RequestConfig,
+    publication: &Publication,
+) -> bool {
+    let Ok(entries) = driver
+        .readdir_bounded(path, config.max_directory_entries)
+        .await
+    else {
         return false;
     };
     let abandoned = |name: &str| {
@@ -2975,35 +3517,88 @@ async fn remove_abandoned_siblings(driver: &dyn FsDriver, path: &str, max_entrie
         return false;
     }
     for entry in entries {
-        if driver.unlink(&child_path(path, &entry.name)).await.is_err() {
+        if publication
+            .submit(config, driver.unlink(&child_path(path, &entry.name)))
+            .await
+            .is_err()
+            || publication.disconnected()
+        {
             return false;
         }
     }
     true
 }
 
+/// Grow geometrically until another doubling would exceed the limit.
+/// The caller checks the new length before accepting any bytes.
+fn append_bounded(bytes: &mut Vec<u8>, data: &[u8], limit: usize) {
+    if data.len() > bytes.capacity() - bytes.len() {
+        let capacity = bytes.capacity().saturating_mul(2).max(128).min(limit);
+        bytes.reserve_exact(data.len().max(capacity - bytes.len()));
+    }
+    bytes.extend_from_slice(data);
+}
+
+/// Enforce the limit during serialization. A single directory entry may
+/// include a long parent path repeated across the entire listing.
+fn listing_json(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, RequestError> {
+    struct ListingBuffer {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl Write for ListingBuffer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if data.len() > self.limit - self.bytes.len() {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            append_bounded(&mut self.bytes, data, self.limit);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = ListingBuffer {
+        bytes: Vec::new(),
+        limit,
+    };
+    serde_json::to_writer(&mut output, value).map_err(|error| {
+        if error.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) {
+            RequestError::response_too_large()
+        } else {
+            RequestError::Fs(FsError::backend("failed to encode directory entries"))
+        }
+    })?;
+    Ok(output.bytes)
+}
+
 async fn handle_entries(
     method: Method,
     headers: &hyper::HeaderMap,
     query: Option<&str>,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     path: String,
-    config: RequestConfig,
+    config: &RequestConfig,
 ) -> Result<Response<HttpBody>, RequestError> {
     if method != Method::GET && method != Method::HEAD {
         return Err(RequestError::method_not_allowed("GET, HEAD"));
     }
     let page = ListingPage::from_query(query, config.max_directory_entries)?;
-    let entries = list_directory(&drive, &path, config.max_directory_entries).await?;
     let payload = match page {
         // Without `limit` the response is the whole listing, as an array.
-        None => serde_json::to_vec(&entries),
-        Some(page) => serde_json::to_vec(&page.select(entries)),
-    }
-    .map_err(|_| RequestError::Fs(FsError::backend("failed to encode directory entries")))?;
-    if payload.len() > config.max_response_bytes {
-        return Err(RequestError::response_too_large());
-    }
+        None => {
+            let entries = list_directory(drive, &path, config.max_directory_entries).await?;
+            listing_json(&entries, config.max_response_bytes)
+        }
+        Some(page) => {
+            let selected = drive
+                .driver
+                .readdir_page_bounded(&path, config.max_directory_entries, page.selection())
+                .await
+                .map_err(directory_listing_error)?;
+            listing_json(&EntriesPage::new(selected), config.max_response_bytes)
+        }
+    }?;
     entries_response(payload, headers, method == Method::HEAD).await
 }
 
@@ -3075,19 +3670,19 @@ impl ListingPage {
         Ok(Some(Self { limit, after }))
     }
 
-    /// The page out of a complete listing: the `limit` smallest names that
-    /// follow `after`, in order, and a cursor when more follow them.
-    fn select(&self, mut entries: Vec<mount_rs_core::DirEntry>) -> EntriesPage {
-        if let Some(after) = &self.after {
-            entries.retain(|entry| entry.name.as_str() > after.as_str());
+    fn selection(&self) -> mount_rs_core::DirectoryPage<'_> {
+        mount_rs_core::DirectoryPage {
+            after: self.after.as_deref(),
+            exclude_prefix: Some(RESERVED_NAME_PREFIX),
+            limit: self.limit,
         }
-        let more = entries.len() > self.limit;
-        if more {
-            // Only the page is sorted, not the whole directory.
-            entries.select_nth_unstable_by(self.limit, |left, right| left.name.cmp(&right.name));
-            entries.truncate(self.limit);
-        }
-        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+    }
+}
+
+impl EntriesPage {
+    fn new((mut entries, more): (Vec<mount_rs_core::DirEntry>, bool)) -> Self {
+        // Keep temporary uploads private even with a custom page driver.
+        entries.retain(|entry| !entry.name.starts_with(RESERVED_NAME_PREFIX));
         let next_cursor = entries
             .last()
             .filter(|_| more)
@@ -3246,31 +3841,33 @@ fn directory_listing_error(error: FsError) -> RequestError {
 async fn handle_operation(
     method: Method,
     body: HttpBody,
-    drive: DriveConfig,
+    drive: &DriveConfig,
     operation: String,
-    config: RequestConfig,
+    config: &RequestConfig,
+    publication: Option<&Publication>,
 ) -> Result<Response<HttpBody>, RequestError> {
-    if method != Method::POST {
+    let (Method::POST, Some(publication)) = (method, publication) else {
         return Err(RequestError::method_not_allowed("POST"));
-    }
+    };
     match operation.as_str() {
         "mkdir" => {
             let request: MkdirRequest =
                 parse_json_body(body, config.max_request_bytes, &config.control).await?;
             let path = validate_virtual_path(&request.path)?;
-            let created = drive
-                .driver()
-                .mkdir(
-                    &path,
-                    MkdirOptions {
-                        recursive: request.recursive,
-                        // Permission bits only: a client does not get to
-                        // set the file type, setuid, setgid or sticky bits.
-                        mode: request.mode.map(|mode| mode & 0o777),
-                    },
+            let created = publication
+                .submit(
+                    config,
+                    drive.driver.mkdir(
+                        &path,
+                        MkdirOptions {
+                            recursive: request.recursive,
+                            // Permission bits only: a client does not get to
+                            // set the file type, setuid, setgid or sticky bits.
+                            mode: request.mode.map(|mode| mode & 0o777),
+                        },
+                    ),
                 )
-                .await
-                .map_err(RequestError::Fs)?;
+                .await?;
             let payload = serde_json::to_vec(&MkdirPayload {
                 path: &path,
                 created,
@@ -3283,11 +3880,9 @@ async fn handle_operation(
                 parse_json_body(body, config.max_request_bytes, &config.control).await?;
             let from = validate_virtual_path(&request.from)?;
             let to = validate_virtual_path(&request.to)?;
-            drive
-                .driver()
-                .rename(&from, &to)
-                .await
-                .map_err(RequestError::Fs)?;
+            publication
+                .submit(config, drive.driver.rename(&from, &to))
+                .await?;
             Ok(json_response(
                 StatusCode::OK,
                 Bytes::from_static(br#"{"ok":true}"#),
@@ -3298,11 +3893,9 @@ async fn handle_operation(
             let request: TruncateRequest =
                 parse_json_body(body, config.max_request_bytes, &config.control).await?;
             let path = validate_virtual_path(&request.path)?;
-            drive
-                .driver()
-                .truncate(&path, request.length)
-                .await
-                .map_err(RequestError::Fs)?;
+            publication
+                .submit(config, drive.driver.truncate(&path, request.length))
+                .await?;
             Ok(json_response(
                 StatusCode::OK,
                 Bytes::from_static(br#"{"ok":true}"#),
@@ -3317,7 +3910,7 @@ async fn handle_operation(
                     "sync does not accept a request body",
                 ));
             }
-            drive.driver().syncfs().await.map_err(RequestError::Fs)?;
+            publication.submit(config, drive.driver.syncfs()).await?;
             Ok(empty_response(StatusCode::NO_CONTENT))
         }
         _ => Err(RequestError::not_found()),
@@ -3428,7 +4021,7 @@ async fn discard_body(mut body: HttpBody, control: &RuntimeControl) {
     let _ = tokio::time::timeout(DISCARD_BODY_TIME, drain).await;
 }
 
-fn parse_route(raw_path: &str) -> Result<Route, RequestError> {
+fn parse_route(raw_path: &str) -> Result<Route<'_>, RequestError> {
     let segments = decode_uri_segments(raw_path)?;
     match segments.as_slice() {
         [health] if health == "healthz" => Ok(Route::Health { readiness: false }),
@@ -3453,12 +4046,12 @@ fn parse_route(raw_path: &str) -> Result<Route, RequestError> {
         [version, drives, drive, kind, rest @ ..]
             if version == "v1"
                 && drives == "drives"
-                && matches!(kind.as_str(), "stat" | "lstat" | "statfs" | "readlink") =>
+                && matches!(kind.as_ref(), "stat" | "lstat" | "statfs" | "readlink") =>
         {
             Ok(Route::Metadata {
                 drive: drive.clone(),
                 path: path_from_segments(rest),
-                kind: kind.clone(),
+                kind: kind.to_string(),
             })
         }
         // An operation that does not exist is no route: it answers 404
@@ -3467,28 +4060,26 @@ fn parse_route(raw_path: &str) -> Result<Route, RequestError> {
             if version == "v1"
                 && drives == "drives"
                 && kind == "ops"
-                && matches!(operation.as_str(), "mkdir" | "rename" | "truncate" | "sync") =>
+                && matches!(operation.as_ref(), "mkdir" | "rename" | "truncate" | "sync") =>
         {
             Ok(Route::Operation {
                 drive: drive.clone(),
-                operation: operation.clone(),
+                operation: operation.to_string(),
             })
         }
         _ => Err(RequestError::not_found()),
     }
 }
 
-fn decode_uri_segments(raw_path: &str) -> Result<Vec<String>, RequestError> {
-    if !raw_path.starts_with('/') {
-        return Err(RequestError::bad_request("request path must be absolute"));
-    }
-    let raw_segments: Vec<_> = raw_path.split('/').collect();
-    let mut segments = Vec::with_capacity(raw_segments.len().saturating_sub(1));
-    for (index, raw_segment) in raw_segments.iter().enumerate().skip(1) {
+fn decode_uri_segments(raw_path: &str) -> Result<Vec<Cow<'_, str>>, RequestError> {
+    let path = raw_path
+        .strip_prefix('/')
+        .ok_or_else(|| RequestError::bad_request("request path must be absolute"))?;
+    // A trailing slash is optional. Keep unescaped segments borrowed for
+    // both routing and access logging, including the drive lookup.
+    let mut segments = Vec::with_capacity(6);
+    for raw_segment in path.split_terminator('/') {
         if raw_segment.is_empty() {
-            if index + 1 == raw_segments.len() {
-                continue;
-            }
             return Err(RequestError::bad_request(
                 "empty path segment is not allowed",
             ));
@@ -3509,17 +4100,21 @@ fn decode_uri_segments(raw_path: &str) -> Result<Vec<String>, RequestError> {
                 "path traversal and encoded separators are not allowed",
             ));
         }
-        segments.push(segment.into_owned());
+        segments.push(segment);
     }
     Ok(segments)
 }
 
-fn path_from_segments(segments: &[String]) -> String {
+fn path_from_segments(segments: &[Cow<'_, str>]) -> String {
     if segments.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", segments.join("/"))
+        return "/".to_owned();
     }
+    let mut path = String::with_capacity(segments.iter().map(|segment| 1 + segment.len()).sum());
+    for segment in segments {
+        path.push('/');
+        path.push_str(segment);
+    }
+    path
 }
 
 fn validate_virtual_path(path: &str) -> Result<String, RequestError> {
@@ -3528,31 +4123,80 @@ fn validate_virtual_path(path: &str) -> Result<String, RequestError> {
             "filesystem path must be absolute and use slash separators",
         ));
     }
-    let pieces: Vec<_> = path.split('/').collect();
-    for (index, piece) in pieces.iter().enumerate().skip(1) {
+    for piece in path[1..].split_terminator('/') {
         if piece.is_empty() {
-            if index + 1 == pieces.len() {
-                continue;
-            }
             return Err(RequestError::bad_request(
                 "empty path segment is not allowed",
             ));
         }
-        if *piece == "." || *piece == ".." {
+        if piece == "." || piece == ".." {
             return Err(RequestError::bad_request("path traversal is not allowed"));
         }
         if piece.starts_with(RESERVED_NAME_PREFIX) {
             return Err(RequestError::reserved_name());
         }
     }
-    Ok(path_from_segments(
-        &pieces
-            .into_iter()
-            .skip(1)
-            .filter(|piece| !piece.is_empty())
-            .map(str::to_owned)
-            .collect::<Vec<_>>(),
-    ))
+    Ok(if path == "/" {
+        path
+    } else {
+        path.trim_end_matches('/')
+    }
+    .to_owned())
+}
+
+// Clients can reconnect just before the runtime observes their old
+// sockets closing. Only a multi-loop listener waits for a handover.
+// Each loop holds at most its own accepted socket, with no task or
+// HTTP parsing until it gets a slot. Reuse the shutdown notification
+// registered before accept so closing the server also cancels this wait.
+async fn connection_slot(
+    permits: &Arc<Semaphore>,
+    concurrent: bool,
+    request_timeout: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> Option<OwnedSemaphorePermit> {
+    if let Ok(permit) = Arc::clone(permits).try_acquire_owned() {
+        return Some(permit);
+    }
+    if !concurrent {
+        return None;
+    }
+    let wait = Arc::clone(permits).acquire_owned();
+    tokio::select! {
+        biased;
+        _ = shutdown => None,
+        permit = tokio::time::timeout(request_timeout.min(CONNECTION_HANDOVER), wait) => {
+            permit.ok()?.ok()
+        }
+    }
+}
+
+/// Keep an accept loop runnable even when all the runtime workers are
+/// handling requests. It uses the same listener, runtime and semaphore.
+/// No blocking pool slot is held through the server's lifetime.
+fn independent_accept(
+    accept: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    let runtime = tokio::runtime::Handle::current();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
+    let (done, stopped) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("mount-rs-http-accept".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancelled => {}
+                    _ = accept => {}
+                }
+            });
+            let _ = done.send(());
+        })?;
+    Ok(async move {
+        // Aborting an unadopted listener must also stop this loop.
+        let _cancel_on_drop = cancel;
+        stopped.await.expect("HTTP accept thread panicked");
+    })
 }
 
 /// Accept failures that say nothing about the listener: the caller that
@@ -3902,29 +4546,41 @@ impl HttpBodyTrait for OrderedResponseBody {
     }
 }
 
-async fn send_response_failure(
+/// Errors go through the same bounded queue as data. A client can stop
+/// reading just before an error as easily as before another data frame.
+async fn send_response_frame(
     sender: &tokio::sync::mpsc::Sender<Result<Bytes, BoxError>>,
-    error: BoxError,
+    frame: Result<Bytes, BoxError>,
     control: &RuntimeControl,
-) {
+    timeout: Duration,
+    kill: Option<&ConnectionKill>,
+) -> bool {
     let notified = control.shutdown.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     if control.closing.load(Ordering::Acquire) != 0 {
-        return;
+        return false;
     }
     tokio::select! {
-        _ = notified => {}
-        _ = sender.send(Err(error)) => {}
+        _ = notified => false,
+        result = tokio::time::timeout(timeout, sender.send(frame)) => match result {
+            Ok(sent) => sent.is_ok(),
+            Err(_) => {
+                if let Some(kill) = kill {
+                    kill.0.notify_one();
+                }
+                false
+            }
+        }
     }
 }
 
 fn stream_file(
-    handle: Arc<dyn FileHandle>,
+    mut close_guard: FileCloseGuard,
     start: u64,
     length: u64,
     chunk_size: usize,
-    send_timeout: Duration,
+    progress_timeout: Duration,
     kill: Option<ConnectionKill>,
     control: RuntimeControl,
 ) -> HttpBody {
@@ -3936,7 +4592,6 @@ fn stream_file(
     );
     tokio::spawn(async move {
         let _task = task;
-        let mut close_guard = FileCloseGuard::new(handle, &control);
         let handle = close_guard.handle();
         let end = start.saturating_add(length);
         let mut position = start;
@@ -3945,9 +4600,10 @@ fn stream_file(
         let buffer_size = length.min(chunk_size.max(1) as u64) as usize;
         let mut buffer = vec![0_u8; buffer_size];
         let mut failure: Option<BoxError> = None;
+        let mut last = None;
         while position < end {
             let wanted = (end - position).min(buffer.len() as u64) as usize;
-            if control.closing.load(Ordering::Acquire) != 0 {
+            if sender.is_closed() || control.closing.load(Ordering::Acquire) != 0 {
                 break;
             }
             let notified = control.shutdown.notified();
@@ -3958,7 +4614,20 @@ fn stream_file(
             }
             let read_result = tokio::select! {
                 _ = notified => break,
-                result = handle.read(&mut buffer[..wanted], Some(position)) => result,
+                _ = sender.closed() => break,
+                result = tokio::time::timeout(
+                    progress_timeout, handle.read(&mut buffer[..wanted], Some(position))
+                ) => match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        // The headers have already gone out. Report a body
+                        // error instead of letting a truncated GET look complete.
+                        failure = Some(Box::new(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut, "HTTP file read timed out",
+                        )));
+                        break;
+                    }
+                },
             };
             match read_result {
                 Ok(0) => {
@@ -3970,33 +4639,25 @@ fn stream_file(
                     break;
                 }
                 Ok(count) if count <= wanted => {
-                    let notified = control.shutdown.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if control.closing.load(Ordering::Acquire) != 0 {
+                    position += count as u64;
+                    // Hand off the final buffer, including the common
+                    // single-read GET, without allocating a second copy.
+                    if position == end {
+                        buffer.truncate(count);
+                        last = Some(Bytes::from(std::mem::take(&mut buffer)));
                         break;
                     }
-                    let chunk = Bytes::copy_from_slice(&buffer[..count]);
-                    let send_result = tokio::select! {
-                        _ = notified => break,
-                        result = tokio::time::timeout(send_timeout, sender.send(Ok(chunk))) => result,
-                    };
-                    match send_result {
-                        Ok(Ok(())) => {}
-                        // The response was dropped: the client went away.
-                        Ok(Err(_)) => break,
-                        Err(_) => {
-                            // Nothing has taken a chunk for a whole request
-                            // timeout: the client stopped reading. Give up
-                            // the file handle, and the connection with it
-                            // when it carries nothing else.
-                            if let Some(kill) = &kill {
-                                kill.0.notify_one();
-                            }
-                            break;
-                        }
+                    if !send_response_frame(
+                        &sender,
+                        Ok(Bytes::copy_from_slice(&buffer[..count])),
+                        &control,
+                        progress_timeout,
+                        kill.as_ref(),
+                    )
+                    .await
+                    {
+                        break;
                     }
-                    position += count as u64;
                 }
                 Ok(_) => {
                     failure = Some(Box::new(
@@ -4012,16 +4673,68 @@ fn stream_file(
                 }
             }
         }
-        if let Err(error) = close_guard.close().await
-            && failure.is_none()
-        {
-            failure = Some(Box::new(error));
+        drop(buffer);
+        drop(handle);
+        if let Some(chunk) = last {
+            // A client may finish as soon as it sees Content-Length bytes.
+            // Backpressure a successful GET on its close, including a
+            // snapshot save, so that the client cannot outrun the driver.
+            let close = close_guard.close();
+            tokio::pin!(close);
+            let result = tokio::time::timeout(progress_timeout, &mut close).await;
+            let timed_out = result.is_err();
+            let frame: Result<_, BoxError> = match result {
+                Ok(Ok(())) => Ok(chunk),
+                Ok(Err(error)) => Err(Box::new(error)),
+                Err(_) => {
+                    drop(chunk);
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP file close timed out",
+                    )))
+                }
+            };
+            send_response_frame(&sender, frame, &control, progress_timeout, kill.as_ref()).await;
+            drop(sender);
+            if timed_out {
+                // Cancellation may lose a pending save. Drain the original
+                // close under the same slot even after the response fails.
+                let _ = close.await;
+            }
+            return;
         }
         if let Some(error) = failure {
-            send_response_failure(&sender, error, &control).await;
+            // A slow close must not hide the read failure from the client.
+            send_response_frame(
+                &sender,
+                Err(error),
+                &control,
+                progress_timeout,
+                kill.as_ref(),
+            )
+            .await;
         }
+        drop(sender);
+        let _ = close_guard.close().await;
     });
     body.boxed_unsync()
+}
+
+fn bind_listener(address: SocketAddr, capacity: usize) -> std::io::Result<TcpListener> {
+    // A burst of reconnects can overflow the default 128 pending sockets
+    // long before the server reaches its active connection limit. Ask for
+    // room for a burst up to that limit. The OS may cap this further.
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // Match TcpListener::bind. On Windows SO_REUSEADDR permits another
+    // process to bind to a port that is already serving connections.
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(capacity.clamp(MIN_LISTEN_BACKLOG, MAX_LISTEN_BACKLOG) as u32)
 }
 
 async fn socket_address(host: &str, port: u16) -> Result<SocketAddr, std::io::Error> {
@@ -4060,6 +4773,98 @@ fn unbracket_host(host: &str) -> Option<&str> {
 mod tests {
     use super::*;
     use mount_rs_memfs::MemoryFs;
+
+    #[test]
+    fn colliding_paths_only_share_the_lookup_bucket() {
+        let bucket = WriteBucket::default();
+        let first = bucket.target("files", "/a");
+        let held = first.gate.try_lock().unwrap();
+        let same = bucket.target("files", "/a");
+        assert!(same.gate.try_lock().is_none());
+        assert!(bucket.target("files", "/b").gate.try_lock().is_some());
+        assert!(bucket.target("other", "/a").gate.try_lock().is_some());
+        drop(held);
+        drop(first);
+        assert!(same.gate.try_lock().is_some());
+        let weak = Arc::downgrade(&same);
+        drop(same);
+        assert!(weak.upgrade().is_none());
+        let _next = bucket.target("files", "/c");
+        assert_eq!(bucket.0.lock_recovered().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_buffered_upload_needs_no_streaming_buffer() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let config = &server.state.config;
+        let data = b"tiny".to_vec();
+        let capacity = data.capacity();
+        let mut upload = StreamedUpload::whole(data);
+        assert_eq!(upload.next_piece(config).await.unwrap().unwrap(), b"tiny");
+        assert!(upload.next_piece(config).await.unwrap().is_none());
+        assert_eq!(upload.pending.capacity(), capacity);
+    }
+
+    #[tokio::test]
+    async fn upload_frames_crossing_the_limit_are_split_without_growing_the_buffer() {
+        let server = HttpServer::unbound(
+            DriveRegistry::new(),
+            HttpServerOptions {
+                max_request_bytes: 4,
+                max_upload_bytes: 10,
+                ..Default::default()
+            },
+        );
+        let config = &server.state.config;
+        let data = Bytes::from_static(b"abcdefghij");
+        let UploadSource::Stream(spilled) =
+            read_body_or_spill(full_body(data.clone()), None, config)
+                .await
+                .unwrap()
+        else {
+            panic!("the upload should have spilled");
+        };
+        let declared = StreamedUpload::new(Vec::new(), full_body(data), Some(10));
+        for mut upload in [spilled, declared] {
+            for piece in [b"abcd".as_slice(), b"efgh", b"ij"] {
+                assert_eq!(upload.next_piece(config).await.unwrap().unwrap(), piece);
+                assert!(upload.pending.capacity() <= config.stream_buffer());
+            }
+            assert!(upload.next_piece(config).await.unwrap().is_none());
+        }
+        for length in [2, 4] {
+            assert!(
+                read_body_or_spill(full_body(Bytes::from_static(b"abc")), Some(length), config)
+                    .await
+                    .is_err()
+            );
+        }
+        let mut short =
+            StreamedUpload::new(Vec::new(), full_body(Bytes::from_static(b"abcd")), Some(5));
+        assert_eq!(short.next_piece(config).await.unwrap().unwrap(), b"abcd");
+        assert!(short.next_piece(config).await.is_err());
+    }
+
+    #[test]
+    fn listing_limit_includes_json_escaping_and_stops_the_encoder_early() {
+        let names = ["a\nb", "c\"d"];
+        let encoded = serde_json::to_vec(&names).unwrap();
+        assert_eq!(listing_json(&names, encoded.len()).unwrap(), encoded);
+        assert!(matches!(
+            listing_json(&names, encoded.len() - 1),
+            Err(RequestError::Client {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                ..
+            })
+        ));
+        struct MustNotEncode;
+        impl Serialize for MustNotEncode {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("continued encoding past the response limit")
+            }
+        }
+        assert!(listing_json(&("too long", MustNotEncode), 4).is_err());
+    }
 
     #[test]
     fn interrupted_and_aborted_accepts_keep_the_listener_running() {
@@ -4256,13 +5061,17 @@ mod tests {
         // Enumeration order is the drive's; here it is deliberately not sorted.
         let names = ["m", "b", "zz", "a", "B", "\u{e9}", "z", "10", "9", "c"];
         let listing = || names.iter().map(|name| entry(name)).collect::<Vec<_>>();
+        let select = |limit, after| {
+            let page = ListingPage { limit, after };
+            EntriesPage::new(page.selection().select(listing(), |entry| &entry.name))
+        };
         let mut sorted: Vec<&str> = names.to_vec();
         sorted.sort_unstable();
         for limit in 1..=names.len() + 1 {
             let mut walked = Vec::new();
             let mut after = None;
             loop {
-                let page = ListingPage { limit, after }.select(listing());
+                let page = select(limit, after);
                 assert!(page.entries.len() <= limit);
                 walked.extend(page.entries.iter().map(|entry| entry.name.clone()));
                 match page.next_cursor {
@@ -4276,11 +5085,7 @@ mod tests {
             assert_eq!(walked, sorted, "limit {limit}");
         }
         // A cursor naming an entry that has since gone still has a place.
-        let page = ListingPage {
-            limit: 2,
-            after: Some("bb".to_owned()),
-        }
-        .select(listing());
+        let page = select(2, Some("bb".to_owned()));
         let names: Vec<_> = page
             .entries
             .iter()
@@ -4288,11 +5093,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["c", "m"]);
         // Past the last name there is an empty last page.
-        let page = ListingPage {
-            limit: 2,
-            after: Some("\u{e9}".to_owned()),
-        }
-        .select(listing());
+        let page = select(2, Some("\u{e9}".to_owned()));
         assert!(page.entries.is_empty() && page.next_cursor.is_none());
     }
 
@@ -4442,6 +5243,26 @@ mod tests {
         assert!(sender.send(Ok(Bytes::new())).await.is_err());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_full_error_queue_obeys_the_same_deadline_as_data() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(Ok(Bytes::new())).await.unwrap();
+        let kill = ConnectionKill(Arc::new(Notify::new()));
+        let sent = send_response_frame(
+            &sender,
+            Err(Box::new(FsError::new(ErrorCode::Eio))),
+            &server.state.config.control,
+            DEFAULT_REQUEST_TIMEOUT,
+            Some(&kill),
+        )
+        .await;
+        assert!(!sent);
+        tokio::time::timeout(Duration::ZERO, kill.0.notified())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn full_error_queue_does_not_prevent_server_shutdown() {
         let control = RuntimeControl {
@@ -4455,10 +5276,12 @@ mod tests {
             .send(Ok(Bytes::from_static(b"queued")))
             .await
             .unwrap();
-        let mut error = Box::pin(send_response_failure(
+        let mut error = Box::pin(send_response_frame(
             &sender,
-            Box::new(FsError::new(ErrorCode::Eio)),
+            Err(Box::new(FsError::new(ErrorCode::Eio))),
             &control,
+            DEFAULT_REQUEST_TIMEOUT,
+            None,
         ));
         assert!(std::future::poll_fn(|cx| Poll::Ready(error.as_mut().poll(cx).is_pending())).await);
         control.closing.store(1, Ordering::Release);
@@ -4469,7 +5292,13 @@ mod tests {
         // A shutdown already in progress also bypasses the full queue.
         tokio::time::timeout(
             Duration::from_secs(1),
-            send_response_failure(&sender, Box::new(FsError::new(ErrorCode::Eio)), &control),
+            send_response_frame(
+                &sender,
+                Err(Box::new(FsError::new(ErrorCode::Eio))),
+                &control,
+                DEFAULT_REQUEST_TIMEOUT,
+                None,
+            ),
         )
         .await
         .unwrap();
@@ -4791,6 +5620,38 @@ mod tests {
     }
 
     #[test]
+    fn route_segments_borrow_plain_paths_and_validate_escaped_names_once() {
+        let decoded = decode_uri_segments("/v1/drives/d1/fs/hello%20world/x/").unwrap();
+        assert!(matches!(decoded[2], Cow::Borrowed("d1")));
+        assert!(matches!(decoded[4], Cow::Owned(_)));
+        let Route::File { drive, path } =
+            parse_route("/v1/drives/d%31/fs/hello%20world/%252F/").unwrap()
+        else {
+            panic!("expected file");
+        };
+        assert_eq!(drive, "d1");
+        assert_eq!(path, "/hello world/%2F");
+        for (input, expected) in [
+            ("/", "/"),
+            ("/a/b", "/a/b"),
+            ("/a/b/", "/a/b"),
+            ("/%2e", "/%2e"),
+        ] {
+            assert_eq!(validate_virtual_path(input).unwrap(), expected);
+        }
+        for path in ["//", "/a//b", "/a//", "/./", "/a/..", "relative"] {
+            assert!(decode_uri_segments(path).is_err());
+            assert!(validate_virtual_path(path).is_err());
+        }
+        for path in ["/a/%00", "/a/%5c", "/%2E", "/a/%ff", "/a/%2f"] {
+            assert!(decode_uri_segments(path).is_err());
+        }
+        for path in ["/v1/drives/d1/fs/", "/v1/drives/d1/fs"] {
+            assert!(matches!(parse_route(path), Ok(Route::File { path, .. }) if path == "/"));
+        }
+    }
+
+    #[test]
     fn uri_traversal_and_encoded_separators_fail_closed() {
         assert!(parse_route("/v1/drives/private/fs/%2e%2e/escape").is_err());
         assert!(parse_route("/v1/drives/private/fs/%2fescape").is_err());
@@ -4968,6 +5829,124 @@ mod tests {
             .expect("close waited for a listener that does not exist")
             .unwrap();
         server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_a_listener_monitor_cancels_its_pending_accept() {
+        let (active, started) = tokio::sync::oneshot::channel();
+        let (alive, stopped) = tokio::sync::oneshot::channel::<()>();
+        let monitor = independent_accept(async move {
+            let _alive = alive;
+            active.send(std::thread::current().id()).unwrap();
+            std::future::pending::<()>().await;
+        })
+        .unwrap();
+        let worker = tokio::time::timeout(Duration::from_secs(5), started)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(worker, std::thread::current().id());
+
+        // A competing listen can lose before its monitor is even polled.
+        // The server remains open, so it cannot rely on server shutdown.
+        drop(monitor);
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the independent accept loop was left running")
+            .expect_err("the pending accept should have been dropped");
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_pending_connection_even_if_a_slot_opens() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.acquire().await.unwrap();
+        let shutdown = Notify::new();
+        let pending = connection_slot(&permits, true, Duration::from_secs(1), shutdown.notified());
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("admission did not wait for a slot"),
+            _ = std::future::ready(()) => {}
+        }
+        shutdown.notify_waiters();
+        drop(held);
+        assert!(pending.await.is_none());
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_large_listeners_wait_briefly_for_a_connection_slot() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.acquire().await.unwrap();
+        let start = tokio::time::Instant::now();
+        let attempt = |concurrent, budget| {
+            connection_slot(&permits, concurrent, budget, std::future::pending())
+        };
+        let normal = Duration::from_secs(30);
+        assert!(attempt(false, normal).await.is_none());
+        assert!(start.elapsed().is_zero());
+
+        for budget in [Duration::from_millis(2), normal] {
+            let start = tokio::time::Instant::now();
+            assert!(attempt(true, budget).await.is_none());
+            let limit = budget.min(CONNECTION_HANDOVER);
+            assert!(start.elapsed() >= limit);
+            assert!(start.elapsed() <= limit + Duration::from_millis(1));
+        }
+        let (slot, ()) = tokio::join!(attempt(true, normal), async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drop(held);
+        });
+        let slot = slot.expect("replacement should get the vacated slot");
+        assert_eq!(permits.available_permits(), 0);
+        drop(slot);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_accepts_share_one_limit_and_stop_with_the_listener() {
+        const CAPACITY: usize = 1024;
+        let server = HttpServer::new(
+            DriveRegistry::new(),
+            HttpServerOptions {
+                max_connections: CAPACITY,
+                ..HttpServerOptions::default()
+            },
+        );
+        server.listen().await.unwrap();
+        let address = (Ipv4Addr::LOCALHOST, server.port());
+        // Leave room for two sockets without opening a thousand FDs in CI.
+        let reserved = server
+            .connection_permits
+            .acquire_many(CAPACITY as u32 - 2)
+            .await
+            .unwrap();
+        let mut sockets = Vec::new();
+        for _ in 0..32 {
+            sockets.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.connections() + (server.connection_rejections() as usize) < sockets.len() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener did not account for every connection");
+        assert_eq!(server.connections(), 2);
+        assert_eq!(server.connection_rejections(), 30);
+        assert_eq!(server.accept_failures(), 0);
+        drop(reserved);
+        drop(sockets);
+        tokio::time::timeout(Duration::from_secs(5), server.close())
+            .await
+            .expect("accept tasks should all stop")
+            .unwrap();
+        assert_eq!(server.connections(), 0);
+        assert_eq!(server.connection_permits.available_permits(), CAPACITY);
+        // Closing also joins the independent accept loops. A detached
+        // accept still waiting for a socket would retain its own handle.
+        assert_eq!(Arc::strong_count(&server.connection_permits), 1);
+        assert!(!server.listener_failed());
     }
 
     #[tokio::test]

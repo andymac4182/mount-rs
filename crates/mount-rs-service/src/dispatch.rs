@@ -1,6 +1,7 @@
 //! One-Partition session routing with a fresh catalog authorization check.
 
 use mount_rs_core::diagnostics::profile::{Event, Span};
+use mount_rs_core::turn_cell::TurnCell;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,12 +11,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwapOption;
 use mount_rs_core::{FileHandle, FsDriver, MkdirOptions};
 use mount_rs_remote_protocol::binary::{IoRequest, IoResult};
-use mount_rs_remote_protocol::{Operation, OperationName, WireError};
+use mount_rs_remote_protocol::inline::{self, OpenReadResult};
+use mount_rs_remote_protocol::{
+    MAX_SESSION_HANDLES as HANDLE_LIMIT, Operation, OperationName, WireError,
+};
 use serde_json::Value;
 
-use crate::auth::authorize_drive;
-use crate::catalog::{CatalogStore, Permission};
-use crate::request_metadata::{AuditRecord, MatchingGrants, policy_matches, write_audit};
+use crate::auth::MatchingGrants;
+use crate::catalog::{CatalogSnapshot, CatalogStore, Permission};
+use crate::request_metadata::{AuditRecord, policy_matches, write_audit};
 
 #[derive(Debug, Clone)]
 pub struct SessionIdentity {
@@ -28,10 +32,7 @@ pub struct SessionIdentity {
     pub expires_at: i64,
 }
 
-/// The most handles one session may hold open.
-const HANDLE_LIMIT: usize = 1024;
-
-/// One session's open handles, with no lock on any path. A handle lives in
+/// One session's open handles, with lock-free slot operations. A handle lives in
 /// the slot its id selects, so a lookup is one atomic load and an id check.
 /// Ids only grow and are never reused; an id whose slot is still held by an
 /// older handle is skipped.
@@ -52,6 +53,30 @@ pub struct SessionHandles {
     /// Allocated by the first insert, so a session that opens no handle
     /// allocates nothing.
     slots: OnceLock<Box<[ArcSwapOption<Entry>]>>,
+    /// Only cancellation and session teardown touch this list. A removed
+    /// handle is no longer visible to a sweep of the slots.
+    interrupted: TurnCell<Vec<CloseWork>>,
+}
+
+type CloseWork = std::pin::Pin<Box<dyn Future<Output = mount_rs_core::Result<()>> + Send>>;
+
+struct PendingClose<'a> {
+    session: &'a SessionHandles,
+    work: Option<CloseWork>,
+}
+
+impl Drop for PendingClose<'_> {
+    fn drop(&mut self) {
+        if let Some(work) = self.work.take() {
+            // Disconnect aborts all stream tasks before the final close_all.
+            // Resume the very same future, including any unstarted tail
+            // of a revision sweep. A second close need not be idempotent.
+            self.session.closed.store(true, Ordering::SeqCst);
+            if !std::thread::panicking() {
+                self.session.interrupted.lock_recovered().push(work);
+            }
+        }
+    }
 }
 
 struct Entry {
@@ -131,6 +156,30 @@ fn admit_handle(
 }
 
 impl SessionHandles {
+    async fn finish(&self, work: CloseWork) -> mount_rs_core::Result<()> {
+        let mut pending = PendingClose {
+            session: self,
+            work: Some(work),
+        };
+        let result = pending.work.as_mut().expect("new close").await;
+        pending.work = None;
+        result
+    }
+
+    async fn close_handle(&self, handle: Arc<dyn FileHandle>) -> mount_rs_core::Result<()> {
+        self.finish(Box::pin(async move { handle.close().await }))
+            .await
+    }
+
+    fn close_removed(handles: Vec<Arc<dyn FileHandle>>) -> CloseWork {
+        Box::pin(async move {
+            for handle in handles {
+                let _ = handle.close().await;
+            }
+            Ok(())
+        })
+    }
+
     fn current_revision(&self) -> Option<u64> {
         self.revision.load(Ordering::SeqCst).checked_sub(1)
     }
@@ -145,7 +194,7 @@ impl SessionHandles {
             Ok(id) => Ok(id),
             Err((reason, close)) => {
                 if close {
-                    let _ = handle.close().await;
+                    let _ = self.close_handle(handle).await;
                 }
                 Err(error(reason.code()))
             }
@@ -284,8 +333,9 @@ impl SessionHandles {
         if self.revision.fetch_max(stored, Ordering::SeqCst) >= stored {
             return;
         }
-        for handle in self.sweep(Some(revision)) {
-            let _ = handle.close().await;
+        let stale = self.sweep(Some(revision));
+        if !stale.is_empty() {
+            let _ = self.finish(Self::close_removed(stale)).await;
         }
     }
 
@@ -295,10 +345,104 @@ impl SessionHandles {
 
     pub async fn close_all(&self) {
         self.closed.store(true, Ordering::SeqCst);
-        for handle in self.sweep(None) {
-            let _ = handle.close().await;
+        let mut interrupted = std::mem::take(&mut *self.interrupted.lock_recovered());
+        let removed = self.sweep(None);
+        if !removed.is_empty() {
+            interrupted.push(Self::close_removed(removed));
+        }
+        if interrupted.is_empty() {
+            return;
+        }
+        // Interrupted closes may already hold driver gates that others
+        // need. Drive them and the fresh sweep together. On cancellation
+        // retain only unfinished jobs, with no nesting of sweep futures.
+        let mut pending: Vec<_> = interrupted
+            .into_iter()
+            .map(|work| PendingClose {
+                session: self,
+                work: Some(work),
+            })
+            .collect();
+        std::future::poll_fn(|cx| {
+            pending.retain_mut(|job| {
+                if job
+                    .work
+                    .as_mut()
+                    .expect("pending close")
+                    .as_mut()
+                    .poll(cx)
+                    .is_pending()
+                {
+                    return true;
+                }
+                job.work = None;
+                false
+            });
+            if pending.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    async fn open_read(
+        &self,
+        drive: &str,
+        revision: u64,
+        handle: Arc<dyn FileHandle>,
+    ) -> Result<Value, WireError> {
+        // Register before the first read. The usual handle limit, revision
+        // sweep and session teardown also cover a stalled or cancelled read.
+        let id = self.insert(drive, revision, Arc::clone(&handle)).await?;
+        let prefix = read_prefix(handle.as_ref()).await;
+        let keep = matches!(prefix, Ok((_, false)));
+        let current = self
+            .lookup(id, drive, revision, !keep)
+            .ok_or_else(|| error("EBADF"))?;
+        if !keep {
+            self.close_handle(current).await.map_err(fs_error)?;
+        }
+        let (data, eof) = prefix?;
+        let data_base64 = inline::encode(&data).map_err(|_| error("EIO"))?;
+        if eof {
+            encode(OpenReadResult::Complete(data_base64))
+        } else {
+            encode(OpenReadResult::More {
+                handle: std::num::NonZeroU64::new(id).ok_or_else(|| error("EIO"))?,
+                data_base64,
+            })
         }
     }
+}
+
+async fn read_prefix(handle: &dyn FileHandle) -> Result<(Vec<u8>, bool), WireError> {
+    // A continuation must read the same version as this first frame.
+    handle.pin_read_version().await.map_err(fs_error)?;
+    // A short read does not imply EOF. Allow one follow-up to confirm it,
+    // then give the client the same handle and the exact bytes read so far.
+    let mut data = vec![0; inline::MAX_BYTES];
+    let mut used = 0;
+    for _ in 0..2 {
+        let count = handle
+            .read(&mut data[used..], Some(used as u64))
+            .await
+            .map_err(fs_error)?;
+        if count > data.len() - used {
+            return Err(error("EIO"));
+        }
+        if count == 0 {
+            data.truncate(used);
+            return Ok((data, true));
+        }
+        used += count;
+        if used == data.len() {
+            break;
+        }
+    }
+    data.truncate(used);
+    Ok((data, false))
 }
 
 #[derive(Clone, Copy)]
@@ -316,8 +460,46 @@ enum PayloadMode<'a> {
     },
 }
 
+/// One ordered list of candidate grant IDs per (partition, drive). Keep
+/// the source Arc so even an out-of-band edit with the same revision must
+/// select a different index. Claims and permissions are never cached.
+struct GrantIndex {
+    snapshot: Arc<CatalogSnapshot>,
+    by_drive: BTreeMap<String, BTreeMap<String, Vec<Arc<str>>>>,
+}
+
+impl GrantIndex {
+    fn new(snapshot: &Arc<CatalogSnapshot>) -> Self {
+        let mut index = Self {
+            snapshot: snapshot.clone(),
+            by_drive: BTreeMap::new(),
+        };
+        // BTreeMap iteration preserves the order used in audit records.
+        for (id, grant) in &snapshot.grants {
+            let id = Arc::<str>::from(id.as_str());
+            let partition = index
+                .by_drive
+                .entry(grant.partition_id.clone())
+                .or_default();
+            for drive in grant.drives.keys() {
+                partition.entry(drive.clone()).or_default().push(id.clone());
+            }
+        }
+        index
+    }
+
+    fn candidates(&self, partition: &str, drive: &str) -> &[Arc<str>] {
+        self.by_drive
+            .get(partition)
+            .and_then(|p| p.get(drive))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
 pub struct DriveDispatcher {
     catalog: Arc<dyn CatalogStore>,
+    grant_index: ArcSwapOption<GrantIndex>,
     drives: BTreeMap<String, BTreeMap<String, Arc<dyn FsDriver>>>,
     definitions: BTreeMap<String, BTreeMap<String, Value>>,
 }
@@ -327,9 +509,30 @@ impl DriveDispatcher {
     pub fn new(catalog: Arc<dyn CatalogStore>) -> Self {
         Self {
             catalog,
+            grant_index: ArcSwapOption::empty(),
             drives: BTreeMap::new(),
             definitions: BTreeMap::new(),
         }
+    }
+
+    fn index_for(&self, catalog: &Arc<CatalogSnapshot>) -> Option<Arc<GrantIndex>> {
+        // A provider that returns a new owned snapshot on every load
+        // cannot amortize a reverse index. Scan small catalogs directly.
+        if catalog.grants.len() < 16 || Arc::strong_count(catalog) == 1 {
+            return None;
+        }
+        let cached = self.grant_index.load_full();
+        if let Some(index) = cached.as_ref()
+            && Arc::ptr_eq(&index.snapshot, catalog)
+        {
+            return cached;
+        }
+        let index = Arc::new(GrantIndex::new(catalog));
+        // Keep this request's own index even if another catalog won a
+        // concurrent refresh. Never substitute another request's grants.
+        self.grant_index
+            .compare_and_swap(&cached, Some(index.clone()));
+        Some(index)
     }
 
     pub fn register(
@@ -500,14 +703,18 @@ impl DriveDispatcher {
         if !policy_matches(policy, identity) {
             return Err(error("EACCES"));
         }
-        let permission = authorize_drive(
-            &catalog,
-            &identity.policy_id,
-            &identity.claims,
-            &identity.partition_id,
+        let index = self.index_for(&catalog);
+        let grants = MatchingGrants {
+            catalog: &catalog,
+            policy_id: &identity.policy_id,
+            claims: &identity.claims,
+            partition_id: &identity.partition_id,
             drive_id,
-        )
-        .ok_or_else(|| error("EACCES"))?;
+            candidates: index
+                .as_ref()
+                .map(|i| i.candidates(&identity.partition_id, drive_id)),
+        };
+        let permission = grants.permission().ok_or_else(|| error("EACCES"))?;
         if !permission_allows(permission, operation.required_permission()) {
             return Err(error("EACCES"));
         }
@@ -540,6 +747,7 @@ impl DriveDispatcher {
                     value["guarded_mutations"] = Value::Bool(driver.supports_guarded_mutations());
                     value["stable_inode_ids"] = Value::Bool(driver.stable_inode_ids());
                     value["utimens"] = Value::Bool(driver.has_utimens());
+                    value["inline_file_io"] = Value::Bool(driver.write_file_is_atomic());
                     Ok(value)
                 }
                 OperationName::GuardedRead => {
@@ -584,6 +792,13 @@ impl DriveDispatcher {
                 }
                 OperationName::Readlink => {
                     encode(driver.readlink(path(body)?).await.map_err(fs_error)?)
+                }
+                OperationName::OpenRead => {
+                    if !driver.write_file_is_atomic() {
+                        return Err(error("ENOTSUP"));
+                    }
+                    let handle = driver.open(path(body)?, "r", 0).await.map_err(fs_error)?;
+                    handles.open_read(drive_id, catalog.revision, handle).await
                 }
                 OperationName::Open => {
                     let flags = body.get("flags").ok_or_else(|| error("EINVAL"))?;
@@ -693,15 +908,24 @@ impl DriveDispatcher {
                             Ok(Value::Null)
                         }
                         OperationName::HandleClose => {
-                            handle.close().await.map_err(fs_error)?;
+                            handles.close_handle(handle).await.map_err(fs_error)?;
                             Ok(Value::Null)
                         }
                         _ => unreachable!(),
                     }
                 }
                 OperationName::Write => {
+                    let data = if let Some(encoded) = body.get("data_base64") {
+                        if body.get("data").is_some() || !driver.write_file_is_atomic() {
+                            return Err(error("EINVAL"));
+                        }
+                        inline::decode(encoded.as_str().ok_or_else(|| error("EINVAL"))?)
+                            .map_err(|_| error("EINVAL"))?
+                    } else {
+                        bytes(body)?
+                    };
                     driver
-                        .write_file(path(body)?, &bytes(body)?)
+                        .write_file(path(body)?, &data)
                         .await
                         .map_err(fs_error)?;
                     Ok(Value::Null)
@@ -830,11 +1054,7 @@ impl DriveDispatcher {
                 event: "remote_access",
                 partition_id: &identity.partition_id,
                 drive_id,
-                grant_ids: MatchingGrants {
-                    catalog: &catalog,
-                    identity,
-                    drive_id,
-                },
+                grant_ids: grants,
                 operation: operation.name,
                 request_id,
                 outcome: result
@@ -1081,6 +1301,192 @@ mod tests {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    enum PrefixCase {
+        Short,
+        Oversized,
+        Stalled,
+        FailedClose,
+        PauseClose(Arc<tokio::sync::Notify>),
+    }
+
+    struct PrefixHandle(PrefixCase, Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl FileHandle for PrefixHandle {
+        async fn read(
+            &self,
+            buffer: &mut [u8],
+            position: Option<u64>,
+        ) -> mount_rs_core::Result<usize> {
+            match self.0 {
+                PrefixCase::Short => {
+                    buffer[0] = b'a' + position.unwrap() as u8;
+                    Ok(1)
+                }
+                PrefixCase::Oversized => Ok(buffer.len() + 1),
+                PrefixCase::Stalled => std::future::pending().await,
+                PrefixCase::FailedClose | PrefixCase::PauseClose(_) => Ok(0),
+            }
+        }
+        async fn write(&self, _: &[u8], _: Option<u64>) -> mount_rs_core::Result<usize> {
+            unreachable!()
+        }
+        async fn stat(&self) -> mount_rs_core::Result<mount_rs_core::Stats> {
+            unreachable!()
+        }
+        async fn truncate(&self, _: u64) -> mount_rs_core::Result<()> {
+            unreachable!()
+        }
+        async fn close(&self) -> mount_rs_core::Result<()> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            if let PrefixCase::PauseClose(release) = &self.0 {
+                release.notified().await;
+            }
+            if matches!(self.0, PrefixCase::FailedClose) {
+                return Err(mount_rs_core::FsError::backend("close failed"));
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_close_cannot_hold_the_session_permit_forever() {
+        let session = SessionHandles::default();
+        session.refresh_revision(1).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let stalled = Arc::new(PrefixHandle(
+            PrefixCase::PauseClose(release.clone()),
+            started.clone(),
+        ));
+        session.insert("d", 1, stalled).await.unwrap();
+        assert!(crate::server::drain_session(&session).await.is_err());
+        assert!(session.is_closed().await);
+        assert_eq!(started.load(Ordering::Acquire), 1);
+        release.notify_one();
+        crate::server::drain_session(&session).await.unwrap();
+        assert_eq!(started.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_close_and_revision_sweep_resume_without_a_second_close() {
+        for sweep in [false, true] {
+            let session = SessionHandles::default();
+            session.refresh_revision(1).await;
+            let release = Arc::new(tokio::sync::Notify::new());
+            let started = Arc::new(AtomicUsize::new(0));
+            let file = Arc::new(PrefixHandle(
+                PrefixCase::PauseClose(release.clone()),
+                started.clone(),
+            ));
+            let tail = Arc::new(CountedHandle(started.clone()));
+            if sweep {
+                session.insert("d", 1, file).await.unwrap();
+                session.insert("d", 1, tail).await.unwrap();
+                tokio::select! {
+                    biased;
+                    _ = session.refresh_revision(2) => panic!("close completed"),
+                    _ = std::future::ready(()) => {}
+                }
+            } else {
+                session.insert("d", 1, tail).await.unwrap();
+                tokio::select! {
+                    biased;
+                    _ = session.open_read("d", 1, file) => panic!("close completed"),
+                    _ = std::future::ready(()) => {}
+                }
+            }
+            assert!(session.is_closed().await);
+            assert_eq!(started.load(Ordering::Acquire), 1);
+            tokio::select! {
+                biased;
+                _ = session.close_all() => panic!("lost a pending close"),
+                _ = std::future::ready(()) => {}
+            }
+            release.notify_one();
+            tokio::time::timeout(std::time::Duration::from_secs(2), session.close_all())
+                .await
+                .unwrap();
+            assert_eq!(session.len.load(Ordering::Acquire), 0);
+            assert_eq!(started.load(Ordering::Acquire), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_download_continues_the_version_returned_in_the_first_response() {
+        let fs = mount_rs_memfs::MemoryFs::empty();
+        let handles = SessionHandles::default();
+        handles.refresh_revision(1).await;
+        let first = vec![17; inline::MAX_BYTES + 8];
+        fs.write_file("/file", &first).await.unwrap();
+        let opened = fs.open("/file", "r", 0).await.unwrap();
+        let result = handles.open_read("d", 1, opened).await.unwrap();
+        let OpenReadResult::More {
+            handle,
+            data_base64,
+        } = serde_json::from_value(result).unwrap()
+        else {
+            panic!("expected continuation");
+        };
+        fs.write_file("/file", &vec![18; first.len()])
+            .await
+            .unwrap();
+        let mut bytes = inline::decode(&data_base64).unwrap();
+        assert_eq!(bytes.len(), inline::MAX_BYTES);
+        let file = handles.lookup(handle.get(), "d", 1, true).unwrap();
+        let mut tail = [0; 8];
+        assert_eq!(
+            file.read(&mut tail, Some(bytes.len() as u64))
+                .await
+                .unwrap(),
+            8
+        );
+        bytes.extend(tail);
+        assert_eq!(bytes, first);
+        file.close().await.unwrap();
+        assert_eq!(handles.len.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn inline_read_retains_a_short_prefix_and_cleans_up_on_errors_and_disconnect() {
+        let handles = SessionHandles::default();
+        handles.refresh_revision(1).await;
+        let closed = Arc::new(AtomicUsize::new(0));
+        for case in [PrefixCase::Oversized, PrefixCase::FailedClose] {
+            let file = Arc::new(PrefixHandle(case, closed.clone()));
+            assert_eq!(
+                handles.open_read("d", 1, file).await.unwrap_err().code,
+                "EIO"
+            );
+            assert_eq!(handles.len.load(Ordering::Acquire), 0);
+        }
+        let file = Arc::new(CountedHandle(closed.clone()));
+        assert_eq!(
+            handles.open_read("d", 1, file).await.unwrap_err().code,
+            "ENOSYS"
+        );
+        assert_eq!(closed.load(Ordering::Acquire), 3);
+        let file = Arc::new(PrefixHandle(PrefixCase::Short, closed.clone()));
+        let result = handles.open_read("d", 1, file).await.unwrap();
+        assert_eq!(result["more"]["data_base64"], "YWI=");
+        let id = result["more"]["handle"].as_u64().unwrap();
+        assert!(handles.lookup(id, "other", 1, false).is_none());
+        assert!(handles.lookup(id, "d", 1, false).is_some());
+        handles.refresh_revision(2).await;
+        assert_eq!(closed.load(Ordering::Acquire), 4);
+        assert!(handles.lookup(id, "d", 1, false).is_none());
+        let file = Arc::new(PrefixHandle(PrefixCase::Stalled, closed.clone()));
+        tokio::select! {
+            biased;
+            _ = handles.open_read("d", 2, file) => panic!("read completed"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(handles.len.load(Ordering::Acquire), 1);
+        handles.close_all().await;
+        assert_eq!(handles.len.load(Ordering::Acquire), 0);
+        assert_eq!(closed.load(Ordering::Acquire), 5);
     }
     #[tokio::test]
     async fn in_flight_open_cannot_reinsert_after_revision_change_or_shutdown() {

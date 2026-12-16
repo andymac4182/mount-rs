@@ -598,7 +598,10 @@ impl WebdavSession {
         let mut opened = ReadHandleGuard(Some(self.driver.open(path, "r", 0).await?));
         let result = async {
             let handle = opened.0.as_ref().expect("opened read handle");
-            let stats = handle.stat().await?;
+            let stats = match handle.pin_read_version().await? {
+                Some(stats) => stats,
+                None => handle.stat().await?,
+            };
             if !stats.is_file() {
                 return Err(refuse(403)
                     .with_message("that resource is not a regular file")
@@ -1044,8 +1047,44 @@ impl WebdavSession {
                 .with_message("the destination exists and Overwrite is F")
                 .into());
         }
+        // The overwrite below removes the destination *before* copying
+        // or renaming the source. Never let that remove a source ancestor,
+        // even for a file source or Depth: 0.
+        if mount_rs_core::path::is_path_inside(path, &destination) {
+            return Err(refuse(403)
+                .with_message("the destination contains the source")
+                .into());
+        }
+        if let Some(target) = &existing {
+            if stats.ino != 0 && (stats.dev, stats.ino) == (target.dev, target.ino) {
+                return Err(refuse(403)
+                    .with_message("the destination names the source")
+                    .into());
+            }
+            if target.is_directory() {
+                self.check_collection_overlap(path, target).await?;
+                // Never enumerate and delete a linked collection's children.
+                if self.link_stat(&destination).await?.is_symbolic_link()
+                    || self.link_stat(path).await?.is_symbolic_link()
+                {
+                    return Err(refuse(403)
+                        .with_message("a collection overwrite cannot follow symbolic links")
+                        .into());
+                }
+            }
+        }
+        if stats.is_directory() {
+            self.check_collection_overlap(&destination, &stats).await?;
+        }
+        // For file-to-file MOVE let the driver replace the name in
+        // the rename itself. A separate unlink both publishes a gap
+        // and loses the previous destination if the rename fails.
+        let replace_on_move = moving
+            && stats.is_file()
+            && existing.as_ref().is_some_and(Stats::is_file)
+            && self.driver.capabilities().atomic_rename;
         let mut mutated = false;
-        if existing.is_some() {
+        if existing.is_some() && !replace_on_move {
             let (failures, deleted) = if existing.as_ref().is_some_and(Stats::is_directory) {
                 self.delete_tree(&destination).await
             } else {
@@ -1099,6 +1138,27 @@ impl WebdavSession {
         } else {
             201
         }))
+    }
+
+    /// A path comparison alone misses case aliases and directory links.
+    /// A link can skip an ancestor of its target entirely. Without a
+    /// resolved path the driver cannot prove these trees are disjoint.
+    async fn check_collection_overlap(
+        &self,
+        path: &str,
+        collection: &Stats,
+    ) -> Result<(), WebdavError> {
+        for (end, _) in path.match_indices('/').skip(1) {
+            let entry = self.link_stat(&path[..end]).await?;
+            if entry.is_symbolic_link()
+                || (entry.ino != 0 && (entry.dev, entry.ino) == (collection.dev, collection.ino))
+            {
+                return Err(refuse(403)
+                    .with_message("the collections overlap or traverse a symbolic link")
+                    .into());
+            }
+        }
+        Ok(())
     }
 
     fn copy_tree<'a>(
@@ -2136,6 +2196,32 @@ mod read_identity_tests {
         .await
         .unwrap();
         assert_eq!(closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn download_keeps_the_selected_range_when_the_file_is_replaced() {
+        let fs = MemoryFs::empty();
+        fs.write_file("/file", b"first version").await.unwrap();
+        let session = WebdavSession::new(
+            Arc::new(fs.clone()),
+            WebdavSessionOptions {
+                read_chunk_bytes: 2,
+                ..Default::default()
+            },
+        );
+        let mut head = WebdavRequestHead {
+            method: "GET".into(),
+            target: "/file".into(),
+            ..Default::default()
+        };
+        head.headers.insert("range".into(), "bytes=1-10".into());
+        let response = session.get(&head, "/file").await.unwrap();
+        assert_eq!(response.headers["content-range"], "bytes 1-10/13");
+        fs.write_file("/file", b"next").await.unwrap();
+        assert_eq!(
+            response.body.unwrap().into_bytes().await.unwrap(),
+            b"irst versi"
+        );
     }
 
     #[tokio::test]

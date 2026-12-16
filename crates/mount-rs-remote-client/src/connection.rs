@@ -2,15 +2,17 @@
 
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use base64::Engine;
 use mount_rs_core::turn_gate::TurnGate;
 use mount_rs_remote_protocol::binary::{self, IoRequest};
-use mount_rs_remote_protocol::{Message, Operation, PROTOCOL_VERSION, read_frame, write_frame};
+use mount_rs_remote_protocol::{
+    Message, Operation, OperationName, PROTOCOL_VERSION, read_frame, write_frame,
+};
 use quinn::crypto::rustls::QuicClientConfig;
 use serde_json::Value;
 
@@ -168,12 +170,29 @@ pub struct RemoteConnection {
     expires_at: AtomicI64,
     renew_lock: TurnGate,
     next_id: AtomicU64,
+    cleanup_runtime: tokio::runtime::Handle,
+    dropped_handles: OnceLock<tokio::sync::mpsc::Sender<(String, u64)>>,
     closed: AtomicBool,
 }
 
 impl Drop for RemoteConnection {
     fn drop(&mut self) {
-        self.transport.close();
+        self.close();
+    }
+}
+
+/// A cancelled exchange may already have changed storage, a handle, or the
+/// server's credentials. Dropping its future bypasses normal error handling.
+struct PendingExchange<'a> {
+    connection: &'a RemoteConnection,
+    close_on_drop: bool,
+}
+
+impl Drop for PendingExchange<'_> {
+    fn drop(&mut self) {
+        if self.close_on_drop {
+            self.connection.close();
+        }
     }
 }
 
@@ -184,6 +203,73 @@ impl RemoteConnection {
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
             self.transport.close();
+        }
+    }
+
+    pub(crate) async fn close_handle(&self, drive: &str, id: u64) -> Result<(), ClientError> {
+        // A local handle becomes unavailable before starting this call.
+        // Cover cancellation during credential refresh as well as on wire.
+        let mut pending = PendingExchange {
+            connection: self,
+            close_on_drop: true,
+        };
+        let reply = self
+            .request(
+                drive,
+                Operation {
+                    name: OperationName::HandleClose,
+                    body: serde_json::json!({"handle":id}),
+                },
+            )
+            .await;
+        match reply {
+            Ok(Value::Null) => {
+                pending.close_on_drop = false;
+                Ok(())
+            }
+            Ok(_) => Err(ClientError::Protocol),
+            Err(error) => {
+                pending.close_on_drop = !matches!(error, ClientError::Remote(_));
+                Err(error)
+            }
+        }
+    }
+
+    /// A positioned read can be cancelled without invalidating the session,
+    /// but dropping its last handle still needs to free the server slot.
+    /// Only one task per affected connection drains this bounded queue.
+    pub(crate) fn abandon_handle(self: &Arc<Self>, drive: String, id: u64) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let sender = self.dropped_handles.get_or_init(|| {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<(String, u64)>(
+                mount_rs_remote_protocol::MAX_SESSION_HANDLES,
+            );
+            // The last handle can drop on a synchronous mount thread or a
+            // different runtime. Drain on the connection's own executor.
+            let session = Arc::downgrade(self);
+            self.cleanup_runtime.spawn(async move {
+                while let Some((drive, id)) = receiver.recv().await {
+                    let Some(connection) = session.upgrade() else {
+                        break;
+                    };
+                    match connection.close_handle(&drive, id).await {
+                        Ok(()) => {}
+                        Err(ClientError::Remote(code)) if code == "EBADF" => {}
+                        Err(_) => {
+                            connection.close();
+                            break;
+                        }
+                    }
+                }
+            });
+            sender
+        });
+        // A closed executor or a full queue cannot guarantee cleanup. Let
+        // the service's disconnect sweep reclaim the entire session.
+        if sender.try_send((drive, id)).is_err() {
+            self.close();
         }
     }
 
@@ -264,6 +350,8 @@ impl RemoteConnection {
             expires_at: AtomicI64::new(token_exp(&token)),
             renew_lock: TurnGate::new(),
             next_id: AtomicU64::new(0),
+            cleanup_runtime: tokio::runtime::Handle::current(),
+            dropped_handles: OnceLock::new(),
             closed: AtomicBool::new(false),
         }))
     }
@@ -276,8 +364,30 @@ impl RemoteConnection {
             expires_at: AtomicI64::new(i64::MAX),
             renew_lock: TurnGate::new(),
             next_id: AtomicU64::new(0),
+            cleanup_runtime: tokio::runtime::Handle::current(),
+            dropped_handles: OnceLock::new(),
             closed: AtomicBool::new(false),
         })
+    }
+
+    async fn exchange<T>(
+        &self,
+        call: impl Future<Output = Result<T, ClientError>>,
+        close_on_cancel: bool,
+    ) -> Result<T, ClientError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Transport);
+        }
+        let mut pending = PendingExchange {
+            connection: self,
+            close_on_drop: close_on_cancel,
+        };
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, call)
+            .await
+            .unwrap_or(Err(ClientError::Transport));
+        // A well-framed remote errno is a known outcome.
+        pending.close_on_drop = !matches!(result, Ok(_) | Err(ClientError::Remote(_)));
+        result
     }
 
     pub async fn request(
@@ -285,47 +395,45 @@ impl RemoteConnection {
         drive_id: &str,
         operation: Operation,
     ) -> Result<Value, ClientError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ClientError::Transport);
-        }
-        self.renew_if_needed().await?;
-        let request_id = self
-            .next_id
-            .fetch_add(1, Ordering::Relaxed)
-            .checked_add(1)
-            .ok_or(ClientError::Protocol)?;
+        let request_id = self.request_id().await?;
+        // Even read-only opens allocate a handle, and sequential reads
+        // advance its cursor. Only stateless operations can be abandoned.
+        let close_on_cancel = match operation.name {
+            OperationName::Capabilities
+            | OperationName::Stat
+            | OperationName::Lstat
+            | OperationName::Statfs
+            | OperationName::ReaddirBounded
+            | OperationName::Readlink
+            | OperationName::GuardedRead
+            | OperationName::HandleStat => false,
+            OperationName::HandleRead => operation.body["position"].as_u64().is_none(),
+            _ => true,
+        };
         let message = Message::Request {
             request_id,
             drive_id: drive_id.to_owned(),
             operation,
         };
-        let response =
-            match tokio::time::timeout(REQUEST_TIMEOUT, self.transport.exchange(message)).await {
-                Ok(Ok(response)) => response,
-                _ => {
-                    self.close();
-                    return Err(ClientError::Transport);
-                }
-            };
-        let result = match response {
+        let response = self
+            .exchange(self.transport.exchange(message), close_on_cancel)
+            .await
+            .map_err(|_| ClientError::Transport)?;
+        match response {
             Message::Response {
                 request_id: response_id,
                 result,
             } if response_id == request_id => {
                 result.map_err(|error| ClientError::Remote(error.code))
             }
-            _ => Err(ClientError::Protocol),
-        };
-        if matches!(result, Err(ClientError::Protocol)) {
-            self.close();
+            _ => {
+                self.close();
+                Err(ClientError::Protocol)
+            }
         }
-        result
     }
 
-    async fn io_id(&self) -> Result<u64, ClientError> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(ClientError::Transport);
-        }
+    async fn request_id(&self) -> Result<u64, ClientError> {
         self.renew_if_needed().await?;
         self.next_id
             .fetch_add(1, Ordering::Relaxed)
@@ -342,20 +450,19 @@ impl RemoteConnection {
         if buffer.len() > binary::MAX_IO_BYTES {
             return Err(ClientError::Protocol);
         }
-        let id = self.io_id().await?;
+        let id = self.request_id().await?;
         let request = IoRequest {
             drive_id,
             handle,
             position,
         };
-        {
-            let limit = buffer.len();
-            self.finish_io(
-                tokio::time::timeout(REQUEST_TIMEOUT, self.transport.read(id, &request, buffer))
-                    .await,
-                limit,
+        let count = self
+            .exchange(
+                self.transport.read(id, &request, buffer),
+                position.is_none(),
             )
-        }
+            .await?;
+        self.finish_io(count, buffer.len())
     }
     pub async fn write(
         &self,
@@ -367,38 +474,23 @@ impl RemoteConnection {
         if data.len() > binary::MAX_IO_BYTES {
             return Err(ClientError::Protocol);
         }
-        let id = self.io_id().await?;
+        let id = self.request_id().await?;
         let request = IoRequest {
             drive_id,
             handle,
             position,
         };
-        self.finish_io(
-            tokio::time::timeout(REQUEST_TIMEOUT, self.transport.write(id, &request, data)).await,
-            data.len(),
-        )
+        let count = self
+            .exchange(self.transport.write(id, &request, data), true)
+            .await?;
+        self.finish_io(count, data.len())
     }
-    fn finish_io(
-        &self,
-        result: Result<Result<usize, ClientError>, tokio::time::error::Elapsed>,
-        limit: usize,
-    ) -> Result<usize, ClientError> {
-        match result {
-            Ok(Ok(count)) if count <= limit => Ok(count),
-            Ok(Ok(_)) => {
-                self.close();
-                Err(ClientError::Protocol)
-            }
-            Ok(Err(e @ ClientError::Remote(_))) => Err(e),
-            Ok(Err(e)) => {
-                self.close();
-                Err(e)
-            }
-            Err(_) => {
-                self.close();
-                Err(ClientError::Transport)
-            }
+    fn finish_io(&self, count: usize, limit: usize) -> Result<usize, ClientError> {
+        if count > limit {
+            self.close();
+            return Err(ClientError::Protocol);
         }
+        Ok(count)
     }
 
     async fn renew_if_needed(&self) -> Result<(), ClientError> {
@@ -412,6 +504,9 @@ impl RemoteConnection {
             return Ok(());
         }
         let _guard = self.renew_lock.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(ClientError::Transport);
+        }
         if self.expires_at.load(Ordering::Acquire) > now_seconds() + RENEW_MARGIN_SECONDS {
             return Ok(());
         }
@@ -419,20 +514,15 @@ impl RemoteConnection {
             .token()
             .await
             .map_err(|_| ClientError::Credential)?;
-        let response = tokio::time::timeout(
-            REQUEST_TIMEOUT,
-            self.transport.exchange(Message::Renew {
-                bearer: token.expose().to_owned(),
-            }),
-        )
-        .await;
-        let response = match response {
-            Ok(Ok(response)) => response,
-            _ => {
-                self.close();
-                return Err(ClientError::Transport);
-            }
-        };
+        let response = self
+            .exchange(
+                self.transport.exchange(Message::Renew {
+                    bearer: token.expose().to_owned(),
+                }),
+                true,
+            )
+            .await
+            .map_err(|_| ClientError::Transport)?;
         match response {
             Message::ServerHello { version, .. } if version == self.transport.version() => {
                 self.expires_at.store(token_exp(&token), Ordering::Release);
@@ -470,7 +560,6 @@ fn token_exp(token: &SecretToken) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mount_rs_remote_protocol::OperationName;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct FakeTransport {
@@ -487,6 +576,86 @@ mod tests {
         }
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drop_on_a_synchronous_thread_uses_the_connections_executor() {
+        let transport = Arc::new(FakeTransport {
+            calls: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            response: Message::Response {
+                request_id: 1,
+                result: Ok(Value::Null),
+            },
+        });
+        let connection = RemoteConnection::from_transport(transport.clone());
+        std::thread::scope(|threads| {
+            threads.spawn(|| connection.abandon_handle("d".into(), 7));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while transport.calls.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(transport.calls.load(Ordering::Acquire), 1);
+        assert!(!transport.closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn dropped_handle_cleanup_is_bounded_even_when_the_worker_cannot_run() {
+        let transport = Arc::new(FakeTransport {
+            calls: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            response: Message::Response {
+                request_id: 1,
+                result: Ok(Value::Null),
+            },
+        });
+        let connection = RemoteConnection::from_transport(transport.clone());
+        // Current-thread runtime, no await between sends.
+        for id in 1..=mount_rs_remote_protocol::MAX_SESSION_HANDLES {
+            connection.abandon_handle("d".into(), id as u64);
+        }
+        assert!(!transport.closed.load(Ordering::Acquire));
+        connection.abandon_handle("d".into(), u64::MAX);
+        assert!(transport.closed.load(Ordering::Acquire));
+        tokio::task::yield_now().await;
+        assert_eq!(transport.calls.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_positioned_read_keeps_the_session_but_a_cursor_read_closes_it() {
+        struct Waiting;
+        #[async_trait]
+        impl Transport for Waiting {
+            async fn exchange(&self, _: Message) -> Result<Message, ClientError> {
+                std::future::pending().await
+            }
+
+            async fn read(
+                &self,
+                _: u64,
+                _: &IoRequest<&str>,
+                _: &mut [u8],
+            ) -> Result<usize, ClientError> {
+                std::future::pending().await
+            }
+        }
+        let connection = RemoteConnection::from_transport(Arc::new(Waiting));
+        for position in [Some(0), None] {
+            let mut buffer = [0];
+            tokio::select! {
+                biased;
+                _ = connection.read("drive", 1, position, &mut buffer) => panic!("read completed"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(
+                connection.closed.load(Ordering::Acquire),
+                position.is_none()
+            );
         }
     }
 
@@ -578,6 +747,15 @@ mod tests {
     /// holds the second's.
     #[tokio::test]
     async fn a_renewal_waits_for_the_one_in_flight_and_agrees_with_the_server() {
+        overlapping_renewals(false).await;
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_in_flight_renewal_stops_queued_renewals() {
+        overlapping_renewals(true).await;
+    }
+
+    async fn overlapping_renewals(cancel: bool) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("token");
         let later = now_seconds() + 7200;
@@ -597,6 +775,8 @@ mod tests {
             expires_at: AtomicI64::new(0),
             renew_lock: TurnGate::new(),
             next_id: AtomicU64::new(0),
+            cleanup_runtime: tokio::runtime::Handle::current(),
+            dropped_handles: OnceLock::new(),
             closed: AtomicBool::new(false),
         });
         let renew = |connection: Arc<RemoteConnection>| {
@@ -608,6 +788,14 @@ mod tests {
             .await
             .unwrap();
         let mut second = renew(connection.clone());
+        if cancel {
+            tokio::task::yield_now().await;
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+            assert_eq!(second.await.unwrap(), Err(ClientError::Transport));
+            assert_eq!(server.renewals.load(Ordering::SeqCst), 1);
+            return;
+        }
         // With the first renewal unanswered, the second caller either waits
         // for it or sends its own, which this server answers at once.
         let overtook = tokio::time::timeout(Duration::from_millis(100), &mut second)

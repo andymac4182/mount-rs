@@ -581,7 +581,9 @@ impl VersionedMetadataStore for MemoryMetadataStore {
 }
 
 const BLOCK_GROUPS: usize = 256;
-const GROUP_BUCKETS: usize = 1024;
+const PAGES_PER_GROUP: usize = 64;
+const BUCKETS_PER_PAGE: usize = 16;
+const GROUP_BUCKETS: usize = PAGES_PER_GROUP * BUCKETS_PER_PAGE;
 
 /// One block in a bucket's chain. Chains are immutable: a change installs a
 /// new head, so a reader that loaded the old one keeps a consistent chain.
@@ -592,14 +594,18 @@ struct BlockNode {
 }
 
 type Bucket = arc_swap::ArcSwapOption<BlockNode>;
+type BucketPage = [Bucket; BUCKETS_PER_PAGE];
+type BucketGroup = [OnceLock<Box<BucketPage>>; PAGES_PER_GROUP];
 
 /// Blocks by id, with no lock on any path: a hash table whose buckets are
 /// atomically replaced immutable chains. A read loads one bucket head and
 /// walks it without taking a reference count; a put or delete swaps in a new
-/// head and retries if another writer got there first. Bucket groups are
-/// allocated on first use, so an empty store costs almost nothing.
+/// head and retries if another writer got there first. Each group of
+/// 1,024 buckets is sparse. Allocate just one page on first use, since
+/// even an empty ArcSwap checks for readers on drop. Thousands of small
+/// stores otherwise spend most of shutdown dropping unused buckets.
 struct MemoryBlocks {
-    groups: [OnceLock<Box<[Bucket]>>; BLOCK_GROUPS],
+    groups: [OnceLock<Box<BucketGroup>>; BLOCK_GROUPS],
     len: AtomicUsize,
 }
 
@@ -647,16 +653,18 @@ impl MemoryBlocks {
 
     fn bucket(&self, id: &BlockId) -> Option<&Bucket> {
         let (group, bucket) = Self::position(id);
-        self.groups[group].get().map(|buckets| &buckets[bucket])
+        let pages = self.groups[group].get()?;
+        let page = pages[bucket / BUCKETS_PER_PAGE].get()?;
+        Some(&page[bucket % BUCKETS_PER_PAGE])
     }
 
     fn bucket_for_insert(&self, id: &BlockId) -> &Bucket {
         let (group, bucket) = Self::position(id);
-        &self.groups[group].get_or_init(|| {
-            (0..GROUP_BUCKETS)
-                .map(|_| arc_swap::ArcSwapOption::empty())
-                .collect()
-        })[bucket]
+        let pages =
+            self.groups[group].get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        let page = pages[bucket / BUCKETS_PER_PAGE]
+            .get_or_init(|| Box::new(std::array::from_fn(|_| Bucket::empty())));
+        &page[bucket % BUCKETS_PER_PAGE]
     }
 
     fn len(&self) -> usize {
@@ -928,6 +936,41 @@ mod tests {
         assert_eq!(block_on(blocks.get(&base)).unwrap(), b"collision");
         assert_eq!(block_on(blocks.get(&ids[0])).unwrap(), b"new bytes");
         assert_eq!(blocks.blocks.len(), 2);
+    }
+
+    #[test]
+    fn small_block_stores_only_initialize_pages_on_insert() {
+        let blocks = MemoryBlocks::default();
+        let ids = (0..48)
+            .map(|i| BlockId(format!("block-{i}")))
+            .collect::<Vec<_>>();
+        let allocated = || {
+            blocks
+                .groups
+                .iter()
+                .filter_map(OnceLock::get)
+                .flat_map(|pages| pages.iter())
+                .filter(|page| page.get().is_some())
+                .count()
+        };
+        for id in &ids {
+            assert!(blocks.bucket(id).is_none());
+            assert!(!blocks.remove(id));
+        }
+        assert_eq!(allocated(), 0);
+        let mut occupied = std::collections::BTreeSet::new();
+        for (i, id) in ids.iter().enumerate() {
+            let (group, bucket) = MemoryBlocks::position(id);
+            occupied.insert((group, bucket / BUCKETS_PER_PAGE));
+            assert!(blocks.insert_if_absent(id, &Arc::new(vec![i as u8])));
+            assert_eq!(allocated(), occupied.len());
+        }
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(blocks.read(id, |bytes| bytes[0]), Some(i as u8));
+            assert!(blocks.remove(id));
+        }
+        assert_eq!(blocks.len(), 0);
+        assert_eq!(allocated(), occupied.len());
     }
 
     #[test]

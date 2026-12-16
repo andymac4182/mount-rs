@@ -68,23 +68,30 @@ fn audit_metadata_has_zero_heap_allocations() {
         );
     }
     let event = serde_json::json!({"event":"remote_access","partition_id":identity.partition_id,"drive_id":"d","grant_ids":["first","second"],"operation":"handle_write","request_id":42,"outcome":"ok"});
-    let record = AuditRecord {
-        event: "remote_access",
-        partition_id: &identity.partition_id,
-        drive_id: "d",
-        grant_ids: MatchingGrants {
-            catalog: &catalog,
-            identity: &identity,
+    let catalog = Arc::new(catalog);
+    let index = GrantIndex::new(&catalog);
+    for candidates in [None, Some(index.candidates(&identity.partition_id, "d"))] {
+        let record = AuditRecord {
+            event: "remote_access",
+            partition_id: &identity.partition_id,
             drive_id: "d",
-        },
-        operation: OperationName::HandleWrite,
-        request_id: 42,
-        outcome: "ok",
-    };
-    let mut output = Vec::with_capacity(4096);
-    let allocated = count(|| write_audit(&mut output, &record).unwrap());
-    assert_eq!(allocated, (0, 0), "audit metadata allocates");
-    assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), event);
+            grant_ids: MatchingGrants {
+                catalog: &catalog,
+                policy_id: &identity.policy_id,
+                claims: &identity.claims,
+                partition_id: &identity.partition_id,
+                drive_id: "d",
+                candidates,
+            },
+            operation: OperationName::HandleWrite,
+            request_id: 42,
+            outcome: "ok",
+        };
+        let mut output = Vec::with_capacity(4096);
+        let allocated = count(|| write_audit(&mut output, &record).unwrap());
+        assert_eq!(allocated, (0, 0), "audit metadata allocates");
+        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), event);
+    }
 }
 #[test]
 fn borrowed_policy_matching_allocates_nothing_and_rejects_bad_shapes() {

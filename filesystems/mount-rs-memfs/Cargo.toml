@@ -12,5 +12,6 @@ keywords = ["filesystem", "memfs", "mount"]
 [dependencies]
 async-trait = "0.1"
 mount-rs-core = { path = "../.." }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+sha2 = "0.10"

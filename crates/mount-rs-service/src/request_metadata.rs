@@ -1,5 +1,5 @@
 //! Borrowed request policy and bounded streaming audit metadata.
-use crate::{catalog::CatalogSnapshot, dispatch::SessionIdentity};
+use crate::{auth::MatchingGrants, dispatch::SessionIdentity};
 use mount_rs_remote_protocol::OperationName;
 use serde::{Serialize, Serializer, ser::SerializeSeq};
 use serde_json::Value;
@@ -94,25 +94,11 @@ pub(crate) fn policy_matches(policy: &Value, identity: &SessionIdentity) -> bool
     audience_ok && algorithm_ok
 }
 
-pub(crate) struct MatchingGrants<'a> {
-    pub catalog: &'a CatalogSnapshot,
-    pub identity: &'a SessionIdentity,
-    pub drive_id: &'a str,
-}
 impl Serialize for MatchingGrants<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut sequence = serializer.serialize_seq(None)?;
-        for (id, grant) in &self.catalog.grants {
-            if grant.partition_id == self.identity.partition_id
-                && grant.policy_id == self.identity.policy_id
-                && grant.drives.contains_key(self.drive_id)
-                && grant.claim_conditions.iter().all(|(pointer, expected)| {
-                    claim_pointer(&self.identity.claims, pointer).and_then(Value::as_str)
-                        == Some(expected.as_str())
-                })
-            {
-                sequence.serialize_element(id)?;
-            }
+        for (id, _) in self.iter() {
+            sequence.serialize_element(id)?;
         }
         sequence.end()
     }

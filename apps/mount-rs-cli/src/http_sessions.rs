@@ -241,6 +241,9 @@ impl Service {
     pub(crate) fn accept_failures(&self) -> u64 {
         self.listener.accept_failures()
     }
+    pub(crate) fn connection_rejections(&self) -> u64 {
+        self.listener.connection_rejections()
+    }
     /// The drives a failover candidate owns now; empty on any other server.
     pub(crate) fn failover_filesystems(&self) -> Vec<(String, Arc<Filesystem>)> {
         self.owner

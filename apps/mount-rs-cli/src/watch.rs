@@ -190,6 +190,10 @@ impl WatchedHandle {
 
 #[async_trait]
 impl FileHandle for WatchedHandle {
+    fn write_requires_completion(&self) -> bool {
+        self.inner.write_requires_completion()
+    }
+
     fn fd(&self) -> Option<u64> {
         self.inner.fd()
     }
@@ -216,6 +220,11 @@ impl FileHandle for WatchedHandle {
 
     async fn stat(&self) -> Result<Stats> {
         self.watched("stat", String::new(), self.inner.stat()).await
+    }
+
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        self.watched("stat", String::new(), self.inner.pin_read_version())
+            .await
     }
 
     async fn content_tag(&self) -> Result<Option<String>> {
@@ -345,6 +354,16 @@ impl FsDriver for WatchedDriver {
         .await
     }
 
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        self.watched(
+            "stat",
+            path.to_owned(),
+            String::new(),
+            self.inner.stat_with_content_tag(path),
+        )
+        .await
+    }
+
     async fn content_tag(&self, path: &str) -> Result<Option<String>> {
         self.inner.content_tag(path).await
     }
@@ -385,6 +404,21 @@ impl FsDriver for WatchedDriver {
             path.to_owned(),
             format!("max {max_entries}"),
             self.inner.readdir_bounded(path, max_entries),
+        )
+        .await
+    }
+
+    async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: mount_rs_core::DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.watched(
+            "readdir_page_bounded",
+            path.to_owned(),
+            format!("max {max_entries}, page {}", page.limit),
+            self.inner.readdir_page_bounded(path, max_entries, page),
         )
         .await
     }

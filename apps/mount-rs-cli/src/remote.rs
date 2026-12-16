@@ -3,8 +3,8 @@ use crate::{
     CliError,
     config::parse_config_str,
     runtime::{
-        CtrlCHandler, DriverRuntime, effective_identity, prepare_mountpoints_before_driver,
-        retry_unmount, wait_for_multiple_nfs_shutdown,
+        CtrlCHandler, DriverRuntime, drive_sqlite_pool, effective_identity,
+        prepare_mountpoints_before_driver, retry_unmount, wait_for_multiple_nfs_shutdown,
     },
 };
 use mount_rs_core::FsDriver;
@@ -28,11 +28,18 @@ struct ServiceConfig {
     private_key: PathBuf,
     #[serde(default = "default_connection_limit")]
     max_connections: usize,
+    #[serde(default = "default_sqlite_workers")]
+    sqlite_workers: usize,
+    #[serde(default)]
+    sqlite_wal: bool,
     #[serde(default)]
     cache: Option<crate::server_cache::CacheServiceConfig>,
 }
 fn default_connection_limit() -> usize {
     mount_rs_service::server::RemoteServerOptions::default().max_connections
+}
+fn default_sqlite_workers() -> usize {
+    crate::config::DEFAULT_SQLITE_WORKERS
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,19 +145,26 @@ pub(crate) async fn apply(path: &Path) -> Result<(), CliError> {
     version(config.version)?;
     let document_path = relative(path, &config.document);
     let mut document: CatalogSnapshot = read(&document_path)?;
-    let document_base = std::fs::canonicalize(document_path.parent().unwrap_or(Path::new(".")))
+    // A bare filename has an empty parent, which canonicalize cannot open.
+    let parent = document_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let document_base = std::fs::canonicalize(parent)
         .map_err(|_| CliError::runtime("cannot resolve catalog document directory"))?;
     // Reuse the normal CLI backend parser for every independent Drive.
     for partition in document.partitions.values_mut() {
         for drive in partition.drives.values_mut() {
-            resolve_backend_paths(&mut drive.driver, &document_base);
+            // Validate the original strings before joining them to the
+            // document directory. An empty path must never select that directory.
             let spec = parse_config_str(
                 &serde_json::json!({"version":1,"driver":drive.driver}).to_string(),
-                document_path.parent().unwrap_or(Path::new(".")),
+                &document_base,
             )?;
             if spec.driver.is_none() {
                 return Err(CliError::usage("Drive requires a storage driver"));
             }
+            resolve_backend_paths(&mut drive.driver, &document_base)?;
         }
     }
     let catalog = SqliteCatalog::open(relative(path, &config.catalog))
@@ -180,7 +194,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
             .map_err(|_| CliError::runtime("cannot open service catalog"))?,
     );
     let snapshot = catalog
-        .load_current()
+        .load_shared_current()
         .await
         .map_err(|_| CliError::runtime("cannot load service catalog"))?;
     let cert_bytes = std::fs::read(relative(path, &config.certificate))
@@ -194,6 +208,21 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         .map_err(|_| CliError::usage("invalid TLS private key"))?
         .ok_or_else(|| CliError::usage("missing TLS private key"))?;
     let (uid, gid) = effective_identity();
+    // Size a single worker pool across partitions. Keep databases and
+    // writer leases separate, including both sides of each split store.
+    let mut drives = Vec::new();
+    let mut databases = 0;
+    for (partition_id, partition) in &snapshot.partitions {
+        for (drive_id, drive) in &partition.drives {
+            let spec = parse_config_str(
+                &serde_json::json!({"version":1,"driver":drive.driver}).to_string(),
+                path.parent().unwrap_or(Path::new(".")),
+            )?;
+            databases += spec.sqlite_connections();
+            drives.push((partition_id, drive_id, drive, spec));
+        }
+    }
+    let sqlite_pool = drive_sqlite_pool(databases, config.sqlite_workers, config.sqlite_wal)?;
     let cache = config
         .cache
         .as_ref()
@@ -202,46 +231,41 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
     let mut runtimes = Vec::new();
     let result = async {
         let mut dispatcher = mount_rs_service::dispatch::DriveDispatcher::new(catalog.clone());
-        for (partition_id, partition) in &snapshot.partitions {
-            for (drive_id, drive) in &partition.drives {
-                let spec = parse_config_str(
-                    &serde_json::json!({"version":1,"driver":drive.driver}).to_string(),
-                    path.parent().unwrap_or(Path::new(".")),
-                )?;
-                let options = spec.to_options();
-                let decorator = cache
+        for (partition_id, drive_id, drive, spec) in drives {
+            let options = spec.to_options();
+            let decorator = cache
+                .as_ref()
+                .map(|cache| cache.decorator(partition_id, drive_id));
+            if decorator.is_some()
+                && options.driver == crate::DriverChoice::SplitStore
+                && !options
+                    .storage
                     .as_ref()
-                    .map(|cache| cache.decorator(partition_id, drive_id));
-                if decorator.is_some()
-                    && options.driver == crate::DriverChoice::SplitStore
-                    && !options
-                        .storage
-                        .as_ref()
-                        .is_some_and(|storage| storage.concurrent_writes)
-                {
-                    return Err(CliError::usage(
-                        "server blob cache requires concurrent_writes for split-storage drives",
-                    ));
-                }
-                let runtime = DriverRuntime::open_with_block_decorator(
-                    &options,
-                    uid,
-                    gid,
-                    decorator
-                        .as_ref()
-                        .map(|d| d as &dyn mount_rs_sdk::BlockStoreDecorator),
-                )
-                .await?;
-                dispatcher
-                    .register_definition(
-                        partition_id,
-                        drive_id,
-                        drive.driver.clone(),
-                        runtime.driver(),
-                    )
-                    .map_err(CliError::usage)?;
-                runtimes.push(runtime);
+                    .is_some_and(|storage| storage.concurrent_writes)
+            {
+                return Err(CliError::usage(
+                    "server blob cache requires concurrent_writes for split-storage drives",
+                ));
             }
+            let runtime = DriverRuntime::open_with_block_decorator(
+                &options,
+                uid,
+                gid,
+                decorator
+                    .as_ref()
+                    .map(|d| d as &dyn mount_rs_sdk::BlockStoreDecorator),
+                sqlite_pool.clone(),
+            )
+            .await?;
+            dispatcher
+                .register_definition(
+                    partition_id,
+                    drive_id,
+                    drive.driver.clone(),
+                    runtime.driver(),
+                )
+                .map_err(CliError::usage)?;
+            runtimes.push(runtime);
         }
         let authenticator = Arc::new(mount_rs_service::auth::CatalogAuthenticator::new(
             catalog.clone(),
@@ -364,24 +388,29 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-fn resolve_backend_paths(value: &mut serde_json::Value, base: &Path) {
+fn resolve_backend_paths(value: &mut serde_json::Value, base: &Path) -> Result<(), CliError> {
     if let Some(object) = value.as_object_mut() {
         for (key, value) in object {
             if matches!(
                 key.as_str(),
                 "root" | "database" | "blocks" | "path" | "cluster_file"
-            ) {
-                if let Some(path) = value.as_str()
-                    && !Path::new(path).is_absolute()
-                {
-                    *value =
-                        serde_json::Value::String(base.join(path).to_string_lossy().into_owned());
+            ) && let Some(path) = value.as_str()
+            {
+                if !Path::new(path).is_absolute() {
+                    let resolved = base
+                        .join(path)
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| CliError::usage("catalog storage paths must be UTF-8"))?;
+                    *value = serde_json::Value::String(resolved);
                 }
             } else {
-                resolve_backend_paths(value, base);
+                // "blocks" can also be a provider object with its own path.
+                resolve_backend_paths(value, base)?;
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn is_remote(path: &Path) -> Result<bool, CliError> {
@@ -408,9 +437,24 @@ mod tests {
         let mut value = serde_json::json!({"version":1,"catalog":"catalog.sqlite","listen":"127.0.0.1:4433","certificate":"cert.pem","private_key":"key.pem"});
         let config: ServiceConfig = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(config.max_connections, 128);
+        assert_eq!(config.sqlite_workers, 8);
+        assert!(!config.sqlite_wal);
         value["max_connections"] = serde_json::json!(1024);
+        value["sqlite_workers"] = 4.into();
+        value["sqlite_wal"] = true.into();
         let config: ServiceConfig = serde_json::from_value(value).unwrap();
         assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.sqlite_workers, 4);
+        assert!(config.sqlite_wal);
+    }
+
+    #[test]
+    fn sqlite_drives_share_workers_only_above_the_limit_or_when_wal_is_requested() {
+        assert!(drive_sqlite_pool(0, 0, false).is_err());
+        assert!(drive_sqlite_pool(0, 8, true).is_err());
+        assert!(drive_sqlite_pool(8, 8, false).unwrap().is_none());
+        assert!(drive_sqlite_pool(2000, 8, false).unwrap().is_some());
+        assert!(drive_sqlite_pool(1, 8, true).unwrap().is_some());
     }
 
     #[test]
@@ -462,6 +506,44 @@ mod tests {
         value["driver"]["credentials"] = serde_json::json!({"command":[]});
         assert!(validate_mount(&serde_json::from_value(value).unwrap()).is_err());
     }
+    #[tokio::test]
+    async fn apply_resolves_both_split_paths_relative_to_the_document() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = directory.path().join("tenant");
+        std::fs::create_dir(&base).unwrap();
+        let document = serde_json::json!({
+            "revision":0,
+            "partitions":{"red":{"drives":{"data":{"driver":{
+                "kind":"splitstore",
+                "storage":{
+                    "metadata":{"kind":"sqlite","path":"metadata.db"},
+                    "blocks":{"kind":"sqlite","path":"blocks.db"},
+                    "chunk_size_bytes":16384
+                }
+            }}}}},
+            "issuer_policies":{},"grants":{}
+        });
+        std::fs::write(base.join("catalog.json"), document.to_string()).unwrap();
+        let path = directory.path().join("apply.json");
+        let config = serde_json::json!({
+            "version":1,"catalog":"service.sqlite",
+            "document":"tenant/catalog.json","expected_revision":0
+        });
+        std::fs::write(&path, config.to_string()).unwrap();
+        apply(&path).await.unwrap();
+        let catalog = SqliteCatalog::open(directory.path().join("service.sqlite"))
+            .await
+            .unwrap();
+        let snapshot = catalog.load_current().await.unwrap();
+        let storage = &snapshot.partitions["red"].drives["data"].driver["storage"];
+        for kind in ["metadata", "blocks"] {
+            assert_eq!(
+                Path::new(storage[kind]["path"].as_str().unwrap()),
+                base.canonicalize().unwrap().join(format!("{kind}.db"))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn operator_apply_resolves_independent_backends_and_rejects_stale_revision() {
         let directory = tempfile::tempdir().unwrap();

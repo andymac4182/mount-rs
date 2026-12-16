@@ -23,8 +23,26 @@ pub enum StoreConfig {
         path: PathBuf,
         budget: mount_rs_host::LocalWriteBudget,
     },
+    /// Single-host, synchronous volume. Both roles must name the same
+    /// journal. The block file and metadata log are opened as a pair.
+    LocalJournal {
+        directory: PathBuf,
+        block_max_bytes: Option<u64>,
+        /// Ask the exclusive owner for a block scan after this many
+        /// bytes of page allocations. Omit for append-only storage.
+        reuse_after_bytes: Option<u64>,
+        /// Alternate two small metadata snapshots while the namespace fits.
+        paired_checkpoints: bool,
+        /// If present, refuse missing and mismatched volumes.
+        expected_volume_id: Option<[u8; 16]>,
+    },
     Sqlite {
         path: PathBuf,
+    },
+    /// Independent SQLite database with an application-owned worker pool.
+    SqliteShared {
+        path: PathBuf,
+        pool: mount_rs_sqlite::SqliteWorkerPool,
     },
     /// TiDB stores borrowed from an application-owned connection pool.
     /// Closing the filesystem does not disconnect the pool.
@@ -124,10 +142,28 @@ impl fmt::Debug for StoreConfig {
                 .field("prefix", prefix)
                 .field("durable", durable)
                 .finish(),
+            Self::LocalJournal {
+                directory,
+                block_max_bytes,
+                reuse_after_bytes,
+                paired_checkpoints,
+                expected_volume_id,
+            } => formatter
+                .debug_struct("LocalJournal")
+                .field("directory", directory)
+                .field("block_max_bytes", block_max_bytes)
+                .field("reuse_after_bytes", reuse_after_bytes)
+                .field("paired_checkpoints", paired_checkpoints)
+                .field("identity_required", &expected_volume_id.is_some())
+                .finish(),
             Self::Sqlite { path } => formatter
                 .debug_struct("Sqlite")
                 .field("path", path)
                 .finish(),
+            Self::SqliteShared { path, .. } => formatter
+                .debug_struct("SqliteShared")
+                .field("path", path)
+                .finish_non_exhaustive(),
             Self::Pglite {
                 connection: _,
                 volume_key,
@@ -375,6 +411,102 @@ pub struct SplitOptions {
 }
 
 impl SplitOptions {
+    /// A synchronous local volume with a private block file and a fenced
+    /// metadata journal. Requires an exclusive Unix filesystem directory.
+    pub fn local_journal(
+        directory: impl Into<PathBuf>,
+        owner: impl Into<String>,
+        chunk_size_bytes: usize,
+        block_max_bytes: Option<u64>,
+    ) -> Self {
+        Self::journal_options(directory, owner, chunk_size_bytes, block_max_bytes, None)
+    }
+
+    /// Open only the enrolled local volume with this ID. A missing
+    /// directory fails without creating an empty drive.
+    pub fn existing_local_journal(
+        directory: impl Into<PathBuf>,
+        owner: impl Into<String>,
+        chunk_size_bytes: usize,
+        block_max_bytes: Option<u64>,
+        expected_volume_id: [u8; 16],
+    ) -> Self {
+        Self::journal_options(
+            directory,
+            owner,
+            chunk_size_bytes,
+            block_max_bytes,
+            Some(expected_volume_id),
+        )
+    }
+
+    fn journal_options(
+        directory: impl Into<PathBuf>,
+        owner: impl Into<String>,
+        chunk_size_bytes: usize,
+        block_max_bytes: Option<u64>,
+        expected_volume_id: Option<[u8; 16]>,
+    ) -> Self {
+        let store = StoreConfig::LocalJournal {
+            directory: directory.into(),
+            block_max_bytes,
+            reuse_after_bytes: None,
+            paired_checkpoints: false,
+            expected_volume_id,
+        };
+        Self {
+            metadata: store.clone(),
+            blocks: store,
+            ..Self::memory(owner, chunk_size_bytes)
+        }
+    }
+
+    /// Alternate small checkpoints with up to three deltas each.
+    /// A checkpoint over 16 KiB or a delta over 4 KiB returns the
+    /// drive to ordinary logging for the rest of this mount. The
+    /// block reuse setting is independent of this option.
+    pub fn with_paired_checkpoints(mut self) -> mount_rs_core::Result<Self> {
+        for store in [&mut self.metadata, &mut self.blocks] {
+            let StoreConfig::LocalJournal {
+                paired_checkpoints, ..
+            } = store
+            else {
+                return Err(mount_rs_core::FsError::enotsup(
+                    "paired journal checkpoints",
+                ));
+            };
+            *paired_checkpoints = true;
+        }
+        Ok(self)
+    }
+
+    /// Reuse unreachable local journal pages. The scan includes open
+    /// handles and partial uploads, so reclamation can lag a delete.
+    pub fn with_journal_reuse(mut self, after_bytes: u64) -> mount_rs_core::Result<Self> {
+        let StoreConfig::LocalJournal {
+            reuse_after_bytes, ..
+        } = &mut self.metadata
+        else {
+            return Err(mount_rs_core::FsError::enotsup("local journal reuse"));
+        };
+        let StoreConfig::LocalJournal {
+            reuse_after_bytes: blocks,
+            ..
+        } = &mut self.blocks
+        else {
+            return Err(mount_rs_core::FsError::enotsup("local journal reuse"));
+        };
+        if after_bytes < 4096 {
+            return Err(
+                mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Einval)
+                    .with_message("journal reuse threshold must fit one page"),
+            );
+        }
+        *reuse_after_bytes = Some(after_bytes);
+        *blocks = Some(after_bytes);
+        Ok(self)
+    }
+
     /// Create a volatile split store using the in-process memory providers.
     pub fn memory(owner: impl Into<String>, chunk_size_bytes: usize) -> Self {
         Self {

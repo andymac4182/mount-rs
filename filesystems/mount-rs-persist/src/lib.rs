@@ -5,12 +5,13 @@
 //! and all driver operations identical across those stores.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use mount_rs_core::turn_gate::{OwnedTurnLockGuard, TurnLock};
 use mount_rs_core::{
-    Capabilities, DirEntry, FileHandle, FsDriver, MkdirOptions, OpenFlags, Result, Stats, StatsFs,
+    Capabilities, DirEntry, DirectoryPage, FileHandle, FsDriver, MkdirOptions, OpenFlags, Result,
+    Stats, StatsFs,
 };
 pub use mount_rs_core::{LoadedSnapshot, StateStore, snapshot_conflict};
 use mount_rs_memfs::MemoryFs;
@@ -24,10 +25,42 @@ use mount_rs_memfs::MemoryFs;
 /// it. Holding this gate across both serialization and `StateStore::save`
 /// preserves operation order without requiring every integration to depend on
 /// a particular async runtime.
-#[derive(Clone)]
 struct SaveGate {
     /// What the last save left behind, which only a save reads or replaces.
     lock: Arc<TurnLock<SaveState>>,
+    /// Announced only after the caller's in-memory operation has finished.
+    requests: AtomicU64,
+    /// Number of requests that precede a confirmed durable snapshot.
+    covered: AtomicU64,
+    /// Highest request number that failed or stopped waiting. A waiter
+    /// can be dropped after its changes have already been saved.
+    interrupted: AtomicU64,
+    overflow: AtomicU8,
+}
+
+/// At counter saturation each caller saves separately. A new cancellation
+/// during a recovery must outlive the save already in flight.
+const CLEAN: u8 = 0;
+const DIRTY: u8 = 1;
+const RETRYING: u8 = 2;
+
+struct PendingSave<'a> {
+    gate: &'a SaveGate,
+    index: Option<u64>,
+}
+
+impl Drop for PendingSave<'_> {
+    fn drop(&mut self) {
+        match self.index {
+            None => {}
+            Some(u64::MAX) => self.gate.overflow.store(DIRTY, Ordering::Release),
+            Some(index) => {
+                self.gate
+                    .interrupted
+                    .fetch_max(index + 1, Ordering::Release);
+            }
+        }
+    }
 }
 
 struct SaveState {
@@ -60,6 +93,10 @@ impl SaveGate {
                 version,
                 unconfirmed: Vec::new(),
             })),
+            requests: AtomicU64::new(0),
+            covered: AtomicU64::new(0),
+            interrupted: AtomicU64::new(0),
+            overflow: AtomicU8::new(CLEAN),
         }
     }
 
@@ -73,9 +110,7 @@ impl SaveGate {
 pub struct PersistedFs<S: StateStore> {
     core: MemoryFs,
     store: Arc<S>,
-    save_gate: SaveGate,
-    /// Whether the most recent save was refused by the store.
-    save_failed: Arc<AtomicBool>,
+    save_gate: Arc<SaveGate>,
 }
 
 impl<S: StateStore> Clone for PersistedFs<S> {
@@ -83,8 +118,7 @@ impl<S: StateStore> Clone for PersistedFs<S> {
         Self {
             core: self.core.clone(),
             store: Arc::clone(&self.store),
-            save_gate: self.save_gate.clone(),
-            save_failed: Arc::clone(&self.save_failed),
+            save_gate: Arc::clone(&self.save_gate),
         }
     }
 }
@@ -101,8 +135,7 @@ impl<S: StateStore> PersistedFs<S> {
         let filesystem = Self {
             core,
             store,
-            save_gate: SaveGate::new(loaded.version),
-            save_failed: Arc::new(AtomicBool::new(false)),
+            save_gate: Arc::new(SaveGate::new(loaded.version)),
         };
         if !has_snapshot {
             filesystem.persist().await?;
@@ -115,16 +148,52 @@ impl<S: StateStore> PersistedFs<S> {
     }
 
     /// Save the current state, and remember whether the store took it:
-    /// [`FsDriver::health`] reports a filesystem whose last save failed as
-    /// unhealthy until a save succeeds.
+    /// [`FsDriver::health`] reports a failed or abandoned save until a
+    /// confirmed snapshot covers it, even if the caller cancelled in line.
     pub async fn persist(&self) -> Result<()> {
-        let saved = self.save().await;
-        self.save_failed.store(saved.is_err(), Ordering::Release);
-        saved
+        // Overlapping callers may share a save, but only if it takes its
+        // snapshot after their mutations. Never wrap and accidentally
+        // match an old request. At saturation each caller saves separately.
+        let gate = &self.save_gate;
+        let index = gate
+            .requests
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .unwrap_or(u64::MAX);
+        let pending = PendingSave {
+            gate,
+            index: Some(index),
+        };
+        let mut state = gate.lock().await;
+        // Finish recording this request before releasing the save turn.
+        let mut pending = pending;
+        if index < gate.covered.load(Ordering::Acquire) {
+            pending.index = None;
+            return Ok(());
+        }
+        let through = gate.requests.load(Ordering::Acquire);
+        if through == u64::MAX {
+            let _ = gate.overflow.compare_exchange(
+                DIRTY,
+                RETRYING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        self.save(&mut state).await?;
+        gate.covered.store(through, Ordering::Release);
+        if through == u64::MAX {
+            let _ = gate.overflow.compare_exchange(
+                RETRYING,
+                CLEAN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        pending.index = None;
+        Ok(())
     }
 
-    async fn save(&self) -> Result<()> {
-        let mut state = self.save_gate.lock().await;
+    async fn save(&self, state: &mut SaveState) -> Result<()> {
         if !state.unconfirmed.is_empty() {
             // A store that runs the write on its own thread or over a network
             // finishes it even when the caller has stopped waiting. Without
@@ -168,6 +237,10 @@ struct PersistedHandle<S: StateStore> {
 
 #[async_trait]
 impl<S: StateStore + 'static> FileHandle for PersistedHandle<S> {
+    fn write_requires_completion(&self) -> bool {
+        true
+    }
+
     fn fd(&self) -> Option<u64> {
         self.inner.fd()
     }
@@ -184,6 +257,14 @@ impl<S: StateStore + 'static> FileHandle for PersistedHandle<S> {
 
     async fn stat(&self) -> Result<Stats> {
         self.inner.stat().await
+    }
+
+    async fn pin_read_version(&self) -> Result<Option<Stats>> {
+        self.inner.pin_read_version().await
+    }
+
+    async fn content_tag(&self) -> Result<Option<String>> {
+        self.inner.content_tag().await
     }
 
     async fn truncate(&self, length: u64) -> Result<()> {
@@ -219,13 +300,15 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
         capabilities
     }
 
-    /// Unhealthy while the most recent save was refused: what the
-    /// filesystem holds in memory is then ahead of its storage, and stays
-    /// so until a later save (any mutation, or `syncfs`) succeeds.
+    /// Readiness can recover only after a confirmed save covers the
+    /// interrupted request. A healthy save in progress stays healthy.
     fn health(&self) -> Result<()> {
-        if self.save_failed.load(Ordering::Acquire) {
+        let gate = &self.save_gate;
+        if gate.interrupted.load(Ordering::Acquire) > gate.covered.load(Ordering::Acquire)
+            || gate.overflow.load(Ordering::Acquire) != CLEAN
+        {
             return Err(mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Eio)
-                .with_message("the last save to storage failed"));
+                .with_message("a save to storage failed or was interrupted"));
         }
         Ok(())
     }
@@ -237,6 +320,12 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
     async fn stat(&self, path: &str) -> Result<Stats> {
         self.core.stat(path).await
     }
+    async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+        self.core.stat_with_content_tag(path).await
+    }
+    async fn content_tag(&self, path: &str) -> Result<Option<String>> {
+        self.core.content_tag(path).await
+    }
     async fn lstat(&self, path: &str) -> Result<Stats> {
         self.core.lstat(path).await
     }
@@ -245,6 +334,16 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
     }
     async fn readdir_bounded(&self, path: &str, max_entries: usize) -> Result<Vec<DirEntry>> {
         self.core.readdir_bounded(path, max_entries).await
+    }
+    async fn readdir_page_bounded(
+        &self,
+        path: &str,
+        max_entries: usize,
+        page: DirectoryPage<'_>,
+    ) -> Result<(Vec<DirEntry>, bool)> {
+        self.core
+            .readdir_page_bounded(path, max_entries, page)
+            .await
     }
     async fn statfs(&self, path: &str) -> Result<StatsFs> {
         self.core.statfs(path).await
@@ -984,6 +1083,27 @@ mod tests {
     }
 
     #[test]
+    fn download_is_private_to_the_handle_and_new_bytes_reach_the_store() {
+        let store = TestStore::new();
+        let fs = block_on(PersistedFs::open(store.clone())).unwrap();
+        block_on(fs.write_file("/file", b"original")).unwrap();
+        let pinned = block_on(fs.open("/file", "r", 0)).unwrap();
+        block_on(pinned.pin_read_version()).unwrap().unwrap();
+        let original = block_on(fs.content_tag("/file")).unwrap().unwrap();
+        block_on(fs.write_file("/file", b"new")).unwrap();
+        let (_, current) = block_on(fs.stat_with_content_tag("/file")).unwrap();
+        assert_ne!(current.as_ref(), Some(&original));
+        assert_eq!(block_on(pinned.content_tag()).unwrap(), Some(original));
+        let mut bytes = [0; 8];
+        assert_eq!(block_on(pinned.read(&mut bytes, None)).unwrap(), 8);
+        assert_eq!(&bytes, b"original");
+        block_on(pinned.close()).unwrap();
+        let restored = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+        assert_eq!(read_file(&restored, "/file"), b"new");
+        assert_eq!(block_on(restored.content_tag("/file")).unwrap(), current);
+    }
+
+    #[test]
     fn open_flags_forwards_decoded_flags_and_persists_creation() {
         let store = TestStore::new();
         let fs = block_on(PersistedFs::open(store.clone())).unwrap();
@@ -1082,7 +1202,9 @@ mod tests {
 
         // The next save notices the store already holds what it tried to
         // write, adopts that version and carries on.
+        assert_eq!(fs.health().unwrap_err().code, ErrorCode::Eio);
         block_on(fs.write_file("/later", b"three")).unwrap();
+        fs.health().unwrap();
         block_on(fs.write_file("/later", b"four")).unwrap();
         let saved = fs.store.saved.lock().unwrap().clone();
         let reopened = block_on(PersistedFs::open(VersionedStore {
@@ -1171,6 +1293,167 @@ mod tests {
             *self.snapshot.lock().unwrap() = Some(snapshot);
             Ok(())
         }
+    }
+
+    #[test]
+    fn queued_writers_share_one_confirmed_snapshot_but_later_changes_need_another() {
+        let store = ParkingStore::default();
+        let fs = block_on(PersistedFs::open(store.clone())).unwrap();
+        let before = store.saves_started.load(Ordering::SeqCst);
+        let paths: Vec<_> = (0..32).map(|n| format!("/file-{n}")).collect();
+        let mut context = Context::from_waker(Waker::noop());
+        let gate = block_on(fs.save_gate.lock());
+        let mut writes: Vec<_> = paths
+            .iter()
+            .map(|p| fs.write_file(p, p.as_bytes()))
+            .collect();
+        for write in &mut writes {
+            assert!(write.as_mut().poll(&mut context).is_pending());
+        }
+        let clone = fs.clone();
+        let mut sync = clone.syncfs();
+        assert!(sync.as_mut().poll(&mut context).is_pending());
+        drop(gate);
+
+        store.park_next.store(true, Ordering::SeqCst);
+        for write in &mut writes {
+            assert!(write.as_mut().poll(&mut context).is_pending());
+        }
+        assert!(sync.as_mut().poll(&mut context).is_pending());
+        assert_eq!(store.saves_started.load(Ordering::SeqCst), before + 1);
+        let mut late = fs.write_file("/late", b"late");
+        assert!(late.as_mut().poll(&mut context).is_pending());
+        store.parked.store(false, Ordering::SeqCst);
+        for write in writes {
+            block_on(write).unwrap();
+        }
+        block_on(sync).unwrap();
+        assert_eq!(store.saves_started.load(Ordering::SeqCst), before + 1);
+        let first = block_on(PersistedFs::open(store.clone())).unwrap();
+        for path in paths {
+            assert_eq!(read_file(first.core(), &path), path.as_bytes());
+        }
+        assert_eq!(
+            block_on(first.stat("/late")).unwrap_err().code,
+            ErrorCode::Enoent
+        );
+        block_on(late).unwrap();
+        assert_eq!(store.saves_started.load(Ordering::SeqCst), before + 2);
+        let reopened = block_on(PersistedFs::open(store)).unwrap();
+        assert_eq!(read_file(reopened.core(), "/late"), b"late");
+    }
+
+    #[test]
+    fn failed_or_cancelled_saves_never_acknowledge_waiting_requests() {
+        let mut context = Context::from_waker(Waker::noop());
+        let store = TestStore::new();
+        let fs = block_on(PersistedFs::open(store.clone())).unwrap();
+        let before = store.save_calls();
+        let gate = block_on(fs.save_gate.lock());
+        let mut write = fs.write_file("/value", b"first");
+        let mut sync = fs.syncfs();
+        assert!(write.as_mut().poll(&mut context).is_pending());
+        assert!(sync.as_mut().poll(&mut context).is_pending());
+        store.fail_next_save();
+        drop(gate);
+        assert!(block_on(write).is_err());
+        assert!(fs.health().is_err());
+        block_on(sync).unwrap();
+        assert!(fs.health().is_ok());
+        assert_eq!(store.save_calls(), before + 2);
+        assert_eq!(
+            read_file(
+                &MemoryFs::from_snapshot(&store.snapshot()).unwrap(),
+                "/value"
+            ),
+            b"first"
+        );
+
+        let store = ParkingStore::default();
+        let fs = block_on(PersistedFs::open(store.clone())).unwrap();
+        let before = store.saves_started.load(Ordering::SeqCst);
+        let gate = block_on(fs.save_gate.lock());
+        let mut write = fs.write_file("/value", b"second");
+        let mut sync = fs.syncfs();
+        assert!(write.as_mut().poll(&mut context).is_pending());
+        assert!(sync.as_mut().poll(&mut context).is_pending());
+        drop(gate);
+        store.park_next.store(true, Ordering::SeqCst);
+        assert!(write.as_mut().poll(&mut context).is_pending());
+        assert!(store.parked.load(Ordering::SeqCst));
+        drop(write);
+        block_on(sync).unwrap();
+        assert_eq!(store.saves_started.load(Ordering::SeqCst), before + 2);
+        let reopened = block_on(PersistedFs::open(store)).unwrap();
+        assert_eq!(read_file(reopened.core(), "/value"), b"second");
+    }
+
+    #[test]
+    fn interrupted_waiter_needs_a_snapshot_that_includes_its_mutation() {
+        for requests in [1, u64::MAX - 1, u64::MAX] {
+            let store = ParkingStore::default();
+            let fs = block_on(PersistedFs::open(store.clone())).unwrap();
+            fs.save_gate.requests.store(requests, Ordering::Release);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut older = fs.write_file("/a", b"old");
+            store.park_next.store(true, Ordering::SeqCst);
+            assert!(older.as_mut().poll(&mut cx).is_pending());
+            fs.health().unwrap();
+            let mut queued = fs.write_file("/b", b"later");
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+            drop(queued);
+            assert_eq!(fs.health().unwrap_err().code, ErrorCode::Eio);
+            store.parked.store(false, Ordering::SeqCst);
+            block_on(older).unwrap();
+            assert!(fs.health().is_err());
+
+            // A second interruption during recovery needs another save.
+            let mut retry = fs.syncfs();
+            store.park_next.store(true, Ordering::SeqCst);
+            assert!(retry.as_mut().poll(&mut cx).is_pending());
+            let mut late = fs.write_file("/c", b"last");
+            assert!(late.as_mut().poll(&mut cx).is_pending());
+            drop(late);
+            store.parked.store(false, Ordering::SeqCst);
+            block_on(retry).unwrap();
+            assert!(fs.health().is_err());
+            block_on(fs.syncfs()).unwrap();
+            fs.health().unwrap();
+            let reopened = block_on(PersistedFs::open(store)).unwrap();
+            assert_eq!(read_file(reopened.core(), "/b"), b"later");
+            assert_eq!(read_file(reopened.core(), "/c"), b"last");
+        }
+    }
+
+    #[test]
+    fn cancelling_a_covered_waiter_does_not_undo_confirmed_health() {
+        let fs = block_on(PersistedFs::open(TestStore::new())).unwrap();
+        let guard = block_on(fs.save_gate.lock());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = fs.syncfs();
+        let mut second = fs.write_file("/included", b"second");
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(guard);
+        block_on(first).unwrap();
+        drop(second);
+        fs.health().unwrap();
+        let saved = MemoryFs::from_snapshot(&fs.store.snapshot()).unwrap();
+        assert_eq!(read_file(&saved, "/included"), b"second");
+    }
+
+    #[test]
+    fn exhausted_save_counter_never_reuses_a_confirmation() {
+        let store = TestStore::new();
+        let fs = block_on(PersistedFs::open(store.clone())).unwrap();
+        fs.save_gate.requests.store(u64::MAX - 1, Ordering::Release);
+        let before = store.save_calls();
+        block_on(fs.write_file("/value", b"first")).unwrap();
+        block_on(fs.write_file("/value", b"second")).unwrap();
+        block_on(fs.syncfs()).unwrap();
+        assert_eq!(store.save_calls(), before + 3);
+        let reopened = block_on(PersistedFs::open(store)).unwrap();
+        assert_eq!(read_file(reopened.core(), "/value"), b"second");
     }
 
     /// The save gate's reason, step by step on one thread: an older save

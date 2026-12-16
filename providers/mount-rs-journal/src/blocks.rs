@@ -1,0 +1,583 @@
+//! Immutable, verified extents in a page-aligned file. Publication of
+//! a block ID waits for the entire group to reach the fsync barrier.
+mod reuse;
+
+use crate::{MAX_BLOCK_BYTES, PAGE, Volume, disk, invalid, overflow, workers::Workers};
+use async_trait::async_trait;
+use mount_rs_core::park_cell::ParkCell;
+use mount_rs_core::{
+    ErrorCode, FsError, Result,
+    storage::{BlockId, BlockStore, Namespace, NodeData, NodeMetadata},
+};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+
+const MAGIC: &[u8; 8] = b"MRPACK01";
+
+// The ID has a fixed-width, lower-case SHA-256 suffix. Comparing the
+// encoded digest on a read needs no heap allocation.
+fn digest_hex(digest: &sha2::digest::Output<Sha256>) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0; 64];
+    for (pair, &byte) in out.chunks_exact_mut(2).zip(digest.iter()) {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 15)];
+    }
+    out
+}
+
+pub(crate) struct Pack {
+    directory: Arc<disk::Directory>,
+    file: File,
+    pub volume: Volume,
+    // Actual end of acknowledged data, excluding padding after the last
+    // extent. Only the single active append turn advances this counter.
+    end: AtomicU64,
+    limit: u64,
+    reuse: OnceLock<reuse::Tracker>,
+    // Scheduling only. Every batch still owns the sole append turn.
+    batch_turns: AtomicU8,
+    failed: AtomicBool,
+    #[cfg(test)]
+    commits: AtomicU64,
+}
+
+struct Address {
+    at: u64,
+    len: usize,
+}
+
+fn bad_id() -> FsError {
+    invalid("invalid local journal block reference")
+}
+
+impl Pack {
+    pub fn open(
+        directory: Arc<disk::Directory>,
+        file: File,
+        access: disk::Access,
+        limit: Option<u64>,
+    ) -> Result<Self> {
+        let mut page = [0; PAGE as usize];
+        if access == disk::Access::Create {
+            page[..8].copy_from_slice(MAGIC);
+            page[8..24].copy_from_slice(&disk::identity()?);
+            let sum = Sha256::digest(&page[..24]);
+            page[24..56].copy_from_slice(&sum);
+            file.write_all_at(&page, 0).map_err(disk::io)?;
+        } else {
+            file.read_exact_at(&mut page, 0).map_err(disk::io)?;
+            if !page.starts_with(MAGIC)
+                || page[24..56] != Sha256::digest(&page[..24])[..]
+                || page[56..].iter().any(|b| *b != 0)
+            {
+                return Err(invalid("invalid journal block header"));
+            }
+        }
+        if access != disk::Access::Inspect {
+            disk::sync(&file)?;
+        }
+        let end = file.metadata().map_err(disk::io)?.len();
+        let mut volume = [0; 16];
+        volume.copy_from_slice(&page[8..24]);
+        Ok(Self {
+            directory,
+            file,
+            volume,
+            end: AtomicU64::new(end),
+            limit: limit.unwrap_or(u64::MAX).min(i64::MAX as u64),
+            reuse: OnceLock::new(),
+            batch_turns: AtomicU8::new(0),
+            failed: AtomicBool::new(false),
+            #[cfg(test)]
+            commits: AtomicU64::new(0),
+        })
+    }
+
+    // Block and metadata submissions share this finite allowance. Consume
+    // it even when the ordinary queue is empty, so a burst cannot give
+    // subsequent deletes priority indefinitely. No I/O depends on it.
+    pub(super) fn take_batch_turn(&self) -> bool {
+        self.batch_turns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    }
+
+    fn healthy(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(invalid("journal block append failed"));
+        }
+        Ok(())
+    }
+
+    // Fixed width and lower case so an extent has exactly one cache key.
+    fn address(&self, id: &BlockId) -> Result<Address> {
+        let s = &id.0;
+        if s.len() != 121
+            || !s.starts_with('j')
+            || !s.as_bytes()[1..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return Err(bad_id());
+        }
+        let volume = u128::from_str_radix(&s[1..33], 16).map_err(|_| bad_id())?;
+        let at = u64::from_str_radix(&s[33..49], 16).map_err(|_| bad_id())?;
+        let len = usize::from_str_radix(&s[49..57], 16).map_err(|_| bad_id())?;
+        if volume.to_be_bytes() != self.volume
+            || len > MAX_BLOCK_BYTES
+            || at < PAGE
+            || !at.is_multiple_of(PAGE)
+            || at
+                .checked_add(len.max(1) as u64)
+                .is_none_or(|n| n > self.end.load(Ordering::Acquire))
+        {
+            return Err(bad_id());
+        }
+        Ok(Address { at, len })
+    }
+
+    pub fn check_references(&self, ns: &Namespace) -> Result<()> {
+        self.check_update(None, ns)
+    }
+
+    /// Both import and recovery verify the whole namespace. Only the
+    /// locked, previously verified revision can be a publication base.
+    /// Unchanged extents stay live even when the free list is rebuilt.
+    /// Always check the pack itself, including on metadata-only updates.
+    pub fn check_update(&self, previous: Option<&Namespace>, ns: &Namespace) -> Result<()> {
+        self.check_prefix()?;
+        let Some(previous) = previous else {
+            for (_, node) in &ns.nodes {
+                self.check_node(node)?;
+            }
+            return Ok(());
+        };
+        let mut checked = Ok(());
+        previous.nodes.differences(&ns.nodes, |_, _, node| {
+            if let Some(node) = node {
+                checked = self.check_node(node);
+            }
+            checked.is_ok()
+        });
+        checked
+    }
+
+    fn check_node(&self, node: &NodeMetadata) -> Result<()> {
+        if let NodeData::File(layout) = &node.data {
+            for extent in &layout.extents {
+                let block = self.address(&extent.block)?;
+                if let Some(reuse) = self.reuse.get() {
+                    reuse.check(&extent.block)?;
+                }
+                if extent
+                    .block_offset
+                    .checked_add(extent.length)
+                    .is_none_or(|n| n > block.len as u64)
+                {
+                    return Err(bad_id());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Another put can be extending the pack during publication or an
+    // idle owner's heartbeat. Only the confirmed prefix must be present.
+    pub fn check_prefix(&self) -> Result<()> {
+        self.healthy()?;
+        disk::check_file(
+            &self.directory,
+            disk::BLOCKS,
+            &self.file,
+            self.end.load(Ordering::Acquire)..,
+        )
+        .inspect_err(|_| self.failed.store(true, Ordering::Release))
+    }
+
+    pub fn read(&self, id: &BlockId) -> Result<Vec<u8>> {
+        let Address { at, len } = self.address(id)?;
+        let mut bytes = vec![0; len];
+        self.file.read_exact_at(&mut bytes, at).map_err(disk::io)?;
+        if digest_hex(&Sha256::digest(&bytes)) != id.0.as_bytes()[57..] {
+            return Err(invalid("journal block checksum mismatch"));
+        }
+        Ok(bytes)
+    }
+
+    fn write_block(
+        &self,
+        end: &mut u64,
+        bytes: &[u8],
+        digest: Option<sha2::digest::Output<Sha256>>,
+    ) -> Result<Option<BlockId>> {
+        let len = bytes.len();
+        if len > MAX_BLOCK_BYTES {
+            return Err(FsError::new(ErrorCode::Efbig));
+        }
+        let size = (len.max(1) as u64).next_multiple_of(PAGE);
+        let recycled = match self.reuse.get() {
+            Some(reuse) => reuse.reserve(size, self.limit)?,
+            None => None,
+        };
+        let at = match recycled {
+            Some(at) => at,
+            None => end.checked_next_multiple_of(PAGE).ok_or_else(overflow)?,
+        };
+        let next = at.checked_add(len.max(1) as u64).ok_or_else(overflow)?;
+        if next
+            .checked_next_multiple_of(PAGE)
+            .is_none_or(|p| p > self.limit)
+        {
+            // No I/O attempted. A smaller write can still fit.
+            return Ok(None);
+        }
+        let data = if bytes.is_empty() { &[0][..] } else { bytes };
+        self.file.write_all_at(data, at).map_err(disk::io)?;
+        let volume = u128::from_be_bytes(self.volume);
+        let digest = digest.unwrap_or_else(|| Sha256::digest(bytes));
+        *end = next.max(*end);
+        let hex = digest_hex(&digest);
+        let suffix = std::str::from_utf8(&hex).expect("ASCII hexadecimal digits");
+        Ok(Some(BlockId(format!(
+            "j{volume:032x}{at:016x}{len:08x}{suffix}"
+        ))))
+    }
+
+    // A new offline pack has one private writer and a single barrier
+    // before installing the checkpoint. No block ID escapes to a client.
+    pub fn copy_block(&mut self, bytes: &[u8]) -> Result<BlockId> {
+        let mut end = *self.end.get_mut();
+        let id = self
+            .write_block(&mut end, bytes, None)?
+            .ok_or_else(|| FsError::new(ErrorCode::Enospc))?;
+        *self.end.get_mut() = end;
+        Ok(id)
+    }
+
+    pub fn sync_copy(&mut self) -> Result<()> {
+        let end = *self.end.get_mut();
+        disk::check_file(&self.directory, disk::BLOCKS, &self.file, end..=end)?;
+        disk::sync(&self.file)
+    }
+
+    fn append(&self, puts: &mut [Put]) -> Result<()> {
+        self.healthy()?;
+        let old = self.end.load(Ordering::Acquire);
+        disk::check_file(&self.directory, disk::BLOCKS, &self.file, old..=old)?;
+        if let Some(reuse) = self.reuse.get() {
+            reuse.start()?;
+        }
+        let mut end = old;
+        let mut wrote = false;
+        for put in puts.iter_mut() {
+            put.id = self.write_block(&mut end, &put.bytes, put.digest)?;
+            wrote |= put.id.is_some();
+        }
+        // A write to a recycled page needs exactly the same publication
+        // barrier even when it didn't extend the file.
+        if wrote {
+            disk::sync(&self.file)?;
+            #[cfg(test)]
+            self.commits.fetch_add(1, Ordering::Relaxed);
+            self.end.store(end, Ordering::Release);
+        }
+        if let Some(reuse) = self.reuse.get() {
+            reuse.finish(puts)?;
+        }
+        Ok(())
+    }
+}
+
+struct Put {
+    bytes: Vec<u8>,
+    digest: Option<sha2::digest::Output<Sha256>>,
+    id: Option<BlockId>,
+    response: oneshot::Sender<Result<BlockId>>,
+    _local: OwnedSemaphorePermit,
+    _shared: OwnedSemaphorePermit,
+}
+
+#[derive(Default)]
+struct Pending {
+    scheduled: bool,
+    waiting: Vec<Put>,
+}
+
+/// The block half of a [local journal volume](crate::open).
+pub struct JournalBlocks(Arc<Writer>);
+
+const LOCAL_PAGES: usize = 32 * 256;
+const GROUP_SIZE: usize = 4;
+const BATCH_TURNS: u8 = 32;
+
+struct Writer {
+    pack: Arc<Pack>,
+    workers: Arc<Workers>,
+    pending: ParkCell<Pending>,
+    pages: Arc<Semaphore>,
+}
+
+impl JournalBlocks {
+    pub(crate) fn new(pack: Arc<Pack>, workers: Arc<Workers>) -> Self {
+        Self(Arc::new(Writer {
+            pack,
+            workers,
+            pending: ParkCell::default(),
+            pages: Arc::new(Semaphore::new(LOCAL_PAGES)),
+        }))
+    }
+}
+
+impl Writer {
+    fn enqueue(self: &Arc<Self>, put: Put) -> Result<()> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| invalid("journal block queue failed"))?;
+        self.pack.healthy()?;
+        pending.waiting.push(put);
+        if !pending.scheduled {
+            self.schedule(&mut pending)?;
+        }
+        Ok(())
+    }
+
+    // Schedule exactly one turn per nonempty drive. No timer on a lone
+    // write. Puts arriving during the current fsync share the next one.
+    fn schedule(self: &Arc<Self>, pending: &mut Pending) -> Result<()> {
+        pending.scheduled = true;
+        let writer = self.clone();
+        let grouped = pending.waiting.len() >= GROUP_SIZE || self.pack.take_batch_turn();
+        if let Err(error) = self.workers.writes.post(grouped, move || writer.turn()) {
+            self.pack.failed.store(true, Ordering::Release);
+            pending.waiting.clear();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn turn(self: Arc<Self>) {
+        let mut batch = {
+            let mut pending = self.pending.lock_recovered();
+            std::mem::take(&mut pending.waiting)
+        };
+        // The first put on a quiet drive starts immediately. Later arrivals
+        // can share this turn. Let the next block or metadata job use that
+        // information instead of delaying lone writes to form a group.
+        if batch.len() >= GROUP_SIZE {
+            self.pack.batch_turns.store(BATCH_TURNS, Ordering::Relaxed);
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.pack.append(&mut batch)
+        }))
+        .unwrap_or_else(|_| Err(invalid("journal block worker failed")));
+        {
+            let mut pending = self.pending.lock_recovered();
+            if result.is_err() {
+                // An ambiguous write must never make its offset available
+                // to a later caller. Reopen from the actual file length.
+                self.pack.failed.store(true, Ordering::Release);
+                pending.waiting.clear();
+            } else if pending.waiting.is_empty() {
+                pending.scheduled = false;
+            } else {
+                let _ = self.schedule(&mut pending);
+            }
+        }
+        drop(self);
+        for put in batch {
+            let response = result
+                .clone()
+                .and_then(|()| put.id.ok_or_else(|| FsError::new(ErrorCode::Enospc)));
+            let _ = put.response.send(response);
+        }
+    }
+}
+
+#[async_trait]
+impl BlockStore for JournalBlocks {
+    fn durable(&self) -> bool {
+        true
+    }
+    fn put_includes_flush_barrier(&self) -> bool {
+        true
+    }
+    async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
+        if bytes.len() > MAX_BLOCK_BYTES {
+            return Err(FsError::new(ErrorCode::Efbig));
+        }
+        let pages = (bytes.len().max(1) as u64).div_ceil(PAGE) as u32;
+        let local = self
+            .0
+            .pages
+            .clone()
+            .acquire_many_owned(pages)
+            .await
+            .map_err(|_| invalid("journal queue closed"))?;
+        let shared = self
+            .0
+            .workers
+            .pages
+            .clone()
+            .acquire_many_owned(pages)
+            .await
+            .map_err(|_| invalid("journal workers closed"))?;
+        let (response, reply) = oneshot::channel();
+        // Overlap a bounded hash with work already queued on this
+        // drive. For a quiet drive leave it on the blocking writer.
+        // Available permits are only a hint. The puts own both their
+        // bytes and their permits through the end of the write turn.
+        const MAX_INLINE_BYTES: usize = 64 * 1024;
+        let busy = self.0.pages.available_permits()
+            < LOCAL_PAGES - pages as usize - MAX_INLINE_BYTES / PAGE as usize;
+        let digest = (busy && bytes.len() <= MAX_INLINE_BYTES).then(|| Sha256::digest(bytes));
+        self.0.enqueue(Put {
+            bytes: bytes.to_vec(),
+            digest,
+            id: None,
+            response,
+            _local: local,
+            _shared: shared,
+        })?;
+        reply
+            .await
+            .map_err(|_| invalid("journal block worker dropped the request"))?
+    }
+
+    async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
+        let pack = self.0.pack.clone();
+        let id = id.clone();
+        self.0.workers.reads.run(move || pack.read(&id)).await
+    }
+
+    async fn get_for_migration(&self, id: &BlockId) -> Result<Vec<u8>> {
+        self.get(id).await
+    }
+
+    async fn flush(&self) -> Result<()> {
+        let pack = self.0.pack.clone();
+        self.0
+            .workers
+            .writes
+            .run(move || {
+                pack.check_prefix()
+                    .and_then(|()| disk::sync(&pack.file))
+                    .inspect_err(|_| pack.failed.store(true, Ordering::Release))
+            })
+            .await
+    }
+
+    async fn delete(&self, _: &BlockId) -> Result<()> {
+        Err(FsError::enotsup("delete from journal block file"))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn reusing_pages_still_waits_for_a_sync_and_an_active_batch_prevents_a_scan() {
+    use mount_rs_core::storage::MetadataStore;
+    let root = tempfile::tempdir().unwrap();
+    let (metadata, blocks, reuse) =
+        crate::open_with_reuse(root.path().join("v"), Some(2 * PAGE), None, PAGE)
+            .await
+            .unwrap();
+    let lease = metadata
+        .acquire_writer("owner", std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    let pack = &blocks.0.pack;
+    blocks.put(b"abc").await.unwrap();
+    let tracker = pack.reuse.get().unwrap();
+    tracker.start().unwrap();
+    reuse
+        .reclaimer
+        .apply(&lease, 0, Default::default())
+        .unwrap();
+    assert_eq!(tracker.reserve(PAGE, 2 * PAGE).unwrap(), None);
+    tracker.finish(&[]).unwrap();
+    reuse
+        .reclaimer
+        .apply(&lease, 0, Default::default())
+        .unwrap();
+    let end = pack.end.load(Ordering::Acquire);
+    let id = blocks.put(b"def").await.unwrap();
+    assert_eq!(pack.end.load(Ordering::Acquire), end);
+    assert_eq!(pack.commits.load(Ordering::Relaxed), 2);
+    assert_eq!(blocks.get(&id).await.unwrap(), b"def");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_batch_can_only_bypass_a_finite_number_of_other_turns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (metadata, blocks) = crate::open(tmp.path().join("v"), None).await.unwrap();
+    let pack = &blocks.0.pack;
+    assert!(!pack.take_batch_turn());
+    blocks.put(b"one").await.unwrap();
+    assert!(!pack.take_batch_turn());
+    pack.batch_turns.store(BATCH_TURNS, Ordering::Relaxed);
+    // A metadata-only stream must drain the allowance too.
+    use mount_rs_core::storage::MetadataStore;
+    for _ in 0..BATCH_TURNS - 1 {
+        metadata.load().await.unwrap();
+    }
+    assert_eq!(pack.batch_turns.load(Ordering::Relaxed), 1);
+    blocks.put(b"two").await.unwrap();
+    assert!(!pack.take_batch_turn());
+    assert!(!pack.take_batch_turn());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_cancelled_put_cannot_strand_a_batch_or_hold_back_reads() {
+    use std::task::Poll;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut blocks) = crate::open(tmp.path().join("drive"), None).await.unwrap();
+    let writer = Arc::get_mut(&mut blocks.0).unwrap();
+    writer.workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let key = blocks.put(b"read me").await.unwrap();
+    let release = blocks.0.workers.writes.pause();
+    // Mix blocks hashed by the caller with blocks hashed by the
+    // writer. Cancel a caller after its digest has entered the batch.
+    let sizes = [32 * 1024, 1024, 64 * 1024, 64 * 1024 + 1];
+    let payloads: Vec<_> = (0..32u8)
+        .map(|n| vec![n; sizes[usize::from(n) % sizes.len()]])
+        .collect();
+    let mut puts = Vec::new();
+    for bytes in &payloads {
+        let mut put = blocks.put(bytes);
+        std::future::poll_fn(|cx| {
+            assert!(put.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        puts.push(put);
+    }
+    drop(puts.remove(4));
+    {
+        let pending = blocks.0.pending.lock().unwrap();
+        assert_eq!(pending.waiting.len(), 32);
+        for (i, (put, bytes)) in pending.waiting.iter().zip(&payloads).enumerate() {
+            let expected = (i >= 4 && bytes.len() <= 65_536).then(|| Sha256::digest(bytes));
+            assert_eq!(put.digest, expected);
+        }
+    }
+    assert_eq!(blocks.0.pack.commits.load(Ordering::Relaxed), 1);
+    assert_eq!(blocks.get(&key).await.unwrap(), b"read me");
+    release.send(()).unwrap();
+    let expected = payloads.iter().take(4).chain(payloads.iter().skip(5));
+    for (put, expected) in puts.into_iter().zip(expected) {
+        let key = put.await.unwrap();
+        assert_eq!(blocks.get(&key).await.unwrap(), expected.as_slice());
+    }
+    assert_eq!(blocks.0.pack.commits.load(Ordering::Relaxed), 2);
+    assert_eq!(blocks.0.pages.available_permits(), 32 * 256);
+    assert_eq!(blocks.0.workers.pages.available_permits(), 128 * 256);
+}
