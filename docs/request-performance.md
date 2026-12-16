@@ -2764,6 +2764,26 @@ show why counting calls alone can mislead. Replacing an 8 MiB
 file in 2,048 blocks saved 6,160 allocator calls and 820 KB,
 yet improved elapsed time by only 1.4%.
 
+#### Do fewer allocations improve write latency?
+
+[Release builds with allocation counting disabled](benchmarks/mixed-drives-20261214/README.md#checking-the-write-path-without-allocation-counters)
+tested moving prepared data through the queue and returning it
+to the caller for retries. With 32 writers on separate files,
+128 KiB uploads and 64 KiB chunks, median p99 fell from 6.32 to
+5.91 ms. When 32 extra writers shared a drive with one of 1,000
+active clients, PUT p99 for the mixed workload increased in
+all six pairs. Reusing the storage buffer also gave mixed
+results on one drive, improving some large writes while slowing
+4 KiB uploads. The comparisons use the same journal settings
+within each pair.
+
+The [pending access time experiment](benchmarks/mixed-drives-20261214/README.md#keeping-pending-timestamps-without-copying-the-old-layout)
+showed a larger difference in memory traffic. For an 8 MiB file
+in 2,048 blocks, updating the timestamp on surviving inodes after
+the batch edit reduced the cost of deleting the last closed link
+from 2,083 allocations to 30. Both versions used strict access
+times and verified the preceding read.
+
 #### In-memory block stores
 
 With 1,000 small in-memory drives, shutdown spent most of its time

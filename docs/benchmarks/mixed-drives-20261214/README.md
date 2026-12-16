@@ -2042,6 +2042,144 @@ at setup. The active cache has the same size in both cases.
 The other two builds used the earlier counter layout and saved
 1,152 bytes per cache.
 
+#### Keeping pending timestamps without copying the old layout
+
+The [first change](journal-alloc-read-before-write-late.csv)
+(`late`) captures the pending timestamps as before. A batch
+of whole-file writes and unlinks applies them to the surviving
+inodes after editing. If a handle keeps the last unlinked inode
+open, that inode gets its pending time before it leaves the
+namespace. The change saved one copy of the old file layout
+in every case with a pending timestamp. It also added 24 bytes
+per edit when nothing was pending.
+
+The [second change](journal-alloc-read-before-write-scopedlate.csv)
+(`scopedlate`) ends the preparation step before waiting for
+publication. It saved 256 bytes per edit over `late` in all
+256 measurements. The table compares the original snapshot
+order in `noextent` with the second change. All these edits
+follow a strict read with one pending timestamp.
+
+| Edit | Blocks | Calls before / after | Requested bytes before / after |
+| --- | ---: | ---: | ---: |
+| Replace | 1 (4 KiB) | 53 / 47 | 6,871 / 5,910 |
+| Replace | 2 (128 KiB) | 64 / 57 | 8,135 / 7,041 |
+| Replace | 2,048 (8 MiB) | 18,711 / 16,658 | 1,948,599 / 1,675,387 |
+| Unlink | 1 (4 KiB) | 36 / 30 | 5,146 / 4,185 |
+| Unlink | 2,048 (8 MiB) | 2,083 / 30 | 277,397 / 4,185 |
+
+A closed last unlink without a pending timestamp used 29 calls
+and 4,121 bytes for every file size tested. These figures come
+from the in-memory fixture above. Physical block reclamation,
+persistence and network handling are outside the measurement.
+
+### Checking the write path without allocation counters
+
+These [136 single-drive trials](journal-alloc-writers-admitted.csv)
+compared two release builds. `mainline` has the Rust sources
+from `01b4e585`, including the bounded cache queue and corrected
+hit counters. `finalwork` moves the path and prepared layout
+into the mutation queue and returns them to the caller for a
+retry. It also restores the fixed chunk size without a boxed
+chunker, sizes the read batch to the available extents, and
+allocates the expired-lease recovery future only on that path.
+The journal, sync calls, replay rules and client were the same.
+
+We disabled the application block cache for this test. The
+writers used separate files unless marked shared. In a shared
+test four readers also verified complete versions of the file.
+PUTs were 128 KiB unless specified. Each row gives medians
+across paired trials, with each build going first equally often.
+
+| Writers | Chunk / reuse (KiB) | PUT/s before / after | PUT p99 ms before / after | Higher rate | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 / 64 | 2,512 / 2,578 | 0.515 / 0.545 | 3/6 | 3/6 |
+| 32 | 16 / 64 | 5,711 / 5,890 | 10.155 / 9.570 | 7/8 | 6/8 |
+| 32 | 16 / 2,048 | 8,352 / 8,214 | 7.645 / 7.475 | 4/8 | 4/8 |
+| 1 | 64 / 64 | 2,661 / 2,690 | 0.480 / 0.440 | 2/6 | 3/6 |
+| 32 | 64 / 64 | 8,460 / 8,657 | 6.320 / 5.910 | 4/8 | 5/8 |
+| 32 | 64 / 2,048 | 9,826 / 9,839 | 6.140 / 6.165 | 4/8 | 3/8 |
+| 32 shared | 16 / 64 | 2,121 / 2,124 | 16.765 / 16.980 | 2/6 | 3/6 |
+| 32 shared | 64 / 64 | 3,187 / 3,187 | 11.190 / 11.200 | 3/6 | 3/6 |
+| 32, 4 KiB PUT | 64 / 64 | 10,905 / 10,933 | 6.325 / 6.410 | 3/6 | 2/6 |
+| 32 | 4 / 2,048 | 4,336 / 4,180 | 15.470 / 14.950 | 3/6 | 3/6 |
+
+The completed runs covered 204,800 PUTs, 49,651 verified
+reads and 2,864 file checks after reopening. With 32 separate
+writers and a 64 KiB reuse interval, median p99 improved 5.8%
+with 16 KiB chunks and 6.5% with 64 KiB chunks. Sharing a
+single file gave little change. With 4 KiB chunks the median
+rate fell 3.6%.
+
+#### With 1,000 clients and extra writers on the first drive
+
+For [six pairs with 32 additional writers](journal-alloc-admitted-writers.csv)
+we used 216 cycles per client, setting C and a 16 MiB block
+file limit. The extra writers replaced their own 128 KiB files
+on the first drive 216 times each. All 1,000 clients stayed
+active for the first two seconds. The mixed rate excludes
+the extra PUTs. We kept all runs, including the stalls.
+
+| Median | Before | After | Better pairs |
+| --- | ---: | ---: | ---: |
+| Mixed ops/s | 18,802 | 20,027 | 2/6 |
+| Mixed ops/s in first 2 s | 22,703 | 19,547 | 1/6 |
+| Mixed p99 (ms) | 385.80 | 413.72 | 1/6 |
+| PUT p99 (ms) | 490.04 | 611.46 | 0/6 |
+| GET p99 (ms) | 13.96 | 14.55 | 2/6 |
+| DELETE p99 (ms) | 294.07 | 296.17 | 2/6 |
+| Extra PUT/s | 2,025 | 1,607 | 2/6 |
+| Extra PUT p99 (ms) | 100.63 | 166.20 | 2/6 |
+| Final RSS (MiB) | 449.8 | 437.5 | 3/6 |
+
+The ratio of median mixed rates was 1.065. The median of
+the six within-pair ratios was **0.801**, with a range of
+0.671 to 1.472. PUT p99 increased in every pair. Lower
+allocation counts on their own do not establish that this
+change helps under sustained write load. The runs verified
+7,776,000 mixed operations, 82,944 extra writes, 12,000
+reopens and 72,000 access denials. The separate comparison
+against the original defaults has no extra writers.
+
+#### With 12 cache entries on one drive
+
+We ran [100 trials of a shared cache entry](journal-alloc-writers-cacheindexed.csv)
+and [100 trials that also reused the storage buffer](journal-alloc-writers-cachereply.csv).
+Each series repeated the `mainline` control and changed only the
+server under test. Both used the 12-entry, 768 KiB cache and a
+64 KiB reuse interval. The first candidate (`finalindex`) adds
+a shared entry for the two cache indexes and a smaller record of
+pending invalidations to `finalwork`. The second (`finalreply`)
+also returns the stored buffer after a successful write. It
+limits bytes and entries held by pending replies. At that limit
+the write still completes through the regular path.
+
+Each row compares 32 writers against the control from the
+same series. Six pairs used 4 KiB uploads. Eight pairs used
+128 KiB uploads for each other case. Readers still checked
+each version in the shared cases. Compare within each row
+because the control rates changed between series.
+
+| Candidate | Path | Upload / chunk (KiB) | PUT/s before / after | PUT p99 ms before / after | Higher rate | Lower p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Shared entry | Own | 128 / 16 | 5,376 / 5,559 | 12.650 / 12.120 | 6/8 | 4/8 |
+| Shared entry | Shared | 128 / 16 | 2,424 / 2,437 | 15.330 / 16.180 | 3/8 | 3/8 |
+| Shared entry | Own | 128 / 64 | 8,297 / 8,106 | 8.205 / 8.670 | 2/8 | 3/8 |
+| Shared entry | Shared | 128 / 64 | 2,470 / 2,415 | 21.900 / 25.455 | 3/8 | 3/8 |
+| Shared entry | Own | 4 / 64 | 8,149 / 8,357 | 11.365 / 10.375 | 3/6 | 4/6 |
+| Buffer reuse | Own | 128 / 16 | 4,364 / 4,380 | 20.460 / 19.615 | 5/8 | 6/8 |
+| Buffer reuse | Shared | 128 / 16 | 2,361 / 2,464 | 16.620 / 14.720 | 5/8 | 5/8 |
+| Buffer reuse | Own | 128 / 64 | 6,688 / 7,243 | 19.855 / 15.820 | 6/8 | 5/8 |
+| Buffer reuse | Shared | 128 / 64 | 3,563 / 3,620 | 9.995 / 10.105 | 5/8 | 4/8 |
+| Buffer reuse | Own | 4 / 64 | 8,296 / 7,707 | 10.735 / 11.510 | 2/6 | 1/6 |
+
+With 128 KiB uploads and 64 KiB chunks on separate paths, the
+second candidate improved the median rate by 8.3% and reduced
+p99 by 20.3%. But 4 KiB uploads lost 7.1% in median throughput
+and took 7.2% longer at p99. Across the two series, including
+single-writer trials, we checked 270,336 PUTs, 119,244 reads
+and 2,928 files after restart.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)
