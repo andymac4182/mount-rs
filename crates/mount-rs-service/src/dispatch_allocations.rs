@@ -40,8 +40,8 @@ pub(crate) fn count(work: impl FnOnce()) -> (usize, usize) {
         (n, b)
     })
 }
-#[test]
-fn audit_metadata_has_zero_heap_allocations() {
+
+fn with_audit_records(grants: &[&str], mut check: impl FnMut(AuditRecord<'_>)) {
     use crate::catalog::{CatalogSnapshot, GrantDefinition, Permission};
     let identity = SessionIdentity {
         partition_id: "p\nwith\"escapes".into(),
@@ -53,7 +53,7 @@ fn audit_metadata_has_zero_heap_allocations() {
         expires_at: i64::MAX,
     };
     let mut catalog = CatalogSnapshot::empty();
-    for name in ["first", "second"] {
+    for &name in grants {
         catalog.grants.insert(
             name.into(),
             GrantDefinition {
@@ -67,7 +67,6 @@ fn audit_metadata_has_zero_heap_allocations() {
             },
         );
     }
-    let event = serde_json::json!({"event":"remote_access","partition_id":identity.partition_id,"drive_id":"d","grant_ids":["first","second"],"operation":"handle_write","request_id":42,"outcome":"ok"});
     let catalog = Arc::new(catalog);
     let index = GrantIndex::new(&catalog);
     for candidates in [None, Some(index.candidates(&identity.partition_id, "d"))] {
@@ -87,12 +86,71 @@ fn audit_metadata_has_zero_heap_allocations() {
             request_id: 42,
             outcome: "ok",
         };
+        check(record);
+    }
+}
+
+#[test]
+fn audit_metadata_has_zero_heap_allocations() {
+    with_audit_records(&["first", "second"], |record| {
         let mut output = Vec::with_capacity(4096);
         let allocated = count(|| write_audit(&mut output, &record).unwrap());
         assert_eq!(allocated, (0, 0), "audit metadata allocates");
-        assert_eq!(serde_json::from_slice::<Value>(&output).unwrap(), event);
+    });
+}
+
+#[test]
+fn audit_line_preserves_json_with_bounded_writer_fragments() {
+    #[derive(Default)]
+    struct CountingWriter {
+        output: Vec<u8>,
+        fragments: usize,
+    }
+
+    impl std::io::Write for CountingWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            assert!(!bytes.is_empty() && bytes.len() <= 4096);
+            self.fragments += 1;
+            self.output.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Count writes made by the service itself. The number of fragments
+    // produced by serde_json's Display implementation is unspecified.
+    let many: Vec<_> = (0..1024).map(|i| format!("grant-{i:04}")).collect();
+    let many: Vec<_> = many.iter().map(String::as_str).collect();
+    for grants in [&["first", "second"][..], many.as_slice()] {
+        with_audit_records(grants, |mut record| {
+            for outcome in ["ok", "EIO"] {
+                record.outcome = outcome;
+                let expected = serde_json::json!({
+                    "event": "remote_access",
+                    "partition_id": "p\nwith\"escapes",
+                    "drive_id": "d",
+                    "grant_ids": grants,
+                    "operation": "handle_write",
+                    "request_id": 42,
+                    "outcome": outcome,
+                });
+                let mut writer = CountingWriter::default();
+                write_audit(&mut writer, &record).unwrap();
+                assert_eq!(writer.fragments, writer.output.len().div_ceil(4096));
+                assert_eq!(writer.output.last(), Some(&b'\n'));
+                assert_eq!(writer.output.iter().filter(|&&b| b == b'\n').count(), 1);
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&writer.output).unwrap(),
+                    expected
+                );
+            }
+        });
     }
 }
+
 #[test]
 fn borrowed_policy_matching_allocates_nothing_and_rejects_bad_shapes() {
     let identity = SessionIdentity {

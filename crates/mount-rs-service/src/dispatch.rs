@@ -1069,61 +1069,6 @@ impl DriveDispatcher {
     }
 }
 
-#[cfg(test)]
-fn audit_line(event: Value) -> String {
-    // Serialize before eprintln acquires stderr, then emit one complete line.
-    event.to_string()
-}
-
-#[cfg(test)]
-#[test]
-fn audit_line_preserves_json_with_bounded_writer_fragments() {
-    use std::fmt::Write;
-
-    #[derive(Default)]
-    struct CountingWriter {
-        output: String,
-        fragments: usize,
-    }
-    impl Write for CountingWriter {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.fragments += 1;
-            self.output.push_str(text);
-            Ok(())
-        }
-    }
-
-    for outcome in ["ok", "EIO"] {
-        let event = serde_json::json!({
-            "event": "remote_access",
-            "partition_id": "partition\nwith\"escapes",
-            "drive_id": "drive",
-            "grant_ids": ["first", "second"],
-            "operation": "handle_write",
-            "request_id": 42,
-            "outcome": outcome,
-        });
-        let mut legacy = CountingWriter::default();
-        writeln!(&mut legacy, "{event}").unwrap();
-        assert!(
-            legacy.fragments > 8,
-            "legacy JSON formatting must exercise fragmented output"
-        );
-        let mut prepared = CountingWriter::default();
-        writeln!(&mut prepared, "{}", audit_line(event.clone())).unwrap();
-        assert_eq!(prepared.output, legacy.output);
-        assert_eq!(
-            serde_json::from_str::<Value>(&prepared.output).unwrap(),
-            event
-        );
-        assert!(
-            prepared.fragments <= 2,
-            "prepared audit line used {} writer fragments",
-            prepared.fragments
-        );
-    }
-}
-
 fn path(body: &Value) -> Result<&str, WireError> {
     named_path(body, "path")
 }
