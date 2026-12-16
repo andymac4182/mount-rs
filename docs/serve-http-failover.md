@@ -78,7 +78,14 @@ Each candidate runs one small state machine per drive.
     └──────────── RELEASING ◀────────────────────────────────────────┘
 ```
 
-**STANDBY.** Every `poll_interval_ms` the node reads the drive's route.
+**STANDBY.** The node reads the drive's route at each poll. Both
+standbys and owners wake sooner if a renewal falls due before
+`poll_interval_ms`. The renewal interval is one third of the route
+lifetime. A standby that needs to update its candidate list checks the
+route after that update. If it first sees a missing route between
+updates, it refreshes the list and checks again. A route that another
+owner publishes during candidate discovery can prevent an unnecessary
+storage open. The storage lease still decides concurrent acquisitions.
 
 - The read fails (Redis unreachable): no evidence, so do nothing.
 - A route is published by another node: do nothing.
@@ -103,8 +110,11 @@ is always either kept or released.
 
 **OWNER.** With the lease held, the node installs the drive in its peer
 router and public listener, and only then publishes the route, carrying the
-fence the lease returned. Every `poll_interval_ms` it checks that the lease
-is still held with that fence.
+fence the lease returned. It checks that fence at every poll. A slow
+callback or candidate lookup can outlast the route it just published.
+In that case the owner refreshes the route before reporting a successful
+startup. It counts the route lifetime from the start of the publication
+attempt to allow for time spent waiting on Redis.
 
 A route check can stop waiting before the storage worker finishes.
 The worker may already have changed the expiry, which is part of the

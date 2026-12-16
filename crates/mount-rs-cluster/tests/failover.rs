@@ -87,10 +87,38 @@ struct Node {
 }
 impl Node {
     async fn start(name: &str, namespace: &str, dir: &Path, timings: FailoverTimings) -> Self {
+        Self::configured(name, namespace, dir, timings, |_| {}).await
+    }
+    async fn configured(
+        name: &str,
+        namespace: &str,
+        dir: &Path,
+        timings: FailoverTimings,
+        configure: impl FnOnce(&mut FailoverOptions),
+    ) -> Self {
         let router = OwnerHttpRouter::new(Vec::new()).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let opens = Arc::new(Opens::default());
         let recorded = events.clone();
+        let mut options = FailoverOptions {
+            timings,
+            route_ttl: ROUTE_TTL,
+            node: name.to_owned(),
+            boot: format!("{name}-boot"),
+            address: "127.0.0.1:4443".parse().unwrap(),
+            tls_server_name: "localhost".into(),
+            http: mount_rs_http::HttpServerOptions {
+                drain_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+            max_sessions_per_drive: 4,
+            max_handles_per_session: 4,
+            session_idle_timeout: Duration::from_secs(60),
+            session_budget: SessionBudget::new(16).unwrap(),
+            trusted: Arc::new(|node| node.starts_with("node-")),
+            events: Arc::new(move |event| recorded.lock().unwrap().push(event.clone())),
+        };
+        configure(&mut options);
         let supervisor = FailoverSupervisor::start(
             registry(namespace).await,
             router.clone(),
@@ -100,24 +128,7 @@ impl Node {
                 sessions: None,
                 factory: factory(dir.to_owned(), name.to_owned(), opens.clone()),
             }],
-            FailoverOptions {
-                timings,
-                route_ttl: ROUTE_TTL,
-                node: name.to_owned(),
-                boot: format!("{name}-boot"),
-                address: "127.0.0.1:4443".parse().unwrap(),
-                tls_server_name: "localhost".into(),
-                http: mount_rs_http::HttpServerOptions {
-                    drain_timeout: Duration::from_secs(5),
-                    ..Default::default()
-                },
-                max_sessions_per_drive: 4,
-                max_handles_per_session: 4,
-                session_idle_timeout: Duration::from_secs(60),
-                session_budget: SessionBudget::new(16).unwrap(),
-                trusted: Arc::new(|node| node.starts_with("node-")),
-                events: Arc::new(move |event| recorded.lock().unwrap().push(event.clone())),
-            },
+            options,
         )
         .unwrap();
         Self {
@@ -431,6 +442,152 @@ async fn redis_node_that_cannot_open_the_volume_stops_being_a_candidate() {
     }
     broken.supervisor.shutdown().await;
     healthy.supervisor.shutdown().await;
+}
+
+// Hold one supervisor at a known point without delaying Redis, the
+// independent lease renewer or the other candidate.
+#[derive(Default)]
+struct Pause {
+    used: AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+impl Pause {
+    fn once(&self) {
+        if !self.used.swap(true, Ordering::SeqCst) {
+            self.entered.notify_one();
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(tokio::time::timeout(
+                        Duration::from_secs(15),
+                        self.resume.notified(),
+                    ))
+                    .expect("resume paused worker")
+            });
+        }
+    }
+
+    async fn reached(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("worker reached pause");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn redis_startup_waits_for_a_fresh_route_after_a_delayed_publication_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let namespace = namespace("stale-start");
+    let observer = registry(&namespace).await;
+    let pause = Arc::new(Pause::default());
+    let gate = pause.clone();
+    let (best, second) = ranked();
+    let owner = Node::configured(&second, &namespace, dir.path(), timings(), move |options| {
+        let record = options.events.clone();
+        options.events = Arc::new(move |event| {
+            record(event);
+            if matches!(event, FailoverEvent::Published { .. }) {
+                gate.once();
+            }
+        });
+    })
+    .await;
+    pause.reached().await;
+    let route = published(&observer).await.expect("first advertisement");
+    eventually(
+        "the first advertisement to expire",
+        Duration::from_secs(5),
+        async || published(&observer).await.is_none(),
+    )
+    .await;
+    pause.resume.notify_one();
+    assert!(owner.supervisor.settled(Duration::from_secs(10)).await);
+    let at_start = published(&observer).await;
+    let preferred = Node::start(&best, &namespace, dir.path(), timings()).await;
+    assert!(preferred.supervisor.settled(Duration::from_secs(10)).await);
+    let attempts = preferred.opens.attempts.load(Ordering::SeqCst);
+    assert!(owner.owns() && !preferred.owns());
+    assert_eq!(owner.opens.attempts.load(Ordering::SeqCst), 1);
+    preferred.supervisor.shutdown().await;
+    owner.supervisor.shutdown().await;
+    assert_eq!(
+        (at_start, attempts),
+        (Some(route), 0),
+        "fresh advertisement before startup"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn redis_candidate_that_finds_a_new_route_after_ranking_stays_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let namespace = namespace("candidate-race");
+    let observer = registry(&namespace).await;
+    let (best, second) = ranked();
+
+    // Start on an empty registry. Pause the preferred candidate while
+    // it filters its first announcement, before deciding whether to open.
+    let pause = Arc::new(Pause::default());
+    let gate = pause.clone();
+    let preferred = Node::configured(&best, &namespace, dir.path(), timings(), move |options| {
+        let trusted = options.trusted.clone();
+        options.trusted = Arc::new(move |name| {
+            gate.once();
+            trusted(name)
+        });
+    })
+    .await;
+    pause.reached().await;
+    let other = Node::start(&second, &namespace, dir.path(), timings()).await;
+    eventually(
+        "another candidate to publish",
+        Duration::from_secs(10),
+        async || {
+            published(&observer)
+                .await
+                .is_some_and(|(node, _)| node == second)
+        },
+    )
+    .await;
+    let owner = published(&observer).await.unwrap();
+    pause.resume.notify_one();
+    assert!(preferred.supervisor.settled(Duration::from_secs(10)).await);
+    let attempts = preferred.opens.attempts.load(Ordering::SeqCst);
+    assert_eq!(published(&observer).await, Some(owner));
+    assert!(other.owns() && !preferred.owns());
+    preferred.supervisor.shutdown().await;
+    other.supervisor.shutdown().await;
+    assert_eq!(attempts, 0, "published during candidate discovery");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn redis_renewals_keep_running_when_the_poll_interval_exceeds_route_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let namespace = namespace("slow-poll");
+    let observer = registry(&namespace).await;
+    let (best, second) = ranked();
+    let slow = FailoverTimings {
+        poll: Duration::from_secs(10),
+        ..timings()
+    };
+    let owner = Node::start(&second, &namespace, dir.path(), slow).await;
+    assert!(owner.supervisor.settled(Duration::from_secs(10)).await);
+    let route = (second.clone(), owner.fence().expect("owner"));
+    let standby = Node::start(&best, &namespace, dir.path(), slow).await;
+    assert!(standby.supervisor.settled(Duration::from_secs(10)).await);
+    // Observe after the initial records have expired, before the
+    // next configured poll. Both candidates must still be visible.
+    tokio::time::sleep(ROUTE_TTL * 2).await;
+    let current = published(&observer).await;
+    let candidates = observer.candidates(VOLUME).await.unwrap();
+    let attempts = standby.opens.attempts.load(Ordering::SeqCst);
+    standby.supervisor.shutdown().await;
+    owner.supervisor.shutdown().await;
+    assert_eq!(current, Some(route), "owner must refresh before expiry");
+    assert!(candidates.contains(&best) && candidates.contains(&second));
+    assert_eq!(attempts, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

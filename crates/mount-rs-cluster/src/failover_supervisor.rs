@@ -354,23 +354,35 @@ impl Worker {
         self.options.route_ttl / 3
     }
 
+    /// Leave enough time to renew both the route and the candidate
+    /// announcement when a slow poll interval or a registry call would
+    /// otherwise delay the next refresh. Failed calls clear their time,
+    /// so an outage does not turn into an immediate retry loop.
+    fn poll_delay(&self, published_at: Option<Instant>) -> Duration {
+        let now = Instant::now();
+        [published_at, self.announced_at]
+            .into_iter()
+            .flatten()
+            .map(|at| (at + self.cadence()).saturating_duration_since(now))
+            .fold(self.options.timings.poll, Duration::min)
+    }
+
+    fn candidates_due(&self, now: Instant) -> bool {
+        self.live.is_none()
+            || self
+                .announced_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= self.cadence())
+    }
+
     /// Keep this node's announcement alive while it is a viable candidate
-    /// and read who else is. `fresh` reads now rather than on the cadence.
-    async fn refresh_candidates(&mut self, now: Instant, fresh: bool) {
+    /// and read who else is.
+    async fn refresh_candidates(&mut self, now: Instant) {
         let trusted = |members: Vec<String>| -> Vec<String> {
             members
                 .into_iter()
                 .filter(|node| (self.options.trusted)(node))
                 .collect()
         };
-        let due = fresh
-            || self.live.is_none()
-            || self
-                .announced_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= self.cadence());
-        if !due {
-            return;
-        }
         let volume = &self.drive.volume;
         let read = if self.machine.is_candidate(now) {
             let result = self
@@ -461,6 +473,31 @@ impl Worker {
         self.shared.settle();
     }
 
+    /// A standby cannot own a current route. A record naming this node
+    /// belongs to an earlier process and does not prevent a new open.
+    async fn other_owner(&self) -> Result<Option<String>, RegistryError> {
+        Ok(self
+            .registry
+            .lookup(&self.drive.volume)
+            .await?
+            .map(|route| route.node)
+            .filter(|node| *node != self.options.node))
+    }
+
+    /// A candidate refresh can take a whole registry round trip. If a
+    /// different node publishes in that time, avoid opening its volume
+    /// based on an earlier miss. The storage lease still decides ownership.
+    async fn standby_route(&mut self) -> Result<Option<String>, RegistryError> {
+        if !self.candidates_due(Instant::now()) {
+            // With a published route the ordinary poll needs one lookup.
+            if let Some(owner) = self.other_owner().await? {
+                return Ok(Some(owner));
+            }
+        }
+        self.refresh_candidates(Instant::now()).await;
+        self.other_owner().await
+    }
+
     /// Poll as a standby until the machine asks for an open (true) or the
     /// server is stopping (false).
     async fn standby(&mut self) -> bool {
@@ -468,20 +505,15 @@ impl Worker {
             if self.cancel.is_cancelled() {
                 return false;
             }
-            let found = self.registry.lookup(&self.drive.volume).await;
+            let found = self.standby_route().await;
             let route = match &found {
                 Err(_) => RouteView::Unknown,
                 Ok(None) => RouteView::Absent,
-                // This process holds no route while it is a standby, so a
-                // route naming this node was left behind by an earlier one.
-                Ok(Some(route)) if route.node == self.options.node => RouteView::Absent,
-                Ok(Some(route)) => RouteView::Published(&route.node),
+                Ok(Some(owner)) => {
+                    self.lease_held_reported = false;
+                    RouteView::Published(owner)
+                }
             };
-            if matches!(route, RouteView::Published(_)) {
-                self.lease_held_reported = false;
-            }
-            self.refresh_candidates(Instant::now(), route == RouteView::Absent)
-                .await;
             // Decide on what was just read, at the time it was read.
             let action = self
                 .machine
@@ -493,7 +525,7 @@ impl Worker {
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return false,
-                _ = tokio::time::sleep(self.options.timings.poll) => {}
+                _ = tokio::time::sleep(self.poll_delay(None)) => {}
             }
         }
     }
@@ -586,14 +618,12 @@ impl Worker {
     /// and watch the lease. Returns why the volume must be released.
     async fn own(&mut self, owned: &Owned) -> ReleaseReason {
         let cadence = self.cadence();
-        let mut published = false;
+        let mut published_at: Option<Instant> = None;
         let mut outage_reported = false;
-        let mut next_publish = Instant::now();
         loop {
             if self.cancel.is_cancelled() {
                 return ReleaseReason::Shutdown;
             }
-            let now = Instant::now();
             // The lease, not the registry, is what makes this node the owner.
             let lease = tokio::time::timeout(cadence, owned.filesystem.checked_owner_fence()).await;
             let mut view = match lease {
@@ -603,7 +633,10 @@ impl Worker {
                 // a renewal is lost; until then nothing is known.
                 Err(_) => OwnerView::Held,
             };
-            if view == OwnerView::Held && now >= next_publish {
+            // Start the clock before the registry call. Redis sets the
+            // actual expiry later, when the advertisement reaches it.
+            let now = Instant::now();
+            if view == OwnerView::Held && published_at.is_none_or(|at| now >= at + cadence) {
                 // Advertising validates the lease before and after the
                 // write, sets a missing record, extends this exact record,
                 // and is refused only by a live record with a fence at
@@ -613,9 +646,7 @@ impl Worker {
                     .unwrap_or(Err(RegistrationError::Deadline));
                 match result {
                     Ok(()) => {
-                        next_publish = now + cadence;
-                        if !published {
-                            published = true;
+                        if published_at.replace(now).is_none() {
                             outage_reported = false;
                             self.event(FailoverEvent::Published {
                                 volume: self.volume(),
@@ -633,7 +664,7 @@ impl Worker {
                     Err(error) => {
                         // The registry is unreachable. Keep the lease and
                         // keep serving this server's own listener.
-                        published = false;
+                        published_at = None;
                         if !outage_reported {
                             outage_reported = true;
                             self.event(FailoverEvent::RouteUnpublished {
@@ -646,10 +677,10 @@ impl Worker {
             }
             self.status(DriveStatus::Owner {
                 fence: owned.fence,
-                published,
+                published: published_at.is_some_and(|at| at.elapsed() < self.options.route_ttl),
             });
-            if view == OwnerView::Held {
-                self.refresh_candidates(now, false).await;
+            if view == OwnerView::Held && self.candidates_due(now) {
+                self.refresh_candidates(now).await;
             }
             if let OwnerAction::Release(reason) =
                 self.machine
@@ -657,11 +688,21 @@ impl Worker {
             {
                 return reason;
             }
+            // A slow callback or candidate poll can outlive the route
+            // even while the storage lease is renewing. Refresh before
+            // announcing startup. The next publish is already due.
+            if published_at.is_some_and(|at| at.elapsed() >= self.options.route_ttl) {
+                self.status(DriveStatus::Owner {
+                    fence: owned.fence,
+                    published: false,
+                });
+                continue;
+            }
             self.shared.settle();
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return ReleaseReason::Shutdown,
-                _ = tokio::time::sleep(self.options.timings.poll) => {}
+                _ = tokio::time::sleep(self.poll_delay(published_at)) => {}
             }
         }
     }
