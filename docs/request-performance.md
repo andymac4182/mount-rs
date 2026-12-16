@@ -2730,6 +2730,40 @@ same readers cycled over 32 blocks with space for 12, throughput
 was about 1.85 million/s either way. The tests used one
 in-memory store.
 
+#### Which allocations matter most?
+
+In two [allocation traces](benchmarks/mixed-drives-20261214/README.md#where-the-server-allocates-memory)
+on 1,000 drives, 47% of allocator calls requested at most
+32 bytes and accounted for less than 1% of the bytes. Buffers
+of exactly 64 or 128 KiB accounted for about 46% of the bytes.
+HTTP/1 receive buffer growth accounted for about 29% across
+all sizes. These categories overlap. The full counters measured
+82.49 calls and 61,658 requested bytes per completed operation.
+The trace covers the server process with the earlier memory
+changes, including allocation and reallocation during requests.
+
+Two more runs on the same workload counted 46,534 direct
+cache insertions each, with zero queued or skipped due to a
+full queue. The queue limit matters for concurrent access to
+one drive. Clients on separate drives each had their own cache.
+
+The [six-build comparison](benchmarks/mixed-drives-20261214/README.md#comparing-allocation-changes-with-the-same-counters)
+measured 117 calls and 67,557 requested bytes per operation
+on an early journal build. With the queue limit, this fell to
+82 calls and 61,773 bytes. A prototype that also changed
+whole-file publication and cache indexing reached 76 calls
+and 59,731 bytes. It reduced sampled peak RSS from 630 MiB on
+the early build to 365 MiB, but lost three of six throughput
+comparisons against the bounded cache. In [four more pairs](benchmarks/mixed-drives-20261214/README.md#passing-the-stored-buffer-back-to-the-cache),
+returning the worker buffer instead of copying it saved another
+10.9% in requested bytes. Peak RSS rose in three of those pairs.
+Use a separate uninstrumented run to assess throughput.
+
+[Tests without HTTP or disk I/O](benchmarks/mixed-drives-20261214/README.md#when-the-file-contains-many-blocks)
+show why counting calls alone can mislead. Replacing an 8 MiB
+file in 2,048 blocks saved 6,160 allocator calls and 820 KB,
+yet improved elapsed time by only 1.4%.
+
 #### In-memory block stores
 
 With 1,000 small in-memory drives, shutdown spent most of its time

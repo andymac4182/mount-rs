@@ -1,0 +1,5 @@
+series,workload,round,position,version,clients,cycles,operations,server_sha256,stage,direct,waiting,queued,full,oversize
+showpath,mixed,1,2,nativewaiting,1000,36,108000,79db46c032288ab6b34b2d620bc2c343649ec24aa42b649697a7bcd26388c943,setup,11300,0,0,0,0
+showpath,mixed,1,2,nativewaiting,1000,36,108000,79db46c032288ab6b34b2d620bc2c343649ec24aa42b649697a7bcd26388c943,timed,46534,0,0,0,0
+showpath,mixed,2,1,nativewaiting,1000,36,108000,79db46c032288ab6b34b2d620bc2c343649ec24aa42b649697a7bcd26388c943,setup,11300,0,0,0,0
+showpath,mixed,2,1,nativewaiting,1000,36,108000,79db46c032288ab6b34b2d620bc2c343649ec24aa42b649697a7bcd26388c943,timed,46534,0,0,0,0

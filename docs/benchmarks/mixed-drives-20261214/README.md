@@ -1696,6 +1696,352 @@ The rates in these tests are in-memory block reads on a single
 drive. The mixed HTTP tests time complete file operations and
 check persistence on separate drives.
 
+### Where the server allocates memory
+
+We sampled allocation sites on the 1,000-drive workload with
+64 KiB chunks, paired checkpoints, a reuse request at 64 KiB
+and a 768 KiB cache per drive. These [four runs](journal-alloc-showpath-mixed.csv)
+used two instrumented builds. One measured allocation stacks
+on the earlier `path` implementation. The other measured
+cache insertions on `reserve`, with the waiting queue bounded.
+Both count Rust allocator calls throughout the server. Their
+timed windows include 36 cycles per client and exclude setup,
+the checks at the end, and the restart. Together they verified
+432,000 requests, 4,000 reopens and 24,000 cross-drive denials.
+We use these runs for attribution only. Sampling stacks adds
+work and reserved memory.
+
+#### Small allocations and large buffers
+
+The [call counts](journal-alloc-showpath-mixed-counts.csv) and
+[bytes by size](journal-alloc-showpath-mixed-sizes.csv) tell
+different stories. In the two stack runs, requests of up to
+32 bytes accounted for 47.4% of calls and 0.81% of bytes.
+Requests of exactly 64 or 128 KiB accounted for 0.40% of calls
+and 45.7–45.8% of bytes. Calls requesting at least 4 KiB
+accounted for 77.7% of bytes. The bins give inclusive upper
+bounds with powers of two split out. In this version of the
+counter, zero covers sizes above 512 KiB except exactly 1 MiB,
+which has its own row.
+
+A successful allocation or reallocation contributes the full
+requested size. A successful reallocation also releases the
+old size. This measures traffic through the Rust allocator.
+The [live samples](journal-alloc-showpath-mixed-live.csv) instead
+track cumulative requested bytes minus released bytes at roughly
+100 ms intervals, including memory still held from startup.
+A sample can miss a short peak. RSS also includes stack pages,
+native libraries and memory retained by the allocator.
+
+#### Sampled allocation stacks
+
+A diagnostic allocator sampled successful calls in the server
+with a separate pseudo-random stream per thread. The sampling
+probability was 1/512 below 1 KiB, 1/128 from 1 KiB, 1/32 from
+8 KiB and 1/8 from 64 KiB. We kept at most 36 frames and
+symbolized executable offsets against that exact binary. Both
+runs fit inside the sample buffer. We grouped calls by the
+first matching server or library frame, separating the HTTP/1
+receive buffer reserves by calling path. Inlining can put a
+helper's cost under its caller.
+
+The [54,742 samples](journal-alloc-showpath-mixed-stacks.csv)
+weighted by inverse probability yielded 81.57 calls and 61,642
+requested bytes per operation. The full counters measured 82.49
+calls and 61,658 bytes. Individual sites have more sampling
+error than the total. Each row below is a share of that total
+divided by all operations, including DELETEs.
+
+| Stack group | Estimated bytes/op |
+| --- | ---: |
+| HTTP/1 keep-alive read buffer | 11,696 |
+| Journal block PUT | 6,638 |
+| Whole-file read snapshot | 6,637 |
+| Cache PUT | 6,626 |
+| HTTP file handler | 6,530 |
+| HTTP/1 body read buffer | 6,346 |
+| Journal pack read | 4,393 |
+| HTTP/1 response dispatch | 2,175 |
+
+The two receive buffer paths together accounted for about 29%
+of the bytes. A reserve can happen while the server checks
+whether the client has closed the connection during a response.
+A call to reserve does not imply that data arrived.
+
+#### Did the waiting queue fill on separate drives?
+
+The second build [counted cache admissions](journal-alloc-showpath-mixed-admissions.csv)
+in both phases. Each run made 11,300 direct insertions through
+setup and 46,534 during the timed workload. None waited, entered
+the queue or got skipped because it was full. Each client was
+issuing one operation at a time on a private drive. Contending
+for the same cache index requires a different test, such as the
+32 readers on one drive above.
+
+#### Memory reserved by a pending operation
+
+A private release example measured [future sizes](journal-alloc-plain-states.csv)
+with the memory stores and a block cache. These are bytes in
+the unpolled Rust future, including the inner state for boxed
+cache methods. Nested futures can occupy the same space at
+different times. These numbers depend on the compiler and
+concrete types. They cannot be added together or interpreted
+as bytes allocated per request.
+
+| Future | Queue limit (`reserve`) | Replacement and lease changes (`admitted`) | Also use one invalidation stamp (`minicache`) |
+| --- | ---: | ---: | ---: |
+| Renew lease | 1,000 | 296 | 296 |
+| Atomic write | 3,616 | 2,816 | 2,816 |
+| Publish namespace | 1,880 | 1,272 | 1,272 |
+| Submit unlink | 2,648 | 2,080 | 2,080 |
+| Cache PUT | 568 | 568 | 64 |
+| Cache GET | 120 | 120 | 120 |
+| HTTP request | 4,616 | 4,616 | 4,616 |
+
+The renewal prototype allocates a separate future only when
+it has to reacquire an expired lease. A cache PUT starts
+before it knows the block ID. The stamp prototype saves one
+sequence number at that point and checks the affected stripe
+at insertion. Previously each PUT retained a copy of all
+64 stripe counters across the backing write.
+
+#### Comparing allocation changes with the same counters
+
+These [36 runs](journal-alloc-plain-mixed.csv) used the same
+server-wide Rust counters across six variants. They had no
+sampling of stack traces or instrumentation around individual
+functions. The latter changes how much state futures hold,
+so compare these numbers within this table. We rotated builds
+through all six positions on the same host. Each trial used
+1,000 clients and 1,000 fresh authenticated drives with the same
+36-cycle workload and storage options as the stack traces.
+All 3,888,000 requests, 36,000 reopens and 216,000 cross-drive
+denials passed.
+
+Each figure is a median across six trials. The [allocation
+counts](journal-alloc-plain-mixed-counts.csv) and [size
+buckets](journal-alloc-plain-mixed-sizes.csv) cover the timed
+interval. The [live samples](journal-alloc-plain-mixed-live.csv)
+also include allocations still held from setup. RSS includes
+the whole process. We use the instrumented rates to show the
+spread in this experiment.
+
+| Build | Calls/op | Bytes/op | Peak live MiB | Final live MiB | Peak RSS MiB | Ops/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `native` | 117.02 | 67,557 | 529.2 | 485.2 | 630.3 | 33,014 | 268.70 |
+| `nativepath` | 82.40 | 61,923 | 303.7 | 237.9 | 400.4 | 17,265 | 343.90 |
+| `nativereserve` | 82.02 | 61,773 | 296.6 | 236.5 | 381.5 | 33,592 | 182.70 |
+| `nativeadmitted` | 77.63 | 60,204 | 298.9 | 235.9 | 385.4 | 19,913 | 482.13 |
+| `nativeminicache` | 77.61 | 60,092 | 299.3 | 235.0 | 391.8 | 15,868 | 403.81 |
+| `nativeindexed` | 76.28 | 59,731 | 290.1 | 233.3 | 364.6 | 26,746 | 328.13 |
+
+The control (`native`) is the journal build at `811804ff`. The
+next two add the earlier D changes and the queue limit in turn.
+All three subsequent builds are experiments. `nativeadmitted`
+restores fixed chunkers without boxing them, moves whole-file
+layouts through preparation and retry, and boxes the rare lease
+recovery. `nativeminicache` adds the invalidation stamp described
+above. `nativeindexed` also shares one immutable allocation
+between the read table and both cache indexes, and can retire
+one entry without allocating a list. All six predate the
+correction to read counters during eviction.
+
+The last build reduced allocation calls by 34.8%, bytes by
+11.6% and sampled peak RSS by 42.2% relative to the first.
+Much of that saving was already present in `nativereserve`.
+Relative to that build the improvements were 7.0%, 3.3% and
+4.4%. It saved calls and requested bytes in all six pairs and
+peak RSS in four. Buffers of exactly 64 or 128 KiB still cost
+about 28,300 bytes per operation in both builds.
+
+`nativeindexed` won three of six pairs against `nativereserve`
+for throughput and three for p99. Its median rate fell 20.4%
+and p99 rose 79.6%. Taking the median of within-round changes
+instead gives a 13.1% rate loss and a 0.6% increase in p99.
+The indexed runs ranged from 13,846 to 46,764 operations/s.
+The changes to allocation traffic were considerably more
+repeatable than changes to elapsed time.
+
+#### Allocation changes on 32 separate drives
+
+These [216 runs](journal-alloc-plain-cases.csv) used the same
+six builds and 32 independent clients, one per drive. We ran six
+rounds in each case and verified 3,193,344 operations, 6,912
+reopens and 41,472 denials. Each cell compares the medians for
+`nativereserve` and `nativeindexed`. All cases except the second
+used a 768 KiB, 12-entry block cache per drive. The journal mix
+used 216 cycles, WAL used 108 and the fixed sizes used 128.
+
+| Profile | Calls/op | Requested bytes/op | Instrumented ops/s |
+| --- | ---: | ---: | ---: |
+| Journal, mixed | 86.32 / 80.62 | 59,925 / 57,899 | 43,337 / 43,239 |
+| Journal, mixed, cache off | 83.68 / 79.31 | 54,924 / 53,337 | 43,880 / 43,360 |
+| SQLite WAL, mixed | 92.94 / 87.23 | 65,544 / 63,631 | 6,416 / 7,155 |
+| Journal, 4 KiB | 82.63 / 77.23 | 27,023 / 25,062 | 50,139 / 49,917 |
+| Journal, 16 KiB | 83.47 / 78.07 | 51,369 / 49,404 | 44,380 / 43,708 |
+| Journal, 128 KiB | 109.32 / 100.47 | 327,043 / 324,358 | 23,256 / 24,439 |
+
+The metadata changes also helped with the cache disabled.
+For a fixed 4 KiB file, the combined changes saved 7.3% of
+requested bytes. For 128 KiB files the saving fell to 0.8%,
+which motivated measuring payload copies separately.
+
+#### Passing the stored buffer back to the cache
+
+The [next 16 runs](journal-alloc-transfer-mixed.csv) rotated four
+builds through all four positions, using the same clients, payloads
+and storage settings. We verified another 1,728,000 requests,
+16,000 reopens and 96,000 cross-drive denials. Each table entry is
+a median across four trials. The [counts](journal-alloc-transfer-mixed-counts.csv),
+[size buckets](journal-alloc-transfer-mixed-sizes.csv) and
+[live samples](journal-alloc-transfer-mixed-live.csv) use the same
+units as the preceding table.
+
+The control here is `nativeindexed`. `nativecharged` lets the
+journal worker return the queued buffer with a successful PUT,
+then removes any excess capacity before cache insertion.
+`nativetightest` also keeps a complete HTTP body frame as received
+when its length matches the declaration. `nativewaiting` repeats
+the earlier queue test with [admission counts](journal-alloc-transfer-mixed-admissions.csv).
+
+| Build | Calls/op | Bytes/op | Peak live MiB | Final live MiB | Peak RSS MiB | Ops/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativeindexed` | 76.27 | 59,836 | 297.0 | 233.7 | 381.3 | 19,882 | 357.88 |
+| `nativecharged` | 75.96 | 53,333 | 293.3 | 234.0 | 418.3 | 39,900 | 133.75 |
+| `nativetightest` | 75.71 | 51,930 | 284.2 | 233.8 | 358.2 | 28,944 | 221.74 |
+| `nativewaiting` | 82.00 | 61,963 | 303.0 | 236.5 | 438.6 | 18,431 | 359.05 |
+
+Returning the worker buffer saved 6,503 bytes per operation
+(10.9%). The candidate saved bytes, finished faster and reduced
+p99 in all four pairs. The median of the paired rate changes
+was +57.8%. However, the process also used more RSS in three
+pairs, reaching 545.5 MiB in one run. The highest live sample
+in that run was 290.5 MiB. We cannot infer a release speedup
+or a lower memory limit from these profiles.
+
+Keeping a whole HTTP frame saved another 1,403 bytes per
+operation. Throughput fell at the median and improved in only two
+pairs. The queue trials again recorded 46,534 direct admissions
+and zero queued or skipped per run.
+
+These two buffer experiments have different risks. A completed
+worker reply can keep a payload alive after the worker releases
+its queue permit, until the caller runs again or drops the
+request. A small HTTP frame can refer to a much larger receive
+buffer. These measurements precede tests with bounded outstanding
+reply bytes and trimming the receive allocation.
+
+#### Counting allocations on the drive with 32 writers
+
+The [one-drive runs](journal-alloc-writer-meter-pending.csv) put
+the start marker at the barrier after every connection warmed up.
+The last writer sent the finish marker before the barrier released
+the writers for readback. There were no readers during the timed
+interval. Each pair used the same random payloads in opposite
+build order from the previous pair. All 106,496 PUTs succeeded
+and all 1,320 final files matched after a cold restart.
+
+Each cell compares the medians for `nativereserve` and
+`nativeindexed` on one journal with a 12-entry cache. A shared
+path means all writers replaced one file. Other cases used one
+file per writer. The 4 KiB chunk case used a 2 MiB reuse interval,
+all others 64 KiB. The allocation meter was active in both builds.
+
+| Writers | Path | PUT / chunk KiB | Pairs | Calls/PUT | Bytes/PUT | Peak live MiB | PUTs/s | PUT p99 ms |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Own | 128 / 64 | 4 | 173 / 152 | 613,104 / 612,697 | 1.31 / 1.17 | 2,672 / 2,669 | 0.435 / 0.445 |
+| 32 | Own | 128 / 64 | 6 | 147 / 127 | 701,951 / 694,855 | 16.03 / 14.90 | 8,984 / 9,056 | 5.715 / 5.705 |
+| 32 | Shared | 128 / 64 | 6 | 170 / 149 | 682,128 / 677,751 | 13.95 / 13.82 | 4,268 / 4,328 | 7.835 / 7.820 |
+| 1 | Own | 128 / 16 | 4 | 322 / 277 | 655,559 / 635,359 | 0.77 / 0.65 | 2,535 / 2,573 | 0.490 / 0.460 |
+| 32 | Own | 128 / 16 | 6 | 282 / 250 | 691,109 / 682,968 | 15.32 / 15.03 | 5,646 / 5,693 | 10.185 / 9.735 |
+| 32 | Shared | 128 / 16 | 6 | 319 / 274 | 712,414 / 699,372 | 13.63 / 13.45 | 4,061 / 4,109 | 8.420 / 8.400 |
+| 32 | Own | 4 / 64 | 4 | 125 / 108 | 49,827 / 45,938 | 1.40 / 1.38 | 11,061 / 11,093 | 6.400 / 6.335 |
+| 32 | Own | 128 / 4 | 4 | 811 / 742 | 823,212 / 794,417 | 18.59 / 16.73 | 3,996 / 3,679 | 15.225 / 18.820 |
+
+The indexed build saved calls in all 40 pairs and bytes in 35.
+With 64 KiB chunks and separate paths the control made fewer
+calls per PUT with 32 writers than with one. It requested 14.5%
+more bytes per PUT, held over twelve times as much live memory
+at the sampled peak and took over thirteen times as long at p99.
+Removing another 20 allocations per PUT changed median p99 by
+only 0.010 ms. This is consistent with the earlier
+[measurement of time waiting on other writers](#which-stages-grew-with-32-writers).
+The 4 KiB chunk case lost 7.9% in median throughput and took
+23.6% longer at p99 despite saving 69 calls per PUT.
+
+#### When the file contains many blocks
+
+We also [isolated the cost of creating, replacing and removing a file](journal-alloc-leaf.csv)
+with in-memory stores, an exclusive writer and no block cache or
+HTTP. We used 12 rounds, each with six builds in separate
+processes. Each build appeared twice in each position and each
+ordered pair of builds appeared twice as neighbors. Every process
+checked readback and deletion. We counted allocator calls for
+one warmed operation, then disabled counting and took the median
+of seven timed batches. This leaves the cost of checking the
+counter switch in all builds. The table gives medians across
+the 12 processes per build.
+
+The control (`allstats`) has the earlier allocation changes
+and the corrected cache counters. `admitted` uses the same
+replacement, retry and lease changes as `nativeadmitted`.
+Three builds add one change each to `admitted`. `leaves` keeps a
+snapshot of the original inode and replaces its entry without
+copying the old extents. `borrowlist` moves the prepared extent
+list into the exclusive publication only after all conflict
+checks. `unlink` skips editing the old layout on the last unlink
+of a closed inode. `noextent` combines all three changes.
+
+| Edit | File / blocks | Calls before / combined | Requested bytes before / combined | Time µs before / combined | Faster rounds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Create | 4 KiB / 1 | 64 / 49 | 9,233 / 6,462 | 11.82 / 11.39 | 12/12 |
+| Replace | 4 KiB / 1 | 72 / 53 | 9,955 / 6,871 | 11.99 / 11.29 | 12/12 |
+| Unlink | 4 KiB / 1 | 36 / 36 | 5,714 / 5,146 | 3.17 / 2.94 | 12/12 |
+| Replace | 128 KiB / 2 | 86 / 64 | 11,618 / 8,135 | 248.98 / 247.97 | 11/12 |
+| Create | 8 MiB / 2,048 | 20,769 / 16,660 | 2,223,212 / 1,675,939 | 16,972 / 16,861 | 11/12 |
+| Replace | 8 MiB / 2,048 | 24,871 / 18,711 | 2,768,436 / 1,948,599 | 17,156 / 16,918 | 11/12 |
+| Unlink | 8 MiB / 2,048 | 2,083 / 2,083 | 277,965 / 277,397 | 73.76 / 24.47 | 12/12 |
+
+The largest replacement saved 820 KB in allocation traffic
+while elapsed time improved by only 1.4%. The cost of hashing
+and storing all the new blocks remains. For unlink the time
+saving was much larger. The counted operation followed a
+verification read with strict access times. The timed unlink
+loop followed writes with no intervening read. That distinction
+affects how much metadata the next mutation must copy.
+
+A [follow-up with four preparations](journal-alloc-read-before-write.csv)
+isolated the effect of a pending access time. We measured a
+single edit after a write or a read under each policy, four
+processes per build. We checked that only a read under strict
+access times queued a timestamp. For an 8 MiB file with 2,048
+blocks the median counts were as follows.
+
+| Edit in `noextent` | Pending timestamp | Calls | Requested bytes |
+| --- | --- | ---: | ---: |
+| Replace | Yes | 18,711 | 1,948,599 |
+| Replace | No | 16,657 | 1,675,555 |
+| Unlink | Yes | 2,083 | 277,397 |
+| Unlink | No | 29 | 4,353 |
+
+Applying a pending timestamp to a snapshot still copied
+the existing file layout in this candidate. With no pending
+timestamp `admitted` needed 2,082 calls and 277,333 bytes
+for unlink. The three preparations with no pending timestamp
+gave equal counts, including the write under strict access
+times. These are diagnostic runs. We kept access time policy
+fixed for each server comparison.
+
+We also measured [construction of an empty block cache](journal-alloc-cache-construction.csv).
+In the `allstats` build a 12-entry cache made eight allocations
+requesting 5,680 bytes. Initializing the state directly avoided
+building and discarding a second set of counters, bringing
+this to five calls and 3,376 bytes. Across 1,000 drives the
+difference is 3,000 calls and 2.20 MiB in allocation traffic
+at setup. The active cache has the same size in both cases.
+The other two builds used the earlier counter layout and saved
+1,152 bytes per cache.
+
 ### Testing the release settings
 
 These [diagnostic comparisons](journal-checkpoint-candidate.csv)
