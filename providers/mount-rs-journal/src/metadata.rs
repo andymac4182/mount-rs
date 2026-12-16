@@ -214,7 +214,7 @@ impl JournalMetadata {
 /// full namespace validator, including its directory walks.
 fn validate_update(base: &State, next: &Namespace) -> Result<()> {
     if let Some(previous) = &base.namespace
-        && VolumeRecord::from(previous) == VolumeRecord::from(next)
+        && VolumeRecord::borrowed(previous) == VolumeRecord::borrowed(next)
         && previous.nodes.differences(&next.nodes, |inode, old, new| {
             matches!((old, new), (Some(a), Some(b)) if validate_inode_publication(inode, a, b).is_ok())
         })

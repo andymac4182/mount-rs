@@ -86,8 +86,8 @@ struct Fill {
 }
 
 /// In-flight fills, found without a lock: a fixed table of slots probed
-/// from the block's hash. Joining or leaving a fill is one atomic update of
-/// the slot's count and allocates nothing. A miss never touches the cache
+/// from the block's hash. After table initialization, joining or leaving
+/// a fill only updates the slot's count. A miss never touches the cache
 /// index to register itself, so cold reads do not stall hits on other blocks.
 ///
 /// Sharing a fill is an optimisation, not an invariant. A miss that finds
@@ -97,13 +97,24 @@ struct Fill {
 /// for different blocks can end up taking turns in one slot; each still
 /// looks for, and reads, its own block.
 struct Fills {
-    slots: Box<[Fill]>,
+    // A drive serving uploads and cache hits needs no backing-read
+    // gates. Allocate once, on the first miss with caching enabled.
+    slots: std::sync::OnceLock<Box<[Fill]>>,
+    size: usize,
 }
 
 impl Fills {
-    fn new() -> Self {
+    fn new(max_entries: usize) -> Self {
+        // Sharing is opportunistic. Keep at least 32 slots for a burst
+        // against a small cache and up to the original 256 slots for
+        // larger caches. A full window only skips coalescing.
+        let size = max_entries
+            .saturating_mul(2)
+            .clamp(32, FILL_SLOTS)
+            .next_power_of_two();
         Self {
-            slots: (0..FILL_SLOTS).map(|_| Fill::default()).collect(),
+            size,
+            slots: std::sync::OnceLock::new(),
         }
     }
 
@@ -116,7 +127,10 @@ impl Fills {
 
     fn window(&self, key: u64) -> impl Iterator<Item = &Fill> {
         let start = key as usize;
-        (0..FILL_PROBE).map(move |step| &self.slots[start.wrapping_add(step) % FILL_SLOTS])
+        let slots = self
+            .slots
+            .get_or_init(|| (0..self.size).map(|_| Fill::default()).collect());
+        (0..FILL_PROBE).map(move |step| &slots[start.wrapping_add(step) & (slots.len() - 1)])
     }
 
     fn join(&self, id: &BlockId) -> Option<FillRef<'_>> {
@@ -695,7 +709,7 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
                 max_entries,
             }),
             front,
-            fills: Arc::new(Fills::new()),
+            fills: Arc::new(Fills::new(max_entries)),
         }
     }
     fn cacheable(&self, bytes: &[u8]) -> bool {
@@ -867,6 +881,56 @@ mod tests {
         stall: Arc<AtomicBool>,
         entered: Arc<tokio::sync::Notify>,
         resume: Arc<tokio::sync::Notify>,
+    }
+
+    #[test]
+    fn small_fill_tables_share_on_collision_and_recover_after_saturation() {
+        let fills = Fills::new(12);
+        let ids: Vec<_> = (0..10_000)
+            .map(|i| BlockId(i.to_string()))
+            .filter(|id| Fills::key(id) as usize % fills.size == fills.size - 1)
+            .take(FILL_PROBE + 1)
+            .collect();
+        let (last, colliding) = ids.split_last().unwrap();
+        assert_eq!(colliding.len(), FILL_PROBE);
+        let mut held: Vec<_> = colliding.iter().map(|id| fills.join(id).unwrap()).collect();
+        assert!(fills.join(last).is_none());
+        let waiter = fills.join(&colliding[0]).unwrap();
+        assert_eq!(fills.sharers(&colliding[0]), 2);
+        drop(held.remove(0));
+        assert!(fills.join(last).is_none());
+        drop(waiter);
+        assert!(fills.join(last).is_some());
+        drop(held);
+        assert!(
+            fills
+                .window(Fills::key(last))
+                .all(|fill| fill.sharers.load(Ordering::Relaxed) == 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_cache_misses_need_a_fill_table() {
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), 128, 12);
+        let id = cache.put(b"cached").await.unwrap();
+        assert_eq!(cache.get(&id).await.unwrap(), b"cached");
+        let mut bytes = [0; 3];
+        cache.read_into(&id, 1, &mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ach");
+        cache.clear().await;
+        assert!(cache.fills.slots.get().is_none());
+
+        let other = cache.clone();
+        assert_eq!(other.get(&id).await.unwrap(), b"cached");
+        assert_eq!(cache.fills.slots.get().unwrap().len(), 32);
+        assert_eq!(cache.get(&id).await.unwrap(), b"cached");
+        assert_eq!(cache.stats().await.backing_gets_completed, 1);
+
+        let disabled = CachedBlockStore::new(MemoryBlockStore::new(), 0, 12);
+        let id = disabled.put(b"uncached").await.unwrap();
+        assert_eq!(disabled.get(&id).await.unwrap(), b"uncached");
+        assert!(disabled.fills.slots.get().is_none());
+        assert_eq!(Fills::new(usize::MAX).size, FILL_SLOTS);
     }
 
     #[tokio::test]

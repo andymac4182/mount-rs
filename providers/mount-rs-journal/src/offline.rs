@@ -151,7 +151,7 @@ pub fn import(
         .ok_or_else(|| invalid("missing copied namespace"))?;
     if pack.volume != volume
         || state.auth != saved.auth
-        || VolumeRecord::from(left) != VolumeRecord::from(right)
+        || VolumeRecord::borrowed(left) != VolumeRecord::borrowed(right)
         || !left.nodes.iter().eq(right.nodes.iter())
     {
         return Err(invalid("copied namespace failed readback"));

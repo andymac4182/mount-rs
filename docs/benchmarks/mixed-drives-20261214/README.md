@@ -810,7 +810,9 @@ same client executable. Each version went first three times.
   (RSS) roughly once a second, including setup and verification,
   and took a final reading. Both sampled maxima can miss short
   spikes. The memory columns below are medians of per-run maxima.
-  Sampling and instrumentation affect timings. Compare each
+  Per-poll wrappers can enlarge the async state stored in each
+  allocation. The scope counts describe these diagnostic builds.
+  Sampling and instrumentation also affect timings. Compare each
   candidate with its own control. Use uninstrumented runs for
   throughput decisions.
 
@@ -909,6 +911,347 @@ includes allocation sizes and only the growth of reallocations.
 reallocations. The net changes sum to the current live count
 in bytes. The HTTP counters above charge the full new size of
 each reallocation when measuring cumulative traffic.
+
+### Reducing allocation traffic during requests
+
+We compared four implementations on the same 1,000-drive
+workload with 36 cycles, using the [HTTP allocation
+measurements](#measuring-server-allocations) above. Every
+version occupied each position once and immediately preceded
+each other version once. The order was ABDC, BCAD, CDBA, DACB.
+
+* A (`base`) was the control.
+* B (`compact`) reduced the tables as in the memory test.
+* C (`slim`) also checked chunker configurations without allocating
+  discarded chunkers, reused existing counts for directory parents,
+  skipped the traversal stack for a single validated root, and
+  borrowed the chunker in the volume header. It reused one encoding
+  buffer up to 16 KiB per metadata worker after a successful commit
+  and sized temporary write batches to the available chunk count.
+* D (`path`) also copied canonical paths directly, borrowed
+  components during lookup, and constructed new files with
+  their prepared layout. It avoided building an empty layout
+  that was immediately replaced.
+
+| Version | Calls/op | Bytes/op | Live MiB | RSS MiB | Ops/s | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 116.99 | 71,773 | 534.4 | 474.7 | 25,104 | 109.26 |
+| B | 117.00 | 71,822 | 283.3 | 354.9 | 31,640 | 84.71 |
+| C | 103.43 | 66,634 | 287.1 | 346.9 | 29,111 | 99.16 |
+| D | 82.42 | 66,013 | 290.4 | 353.0 | 29,700 | 105.04 |
+
+In the [16 trials](journal-alloc-retained-mixed.csv) we verified
+1,728,000 requests, 16,000 cold reopens and 96,000 denials. Relative
+to A, D cut call counts 29.6%, requested bytes 8.0%, [sampled live
+memory](journal-alloc-retained-mixed-live.csv) 45.7% and sampled RSS
+25.6%. All four measures fell in each round. B had the highest
+instrumented median throughput, beating A in every round. D beat
+A in three rounds. The minimum and maximum within-round rate
+changes for D were −12.4% and +30.2%.
+
+[Counts per stage](journal-alloc-retained-mixed-counts.csv)
+show where the difference came from. Metadata validation dropped
+from 13.56 to 2.33 allocator calls per mixed operation. The
+encoder had 360,000 calls requesting 1,769,472,000 bytes in A's
+four timed intervals. With initialized buffers, it had none in C
+or D for this workload. Larger records and cold workers can still
+require new allocations. Adding D's path and file changes to C
+saved another 21 calls per request, across the request handler,
+file preparation and mutation.
+
+We repeated the [32-drive allocation tests](journal-alloc-retained-cases.csv)
+using four processes per version and workload. The following table
+compares the control with all of these changes. The rows include
+1,419,264 verified operations across all four versions, 3,072
+reopens and 18,432 denials.
+
+| Profile | Calls/op before / after | Bytes/op before / after | Live MiB before / after | Ops/s before / after |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed | 121.86 / 86.76 | 70,082 / 64,055 | 17.14 / 9.46 | 26,087 / 22,184 |
+| Mixed, SQLite WAL | 114.30 / 93.30 | 70,588 / 69,764 | 17.86 / 9.88 | 8,610 / 9,332 |
+| Mixed, cache disabled | 118.75 / 83.67 | 64,454 / 58,736 | 8.51 / 4.17 | 26,548 / 28,411 |
+| 4 KiB | 117.95 / 82.99 | 36,980 / 31,357 | 13.19 / 5.24 | 27,981 / 22,179 |
+| 16 KiB | 118.80 / 83.85 | 61,326 / 55,701 | 18.60 / 10.61 | 21,998 / 25,419 |
+| 128 KiB | 145.52 / 110.57 | 339,014 / 332,050 | 46.14 / 37.94 | 14,314 / 14,109 |
+
+Allocation calls fell for every workload. The reduction on SQLite
+came from walking paths and constructing files. SQLite does not
+use the local journal's record encoder or publication checks.
+Throughput in these short instrumented tests varied in both
+directions. In particular, the 4 KiB rate fell 20.7% while the
+16 KiB rate rose 15.5%.
+
+This checkpoint takes D. We selected it for the measured memory
+reduction under load and lower allocation traffic. The tests below
+show the variability in throughput. The change keeps the configured
+cache limits, number of available open-reference slots, journal
+format and sync rules. In addition to the measured implementation
+we made probe indices wrap on integer overflow (relevant on
+32-bit builds) and added tests for full tables and collisions.
+
+### Concurrent opens and block reads
+
+In a [separate test](journal-alloc-activated-contention.csv)
+we ran the public filesystem and block cache APIs from 8 or
+32 threads on one in-memory drive. We compared A, B and D
+from the previous section in all six orders without allocator
+counters. Each process synchronized the start, timed each
+operation, checked the returned bytes and used the last
+completion for the aggregate rate. The table shows medians of
+per-process rates and p99s. Each case below had 262,144
+operations per process.
+
+* The first two cases opened a file, read eight bytes and
+  closed it on each iteration. All threads used the same file
+  or each used its own. A 64-entry cache kept all the separate
+  files resident. All other cases below used 12 entries.
+* The last three cases read 64 bytes from 1 KiB blocks.
+  Threads either chose from 4,096 blocks independently, cycled
+  through the same 32 blocks, or read one resident block.
+  The cache was cleared before the first two of those workloads.
+
+| Threads | Operation | A Mops/s | B Mops/s | D Mops/s | A p99 (µs) | B p99 (µs) | D p99 (µs) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | One file | 2.11 | 2.15 | 2.82 | 5.54 | 5.35 | 4.21 |
+| 8 | Separate files | 2.29 | 2.01 | 2.83 | 5.08 | 5.50 | 3.81 |
+| 8 | Random reads | 1.92 | 1.85 | 2.02 | 23.90 | 24.60 | 24.58 |
+| 8 | Cyclic reads | 1.30 | 1.11 | 1.32 | 71.83 | 85.19 | 73.63 |
+| 8 | Cache hits | 11.16 | 10.99 | 11.19 | 1.00 | 1.10 | 1.10 |
+| 32 | One file | 2.16 | 2.24 | 2.56 | 7.96 | 8.17 | 6.13 |
+| 32 | Separate files | 2.52 | 2.31 | 3.18 | 6.85 | 7.52 | 5.65 |
+| 32 | Random reads | 1.96 | 1.79 | 1.61 | 35.81 | 33.63 | 33.67 |
+| 32 | Cyclic reads | 1.36 | 1.30 | 1.33 | 286.73 | 286.75 | 279.54 |
+| 32 | Cache hits | 12.19 | 10.82 | 11.71 | 1.06 | 1.44 | 1.40 |
+
+D completed the open/read/close cases faster than A in all six
+rounds at both thread counts. B alone lost throughput on separate
+files. D also lost throughput in all six rounds of random reads
+with 32 threads. About 99.7% of those reads reached the backing
+store in all versions. Raising the cache capacity to 128 entries
+also raised the miss table size to 256. On that workload the
+rates were 1.70, 1.77 and 1.67 million reads/s respectively.
+We ran a separate table size comparison to distinguish the
+effects. Including the 128-entry case and longer 8-thread,
+64-entry tests, the 216 processes verified 80,704,512 operations.
+
+#### Choosing a miss table size
+
+The [longer tests](journal-alloc-gates-contention.csv) kept the
+12-entry cache fixed. We repeated four cases with 1,048,576
+verified reads per process. Each version occupied every position
+twice across ten rounds. The first column of results is A, with
+256 slots allocated at startup. The others are D with 32, 64, 128
+and 256 slots allocated at the first cache miss (`path`,
+`balanced`, `guard`, `light` in the data). Rates are medians
+in millions of reads per second.
+
+| Threads | Access | A | 32 | 64 | 128 | 256 |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 32 | Random | 2.681 | 2.720 | 2.685 | 2.755 | 2.647 |
+| 32 | Cyclic | 1.574 | 1.583 | 1.649 | 1.600 | 1.618 |
+| 8 | Random | 1.823 | 1.862 | 1.740 | 1.955 | 1.881 |
+| 32 | Hits | 10.483 | 12.461 | 11.277 | 11.292 | 11.731 |
+
+The short random-read slowdown was absent from the longer
+medians. With 32 threads, D with 32 slots still beat A in only
+four of ten random-read rounds. The two median p99s were
+36.52 µs for A and 35.77 µs for D. About 99.72% of random
+reads reached the backing store in each version. On cyclic
+reads the corresponding range was 61.4% to 61.7%. A table
+at capacity can cause duplicate reads. A slow remote store or
+more simultaneous cold reads may change the trade-off.
+
+We repeated the [1,000-drive memory test](journal-alloc-gatecost-footprint.csv)
+four times per size using B with 32, 64, 128 and 256 slots
+(`compact`, `slots`, `fills`, `maximal`). After a miss and
+open on every drive the respective totals were 64.92, 80.55,
+111.80 and 174.30 MiB. The 32-slot option saved 109.38 MiB
+compared with 256 slots. The larger tables gave no consistent
+speedup across workloads. For a cache of this size we chose 32
+slots. Larger caches use twice the entry limit, rounded up to
+a power of two and capped at 256 slots.
+
+### Release tests after the memory changes
+
+We removed the allocation counters and used the same release
+client for all [18 trials](journal-alloc-standard-long.csv).
+The server builds started at `811804ff`. The control A already
+had the local journal, paired checkpoints and block page reuse.
+We kept setting C from the storage comparison, including a
+12-entry, 768 KiB cache on each drive. Each round used 216 cycles
+on 1,000 separately authenticated drives. B changed only the two
+tables. D included the path, validation and buffer changes. Each
+ran in all six orders with A and the other candidate.
+
+| Build | Ops/s | First 12 s | p99 (ms) | PUT p99 | GET p99 | DELETE p99 | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 41,815 | 41,713 | 59.49 | 66.27 | 13.99 | 59.55 | 628 |
+| B | 37,565 | 36,074 | 168.75 | 225.22 | 14.77 | 158.24 | 400 |
+| D | 32,599 | 28,877 | 247.92 | 319.83 | 14.45 | 254.80 | 416 |
+
+These are medians of per-run results. Peak RSS is the largest
+server reading among the periodic samples and the final reading.
+We verified 11,664,000 mixed operations, 18,000 reopened drives
+and 108,000 denials. Both candidates reduced peak RSS in every
+round. B and D saved 36% and 34% respectively by median. But B
+won only three of six throughput comparisons and D won two.
+D lost 22% of median throughput. A ranged from 19,789 to 43,484
+ops/s and D from 19,137 to 44,630. PUT and DELETE latency varied
+far more than GET latency. These figures compare changes to a
+journal server. The original-default comparison uses SQLite.
+
+#### One drive with concurrent writers
+
+We repeated the [single-drive tests](journal-alloc-writers-path.csv)
+for A and D. The two versions alternated first position within
+each case. Each writer replaced its own file, except when four
+readers checked complete versions of a file shared by all 32
+writers. Writes were 128 KiB except for the row marked 4 KiB.
+The reuse column is the interval between block reuse scans.
+Rates and p99s are medians. Times are in milliseconds.
+
+| Writers | Readers | Chunk KiB | Reuse KiB | Pairs | PUT/s A / D | PUT p99 A / D |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 16 | 64 | 6 | 2,024 / 2,074 | 0.82 / 0.89 |
+| 32 | 0 | 16 | 64 | 8 | 4,791 / 4,796 | 14.88 / 14.68 |
+| 32 | 0 | 16 | 2,048 | 8 | 6,508 / 6,530 | 13.41 / 10.28 |
+| 1 | 0 | 64 | 64 | 6 | 1,999 / 2,027 | 0.77 / 0.71 |
+| 32 | 0 | 64 | 64 | 8 | 6,995 / 7,026 | 10.61 / 9.41 |
+| 32 | 0 | 64 | 2,048 | 8 | 8,082 / 7,596 | 8.64 / 10.29 |
+| 32 | 4 | 16 | 64 | 6 | 1,954 / 1,964 | 19.63 / 19.93 |
+| 32 | 4 | 64 | 64 | 6 | 2,745 / 2,798 | 15.93 / 15.25 |
+| 32 (4 KiB) | 0 | 64 | 64 | 6 | 9,384 / 9,264 | 7.79 / 7.97 |
+| 32 | 0 | 4 | 2,048 | 6 | 3,787 / 3,511 | 16.56 / 20.85 |
+
+Across 136 runs we counted 204,800 PUTs, 47,682 checked GETs
+during writes and 2,864 files verified after reopening. With
+64 KiB chunks and reuse every 64 KiB, D won six of eight
+throughput comparisons on separate files. The median difference
+was 0.4%. With four readers, verified reads rose from 4,378
+to 4,483/s and GET p99 fell from 2.06 to 1.85 ms. With 4 KiB
+chunks and a longer reuse interval, D was slower in five of
+six pairs. Throughput fell 7.3% by median.
+
+#### Adding 32 writers to a busy drive
+
+For [six more pairs](journal-alloc-path-writers.csv), 1,000
+clients did the same 216 cycles with 32 additional writers
+targeting the first drive. Each extra writer replaced its own
+128 KiB file 216 times. The block file limit was 16 MiB, and
+999 drives retained paired checkpoints. We counted the extra
+writes separately. The first two seconds included all clients.
+
+| Median | A | D | Rounds better in D |
+| --- | ---: | ---: | ---: |
+| Mixed ops/s | 25,834 | 30,068 | 6/6 |
+| Mixed ops/s in first 2 s | 25,328 | 31,594 | 4/6 |
+| Mixed p99 (ms) | 144.64 | 98.99 | 5/6 |
+| PUT p99 (ms) | 185.15 | 109.60 | 5/6 |
+| GET p99 (ms) | 27.94 | 26.81 | 5/6 |
+| DELETE p99 (ms) | 158.08 | 101.84 | 5/6 |
+| Extra PUT/s | 1,316 | 1,303 | 3/6 |
+| Extra PUT p99 (ms) | 134.52 | 116.01 | 4/6 |
+| Final RSS (MiB) | 491 | 345 | 6/6 |
+
+D completed the mixed work 3.3% to 28.7% faster within pairs.
+The median extra write rate fell 1%, with individual pair changes
+from −37.5% to +33.8%. Memory was sampled after the run, so
+peak usage may have been higher. We verified 7,776,000 mixed
+requests and 82,944 extra writes, reopened 12,000 drives and
+checked 72,000 denials. The direction of the throughput change
+differed from the mixed-only tests above.
+
+#### Separating stalls from sustained throughput
+
+To investigate the mixed-only result, we ran [four longer
+pairs](journal-alloc-recheck-deep.csv) using release builds A
+and D. The order was AD, DA, DA, AD. We kept setting C and
+doubled the workload to 432 cycles. We used a separate client
+build to record the elapsed second alongside each latency. It
+grouped each verified reply by time since the common start
+and calculated the per-second summaries after measurement.
+The [one-second records](journal-alloc-recheck-deep-seconds.csv)
+include every reply. The final, partial second of each run counts
+towards the overall results. We omit it only from comparisons of
+complete seconds.
+
+| Pair | A ops/s | D ops/s | A p99 (ms) | D p99 (ms) | A peak RSS (MiB) | D peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 31,952 | 46,605 | 311.6 | 42.3 | 870 | 489 |
+| 2 | 45,481 | 40,504 | 45.9 | 113.8 | 778 | 504 |
+| 3 | 29,501 | 35,000 | 263.1 | 196.8 | 557 | 419 |
+| 4 | 24,450 | 25,248 | 216.2 | 252.2 | 499 | 363 |
+| Median | 30,727 | 37,752 | 239.7 | 155.3 | 668 | 454 |
+
+D won three of four throughput comparisons and two of four p99
+comparisons. Median throughput with all clients active in the first
+12 seconds was 21,718/s for A and 32,820/s for D. We verified
+10,368,000 mixed requests, 8,000 cold reopens and 48,000 denials.
+
+* Of 164 complete seconds on A, 52 had fewer than 25,000 replies.
+  On D the count was 39 of 146. This cutoff describes a low rate
+  on this machine. The separate 25× goal uses the original
+  server's actual rate. In pair 1, A went from about 46,000/s
+  to 8,000–15,000/s for 15 seconds, then recovered to about
+  46,000/s. In pair 2, D fell below 25,000/s for six seconds
+  before recovering to about 47,000/s.
+* A had 179,602 requests taking at least 100 ms, including
+  110,794 PUTs, 68,805 DELETEs and three GETs. D had 109,913,
+  including 71,108 PUTs, 38,804 DELETEs and one GET. At the
+  500 ms threshold we counted 4,435 and 4,128 respectively.
+* [Host measurements](journal-alloc-recheck-deep-host.csv)
+  cover four-second intervals wholly within each test process,
+  including setup and verification. The columns are changes in
+  system counters except for the start time, duration and one-minute
+  load average. The page size was 16 KiB. In pair 4 the machine
+  swapped out about 829 MiB during A and 218 MiB during D.
+  Earlier stalls also occurred with zero swap-outs. Disk activity
+  includes other processes. These data do not identify which
+  component caused a particular stall. The [journal timing
+  tests](#publication-queues-and-concurrent-syncs) directly
+  measured overlap among slow syncs and time in the queue.
+
+Across both mixed-only series, sampled peak RSS fell in all ten
+pairs. The throughput result was split five to five. We use
+the memory results to size the tables, and retain both series
+when reporting the effect on latency.
+
+### Cache capacity and repeated block reads
+
+The [cache size comparison](journal-alloc-sizing-cases.csv)
+used instrumented D on 32 drives. We varied the data cache,
+independently of the earlier miss table experiment. Each entry
+allowed 64 KiB of capacity. The control disabled the data cache.
+Each option occupied each position once in four rounds. All tests
+used eight paths, verified the data and restarted the server.
+
+The repeated GET in this workload reads an older generation. A
+128 KiB file uses two 64 KiB blocks, so a 12-entry cache can
+hold only six such files. Access order also matters. A hit can
+keep an older block resident while a newer one is evicted. The
+following are per-run medians. The backing column counts payload
+buffers allocated by the journal for reads during the timed
+interval. In these tests every backing read made exactly one.
+
+| Workload | Entries | Backing reads | Backing MiB | Calls/op | Bytes/op | Live MiB | GET p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mixed | 0 | 7,560 | 120.66 | 83.70 | 59,020 | 4.53 | 1.42 |
+| Mixed | 12 | 1,288 | 80.50 | 86.81 | 64,376 | 9.22 | 1.13 |
+| Mixed | 16 | 429 | 26.81 | 85.18 | 60,859 | 10.83 | 0.93 |
+| Mixed | 18 | 0 | 0 | 84.95 | 59,565 | 11.25 | 0.94 |
+| 128 KiB | 0 | 8,192 | 512 | 97.24 | 285,688 | 13.05 | 2.56 |
+| 128 KiB | 12 | 8,108 | 506.75 | 110.65 | 332,085 | 38.87 | 2.93 |
+| 128 KiB | 16 | 2,690 | 168.12 | 102.60 | 300,785 | 46.90 | 2.02 |
+| 128 KiB | 18 | 0 | 0 | 99.79 | 286,931 | 48.65 | 1.35 |
+
+The mixed case used 216 cycles, the large case 128. The 32
+processes verified 528,384 requests, 1,024 cold reopens and
+6,144 denials. The backing counts were identical across repetitions.
+A larger cache reduced allocation traffic between 12 and 18 entries,
+but retained more data throughout the run. Zero backing reads
+during measurement relies on the seeded data, access pattern
+and cache population on writes. Setup and cold reads still
+require backing I/O.
 
 ### Testing the release settings
 

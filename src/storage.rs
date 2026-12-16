@@ -4,7 +4,7 @@
 //! contracts contain no database or cloud dependencies. Implementations and
 //! the driver that composes them remain separate from this module.
 
-use crate::chunking::{ChunkerConfig, from_config};
+use crate::chunking::ChunkerConfig;
 use crate::error::{ErrorCode, FsError};
 use crate::node_map::NodeMap;
 use async_trait::async_trait;
@@ -215,7 +215,7 @@ impl Namespace {
     /// directory subtrees or hard-linked directories.
     pub fn validate(&self) -> Result<()> {
         validate_format_version(self.format_version)?;
-        from_config(&self.default_chunker)?;
+        self.default_chunker.validate()?;
 
         let max_inode = self
             .nodes
@@ -254,7 +254,6 @@ impl Namespace {
         }
 
         let mut references = BTreeMap::<InodeId, u64>::new();
-        let mut directory_references = BTreeMap::<InodeId, u64>::new();
         let mut directory_children = BTreeMap::<InodeId, u64>::new();
         for (&parent, node) in &self.nodes {
             let NodeData::Directory { entries } = &node.data else {
@@ -275,17 +274,14 @@ impl Namespace {
                     child_directories = child_directories
                         .checked_add(1)
                         .ok_or_else(|| overflow_namespace("directory child count overflow"))?;
-                    increment_count(
-                        &mut directory_references,
-                        entry.inode,
-                        "directory parent count",
-                    )?;
                 }
             }
             directory_children.insert(parent, child_directories);
         }
 
-        validate_directory_links(self, &directory_references, &directory_children)?;
+        // Every link to a directory is a parent reference. The same
+        // counts cover file links and directory parents.
+        validate_directory_links(self, &references, &directory_children)?;
         validate_node_links(self, &references)?;
         Ok(())
     }
@@ -422,7 +418,7 @@ pub fn validate_node_kind(node: &NodeMetadata) -> Result<()> {
 fn validate_file_layout(layout: &FileLayout, file_size: u64) -> Result<()> {
     // An empty list represents an empty or entirely sparse/zero-filled file.
     // Every stored extent, however, must be a nonempty bounded range.
-    from_config(&layout.chunker)?;
+    layout.chunker.validate()?;
     validate_file_extents(&layout.extents, file_size)
 }
 
@@ -746,6 +742,13 @@ fn validate_directory_links(
         )?;
     }
 
+    // There is one child-count entry per directory, including empty
+    // ones. A sole directory must be the root, and the check above
+    // has already ruled out a link back to it.
+    if directory_children.len() == 1 {
+        return Ok(());
+    }
+
     // Iterative traversal both avoids recursion depth limits and makes a
     // repeated directory an explicit cycle/hard-link rejection.
     let mut visited = BTreeSet::new();
@@ -771,12 +774,7 @@ fn validate_directory_links(
             }
         }
     }
-    let directory_count = namespace
-        .nodes
-        .values()
-        .filter(|node| matches!(node.data, NodeData::Directory { .. }))
-        .count();
-    if visited.len() != directory_count {
+    if visited.len() != directory_children.len() {
         return Err(invalid_namespace("directory is unreachable from root"));
     }
     Ok(())

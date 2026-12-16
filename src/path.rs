@@ -1,5 +1,13 @@
 /// Normalize an absolute POSIX-style path and clamp `..` at the virtual root.
 pub fn normalize_path(path: &str) -> String {
+    // Most callers already have an absolute canonical path. Copy it
+    // once without building a component list and joining it again.
+    if path
+        .strip_prefix('/')
+        .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+    {
+        return path.to_owned();
+    }
     let mut segments: Vec<&str> = Vec::new();
     for segment in path.split('/') {
         match segment {
@@ -86,6 +94,32 @@ mod tests {
         assert_eq!(normalize_path("../../"), "/");
         assert_eq!(dirname("/a/b"), "/a");
         assert_eq!(basename("/a/b"), "b");
+    }
+
+    #[test]
+    fn absolute_paths_only_skip_normalization_for_canonical_components() {
+        for a in ["", ".", "..", ".tmp", "...", "🦀"] {
+            for b in ["", ".", "..", "x", "..foo", "é"] {
+                for c in ["", ".", "..", "file", "β"] {
+                    let mut expected = Vec::new();
+                    for name in [a, b, c] {
+                        match name {
+                            "" | "." => {}
+                            ".." => {
+                                expected.pop();
+                            }
+                            _ => expected.push(name),
+                        }
+                    }
+                    let path = format!("/{a}/{b}/{c}");
+                    assert_eq!(
+                        normalize_path(&path),
+                        format!("/{}", expected.join("/")),
+                        "{path}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

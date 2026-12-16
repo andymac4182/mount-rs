@@ -11,6 +11,7 @@ use crate::{
 };
 use mount_rs_core::{
     ErrorCode, FsError, Result,
+    chunking::ChunkerConfig,
     storage::{LoadedMetadata, Namespace, NodeMetadata, records::VolumeRecord},
 };
 use serde::{Deserialize, Serialize};
@@ -84,13 +85,13 @@ enum Destination {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Record<S, N> {
+enum Record<S, N, V = VolumeRecord> {
     Base(S),
     Lease,
-    Publish(VolumeRecord, Vec<(u64, Option<N>)>),
+    Publish(V, Vec<(u64, Option<N>)>),
 }
 
-type Update<'a> = Record<Option<&'a Namespace>, &'a NodeMetadata>;
+type Update<'a> = Record<Option<&'a Namespace>, &'a NodeMetadata, VolumeRecord<&'a ChunkerConfig>>;
 type Decoded = Record<Option<Namespace>, NodeMetadata>;
 
 fn changes<'a>(prev: &State, next: &'a State) -> Result<Update<'a>> {
@@ -109,7 +110,7 @@ fn changes<'a>(prev: &State, next: &'a State) -> Result<Update<'a>> {
             edits.push((key, Some(node)));
         }
     }
-    Ok(Record::Publish(VolumeRecord::from(ns), edits))
+    Ok(Record::Publish(VolumeRecord::borrowed(ns), edits))
 }
 
 fn corrupt() -> FsError {
@@ -134,6 +135,13 @@ impl Write for Frame {
     }
 }
 
+// Metadata jobs run synchronously on shared blocking workers. Reuse
+// one small buffer per thread across drives. Never keep a large log
+// checkpoint or a per-drive copy. No borrow survives an encode or fsync.
+thread_local! {
+    static ENCODING: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 fn encode(
     volume: Volume,
     location: Location,
@@ -141,7 +149,9 @@ fn encode(
     record: Update<'_>,
 ) -> Result<Vec<u8>> {
     let (magic, offset, limit) = location.signature();
-    let mut buf = Vec::with_capacity(PAGE as usize);
+    let mut buf = ENCODING.try_with(std::cell::Cell::take).unwrap_or_default();
+    buf.clear();
+    buf.reserve_exact(PAGE as usize);
     buf.extend_from_slice(magic);
     buf.extend_from_slice(&volume);
     buf.extend_from_slice(&offset.to_le_bytes());
@@ -616,6 +626,9 @@ impl Journal {
         }
         self.state = next;
         self.failed = false;
+        if bytes.capacity() <= CHECKPOINT_BYTES as usize {
+            let _ = ENCODING.try_with(|slot| slot.set(bytes));
+        }
         Ok(())
     }
 
@@ -638,6 +651,26 @@ mod tests {
     use super::*;
     use crate::tests::namespace;
     use std::io::ErrorKind;
+
+    #[test]
+    fn reused_buffers_produce_the_same_padding_header_and_digest() {
+        let encode_empty = || {
+            encode(
+                [23; 16],
+                Location::Slot(1),
+                &Authority::default(),
+                Record::Base(None),
+            )
+            .unwrap()
+        };
+        let expected = encode_empty();
+        let previous = vec![0x77; CHECKPOINT_BYTES as usize];
+        let address = previous.as_ptr();
+        ENCODING.with(|slot| slot.set(previous));
+        let actual = encode_empty();
+        assert_eq!(actual.as_ptr(), address);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn a_failed_slot_write_does_not_replace_a_different_file_during_repair() {

@@ -2608,6 +2608,58 @@ and the block read queue. The equal-mix controls delivered 17,232 and
 the controls alone varied from 43,379 to 36,299. No setting warranted
 a change to the defaults based on these single trials.
 
+#### Allocation costs with 1,000 separate drives
+
+For small drives two tables accounted for much of the memory
+required just to mount a filesystem. One counted references to
+open inodes. The other coordinated cache misses so that callers
+waiting for a block could share a read. Together they accounted
+for about 250 MiB across 1,000 drives, before any file was opened.
+
+The [footprint test](benchmarks/mixed-drives-20261214/README.md#memory-after-the-first-cache-miss-and-open)
+measures live Rust allocations in one process, using in-memory
+storage to exclude the network and journal. Allocating both tables
+at first use saved memory until every drive used them. Allocating
+open references in groups of 64 and sizing the miss table to
+the cache kept the saving after use.
+
+| Phase across 1,000 drives | Original MiB | Delayed MiB | Smaller MiB |
+| --- | ---: | ---: | ---: |
+| Mounted | 275.93 | 26.06 | 26.31 |
+| One 4 KiB file per drive | 289.98 | 40.11 | 40.37 |
+| One cache miss per drive | 289.98 | 165.11 | 55.99 |
+| One open handle per drive | 291.10 | 291.23 | 64.92 |
+
+For the HTTP tests, we counted allocator calls and bytes in the
+server during verified PUT, GET and DELETE requests on separately
+authenticated local journals. The [full candidate](benchmarks/mixed-drives-20261214/README.md#reducing-allocation-traffic-during-requests)
+also reduced path copies, validation scratch space and repeated
+metadata encoding allocations. Median calls per request fell from
+117 to 82 and bytes requested from 71,773 to 66,013. Those are
+cumulative allocations, including memory reused by the allocator.
+They cannot be multiplied by the request rate to size a server.
+
+In [six release rounds](benchmarks/mixed-drives-20261214/README.md#release-tests-after-the-memory-changes)
+without counters, the median sampled peak RSS fell from 628 to
+416 MiB. Throughput fell from 41,815 to 32,599 operations/s and
+p99 rose from 59 to 248 ms. This comparison used two journal
+builds. The [original-default comparison](#local-journals-on-1000-drives)
+starts from SQLite.
+
+The [longer comparison](benchmarks/mixed-drives-20261214/README.md#separating-stalls-from-sustained-throughput)
+doubled each run to 432 cycles. The direction of the rate change
+reversed. Median throughput rose from 30,727 to 37,752/s and p99
+fell from 240 to 155 ms. Median sampled peak RSS fell from 668 to
+454 MiB. Across the two series the candidate used less memory in
+ten of ten pairs and was faster in five. With [32 extra
+writers](benchmarks/mixed-drives-20261214/README.md#adding-32-writers-to-a-busy-drive)
+on one drive, the mixed rate improved in all six pairs while
+the additional writers' median rate fell 1%.
+
+For capacity planning also allow for larger caches, longer directory
+listings, many handles per drive, bodies in flight, the operating
+system and any other services on the host.
+
 #### In-memory block stores
 
 With 1,000 small in-memory drives, shutdown spent most of its time

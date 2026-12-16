@@ -67,6 +67,18 @@ impl Chunker for FixedSizeChunker {
 /// than falling back to a different data layout. Additional algorithms can
 /// implement `Chunker` without changes to provider-specific stores.
 pub fn from_config(config: &ChunkerConfig) -> Result<Box<dyn Chunker>> {
+    Ok(Box::new(configured(config)?))
+}
+
+impl ChunkerConfig {
+    /// Apply the same checks as `from_config` without allocating a
+    /// boxed chunker just to discard it while validating each file.
+    pub fn validate(&self) -> Result<()> {
+        configured(self).map(|_| ())
+    }
+}
+
+fn configured(config: &ChunkerConfig) -> Result<FixedSizeChunker> {
     if config.algorithm != "fixed-size" || config.version != 1 {
         return Err(
             FsError::new(ErrorCode::Enotsup).with_message("unsupported chunker algorithm/version")
@@ -80,7 +92,7 @@ pub fn from_config(config: &ChunkerConfig) -> Result<Box<dyn Chunker>> {
         .get("chunk_size")
         .and_then(|size| usize::try_from(*size).ok())
         .ok_or_else(|| FsError::new(ErrorCode::Einval).with_message("invalid chunk_size"))?;
-    Ok(Box::new(FixedSizeChunker::new(size)?))
+    FixedSizeChunker::new(size)
 }
 
 #[cfg(test)]
@@ -128,6 +140,24 @@ mod tests {
         config.parameters.remove("ignored-option");
         config.parameters.insert("chunk_size".into(), 0);
         assert!(from_config(&config).is_err());
+    }
+
+    #[test]
+    fn validation_and_restoration_reject_the_same_chunkers() {
+        let valid = FixedSizeChunker::new(4096).unwrap().config();
+        valid.validate().unwrap();
+        let mut variants = vec![valid; 5];
+        variants[0].version += 1;
+        variants[1].algorithm.clear();
+        variants[2].parameters.clear();
+        variants[3].parameters.insert("extra".into(), 7);
+        variants[4].parameters.insert("chunk_size".into(), 0);
+        for config in variants {
+            assert_eq!(
+                config.validate().unwrap_err().code,
+                from_config(&config).err().unwrap().code
+            );
+        }
     }
 
     #[test]

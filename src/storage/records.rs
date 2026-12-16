@@ -7,18 +7,32 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VolumeRecord {
+pub struct VolumeRecord<C = ChunkerConfig> {
     pub format_version: u32,
     pub root: InodeId,
     pub next_inode: InodeId,
     pub default_uid: u32,
     pub default_gid: u32,
     pub umask: u32,
-    pub default_chunker: ChunkerConfig,
+    pub default_chunker: C,
 }
 
 impl From<&Namespace> for VolumeRecord {
     fn from(namespace: &Namespace) -> Self {
+        Self::capture(namespace, namespace.default_chunker.clone())
+    }
+}
+
+impl<'a> VolumeRecord<&'a ChunkerConfig> {
+    /// Borrow the variable-length fields when comparing or serializing
+    /// a volume header. The wire representation is identical.
+    pub fn borrowed(namespace: &'a Namespace) -> Self {
+        Self::capture(namespace, &namespace.default_chunker)
+    }
+}
+
+impl<C> VolumeRecord<C> {
+    fn capture(namespace: &Namespace, default_chunker: C) -> Self {
         Self {
             format_version: namespace.format_version,
             root: namespace.root,
@@ -26,7 +40,7 @@ impl From<&Namespace> for VolumeRecord {
             default_uid: namespace.default_uid,
             default_gid: namespace.default_gid,
             umask: namespace.umask,
-            default_chunker: namespace.default_chunker.clone(),
+            default_chunker,
         }
     }
 }
@@ -382,6 +396,25 @@ mod tests {
                 }),
             ],
         }
+    }
+
+    #[test]
+    fn borrowed_volume_header_has_the_owned_wire_format() {
+        let (mut ns, _) = fixture();
+        ns.next_inode = u64::MAX;
+        ns.default_gid = 601;
+        let owned = VolumeRecord::from(&ns);
+        let borrowed = VolumeRecord::borrowed(&ns);
+        assert!(std::ptr::eq(borrowed.default_chunker, &ns.default_chunker));
+        let bytes = serde_json::to_vec(&borrowed).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&owned).unwrap());
+        assert_eq!(
+            serde_json::from_slice::<VolumeRecord>(&bytes).unwrap(),
+            owned
+        );
+        let mut next = ns.clone();
+        next.default_chunker.version += 1;
+        assert_ne!(VolumeRecord::borrowed(&next), borrowed);
     }
 
     #[test]

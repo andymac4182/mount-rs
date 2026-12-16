@@ -619,12 +619,16 @@ impl PendingAtimes {
 /// window of slots; when the window is full, or the inode or count does not
 /// fit, the caller counts the reference under the state mutex instead.
 struct FastRefs {
-    slots: Box<[Padded<std::sync::atomic::AtomicU64>]>,
+    // One page per word in the occupancy bitmap. A drive using only
+    // whole-file operations allocates none. A page, once installed,
+    // stays in place for the lifetime of the drive.
+    pages: [FastRefPage; FAST_REF_PAGES],
+    installed: std::sync::atomic::AtomicU64,
     /// One bit per slot that may hold references, so listing the open inodes
     /// visits the slots in use rather than all of them. Whoever adds a
     /// reference makes sure its slot's bit is set before returning; `inodes`
     /// clears the bit of a slot it finds empty and looks at the slot again.
-    in_use: [Padded<std::sync::atomic::AtomicU64>; FAST_REF_SLOTS / 64],
+    in_use: [Padded<std::sync::atomic::AtomicU64>; FAST_REF_PAGES],
 }
 
 /// A value on cache lines of its own, so writes to it do not invalidate
@@ -634,6 +638,9 @@ struct FastRefs {
 struct Padded<T>(T);
 
 const FAST_REF_SLOTS: usize = 1024;
+const FAST_REF_PAGES: usize = FAST_REF_SLOTS / 64;
+const _: () = assert!(FAST_REF_SLOTS.is_multiple_of(64) && FAST_REF_PAGES <= 64);
+type FastRefPage = std::sync::OnceLock<Box<[Padded<std::sync::atomic::AtomicU64>]>>;
 const FAST_REF_PROBES: usize = 8;
 const FAST_REF_COUNT_BITS: u32 = 16;
 const FAST_REF_COUNT_MASK: u64 = (1 << FAST_REF_COUNT_BITS) - 1;
@@ -641,20 +648,48 @@ const FAST_REF_COUNT_MASK: u64 = (1 << FAST_REF_COUNT_BITS) - 1;
 impl FastRefs {
     fn new() -> Self {
         Self {
-            slots: (0..FAST_REF_SLOTS)
-                .map(|_| Padded(std::sync::atomic::AtomicU64::new(0)))
-                .collect(),
+            pages: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            installed: std::sync::atomic::AtomicU64::new(0),
             in_use: std::array::from_fn(|_| Padded(std::sync::atomic::AtomicU64::new(0))),
         }
     }
 
     fn indexes(inode: InodeId) -> impl Iterator<Item = usize> {
         let start = (inode.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
-        (0..FAST_REF_PROBES).map(move |probe| (start + probe) % FAST_REF_SLOTS)
+        (0..FAST_REF_PROBES).map(move |probe| start.wrapping_add(probe) % FAST_REF_SLOTS)
     }
 
     fn window(&self, inode: InodeId) -> impl Iterator<Item = &std::sync::atomic::AtomicU64> {
-        Self::indexes(inode).map(|index| &self.slots[index].0)
+        Self::indexes(inode).filter_map(|index| self.slot(index))
+    }
+
+    /// An uninstalled page is empty. Publish the page with the same
+    /// sequential consistency as the reference counts and handle_seq.
+    /// A reader racing the first install either observes it or reads
+    /// before any acquisition in that page could have been validated.
+    #[inline]
+    fn slot(&self, index: usize) -> Option<&std::sync::atomic::AtomicU64> {
+        let group = index / 64;
+        if self.installed.load(Ordering::SeqCst) & (1 << group) == 0 {
+            return None;
+        }
+        let page = self.pages[group].get().expect("installed reference page");
+        Some(&page[index % 64].0)
+    }
+
+    #[inline]
+    fn allocate_slot(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        let group = index / 64;
+        let page = self.pages[group].get_or_init(|| {
+            (0..64)
+                .map(|_| Padded(std::sync::atomic::AtomicU64::new(0)))
+                .collect()
+        });
+        let bit = 1 << group;
+        if self.installed.load(Ordering::SeqCst) & bit == 0 {
+            self.installed.fetch_or(bit, Ordering::SeqCst);
+        }
+        &page[index % 64].0
     }
 
     /// Called with a reference already counted in the slot, and before the
@@ -679,7 +714,9 @@ impl FastRefs {
             return false;
         };
         for index in Self::indexes(inode) {
-            let slot = &self.slots[index].0;
+            let Some(slot) = self.slot(index) else {
+                continue;
+            };
             let mut word = slot.load(Ordering::SeqCst);
             while word & !FAST_REF_COUNT_MASK == key
                 && word & FAST_REF_COUNT_MASK != 0
@@ -696,8 +733,8 @@ impl FastRefs {
             }
         }
         for index in Self::indexes(inode) {
-            if self.slots[index]
-                .0
+            if self
+                .allocate_slot(index)
                 .compare_exchange(0, key | 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
@@ -734,6 +771,9 @@ impl FastRefs {
         let Some(key) = Self::key(inode) else {
             return 0;
         };
+        if self.installed.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
         self.window(inode)
             .map(|slot| slot.load(Ordering::SeqCst))
             .filter(|word| word & !FAST_REF_COUNT_MASK == key)
@@ -752,7 +792,9 @@ impl FastRefs {
                     while bits != 0 {
                         let bit = 1_u64 << bits.trailing_zeros();
                         bits &= !bit;
-                        let slot = &self.slots[group * 64 + bit.trailing_zeros() as usize].0;
+                        let slot = self
+                            .slot(group * 64 + bit.trailing_zeros() as usize)
+                            .expect("marked reference page");
                         let mut word = slot.load(Ordering::SeqCst);
                         if word & FAST_REF_COUNT_MASK == 0 {
                             // Unmark, then look again: a reference added in
@@ -5289,7 +5331,7 @@ where
                         S_IFREG | (0o666 & !namespace.umask & 0o7777),
                         namespace.default_uid,
                         namespace.default_gid,
-                        namespace.default_chunker.clone(),
+                        prepared_layout.clone(),
                     ),
                 );
                 add_entry(
@@ -5306,7 +5348,9 @@ where
                 .nodes
                 .get_mut(&inode)
                 .ok_or_else(|| error_with_path(ErrorCode::Estale, "write", path))?;
-            target.data = NodeData::File(prepared_layout.clone());
+            if !new_inode {
+                target.data = NodeData::File(prepared_layout.clone());
+            }
             set_file_size(&mut target.stats, data_length);
             touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
             match self.publish_namespace(revision, namespace, true).await {
@@ -5886,7 +5930,10 @@ where
                         mode,
                         namespace.default_uid,
                         namespace.default_gid,
-                        namespace.default_chunker.clone(),
+                        FileLayout {
+                            chunker: namespace.default_chunker.clone(),
+                            extents: Vec::new(),
+                        },
                     ),
                 );
                 add_entry(
@@ -6650,7 +6697,10 @@ async fn store_fixed_chunks<'a, B: BlockStore + ?Sized>(
         .unwrap_or(usize::MAX)
         .clamp(1, MAX_WRITE_PUTS);
     let mut extents = Vec::new();
-    let mut batch = Vec::with_capacity(in_flight);
+    // A two-block write needs space for two futures, even when the
+    // concurrency and byte limits would allow a much larger batch.
+    let capacity = chunks.size_hint().1.unwrap_or(in_flight).min(in_flight);
+    let mut batch = Vec::with_capacity(capacity);
     let mut file_offset = start;
     while chunks.peek().is_some() {
         batch.clear();
@@ -7903,9 +7953,8 @@ fn apply_whole_file_mutation(
             S_IFREG | (0o666 & !namespace.umask & 0o7777),
             namespace.default_uid,
             namespace.default_gid,
-            namespace.default_chunker.clone(),
+            mutation.layout.clone(),
         );
-        node.data = NodeData::File(mutation.layout.clone());
         set_file_size(&mut node.stats, mutation.data_length);
         touch_modified(&mut node.stats, concurrent)?;
         if namespace.nodes.contains_key(&inode) {
@@ -8002,7 +8051,7 @@ fn initial_namespace(options: &ChunkedOptions) -> Result<Namespace> {
     // work, this makes validation and persistence one logical decision for a
     // custom chunker whose config is computed at runtime.
     let default_chunker = options.chunker.config();
-    from_config(&default_chunker)?;
+    default_chunker.validate()?;
     let timestamp = now_ms();
     let root_mode = S_IFDIR | (options.root_mode & 0o7777);
     let mut nodes = BTreeMap::new();
@@ -8047,15 +8096,12 @@ fn new_file_node(
     mode: u32,
     uid: u32,
     gid: u32,
-    chunker: mount_rs_core::chunking::ChunkerConfig,
+    layout: FileLayout,
 ) -> NodeMetadata {
     let timestamp = now_ms();
     NodeMetadata {
         stats: base_stats(inode, mode, uid, gid, 1, 0, 0),
-        data: NodeData::File(FileLayout {
-            chunker,
-            extents: Vec::new(),
-        }),
+        data: NodeData::File(layout),
     }
     .with_times(timestamp)
 }
@@ -8365,9 +8411,14 @@ fn walk(
             path: normalized,
         });
     }
-    let segments = split_path(&normalized);
+    // The path is canonical here. Borrow component names and copy
+    // only the final one that escapes in the returned entry.
     let mut current = namespace.root;
-    for (index, name) in segments.iter().enumerate() {
+    let mut offset = 0;
+    for name in normalized[1..].split('/') {
+        let start = offset + 1;
+        offset = start + name.len();
+        let last = offset == normalized.len();
         let current_node = namespace
             .nodes
             .get(&current)
@@ -8378,13 +8429,13 @@ fn walk(
         };
         let Some(child) = entries
             .iter()
-            .find(|entry| entry.name == *name)
+            .find(|entry| entry.name == name)
             .map(|entry| entry.inode)
         else {
-            if index + 1 == segments.len() {
+            if last {
                 return Ok(Entry {
                     parent: current,
-                    name: name.clone(),
+                    name: name.to_owned(),
                     node: None,
                     path: normalized,
                 });
@@ -8395,35 +8446,28 @@ fn walk(
             .nodes
             .get(&child)
             .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, &normalized))?;
-        let last = index + 1 == segments.len();
-        if matches!(child_node.data, NodeData::Symlink { .. }) && (!last || follow_final) {
-            let target = match &child_node.data {
-                NodeData::Symlink { target } => target.clone(),
-                _ => unreachable!(),
-            };
+        if let NodeData::Symlink { target } = &child_node.data
+            && (!last || follow_final)
+        {
             if target.is_empty() {
                 return Err(error_with_path(ErrorCode::Enoent, syscall, &normalized));
             }
-            let parent_path = if index == 0 {
-                "/".to_owned()
+            // start includes the parent's trailing slash, offset
+            // points at the next slash (or the end). Both are UTF-8
+            // boundaries even when a name spans multiple bytes.
+            let parent = if target.starts_with('/') {
+                ""
             } else {
-                format!("/{}", segments[..index].join("/"))
+                &normalized[..start]
             };
-            let mut rewritten = if target.starts_with('/') {
-                target
-            } else {
-                format!("{parent_path}/{target}")
-            };
-            if !last {
-                rewritten.push('/');
-                rewritten.push_str(&segments[index + 1..].join("/"));
-            }
+            let rest = &normalized[offset..];
+            let rewritten = format!("{parent}{target}{rest}");
             return walk(namespace, &rewritten, follow_final, syscall, depth + 1);
         }
         if last {
             return Ok(Entry {
                 parent: current,
-                name: name.clone(),
+                name: name.to_owned(),
                 node: Some(child),
                 path: normalized,
             });
@@ -11004,6 +11048,93 @@ mod tests {
     }
 
     #[test]
+    fn all_reference_pages_remain_usable_when_the_table_fills() {
+        let refs = FastRefs::new();
+        let mut held = BTreeSet::new();
+        for inode in 1..100_000 {
+            if refs.acquire(inode) {
+                held.insert(inode);
+            }
+            if held.len() == FAST_REF_SLOTS {
+                break;
+            }
+        }
+        assert_eq!(held.len(), FAST_REF_SLOTS);
+        assert!(!refs.acquire(100_001));
+        assert_eq!(refs.inodes().collect::<BTreeSet<_>>(), held);
+        for inode in held {
+            assert_eq!(refs.count(inode), 1);
+            refs.release(inode);
+        }
+        assert!(refs.inodes().next().is_none());
+        assert!(refs.acquire(100_001));
+        assert_eq!(refs.count(100_001), 1);
+        refs.release(100_001);
+        assert_eq!(refs.count(100_001), 0);
+    }
+
+    #[test]
+    fn open_references_allocate_pages_only_when_claiming_slots() {
+        let refs = FastRefs::new();
+        assert_eq!(refs.count(1), 0);
+        assert_eq!(refs.inodes().next(), None);
+        assert!(refs.pages.iter().all(|page| page.get().is_none()));
+
+        // Fill a window that crosses the end of the table. One more
+        // colliding inode must still fall back to the locked count.
+        let colliding: Vec<_> = (1..100_000)
+            .filter(|&inode| FastRefs::indexes(inode).next() == Some(FAST_REF_SLOTS - 1))
+            .take(FAST_REF_PROBES + 1)
+            .collect();
+        let (&last, first) = colliding.split_last().unwrap();
+        assert_eq!(first.len(), FAST_REF_PROBES);
+        for &inode in first {
+            assert!(refs.acquire(inode));
+            assert_eq!(refs.count(inode), 1);
+        }
+        assert!(!refs.acquire(last));
+        assert_eq!(refs.count(last), 0);
+        assert_eq!(
+            refs.pages
+                .iter()
+                .filter(|page| page.get().is_some())
+                .count(),
+            2
+        );
+        let mut listed: Vec<_> = refs.inodes().collect();
+        listed.sort_unstable();
+        assert_eq!(listed, first);
+        for &inode in first {
+            refs.release(inode);
+        }
+        assert!(refs.acquire(last));
+        assert_eq!(refs.inodes().collect::<Vec<_>>(), [last]);
+        refs.release(last);
+        assert!(refs.inodes().next().is_none());
+    }
+
+    #[test]
+    fn first_opens_racing_to_install_a_reference_page_share_their_counts() {
+        let refs = FastRefs::new();
+        let start = std::sync::Barrier::new(FAST_REF_PROBES);
+        std::thread::scope(|scope| {
+            for _ in 0..FAST_REF_PROBES {
+                scope.spawn(|| {
+                    start.wait();
+                    assert!(refs.acquire(17));
+                });
+            }
+        });
+        assert_eq!(refs.count(17), FAST_REF_PROBES as u64);
+        assert_eq!(refs.inodes().collect::<BTreeSet<_>>(), BTreeSet::from([17]));
+        for _ in 0..FAST_REF_PROBES {
+            refs.release(17);
+        }
+        assert_eq!(refs.count(17), 0);
+        assert!(refs.inodes().next().is_none());
+    }
+
+    #[test]
     fn open_reference_listing_follows_the_slots_in_use() {
         let refs = FastRefs::new();
         let marked = |refs: &FastRefs| -> u32 {
@@ -12959,6 +13090,45 @@ mod tests {
         assert_eq!(after.root, before.root);
         assert_eq!(after.next_inode, before.next_inode);
         assert_eq!(after.nodes, before.nodes);
+    }
+
+    #[tokio::test]
+    async fn walking_symlinks_preserves_utf8_parents_and_remaining_components() {
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("walk-utf8"),
+        )
+        .await
+        .unwrap();
+        fs.mkdir(
+            "/β/dir",
+            MkdirOptions {
+                recursive: true,
+                mode: None,
+            },
+        )
+        .await
+        .unwrap();
+        fs.write_file("/β/dir/é", b"data").await.unwrap();
+        fs.symlink("β", "/root-link").await.unwrap();
+        fs.symlink("../β/dir/", "/β/🦀").await.unwrap();
+        fs.symlink("/β/🦀", "/β/absolute").await.unwrap();
+        let inode = fs.stat("/β/dir/é").await.unwrap().ino;
+        for path in ["/root-link/🦀/é", "//β/absolute/./é", "/β/🦀/é"] {
+            assert_eq!(fs.stat(path).await.unwrap().ino, inode, "{path}");
+        }
+        assert!(fs.lstat("/β/🦀").await.unwrap().is_symbolic_link());
+        fs.write_file("/root-link/absolute/new", b"x")
+            .await
+            .unwrap();
+        assert!(fs.stat("/β/dir/new").await.unwrap().is_file());
+        fs.symlink("cycle", "/β/cycle").await.unwrap();
+        assert_eq!(
+            fs.stat("/β/cycle/é").await.unwrap_err().code,
+            ErrorCode::Eloop
+        );
+        fs.shutdown().await.unwrap();
     }
 
     #[test]
