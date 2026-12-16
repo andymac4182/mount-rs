@@ -422,6 +422,14 @@ pub(crate) fn drive_sqlite_pool(
     )?))
 }
 
+// Construct the selected future in a separate frame. In unoptimized builds,
+// building each alternative inline can reserve stack space for every arm
+// throughout polling. Nested command and drive opens then exhaust the 1 MiB
+// Windows main stack. This runs once per command or split-store open.
+fn startup_future<F: Future>(build: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(build())
+}
+
 impl DriverRuntime {
     pub(crate) async fn open(options: &CliOptions, uid: u32, gid: u32) -> Result<Self, CliError> {
         Self::open_inner(options, uid, gid, None, SharedResources::default()).await
@@ -521,25 +529,33 @@ impl DriverRuntime {
                 let runtime = storage.and_then(|storage| storage.runtime);
                 match (decorator, runtime) {
                     (Some(decorator), _) => {
-                        Filesystem::split_with_block_decorator(split, decorator).await?
+                        startup_future(|| Filesystem::split_with_block_decorator(split, decorator))
+                            .await?
                     }
-                    (None, None) => Filesystem::split(split).await?,
+                    (None, None) => startup_future(|| Filesystem::split(split)).await?,
                     (None, Some(policies)) => {
                         let storage = storage.expect("runtime policies come from storage");
                         let budget = shared.disk_budget.unwrap_or_default();
                         if storage.verify_backing_blocks {
-                            Filesystem::split_with_verified_blocks(
-                                split,
-                                policies,
-                                storage.disk_cache.clone(),
-                                budget,
-                            )
+                            startup_future(|| {
+                                Filesystem::split_with_verified_blocks(
+                                    split,
+                                    policies,
+                                    storage.disk_cache.clone(),
+                                    budget,
+                                )
+                            })
                             .await?
                         } else if let Some(cache) = storage.disk_cache.clone() {
-                            Filesystem::split_with_disk_cache_budget(split, policies, cache, budget)
-                                .await?
+                            startup_future(|| {
+                                Filesystem::split_with_disk_cache_budget(
+                                    split, policies, cache, budget,
+                                )
+                            })
+                            .await?
                         } else {
-                            Filesystem::split_with_runtime(split, policies).await?
+                            startup_future(|| Filesystem::split_with_runtime(split, policies))
+                                .await?
                         }
                     }
                 }
@@ -845,7 +861,9 @@ where
             expected_revision,
         } => {
             let split = directory_ownership_options(&config)?;
-            let backing = Filesystem::enroll_directory_ownership(split, expected_revision).await?;
+            let backing =
+                startup_future(|| Filesystem::enroll_directory_ownership(split, expected_revision))
+                    .await?;
             println!(
                 "enrolled MRC3 directory ownership at revision {expected_revision} with backing ID {}",
                 backing.to_hex()
@@ -854,7 +872,7 @@ where
         }
         Command::DirectoryOwnershipStatus { config } => {
             let split = directory_ownership_options(&config)?;
-            let state = Filesystem::directory_ownership_state(split).await?;
+            let state = startup_future(|| Filesystem::directory_ownership_state(split)).await?;
             println!("{}", render_directory_ownership_state(&state)?);
             Ok(())
         }
@@ -864,33 +882,38 @@ where
             expected_fence,
         } => {
             let split = directory_ownership_options(&config)?;
-            Filesystem::recover_directory_ownership(split, root, expected_fence).await?;
+            startup_future(|| Filesystem::recover_directory_ownership(split, root, expected_fence))
+                .await?;
             println!("recovered directory {root} at expected fence {expected_fence}");
             Ok(())
         }
         Command::MigrateConcurrentBacking {
             config,
             expected_revision,
-        } => migrate_concurrent_backing_command(&config, expected_revision).await,
+        } => {
+            startup_future(|| migrate_concurrent_backing_command(&config, expected_revision)).await
+        }
         Command::ReenrollSqliteConcurrentBacking {
             config,
             expected_revision,
             expected_volume_id,
         } => {
-            reenroll_sqlite_concurrent_backing_command(
-                &config,
-                expected_revision,
-                &expected_volume_id,
-            )
+            startup_future(|| {
+                reenroll_sqlite_concurrent_backing_command(
+                    &config,
+                    expected_revision,
+                    &expected_volume_id,
+                )
+            })
             .await
         }
         Command::SdkSelfTest { config, reopen } => {
-            sdk_self_test_command(config.as_deref(), reopen).await
+            startup_future(|| sdk_self_test_command(config.as_deref(), reopen)).await
         }
-        Command::ServeHttp(path) => serve_http_command(&path).await,
-        Command::ServeRemote(path) => crate::remote::serve(&path).await,
-        Command::MountRemote(path) => crate::remote::mount(&path).await,
-        Command::CatalogApply(path) => crate::remote::apply(&path).await,
+        Command::ServeHttp(path) => startup_future(|| serve_http_command(&path)).await,
+        Command::ServeRemote(path) => startup_future(|| crate::remote::serve(&path)).await,
+        Command::MountRemote(path) => startup_future(|| crate::remote::mount(&path)).await,
+        Command::CatalogApply(path) => startup_future(|| crate::remote::apply(&path)).await,
         Command::Mount(options) => {
             if let Some(path) = &options.config
                 && crate::remote::is_remote(path)?
@@ -902,10 +925,10 @@ where
                         "remote mounts configure mount options and Drives in the config file",
                     ));
                 }
-                return crate::remote::mount(path).await;
+                return startup_future(|| crate::remote::mount(path)).await;
             }
             let options = resolve_cli_options(options)?;
-            mount_command(options).await
+            startup_future(|| mount_command(options)).await
         }
     }
 }
@@ -2940,6 +2963,21 @@ mod tests {
     use crate::config::{SplitStorageConfig, StorageProvider};
     use crate::parser::parse_args;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn dispatch_and_drive_open_keep_large_child_futures_out_of_line() {
+        // A future's size only bounds its stored state. The CLI integration
+        // tests exercise the actual nested calls on the Windows main stack.
+        let options = CliOptions::default();
+        let entry = run(std::env::args_os());
+        let drive = DriverRuntime::open(&options, 0, 0);
+        for (name, size) in [
+            ("dispatch", std::mem::size_of_val(&entry)),
+            ("open", std::mem::size_of_val(&drive)),
+        ] {
+            assert!(size < 16 * 1024, "{name} stores {size} bytes inline");
+        }
+    }
 
     type DriveShutdown = Pin<Box<dyn Future<Output = FsResult<()>> + Send>>;
 
