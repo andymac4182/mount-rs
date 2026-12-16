@@ -109,6 +109,15 @@ raw samples, and explicit backend/cleanup status. Run
 Remote, mounted-path, and small-operation dispatch performance acceptance
 remains tracked in [`REQUIREMENTS.md`](REQUIREMENTS.md).
 
+For [mixed reads, writes and deletes](docs/request-performance.md#mixed-requests-on-separate-drives),
+the local benchmark compares release binaries, verifies access boundaries
+and reopens every drive. See the [1,000-client HTTP settings](docs/serve-http-runbook.md#one-thousand-clients-with-separate-drives)
+and [QUIC Drive settings](docs/remote-drives.md#serving-1000-separate-drives)
+for worker limits, file descriptors and SQLite journal options.
+The [local journal guide](docs/local-journal.md) covers an opt-in Unix
+provider for independent drives, including cold import, online page
+reuse and offline compaction.
+
 The Rust CLI is a thin consumer of `mount-rs-sdk`: its mount-free SDK
 contract can be exercised with `cargo run -p mount-rs-cli -- sdk-self-test`
 or a durable config with `--reopen`. The matching Node CLI example is

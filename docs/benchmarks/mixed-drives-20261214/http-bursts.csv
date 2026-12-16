@@ -1,0 +1,92 @@
+series,trial,build,clients,setup_width,wal,cycles,result,failed_clients,first_error,reopened
+bursta,1,guard,1000,1000,False,3,initial failed,,ConnectionReset,
+bursta,1,listen,1000,1000,False,3,initial failed,,ConnectionReset,
+bursta,2,guard,1000,1000,False,3,initial failed,,ConnectionReset,
+bursta,2,listen,1000,1000,False,3,initial failed,,ConnectionReset,
+bursta,3,guard,1000,1000,False,3,initial failed,,ConnectionReset,
+bursta,3,listen,1000,1000,False,3,initial failed,,ConnectionReset,
+burstb,1,drain,1000,1000,False,3,initial failed,,ConnectionReset,
+burstb,2,drain,1000,1000,True,3,initial failed,,ConnectionReset,
+burstb,3,drain,1000,1000,False,3,initial failed,,ConnectionReset,
+burstb,4,drain,1000,1000,True,3,initial failed,,ConnectionReset,
+burstb,5,drain,1000,1000,False,3,initial failed,,ConnectionReset,
+burstc,1,ac4,1000,1000,False,3,completed,0,,1000
+burstc,2,ac4,1000,1000,True,3,completed,0,,1000
+burstc,3,ac4,1000,1000,False,3,completed,0,,1000
+burstc,4,ac4,1000,1000,True,3,initial failed,,ConnectionReset,
+burstd,1,ac8,1000,1000,False,4,completed,0,,1000
+burstd,2,ac8,1000,1000,True,4,completed,0,,1000
+burstd,3,ac8,1000,1000,False,4,initial failed,52,ConnectionReset,
+burstd,4,ac8,1000,1000,True,4,completed,0,,1000
+burstd,5,ac8,1000,1000,False,4,initial failed,21,ConnectionReset,
+burstd,6,ac8,1000,1000,True,4,initial failed,32,ConnectionReset,
+burste,1,accept,1000,1000,False,3,initial failed,130,ConnectionReset,
+burste,2,accept,1000,1000,True,3,initial failed,142,ConnectionReset,
+burste,3,accept,1000,1000,False,3,initial failed,186,ConnectionReset,
+burste,4,accept,1000,1000,True,3,initial failed,46,ConnectionReset,
+burste,5,accept,1000,1000,False,3,completed,0,,1000
+burste,6,accept,1000,1000,True,3,completed,0,,1000
+burstf,1,accede,1000,1000,False,3,completed,0,,1000
+burstf,2,accede,1000,1000,True,3,completed,0,,1000
+burstf,3,accede,1000,1000,False,3,completed,0,,1000
+burstf,4,accede,1000,1000,True,3,completed,0,,1000
+burstg,1,accede,1000,1000,False,3,completed,0,,1000
+burstg,1,guard,1000,1000,False,3,initial failed,287,ConnectionReset,
+burstg,2,accede,1000,1000,True,3,completed,0,,1000
+burstg,2,guard,1000,1000,True,3,initial failed,323,ConnectionReset,
+burstg,3,accede,1000,1000,False,3,completed,0,,1000
+burstg,3,guard,1000,1000,False,3,initial failed,82,ConnectionReset,
+burstg,4,accede,1000,1000,True,3,completed,0,,1000
+burstg,4,guard,1000,1000,True,3,initial failed,217,ConnectionReset,
+burstg,5,accede,1000,1000,False,3,completed,0,,1000
+burstg,5,guard,1000,1000,False,3,initial failed,188,ConnectionReset,
+burstg,6,accede,1000,1000,True,3,completed,0,,1000
+burstg,6,guard,1000,1000,True,3,initial failed,263,ConnectionReset,
+bursth,1,serve,1000,1000,False,3,completed,0,,1000
+bursth,2,serve,1000,1000,True,3,initial failed,6,ConnectionReset,
+bursth,3,serve,1000,1000,False,3,completed,0,,1000
+bursth,4,serve,1000,1000,True,3,initial failed,62,ConnectionReset,
+bursth,5,serve,1000,1000,False,3,completed,0,,1000
+bursth,6,serve,1000,1000,True,3,completed,0,,1000
+bursth,7,serve,1000,1000,False,3,completed,0,,1000
+bursth,8,serve,1000,1000,True,3,completed,0,,1000
+bursti,1,adaptive,1000,1000,False,3,completed,0,,1000
+bursti,2,adaptive,1000,1000,True,3,completed,0,,1000
+bursti,3,adaptive,1000,1000,False,3,completed,0,,1000
+bursti,4,adaptive,1000,1000,True,3,completed,0,,1000
+bursti,5,adaptive,1000,1000,False,3,completed,0,,1000
+bursti,6,adaptive,1000,1000,True,3,completed,0,,1000
+bursti,7,adaptive,1000,1000,False,3,completed,0,,1000
+bursti,8,adaptive,1000,1000,True,3,completed,0,,1000
+burstj,1,scale,1000,1000,False,3,completed,0,,1000
+burstj,2,scale,1000,1000,True,3,completed,0,,1000
+burstj,3,scale,1000,1000,False,3,completed,0,,1000
+burstj,4,scale,1000,1000,True,3,completed,0,,1000
+burstj,5,scale,1000,1000,False,3,completed,0,,1000
+burstj,6,scale,1000,1000,True,3,completed,0,,1000
+burstj,7,scale,1000,1000,False,3,completed,0,,1000
+burstj,8,scale,1000,1000,True,3,completed,0,,1000
+burstend,1,integrated1,1000,1000,False,3,completed,0,,1000
+burstend,2,integrated1,1000,1000,True,3,completed,0,,1000
+burstend,3,integrated1,1000,1000,True,3,completed,0,,1000
+burstend,4,integrated1,1000,1000,False,3,completed,0,,1000
+burstend,5,integrated1,1000,1000,False,3,completed,0,,1000
+burstend,6,integrated1,1000,1000,True,3,completed,0,,1000
+burstend,7,integrated1,1000,1000,True,3,completed,0,,1000
+burstend,8,integrated1,1000,1000,False,3,completed,0,,1000
+pinburst,1,pinned1,1000,1000,False,3,completed,0,,1000
+pinburst,2,pinned1,1000,1000,True,3,completed,0,,1000
+pinburst,3,pinned1,1000,1000,True,3,completed,0,,1000
+pinburst,4,pinned1,1000,1000,False,3,completed,0,,1000
+pinburst,5,pinned1,1000,1000,False,3,completed,0,,1000
+pinburst,6,pinned1,1000,1000,True,3,completed,0,,1000
+pinburst,7,pinned1,1000,1000,True,3,completed,0,,1000
+pinburst,8,pinned1,1000,1000,False,3,completed,0,,1000
+guardburst,1,guarded1,1000,1000,False,3,completed,0,,1000
+guardburst,2,guarded1,1000,1000,True,3,completed,0,,1000
+guardburst,3,guarded1,1000,1000,True,3,completed,0,,1000
+guardburst,4,guarded1,1000,1000,False,3,completed,0,,1000
+guardburst,5,guarded1,1000,1000,False,3,completed,0,,1000
+guardburst,6,guarded1,1000,1000,True,3,completed,0,,1000
+guardburst,7,guarded1,1000,1000,True,3,completed,0,,1000
+guardburst,8,guarded1,1000,1000,False,3,completed,0,,1000

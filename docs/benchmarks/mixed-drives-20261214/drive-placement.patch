@@ -1,0 +1,162 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -38,0 +39 @@
++    ends: Vec<Instant>,
+@@ -45,0 +47 @@
++        self.ends.push(end);
+@@ -60,0 +63,4 @@
++fn partition(index: usize) -> Result<bool> {
++    Ok(index < std::env::var("HOT_COUNT")?.parse::<usize>()?)
++}
++
+@@ -63,0 +70,3 @@
++        let port = if partition(index)? {
++            std::env::var("HOT_PORT")?.parse::<u16>()?
++        } else { port };
+@@ -443,0 +453,9 @@
++                    // A request using the wrong token must be sent to the server
++                    // holding the actual marker. For the two boundary cases use
++                    // a separate socket. Leave the timed socket unchanged.
++                    let mut cross;
++                    let target = if partition(drive.index)? != partition(other)? {
++                        cross = Drive::connect(port, other, drive.size, drive.files).await?;
++                        cross.token = drive.token.clone();
++                        &mut cross
++                    } else { &mut drive };
+@@ -445 +463 @@
+-                        drive
++                        target
+@@ -490 +508 @@
+-    let mut load = JoinSet::<Result<(Instant, Vec<u64>)>>::new();
++    let mut load = JoinSet::<Result<(Instant, Vec<(Instant, u64)>)>>::new();
+@@ -498 +516,2 @@
+-                samples.push(drive.hot_file(writer, step, Method::PUT).await?);
++                let elapsed = drive.hot_file(writer, step, Method::PUT).await?;
++                samples.push((Instant::now(), elapsed));
+@@ -510,0 +530 @@
++                ends: Vec::with_capacity(cycles * (2 + reads)),
+@@ -535,0 +556,2 @@
++    let mut all_ends = vec![Vec::new(); count];
++    let mut first = None::<Instant>;
+@@ -544,0 +567,2 @@
++        all_ends[drive.index] = samples.ends;
++        first = Some(first.map_or(finished, |x| x.min(finished)));
+@@ -557,0 +582,2 @@
++    let mut put_ends = Vec::with_capacity(writers * cycles);
++    let mut writer_done = Vec::with_capacity(writers);
+@@ -562 +588,6 @@
+-        hot_times.extend(samples);
++        first = Some(first.map_or(finished, |x| x.min(finished)));
++        writer_done.push((finished - begin).as_micros() as u64);
++        for (when, duration) in samples {
++            put_ends.push(when);
++            hot_times.push(duration);
++        }
+@@ -622,0 +654,9 @@
++        let common = first.expect("one active connection");
++        let prefix: Vec<_> = all_ends.iter().map(|ts| ts.partition_point(|t| *t <= common)).collect();
++        let shared_puts: Vec<_> = put_ends.iter().zip(&hot_times).filter_map(|(ts, value)| (*ts <= common).then_some(*value)).collect();
++        report["concurrent"] = json!({
++            "duration_s": (common - begin).as_secs_f64(),
++            "count_by_drive": prefix,
++            "extra_put": summary(shared_puts),
++            "writer_done_us": writer_done
++        });
+diff --git a/bench-http-drives.py b/bench-http-drives.py
+--- a/bench-http-drives.py
++++ b/bench-http-drives.py
+@@ -501 +501 @@
+-def run(options, path, env, verify=False, burst=None):
++def single_owner(options, path, env, verify=False, burst=None):
+@@ -656,0 +657,72 @@
++
++
++
++def run(options, path, env, verify=False, burst=None):
++    # The client sends all requests directly to their drive's owner.
++    # Both servers and both ports are private to this single experiment.
++    import copy
++    count = int(os.environ["HOT_COUNT"])
++    assert count in (0, 1, 64) and options.clients in (32, 1000) and count < options.clients
++    assert (options.local_journal and options.hot_writers in (8, 32) and options.token_files
++            and options.fresh_checks and options.require_distinct_tokens and not options.crash
++            and not options.baseline and options.runtime_workers == 10 and not options.wal)
++    assert not options.active_seconds and not options.sample_resources and not burst
++    source = json.loads(path.read_text())
++    origins = source["http"]["drives"]
++    assert [x["id"] for x in origins] == [f"d{i}" for i in range(options.clients)]
++    assert len({x["token"]["file"] for x in origins}) == len(origins)
++    assert all(x["driver"]["storage"]["local_journal"] == {
++        "directory": f"./volume-{i}", "reuse_after_bytes": options.reuse_after_bytes,
++        "block_max_bytes": options.journal_max_bytes} for i,x in enumerate(origins))
++    def partition(name, drives):
++        tmp = copy.deepcopy(source)
++        tmp["http"]["drives"] = drives
++        tmp["http"]["max_connections"] = len(drives) + (options.hot_writers if (not count or name == 'busy') else 0) + 24
++        assert tmp["http"]["host"] == "127.0.0.1" and tmp["http"]["port"] == 0
++        split = path.with_name(name + ".json")
++        split.write_text(json.dumps(tmp))
++        return split
++    other_path = partition('other',origins[count:])
++    if count == 0:
++        r = single_owner(options, other_path, env, verify)
++        r["busy_count"] = 0
++        return r
++    busy_path = partition('busy',origins[:count])
++    assert sum((json.loads(p.read_text())["http"]["drives"] for p in [busy_path,other_path]), []) == origins
++    started = time.monotonic()
++    with tempfile.TemporaryFile("w+") as log:
++        owner = subprocess.Popen([options.binary, "serve-http", "--config", str(busy_path)],
++                                 stdout=subprocess.PIPE, stderr=log, text=True,
++                                 env=server_environment(options, env))
++        try:
++            with selectors.DefaultSelector() as selector:
++                selector.register(owner.stdout, selectors.EVENT_READ)
++                if not selector.select(timeout=180):
++                    raise RuntimeError("busy server startup timed out")
++                line = owner.stdout.readline()
++            match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
++            if not match:
++                raise RuntimeError("busy server failed startup")
++            startup = time.monotonic() - started
++            check_ready(match[1])
++            r = single_owner(options, other_path, {**env, "HOT_PORT":match[1]}, verify)
++            check_ready(match[1])
++            r["busy_count"] = count
++            r["busy_server"] = {"startup_s":startup, **server_resources(owner.pid)}
++        finally:
++            stopping = time.monotonic()
++            if owner.poll() is None:
++                owner.terminate()
++            try:
++                owner.wait(timeout=60)
++            except subprocess.TimeoutExpired:
++                owner.kill()
++                owner.wait()
++                raise
++            duration = time.monotonic() - stopping
++            log.seek(0)
++            events, _ = listener_events(log)
++            if owner.returncode or events:
++                raise RuntimeError(f"busy server exit={owner.returncode} events={events}")
++        r["busy_server"]["shutdown_s"] = duration
++    return r
+diff --git a/Cargo.toml b/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "split-load"
++edition = "2024"
++version = "0.1.0"
++publish = false
++
++[dependencies]
++bytes = "1"
++http-body-util = { version = "0.1", features = ["channel"] }
++hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
++hyper-util = { version = "0.1", features = ["server", "tokio"] }
++serde_json = "1"
++tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

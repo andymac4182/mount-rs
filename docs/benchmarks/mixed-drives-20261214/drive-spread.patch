@@ -1,0 +1,113 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -3 +3 @@
+-//! writers on drive zero. No redirects or retries.
++//! writers assigned round-robin to the first WRITER_DRIVES drives. No redirects or retries.
+@@ -38,0 +39 @@
++    ends: Vec<Instant>,
+@@ -45,0 +47 @@
++        self.ends.push(end);
+@@ -165 +167 @@
+-        self.request(method, 0, &name, &payload, StatusCode::OK)
++        self.request(method, self.index, &name, &payload, StatusCode::OK)
+@@ -258,0 +261,8 @@
++fn writer_drives() -> Result<usize> {
++    let count = std::env::var("WRITER_DRIVES")?.parse::<usize>()?;
++    if count == 0 {
++        return Err("at least one writer drive is required".into());
++    }
++    Ok(count)
++}
++
+@@ -261,3 +271,6 @@
+-        let mut drive = Drive::connect(port, 0, HOT_WRITE_BYTES, 1).await?;
+-        for writer in 0..writers {
+-            drive.hot_file(writer, cycles, Method::GET).await?;
++        let groups = writer_drives()?;
++        for index in 0..groups {
++            let mut drive = Drive::connect(port, index, HOT_WRITE_BYTES, 1).await?;
++            for writer in (index..writers).step_by(groups) {
++                drive.hot_file(writer, cycles, Method::GET).await?;
++            }
+@@ -484 +497 @@
+-            json!({"reopened": count, "writers_verified": writers, "cross_drive_denials": denials})
++            json!({"reopened": count, "writers_verified": writers, "writer_drives": writer_drives()?, "cross_drive_denials": denials})
+@@ -490 +503,5 @@
+-    let mut load = JoinSet::<Result<(Instant, Vec<u64>)>>::new();
++    let mut load = JoinSet::<Result<(usize, Instant, Vec<(Instant, u64)>)>>::new();
++    let groups = writer_drives()?;
++    if writers < groups || groups >= count || !writers.is_multiple_of(groups) {
++        return Err("writer drives must divide the writer count and leave other drives".into());
++    }
+@@ -492 +509 @@
+-        let mut drive = Drive::connect(port, 0, HOT_WRITE_BYTES, 1).await?;
++        let mut drive = Drive::connect(port, writer % groups, HOT_WRITE_BYTES, 1).await?;
+@@ -498,3 +515,4 @@
+-                samples.push(drive.hot_file(writer, step, Method::PUT).await?);
+-            }
+-            Ok((Instant::now(), samples))
++                let elapsed = drive.hot_file(writer, step, Method::PUT).await?;
++                samples.push((Instant::now(), elapsed));
++            }
++            Ok((writer, Instant::now(), samples))
+@@ -510,0 +529 @@
++                ends: Vec::with_capacity(cycles * (2 + reads)),
+@@ -535,0 +555,2 @@
++    let mut all_ends = vec![Vec::new(); count];
++    let mut first = None::<Instant>;
+@@ -544,0 +566,2 @@
++        all_ends[drive.index] = samples.ends;
++        first = Some(first.map_or(finished, |x| x.min(finished)));
+@@ -557,0 +581,3 @@
++    let mut put_ends = Vec::with_capacity(writers * cycles);
++    let mut writer_done = vec![0; writers];
++    let mut writer_p99 = vec![0; writers];
+@@ -560 +586 @@
+-        let (finished, samples) = result??;
++        let (writer, finished, samples) = result??;
+@@ -562 +588,8 @@
+-        hot_times.extend(samples);
++        first = Some(first.map_or(finished, |x| x.min(finished)));
++        writer_done[writer] = (finished - begin).as_micros() as u64;
++        writer_p99[writer] = summary(samples.iter().map(|p| p.1).collect())["p99_us"]
++            .as_u64().expect("numeric p99");
++        for (when, duration) in samples {
++            put_ends.push(when);
++            hot_times.push(duration);
++        }
+@@ -622,0 +656,9 @@
++        let common = first.expect("one active connection");
++        let prefix: Vec<_> = all_ends.iter().map(|ts| ts.partition_point(|t| *t <= common)).collect();
++        let shared_puts: Vec<_> = put_ends.iter().zip(&hot_times).filter_map(|(ts, value)| (*ts <= common).then_some(*value)).collect();
++        report["concurrent"] = json!({
++            "duration_s": (common - begin).as_secs_f64(),
++            "count_by_drive": prefix,
++            "extra_put": summary(shared_puts),
++            "writer_done_us": writer_done, "writer_p99_us": writer_p99, "groups": groups
++        });
+diff --git a/bench-http-drives.py b/bench-http-drives.py
+--- a/bench-http-drives.py
++++ b/bench-http-drives.py
+@@ -660,0 +661,3 @@
++    count = int(os.environ["WRITER_DRIVES"])
++    assert 0 < count < args.clients and args.hot_writers >= count
++    assert args.hot_writers % count == 0 and not args.crash
+diff --git a/Cargo.toml b/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "spread-load"
++edition = "2024"
++version = "0.1.0"
++publish = false
++
++[dependencies]
++bytes = "1"
++http-body-util = { version = "0.1", features = ["channel"] }
++hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
++hyper-util = { version = "0.1", features = ["server", "tokio"] }
++serde_json = "1"
++tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

@@ -1,0 +1,5 @@
+trial,clients,cycles,reads_per_cycle,hot_writers,journal,cache_bytes,operations,source_blocks,source_payload_bytes,source_db_bytes,copied_blocks,copied_payload_bytes,copied_db_bytes,copy_seconds,copied_files_verified,copied_drives_reopened,denials_after_copy
+copylive2,2,12,6,0,existing WAL,1048576,192,42,172032,368640,16,65536,237568,0.0457,16,2,6
+copylive10,10,36,1,0,WAL,0,1080,495,8663040,9826304,88,1540096,2433024,0.187,80,10,30
+copylive32,32,36,1,4,rollback,0,3600,1863,45232128,49135616,288,5210112,8081408,0.5921,260,32,96
+copylive1000wal,1000,72,1,0,WAL,0,216000,89100,1559347200,1705574400,8800,154009600,243302400,20.5962,8000,1000,3000

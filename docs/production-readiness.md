@@ -163,7 +163,11 @@ listed first. The rest have not been verified further or started.
 | Exclusive (writeback) mode publishes namespace changes only on fsync, shutdown or reconcile | Creates and renames made without fsync are lost on SIGKILL, OOM or power loss | Medium |
 | A remote mount rejects every operation after one transport error, and the CLI never checks its keepalive worker | A network blip leaves the mount attached and returning `EIO`, with no log or exit | Medium |
 | The mount CLI wires no transport error hooks | A filesystem that failed closed shows up only as `EIO` to applications | Medium |
-| The S3 server buffers up to 512 MiB per non-streamable request with no concurrency limit | A few concurrent oversized bodies exhaust memory | Low |
+
+The S3 gateway now shares an input byte limit across concurrent
+requests it must buffer before dispatch. The default is 512 MiB per
+session. Decoding, response buffers and driver memory need additional
+headroom.
 
 The survey did not examine 9P fid tables, the FUSE inode table, WebDAV lock
 tables or the Node bindings in depth.
@@ -175,6 +179,16 @@ directory and a `sqlite` drive's database file every two seconds, off the
 request path, and a `sqlite` drive is also not ready while its last save
 failed. A `memory` drive has no storage to lose and always reports ready.
 The runbook's "Health checks" section has the details and the limits.
+
+## Local journal provider
+
+The [local journal](local-journal.md) is opt-in for private drives
+on one Unix host. Each volume needs a single owner, a trusted local
+filesystem and enough space for block turnover and metadata checkpoints.
+The [request measurements](request-performance.md#local-journals-on-1000-drives)
+cover local HTTP, process restarts and lease recovery. There is no
+replication or automatic failover. Test restore procedures on separate
+storage before deploying. The tests do not cover sudden power loss.
 
 ## TiDB provider
 
@@ -331,7 +345,7 @@ nothing a cheaper primitive could not guard was removed.
 | Node binding: driver slot, file handle, ten server callbacks, key-value callbacks, reconcile and delegation slots | An atomic pointer swap |
 | Node binding: the list of pending JavaScript calls, which grew by one entry per call and was never pruned | A generation counter that every pending call watches |
 | Request and error counters in the NFS, 9P, S3 and WebDAV sessions and the SQLite statement trace | Atomic counters over a fixed set of keys |
-| Task and shutdown handles taken once at close (NFS, S3, FUSE, PGlite, blob cache, peer transport) | An atomic take |
+| Task and shutdown handles taken once at close (NFS, FUSE, PGlite, blob cache, peer transport) | An atomic take |
 | 9P listen address, FUSE first transport error | A write-once cell |
 | Catalog snapshot cache | An atomic pointer, replaced only by a newer revision |
 | Key-value file handle position and closed flag | Atomics ordered by the entry lock already held |
@@ -351,11 +365,12 @@ nothing a cheaper primitive could not guard was removed.
 | 9P and S3 assertion logs | `AppendLog`, a push-only list read without a lock |
 | Blob-cache flush gate | Nothing: the write gate already orders flushes, and cache fills are keyed by a content-checked id |
 | PGlite state-store client | An atomic pointer; closing swaps it out and waits for the connection to end |
-| S3 connection shutdown list, Node open-handle callback list | `AppendLog`; shutdown reads a snapshot, and one added after it is missed exactly as it was when a lock ordered the two |
+| S3 connection shutdown list | Each connection owns a waiter on the shared shutdown signal. A late subscriber observes the stop flag. |
+| Node open-handle callback list | `AppendLog` with a snapshot at shutdown |
 | Live-mount registries (automatic transport, native NFS), SQLite trace registry, CLI drive metrics map | An atomic pointer to a list or map replaced whole |
 | Authenticator policy cache, one lock held across every key fetch | One atomic snapshot per policy, read without waiting; a turn is taken only by a caller that must fetch |
 | Chunked block cache per-block fill turn (`DrainGate` that never had a shared holder) | `TurnGate`; the exclusion stays, the unused shared half goes |
-| SQLite storage connection (metadata and block stores), which was held through fsync and SQLite's busy wait on the caller's thread | A thread per database that owns the connection. Each operation is one job sent to it; jobs run one at a time in arrival order, and an async caller awaits the reply instead of blocking a runtime thread. A job that panics fails that call and every later one |
+| SQLite storage connection (metadata and block stores), which was held through fsync and SQLite's busy wait on the caller's thread | One owner per connection. Workers take the connection by value and run one job at a time. Large HTTP deployments share workers across drives. A panic poisons just that connection. |
 | Service session handle table, taken on every remote handle read and write | A fixed table of 1,024 atomic slots with an atomic id, count, closed flag and revision. An insert publishes then re-checks; close and a revision change set their flag then sweep, so each handle is closed exactly once |
 | Blob cache: list of puts waiting for a flush | An immutable list behind an atomic pointer: a put prepends, flush takes the whole list, delete swaps in a filtered copy |
 | Blob cache: map of fetches in flight | A slot table probed by key hash. The per-key gate stays; a full probe window gives an unshared fetch, which is safe because fills are keyed by a content-checked id |
@@ -379,14 +394,13 @@ nothing a cheaper primitive could not guard was removed.
 | WebDAV: connection task registry | A watched generation: each connection subscribes before it is spawned, and abort-all bumps it |
 | WebDAV: lock table, swept on every write request | An atomic snapshot. Readers filter expired locks without writing; LOCK, refresh and UNLOCK are one compare-and-swap each |
 | HTTP server task handle | A write-once listener with a supervisor that publishes the join result. This also fixed a bug: with port 0, two racing listens could report the port of the listener that was dropped |
-| S3: conditional-put registry | An atomic map of entries with a use count; an entry is retired with a dead marker so a late user makes a new one |
 | FSKit handle table | A plain map: the worker is already used through `&mut` |
 | Node: 9P server state | An atomic slot; one closer at a time claims the listener and only it clears the slot |
 | Node: WebDAV lifecycle lock | Removed; the closed flag moved into the transport's own lifecycle lock, which was already taken |
 | Chunked block cache `io_gate`, which made every delete wait for all in-flight reads and puts | 64 delete counters, bumped inside the index turn. A fill or put records its counter before the backing call and is not cached if it moved |
-| SQLite snapshot store connection, held through a durable commit on a runtime thread | The owner thread: load and save are each one job |
+| SQLite snapshot store connection, held through a durable commit on a runtime thread | Load and save are each a job on a dedicated or pooled worker. |
 | SQLite block-store group-commit turn | A lock-free queue of puts drained by the owner thread into one transaction. Reads go on a priority lane that runs before the next commit. Puts are as fast as before and four-thread cached reads about 15% faster; under mixed load puts are about twice as fast and the slowest 1% of reads rise from about 0.1 ms to about 0.9 ms, because twice as many commits get through |
-| Catalog connection pool, 8 SQLite connections each behind a lock | 8 owner threads, one per connection; each load or update is one job. Loads with 16 callers are about twice as fast (83k to 170k per second); one caller and updates are at parity |
+| Catalog connection pool, 8 SQLite connections each behind a lock | One owner per open Unix catalog. Up to eight already waiting requests can use one fresh query. Transactions run in order and separate read groups. See [measurements](request-performance.md#quic-clients-with-separate-drives). |
 | PGlite client, one lock across each transaction | An owner task that runs whole operations in arrival order; a caller that goes away cancels its transaction. At parity against a real server. Found a deadlock under the old lock: a durable publish called flush while holding it and never returned |
 | FoundationDB client network start and stop locks | A lease counter and write-once cells (`NetworkGate`), with 13 race tests on fake start and stop actions. The native path is type-checked here but not run: this machine has no FoundationDB client library, so the live-cluster CI jobs are its first run |
 | Blob cache Redis discovery connection | An owner task; the caller's deadline still covers queueing, connect and the exchange. At parity for one caller, faster for eight |
@@ -460,6 +474,8 @@ caller wait or excludes one. Outside it, and not in the table below:
 
 | Crate | Lock | Kind | What goes wrong without it |
 |-------|------|------|----------------------------|
+| apps/mount-rs-cli | `TokenCheck.watch` | A | Two reads of the same token file could complete out of order and reinstate an old token. Only one reader handles a drive. Others skip a busy file and check the next drive. |
+| apps/mount-rs-cli | `TokenIndex.active` | A | When distinct tokens are required, simultaneous rotations on two drives could both claim the same token. Check and publish one set together. File reads, logging and request authorization stay outside this lock. |
 | bindings/mount-rs-napi | `HandleState.close_gate` | A | Held across the JavaScript close. With a flag, a second closer returns "closed" while the first close is still running; if that close rejects, the handle is open and the second caller was told otherwise |
 | bindings/mount-rs-napi | `native_delegation_mounts` | A | A mount passes the "no active mounts" check and awaits the mount; a scope check-in sees an empty list and checks the directory in; the mount is then recorded: a live delegated mount over a directory that is not checked out |
 | bindings/mount-rs-sqlite-vfs | `StorageVolume.state` | A | Held across provider round trips. A delete and a commit both publish from revision R; one is rejected and marks the volume failed: a healthy volume fails for good on a benign race |
@@ -470,36 +486,50 @@ caller wait or excludes one. Outside it, and not in the table below:
 | crates/mount-rs-cluster | `path_operations` | A | A path call passes the closing check and is inside the driver; close finds no handles and returns; the server releases the volume lease while that call is still writing |
 | crates/mount-rs-remote-client | `renew_lock` | A | Two renewals fetch tokens expiring at 100 and 200. The server applies them in one order and the client stores them in the other, so the client believes 200, stops renewing, and at 100 the server closes its handles |
 | crates/mount-rs-service | `PolicySlot.refresh` | A | Two requests both see the last fetch as a minute old and both fetch, breaking "at most one key fetch a minute" before authentication. With a compare-and-swap the loser cannot wait, so a valid token signed by the rotated key is rejected |
+| crates/mount-rs-service | `SessionHandles.interrupted` | S | An aborted stream can lose a close after taking the handle out of its slot. Hold only while queuing or taking interrupted close futures. Teardown polls them outside the lock. |
 | filesystems/mount-rs-chunked | `StateCell.mutex` | S | The handle-transition counter is read then added to. Two deciders both see it even and both add, leaving it even while both still decide; a lock-free open then takes a reference to an inode that unlink has just dropped (`ESTALE` on an open handle) |
 | filesystems/mount-rs-chunked | block cache `Index` turn | S | With a retried compare-and-swap, a losing insert has already published its block to the lock-free front: a block served from cache after its delete |
+| filesystems/mount-rs-chunked | `ChunkedInner.reuse_writes` | A | A scan waiting on the lifecycle gate would stall new reads for the entire upload and sync. First drain block writers alone so GETs can still read the published revision. The lifecycle gate then drains readers before any page changes hands. |
+| filesystems/mount-rs-chunked | `ChunkedInner.reuse_worker` | A | A concurrent start can install a replacement while shutdown is joining the old worker. A cancelled join must leave its handle for the next closer. Close the slot before draining the lease. |
 | filesystems/mount-rs-chunked | `gate` | A | A write and a mutation batch both snapshot revision r. The batch publishes r+1; the write publishes expecting r, is rejected, and fails the volume closed: a healthy single owner poisons itself. The test shows the mirror image, where the write publishes first and the mutation is the one rejected |
 | filesystems/mount-rs-chunked | `lease_gate` | A | A publisher takes the cached lease token; the heartbeat renews it; the publish goes out with the old token, is rejected, and fails the volume closed |
 | filesystems/mount-rs-chunked | `lifecycle` | A | A write holds it shared while uploading blocks. Without the drain, shutdown releases the lease and returns; the write then fails after its blocks are stored (orphan blocks), and reads still call the block store after shutdown returned |
 | filesystems/mount-rs-chunked | `ChunkedHandle.gate` | A | Two cursor reads both load position p and both store p+n (the same bytes twice). Two closes both pass the closed check and both release the reference: the inode is reaped under an open handle |
 | filesystems/mount-rs-chunked | cache `Fill.turn` | D | 21 concurrent misses on one block make 21 backing reads; a test asserts 1 |
 | filesystems/mount-rs-chunked | `StreamedWrites.active` | C | Uploads add extents to the map while reconciliation reads it. A read that interleaves with an insert misses blocks an unpublished upload has stored; reconciliation reclaims them and the upload's single publication then names missing blocks |
+| filesystems/mount-rs-chunked | `StateCell.downloads` | C | A replacement removes the old layout from the live namespace. Reconciliation between two frames must still see the blocks of every open download. The map owns the layouts until close or drop and readers hold their own reference during I/O. |
 | filesystems/mount-rs-host | disk cache `io` | A | A fill reserves space; a delete removes the entry and syncs the directory; the fill's rename lands; the backing delete completes; a crash before the stale file is unlinked: restart re-indexes a cached copy of a deleted block |
 | filesystems/mount-rs-host | `HostHandle.state` | A | Two cursor reads both read the position, read the same range and both store. The kernel cursor cannot stand in on Windows. A close by swap returns while a worker still holds the descriptor |
 | filesystems/mount-rs-host | disk cache `Shared` turn | S | With a retried compare-and-swap, a losing reservation has already removed a key from the read index; the index and the entry table disagree and `make_room` panics |
 | filesystems/mount-rs-kv | each `OpenEntry.file` | S | Two cursor writes on one handle both load the position and both write at p. A copied snapshot would copy the whole file on every write. The same section joins a handle to the open file against the last close removing it, and clears the dirty mark with the copy it saves |
 | filesystems/mount-rs-kv | each `OpenEntry.saving` | A | Two flushes of one file snapshot in order but reach the store out of order: the older save lands last and the file is marked clean. This was a bug; the gate is the fix |
 | filesystems/mount-rs-memfs | `MemoryFs.inner` | S | Two cursor writes both load the position and write at p. Reserving the position first breaks short reads (the cursor ends past end of file and the next write leaves a hole). The node map and the quota counters also change in the same step |
+| filesystems/mount-rs-memfs | `HandleState.version` | S | The handle holds one version of the bytes and metadata under the filesystem lock. Close releases that version even when the caller keeps a reference to the closed handle. |
 | filesystems/mount-rs-persist | `SaveGate.lock` | A | Save 1 snapshots; save 2 snapshots a superset and writes; save 1's write lands last: an acknowledged write is gone after restart. A versioned store turns that into a conflict error on a write that already succeeded in memory |
 | filesystems/mount-rs-versioned | `ViewLifetime.state` | A | Two begins both copy the pin and both renew it. The first rotates the pin; the second fails its exact-expiry check and closes a healthy view |
 | filesystems/mount-rs-versioned | `HistoricalFileHandle.admission` | A | Two closes both see "open" and both release: the view pin is released under another open handle. A flag cannot stand in, because a close that fails at the provider leaves the handle open and a second closer must wait to learn which. Reads hold it shared, so a close does not return while a read is still running. The view's own operation count, not this, is what keeps the pin under a read |
+| providers/mount-rs-journal | `SHARED` | D | Simultaneous first opens could each start their own pool, multiplying the configured thread and byte budgets. Hold one turn through creation, then retain a weak pointer so the last drive can release the pool. |
+| providers/mount-rs-journal | `Writer.pending` | S | A worker sees an empty queue while a submitter sees an active worker. Both leave and the put never runs. Claim the append turn and update the queue together, then release the cell before disk I/O. |
+| providers/mount-rs-journal | `Tracker.state` | S | A scan could return a range to the free list while a cancelled put is still writing it. Check for an active writer and replace the free ranges and valid block set together. |
+| providers/mount-rs-journal | `JournalMetadata.inner` and its weak handle `Reclaimer.0` | A | A cancelled publication may still be syncing on a worker. Starting another commit or scanning an old revision could lose a change or recycle a live page. The worker owns the turn until completion and a busy scan skips that pass. |
 | providers/mount-rs-object-store-blocks | cache `ObjectStoreBlockCache.state` | S | The section publishes to and retracts from the lock-free front. With compare-and-swap, A inserts X; B removes X and retracts nothing; A then publishes X: X is in the front but not the index and is served for ever |
 | providers/mount-rs-slatedb | `SlateDbMetadataStore.state` | A | Held across the persisted write. A publish starts writing {rev 6, fence 3}; the lease expires and an acquire writes {rev 5, fence 4}; the publish lands second. Disk says fence 3, and after reopen fence 4 is issued twice. In the test the same overlap shows as the publish's acknowledged revision being overwritten |
+| providers/mount-rs-sqlite | `Lane.queue` and `Ready.queue` share one cell per pooled connection | S | A worker sees no waiting job. A submitter sees no idle connection and queues a job. The worker returns the connection to idle. The queued job can now wait forever. Taking or returning the connection and checking the queue must happen together. Workers release the cell before any database work or wake-up. |
 | transports/mount-rs-9p | `MountState.release` | A | The monitor is inside `server.close`, awaiting client closes with the socket file still present; an unmount sees its own `server.close` return at once (the server is already marked closed) and removes the directory before the socket file is gone: `ENOTEMPTY`, and unmount reports failure for a mount that is gone. A failed release must also be retryable, so a write-once flag does not fit |
 | transports/mount-rs-9p | `P9Server.adoption` | A | Held across the `mount` subprocess. Two mounts on one shared server both snapshot the client set and both run `mount`; each adopts the first connection not in its snapshot, so both adopt the same one. One mount then watches the other's kernel connection (its `active()`, `wait_closed` and monitor answer for the wrong mount) and one kernel connection has no monitor at all. A connection carries nothing that names its mount, so there is no cheaper way to pair them |
 | transports/mount-rs-9p | `SessionInner.state` | S | Two opens of one fid both pass the "not open" check and both open a backend handle; the first is never closed. A copied snapshot copies an unbounded fid table per walk step |
 | transports/mount-rs-9p | `path_lock` | A | A walk reads fid path `/a` and stats `/a/x`; a rename moves `/a` to `/b` and rewrites fid paths; the walk then stores `/a/x`: a fid naming a path that no longer exists |
-| transports/mount-rs-http | per-path `WRITE_LOCKS` | A | Held from a write's precondition check to its publication. Two PUTs with the same `If-Match` both pass the check and both publish: two conditional writes succeed. With it removed, `concurrent_writes_conditioned_on_one_tag_have_one_winner` saw 11 winners in one run and 2 in another |
+| transports/mount-rs-http | `WRITE_LOCKS` lookup in `WriteBucket` | S | Concurrent arrivals for one drive and path must find the same gate. Each bucket holds weak references and releases its turn before any I/O. |
+| transports/mount-rs-http | `WriteTarget.gate` | A | Serializes the final precondition check, publication and ETag lookup on one drive and path. Without the gate, `concurrent_writes_conditioned_on_one_tag_have_one_winner` saw 11 winners in one run and 2 in another. |
 | transports/mount-rs-nfs | `FileHandleTable.state` | S | One call inserts handle N unpinned; another call's limit check evicts N; the first then pins a missing entry: `ESTALE` on a file just looked up. That defeats split atomics, not one atomically published table, which was built and measured slower: see below |
 | transports/mount-rs-nfs | NFSv4 `state` (`Nfs4Session`, `InFlightSlot`) | S | Two retransmissions of one (session, slot, sequence) both see nothing in flight and both run a non-idempotent operation. Two LOCK owners both find no conflict and both insert overlapping exclusive ranges |
 | transports/mount-rs-nfs | `listen_lock` | A | Two closes: the second finds the accept task already taken, skips the connection drain and destroys the session, closing retained descriptors while the first close is still draining connections whose READ and WRITE hold no path lock. Two listens both read the address and both bind: `EADDRINUSE` on a fixed port, two listeners on port 0. Taken once per listen and once per close |
 | transports/mount-rs-nfs | native `unmount_lock` | A | A forced unmount is in progress; a graceful one finishes and marks the mount gone; the forced one marks it mounted again: a retry runs `umount` on whatever now sits at that mount point |
 | transports/mount-rs-nfs | `path_lock` (`SharedNfsState`, `Nfs3Session`, `Nfs4Session`) | A | LOOKUP stats P; REMOVE unlinks P; LOOKUP binds a handle to P. The next CREATE at P reuses the id, so the old handle addresses a different file |
-| transports/mount-rs-s3 | per-key conditional-put gate (`ConditionalPutEntry`) | A | The driver has no compare-and-swap for `If-Match`. Two PUTs with the same `If-Match` both pass the check and both write: two conditional PUTs succeed |
+| transports/mount-rs-s3 | per-key conditional-put gate (`ConditionalPutEntry`) | A | The final condition check and publication share a turn with every writer to that path. A plain PUT, copy, delete or multipart completion could otherwise invalidate the precondition. |
+| transports/mount-rs-s3 | `ConditionalPutLockRegistry.locks` | S | Register, count users and remove an idle gate under a short turn on one of 64 maps. Two arrivals must get the same gate. No map turn overlaps the await for that gate or a disk operation. |
+| transports/mount-rs-s3 | `StagingSlots` | S, A | A short map lookup chooses one turn per driver. That turn makes concurrent uploaders join the same byte budget, even when the first upload needs to measure staging on disk. No turn is held to receive a body. |
+| transports/mount-rs-s3 | `S3Server.drain` | A | A second close could remove multipart files while the first caller was still waiting for requests. The server retains the join handle until the task completes. |
 | transports/mount-rs-webdav | `lifecycle` | A | The server can restart. A listen passes its checks and awaits bind; a close finds nothing and returns Ok; the listen stores its task: close returned Ok and the server is accepting |
 | vendor/tunnel-transport | per-destination dial gate (`DialLocks`) | A | Two connects to one destination both miss the pool and both dial; the second insert replaces the first, which is then outside the pool and missed by shutdown. Inserting by compare-and-swap and closing the loser would fix that, but every racing caller would still dial and take a connection permit, so a reconnect burst turns into capacity errors |
 | vendor/quinn-proto | `TokenMemoryCache` | S | A map with its order list. Two lock-free versions were built and measured slower: see below |
@@ -595,10 +625,10 @@ they are in the removed table above. The estimate was wrong most often
 where the lock was held across slow work, because the replacement also
 batches or stops callers queueing.
 
-Three removals trade a little memory for the lock: the S3 connection
-shutdown list, the Node open-handle callback list and the retired SQLite
-VFS list are push-only. They hold a small entry per connection, handle or
-registration and are freed when the server, driver or process ends.
+The Node open-handle callback list and retired SQLite VFS list are
+push-only. They hold a small entry per handle or registration until
+the driver or process ends. The S3 server releases each connection's
+waiter with its socket.
 
 **Behaviour that changed with the removals:**
 
@@ -641,13 +671,17 @@ before:
   flight, so the next open read the store too early.
 - PGlite: a durable publish deadlocked on its own flush.
 
-Known and not fixed: kv path `truncate` can still modify an entry the last
-close is detaching; a kv flush cancelled mid-write leaves the file marked
-clean; a cancelled WebDAV `close()` detaches the accept task; FSKit sets
-its shutting-down flag only after `shutdown()` returns; an unconditional
-S3 PUT does not take the conditional-put gate; a blob-cache flush can
-re-cache a block deleted during the flush (stale presence, not wrong
-bytes).
+Later regression tests also cover a path truncate overtaken by a
+complete open, write and close in the key-value driver. Path truncation
+now joins the current buffer. A cancelled flush restores the dirty
+mark. The persisted filesystem reports an interrupted save until a
+confirmed snapshot covers the request. Both WebDAV and S3 retain
+their listener task across cancelled closes. The S3 gateway now
+coordinates unconditional writes with conditional publication.
+
+FSKit still sets its shutting-down flag only after `shutdown()`
+returns. A blob-cache flush can still re-cache a block deleted
+during the flush, leaving a stale presence indication.
 
 **Sections that were too long for a spinning lock** are now `ParkCell`:
 the same exclusion, with waiters parked in arrival order.

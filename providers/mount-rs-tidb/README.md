@@ -62,6 +62,14 @@ mysql://user:password@tidb.example:4000/mount?statement_timeout_ms=30000
 The option wins over the URL. A `TidbStorePool` takes the value from its URL;
 a store borrowed from it may shorten its own client deadline with the option.
 
+The pool remembers successful table and index setup separately for
+metadata and blocks. Concurrent first opens can repeat the idempotent
+setup. An error leaves it eligible for retry. Each volume still opens a
+session and initializes its own metadata row. Stop the owner and recreate
+the pool when replacing the database or changing its schema externally.
+Sharing connections does not assign volume keys or isolate drives with the
+same key. Choose distinct keys for independent drives.
+
 Two bounds work together:
 
 - The session sets `max_execution_time`, so TiDB interrupts a statement

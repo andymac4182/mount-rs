@@ -1,0 +1,13 @@
+suite,phase,build,clients,cycles,use_wal,on_disk,activity,operations,denied,verified,volumes,quick_checks,changes,blocks,payload_bytes,startup_s,shutdown_s
+swapfleetmini,1,original,32,8,False,rollback,cycle,768,96,0,32,64,59,595,9957376,0.1525,0.0467
+swapfleetmini,2,fleet,32,8,True,wal,verify,0,96,32,32,64,0,595,9957376,0.0475,0.0441
+swapfleetmini,3,fleet,32,14,True,wal,cycle,1344,96,0,32,64,136,1400,23429120,0.0351,0.0793
+swapfleetmini,4,original,32,14,False,wal,verify,0,96,32,32,64,0,1400,23429120,0.0485,0.0439
+swapfleetmini,5,original,32,6,False,wal,cycle,576,96,0,32,64,62,1925,32399360,0.0472,0.0887
+swapfleetmini,6,fleet,32,6,False,wal,verify,0,96,32,32,64,0,1925,32399360,0.0348,0.0795
+swapfleet,1,original,1000,8,False,rollback,cycle,24000,3000,0,1000,2000,1898,18700,327270400,4.8552,1.3202
+swapfleet,2,fleet,1000,8,True,wal,verify,0,3000,1000,1000,2000,0,18700,327270400,1.4638,1.4929
+swapfleet,3,fleet,1000,14,True,wal,cycle,42000,3000,0,1000,2000,4400,44000,770048000,0.8895,1.968
+swapfleet,4,original,1000,14,False,wal,verify,0,3000,1000,1000,2000,0,44000,770048000,1.2526,1.2175
+swapfleet,5,original,1000,6,False,wal,cycle,18000,3000,0,1000,2000,2000,60500,1058816000,1.1854,1.9651
+swapfleet,6,fleet,1000,6,False,wal,verify,0,3000,1000,1000,2000,0,60500,1058816000,0.8683,1.3514

@@ -1,5 +1,10 @@
 # Remote client scaling
 
+For a separate single-server workload with signed identities, 1,000 active
+clients and a mix of reads, writes and deletes on SQLite drives, see
+[request performance](request-performance.md#quic-clients-with-separate-drives).
+The TiDB measurements below predate the current catalog reader.
+
 Target: 10 servers and 10,000 clients, mostly one Drive per sandbox, with both mostly idle connections and continuously active clients. Separate Drive results and shared Drive controls must be interpreted separately.
 
 ## Method

@@ -1,0 +1,5 @@
+suite,cache,time_ms,duration_us,released_bytes,live_before_mib,live_after_mib,reserved_before_mib,reserved_after_mib,rss_before_mib,rss_after_mib
+jreliefcached,On,60356,0,0,576.02,573.53,1036.0,1064.0,1028.81,1063.62
+jreliefcached,On,120718,0,0,576.22,575.28,1404.0,1428.0,1164.04,1158.27
+jreliefcached,On,180150,0,0,572.62,568.68,1780.0,1820.0,1308.98,1328.81
+jreliefuncached,Off,60302,0,0,237.27,240.73,316.0,316.0,305.89,305.89

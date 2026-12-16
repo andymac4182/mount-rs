@@ -1,0 +1,9 @@
+host,build,suite,clients,setup,files,reads_per_cycle,operations,extra_puts,reopened,reopened_writer_files,denials,checked_databases,acknowledged_verified,unconfirmed_present,unconfirmed_absent
+mac,atomic,ci,1000,32,3,1,12000,128,1000,32,6000,,,,
+linux,atomic,ci,1000,32,3,1,12000,128,1000,32,6000,,,,
+linux,atomic,reset,1000,1000,8,6,32000,0,1000,0,6000,2000,309,75,616
+mac,accept,ci,1000,32,3,1,12000,128,1000,32,6000,,,,
+mac,accept,stagger,1000,32,8,1,12000,128,1000,32,6000,,,,
+mac,accept,reset,1000,1000,8,6,32000,0,1000,0,6000,2000,251,0,749
+linux,accept,ci,1000,32,3,1,12000,128,1000,32,6000,,,,
+linux,accept,reset,1000,1000,8,6,32000,0,1000,0,6000,2000,265,40,695

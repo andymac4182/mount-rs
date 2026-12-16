@@ -1,0 +1,82 @@
+suite,sequence,trial,build,server_runtime_threads,kind,setup,clients,phase,accept_failures,rejections,error,setup_failures,operations,extra_puts,reopened,extra_reopened,elapsed_s
+startswave1,1,1,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.736
+startswave1,2,1,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.753
+startswave1,3,1,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.75
+startswave1,4,2,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.735
+startswave1,5,2,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.746
+startswave1,6,2,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.658
+startswave1,7,3,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.645
+startswave1,8,3,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.746
+startswave1,9,3,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.721
+startswave1,10,4,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.749
+startswave1,11,4,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.642
+startswave1,12,4,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.734
+startswave1,13,5,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.746
+startswave1,14,5,surge,1,warm,1000,1000,before restart setup,0,0,ConnectionReset,417,0,0,0,0,1.52
+startswave1,15,5,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.818
+startswave1,16,6,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.804
+startswave1,17,6,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.827
+startswave1,18,6,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.807
+startswave1,19,7,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.814
+startswave1,20,7,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.811
+startswave1,21,7,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.839
+startswave1,22,8,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.838
+startswave1,23,8,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.797
+startswave1,24,8,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.823
+startswave1,25,9,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.819
+startswave1,26,9,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.804
+startswave1,27,9,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.812
+startswave1,28,10,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.814
+startswave1,29,10,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.804
+startswave1,30,10,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.759
+startswave1,31,11,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.797
+startswave1,32,11,surge,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.801
+startswave1,33,11,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.844
+startswave1,34,12,surge,1,warm,1000,1000,before restart setup,0,0,ConnectionReset,14,0,0,0,0,0.601
+startswave1,35,12,waves,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.764
+startswave1,36,12,scoop,1,warm,1000,1000,completed,0,0,,0,3000,0,0,0,0.834
+startswave2,1,1,waves,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.256
+startswave2,2,1,surge,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.954
+startswave2,3,1,scoop,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.854
+startswave2,4,2,surge,2,hot,1000,1000,before restart setup,0,0,ConnectionReset,40,0,0,0,0,6.693
+startswave2,5,2,scoop,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.841
+startswave2,6,2,waves,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.855
+startswave2,7,3,scoop,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.701
+startswave2,8,3,waves,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.787
+startswave2,9,3,surge,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.718
+startswave2,10,4,waves,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.55
+startswave2,11,4,scoop,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.811
+startswave2,12,4,surge,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.798
+startswave2,13,5,scoop,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.855
+startswave2,14,5,surge,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.797
+startswave2,15,5,waves,2,hot,1000,1000,before restart setup,0,0,ConnectionReset,53,0,0,0,0,7.155
+startswave2,16,6,surge,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.67
+startswave2,17,6,waves,2,hot,1000,1000,restart setup,0,0,ConnectionReset,5,0,0,0,0,10.478
+startswave2,18,6,scoop,2,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,10.52
+startswavedefault,1,1,waves,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.552
+startswavedefault,2,1,surge,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.396
+startswavedefault,3,1,scoop,default,hot,1000,1000,before restart,0,0,ConnectionReset,,0,0,0,0,6.966
+startswavedefault,4,2,surge,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.787
+startswavedefault,5,2,scoop,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.308
+startswavedefault,6,2,waves,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.439
+startswavedefault,7,3,scoop,default,hot,1000,1000,before restart setup,0,0,ConnectionReset,20,0,0,0,0,6.786
+startswavedefault,8,3,waves,default,hot,1000,1000,before restart setup,0,0,ConnectionReset,230,0,0,0,0,6.117
+startswavedefault,9,3,surge,default,hot,1000,1000,before restart setup,0,0,ConnectionReset,501,0,0,0,0,6.477
+startswavedefault,10,4,waves,default,hot,1000,1000,before restart setup,0,0,ConnectionReset,56,0,0,0,0,6.917
+startswavedefault,11,4,scoop,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.891
+startswavedefault,12,4,surge,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.541
+startswavedefault,13,5,scoop,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.696
+startswavedefault,14,5,surge,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.612
+startswavedefault,15,5,waves,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.97
+startswavedefault,16,6,surge,default,hot,1000,1000,before restart setup,0,0,ConnectionReset,320,0,0,0,0,6.651
+startswavedefault,17,6,waves,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.416
+startswavedefault,18,6,scoop,default,hot,1000,1000,completed,0,0,,0,12000,128,1000,32,11.634
+startswavestable,1,1,waves,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.163
+startswavestable,2,1,surge,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.497
+startswavestable,3,1,scoop,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,10.909
+startswavestable,4,2,surge,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.084
+startswavestable,5,2,scoop,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.103
+startswavestable,6,2,waves,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.106
+startswavestable,7,3,scoop,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.525
+startswavestable,8,3,waves,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,11.067
+startswavestable,9,3,surge,default,hot,32,1000,completed,0,0,,0,12000,128,1000,32,10.739

@@ -317,14 +317,52 @@ Listener and limit keys, all optional:
 | `request_timeout_ms` | 30000 | Per-request, header-read, idle keep-alive and stalled-download timeout. |
 | `drain_timeout_ms` | 35000 | Shutdown drain. Keep it above `request_timeout_ms`. |
 | `drive_shutdown_timeout_ms` | 30000 | Longest the drives may take, together, to shut down after the listener has stopped; past it the process exits `1` without waiting. |
-| `max_connections` | 256 | Concurrent connections; excess connections are closed. |
+| `max_connections` | 256 | Concurrent connections. Excess connections are closed. Also limits file downloads, including pending closes. Extra GETs wait within the request timeout. |
+| `require_distinct_tokens` | `false` | Refuse reuse of an active token on a different drive in this process, at startup and during reload. |
+| `require_distinct_sqlite_files` | `false` | Check that SQLite databases and their sidecars have distinct paths at startup. Check token files against those paths at startup and on reload. |
+| `sqlite_workers` | 64 on Linux, 8 elsewhere | Maximum number of database workers shared across HTTP drives. Each SQLite database keeps its own connection. |
+| `sqlite_open_parallelism` | 1 | Open up to this many independent SQLite drives together at startup. Values above one require `require_distinct_sqlite_files`. See [startup limits](../../docs/serve-http-runbook.md#one-thousand-clients-with-separate-drives). |
+| `sqlite_wal` | `false` | Set to `true` to enable WAL on every SQLite database opened for these drives. This changes the files persistently. Both modes use full synchronous commits. |
 | `access_log` | `false` | `true` writes one `http_request` JSON line per request to stderr: request id, method, route template, status, duration and byte counts; never the path or the token. |
 | `tcp_nodelay` | `true` | Set `false` to restore TCP packet coalescing. |
 | `http2_prior_knowledge` | `false` | `true` makes the listener cleartext HTTP/2 only; the proxy must then send the HTTP/2 preface upstream. |
 
 Numeric values must be positive integers. The runbook lists the remaining keys
-(`cache_capacity`, `disk_cache_budget`, `tidb_metadata_pool_limit`,
+(`cache_capacity`, `disk_cache_budget`, `tidb_metadata_pool_limit`, `tidb_block_pool_limit`,
 `cache_report_interval_seconds`, `remote_sessions`, `forwarding`).
+
+For 1,000 clients with one persistent HTTP/1.1 connection each, set
+`max_connections` to at least 1,024. Allocate a separate token and storage
+paths to each drive. Set `require_distinct_tokens` and
+`require_distinct_sqlite_files` to `true` for private SQLite drives.
+Pooled SQLite connections reuse default rollback
+journals with TRUNCATE, which can leave empty `-journal` files. Existing
+WAL databases stay in WAL mode. See [capacity planning](../../docs/serve-http-runbook.md#capacity)
+for connection pools, file descriptors and WAL backup requirements.
+
+On a single Unix host, a split store can instead use one private
+`storage.local_journal` with a private `directory` per drive. It
+supplies both metadata and blocks. Set `expected_volume_id` after
+provisioning to detect a missing or swapped drive. Use `block_max_bytes`
+to limit the block file. By default every block is appended. Enable
+`reuse_after_bytes` to reuse space from old versions and deleted files.
+Only offline compaction shrinks the file. For small namespaces,
+`paired_checkpoints` can bound active metadata to 56 KiB while the
+records fit. A larger update switches the drive back to ordinary
+logging. Keep a compatible reader available for recovery. See
+[configuration, limits and migration](../../docs/local-journal.md).
+
+For a new drive with many concurrent large writes, test
+`"sqlite_block_page_bytes": 16384` beside its `driver`. This requires
+`http.sqlite_wal` and a split store with SQLite blocks. It changes the
+block database layout permanently. An existing database with a different
+page size fails to open. Leave the option unset for mixed small files.
+
+To limit an individual SQLite block database, set `sqlite_block_max_bytes`
+beside that drive's `driver`. The limit includes retained blocks and
+indexes and rounds down to whole pages. Budget separately for metadata
+and journal files. See [drive limits](../../docs/serve-http-runbook.md#one-thousand-clients-with-separate-drives).
+See [page size measurements](../../docs/request-performance.md#sqlite-block-pages-with-32-writers).
 
 Split storage accepts `read_parallelism` only as `1` (the default): block reads
 within a file read are sequential. Parallel block fetches are not supported.
@@ -418,8 +456,8 @@ After every drive is open and the socket is bound, the process prints:
 with `{"status":"ready","drives":N}` and `503` with
 `{"status":"not_ready","drives":N,"failed":M}` when a drive cannot serve: a
 split-store drive that has failed closed, a `host` drive whose root
-directory cannot be opened, or a `sqlite` drive whose database file cannot
-be opened or whose last save failed. The storage of `host` and `sqlite`
+directory cannot be opened, or a `sqlite` drive whose path no longer
+points to a readable regular file or whose last save failed. The storage of `host` and `sqlite`
 drives is checked every two seconds in the background. A `memory` drive has
 nothing to check.
 
@@ -1393,7 +1431,18 @@ container, forwarded 1 MiB reads went from 219 MB/s with one connection to
 `peer_connections`, and an owner accepts up to 16 connections for each member
 it has room for.
 
-For many TiDB volumes on an owner, `http.tidb_metadata_pool_limit` sets a shared SQL connection limit for volumes that use the same connection environment variable name. The 100-volume local benchmark used 16.
+For many TiDB volumes on an owner, set `http.tidb_metadata_pool_limit`
+for metadata and `http.tidb_block_pool_limit` for blocks. Each positive
+integer limits one pool per connection environment variable name.
+The two budgets are independent so block traffic leaves connections
+available for lease renewal. For example, with one variable name,
+limits of 32 and 16 give at most 48 pooled sessions for those stores
+per server process. Omitting either limit keeps private pools for that
+role. To guard against accidental reuse of a drive's key, set
+`http.require_distinct_tidb_keys` to `true`. This checks for repeated
+keys within each role across all local drives, including the default
+key and stores using different connection variables. A drive can use
+the same key for both its metadata and its blocks.
 
 Session JSON control requests and write bodies also respect `max_request_bytes`,
 including chunked uploads. Oversized requests are rejected before mutation.
@@ -1418,3 +1467,9 @@ The RAM snapshot also reports completed and failed gets to its next storage tier
 ## Remote Drive provider
 
 `mount-rs mount --config <path>` accepts a remote provider that selects one Partition and mounts several granted Drives through the existing native adapters. `serve-remote --config <path>` starts the authenticated QUIC service; `catalog-apply --config <path>` updates its persistent metadata definitions and grants using a revision check. Tokens come from a file or an argv command. See [Remote Drives](../../docs/remote-drives.md) for setup, examples and qualification boundaries.
+
+For [1,000 separate Drives](../../docs/remote-drives.md#serving-1000-separate-drives),
+set `max_connections` to at least 1,024. The server shares up to eight
+SQLite workers across Drive databases by default. Set `sqlite_workers`
+and `sqlite_wal` at the **top level** of the remote server config.
+Enabling WAL changes the journal mode persistently.

@@ -1,0 +1,2 @@
+suite,clients,cycles,operations,seconds,iops,p50_us,p99_us,max_us,put_p99_us,get_p99_us,delete_p99_us,window_s,window_ops,window_iops,min_client_ops,median_client_ops,max_client_ops,spread_us,renewed_leases,reopened,denials,startup_s,shutdown_s,before_stop_wal_bytes,before_stop_db_bytes,after_restart_db_bytes,retained_bytes,max_rss_kib,max_threads,max_descriptors
+soak960,1000,960,2880000,147.641963875,19506.65,46569,222590,578369,342014,621,184122,60,1273246,21220.77,1270,1273.0,1277,239354,1000,1000,6000,3.443,2.922,1095712080,4567986176,4632993792,3969024000,850016,27,7018

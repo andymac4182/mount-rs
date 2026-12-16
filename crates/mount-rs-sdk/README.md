@@ -37,6 +37,14 @@ Use SplitOptions when metadata and byte storage need different providers.
 The SDK owns the provider handles and closes PGlite connections after the
 chunked filesystem has released its writer lease.
 
+For private drives served by one process on Unix, use
+`SplitOptions::local_journal(directory, owner, 65536, None)`. Use
+`SplitOptions::existing_local_journal` with the expected 16-byte volume
+ID to require an enrolled drive. To let the owner reuse unreferenced
+pages, call `.with_journal_reuse(262144)?` before opening the filesystem.
+The [local journal guide](../../docs/local-journal.md) covers the storage
+requirements, recovery and migration from a stopped SQLite pair.
+
 FoundationDB is an opt-in native feature:
 
 ~~~toml
@@ -199,7 +207,7 @@ Shutdown releases provider resources and the writer lease. Drop all filesystem
 and driver/handle clones afterward to release the disk scope's exclusive file
 lock. Disk persistence is acceleration, not authoritative durability: provider
 writes and flushes still determine acknowledgment. Cache invalidation is synced
-before authoritative deletion. See the [host cache documentation](../../integrations/mount-rs-host/README.md)
+before authoritative deletion. See the [host cache documentation](../../filesystems/mount-rs-host/README.md#persistent-content-cache-library-layer)
 for failure semantics, supported platforms and per-cache resource limits.
 
 For multiple cached volumes in one server, create a `DiskCacheBudget` once and

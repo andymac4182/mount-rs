@@ -1,0 +1,9 @@
+label,clients,setup_width,isolation_width,active,cycles,client_endpoints,first_failure_stage,first_error
+qstock-1-burst,1000,1000,1000,1000,16,1000,sign-in,stream I/O failure
+qstock-1-ramp,1000,8,1000,1000,16,1000,renewal,early EOF
+qstock-1-small,32,8,32,32,16,32,renewal,early EOF
+qrealpace-1-stock,1000,8,8,8,8,1000,renewal,early EOF
+qrealpace-2-stock,1000,8,8,8,8,1000,renewal,early EOF
+qrealpace-3-stock,1000,8,8,8,8,1000,renewal,early EOF
+qrealpace-4-stock,1000,8,8,8,8,1000,renewal,early EOF
+qiso-1-overload,1000,4,2,1000,4,1000,timed open,stream I/O failure

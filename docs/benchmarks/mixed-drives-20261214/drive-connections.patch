@@ -1,0 +1,136 @@
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -60,0 +61,5 @@
++fn partition(index: usize) -> Result<usize> {
++    let width = std::env::var("WAVE_WIDTH")?.parse::<usize>()?;
++    Ok(index / width)
++}
++
+@@ -63,0 +69,4 @@
++        let port = match partition(index)? {
++            0 => port,
++            owner => std::env::var(format!("WAVE_PORT_{owner}"))?.parse::<u16>()?,
++        };
+@@ -443,0 +453,9 @@
++                    // A request using the wrong token must be sent to the server
++                    // holding the actual marker. For the boundary cases use
++                    // a separate socket. Leave the timed socket unchanged.
++                    let mut cross;
++                    let target = if partition(drive.index)? != partition(other)? {
++                        cross = Drive::connect(port, other, drive.size, drive.files).await?;
++                        cross.token = drive.token.clone();
++                        &mut cross
++                    } else { &mut drive };
+@@ -445 +463 @@
+-                        drive
++                        target
+diff --git a/bench-http-drives.py b/bench-http-drives.py
+--- a/bench-http-drives.py
++++ b/bench-http-drives.py
+@@ -501 +501 @@
+-def run(options, path, env, verify=False, burst=None):
++def single_owner(options, path, env, verify=False, burst=None):
+@@ -656,0 +657,84 @@
++
++
++
++def run(options, path, env, verify=False, burst=None):
++    import contextlib
++    groups = int(os.environ["WAVE_OWNERS"])
++    assert groups in (1,8) and options.clients in (32, 1000)
++    assert (options.local_journal and options.hot_writers in (0, 32) and options.token_files
++            and options.fresh_checks and options.require_distinct_tokens and not options.crash
++            and not options.baseline and not options.wal and options.runtime_workers == (10 if groups==1 else 2))
++    assert not options.active_seconds and not options.sample_resources and not burst
++    source = json.loads(path.read_text())
++    origins = source["http"]["drives"]
++    n = options.clients
++    assert [x["id"] for x in origins] == [f"d{i}" for i in range(n)]
++    assert all(x["driver"]["storage"]["local_journal"] == {
++        "directory": f"./volume-{i}", "reuse_after_bytes": options.reuse_after_bytes,
++        "block_max_bytes": options.journal_max_bytes} for i,x in enumerate(origins))
++    assert len({x["token"]["file"] for x in origins}) == n
++    assert len({(path.parent / x["token"]["file"]).read_bytes() for x in origins}) == n
++    assert n%groups == 0
++    width = n//groups
++    slots,paths = [],[]
++    for i in range(groups):
++        group = json.loads(path.read_text())
++        http = group['http']
++        assert http["host"] == "127.0.0.1" and http["port"] == 0
++        http["drives"] = origins[i*width:(i+1)*width]
++        cap = width + (options.hot_writers if i == 0 else 0) + 24//groups
++        http["max_connections"] = cap
++        config_path = path.with_name(f"owner-{i}.json")
++        config_path.write_text(json.dumps(group))
++        slots.append(cap)
++        paths.append(config_path)
++    assert sum(slots) == n + options.hot_writers + 24
++    assert sum((json.loads(p.read_text())["http"]["drives"] for p in paths), []) == origins
++    @contextlib.contextmanager
++    def companion(index):
++        started = time.monotonic()
++        with tempfile.TemporaryFile("w+") as log:
++            owner = subprocess.Popen([options.binary,"serve-http","--config",str(paths[index])],
++                                     stdout=subprocess.PIPE, stderr=log, text=True,
++                                     env=server_environment(options, env))
++            try:
++                with selectors.DefaultSelector() as selector:
++                    selector.register(owner.stdout, selectors.EVENT_READ)
++                    if not selector.select(timeout=180):
++                        raise RuntimeError("secondary server startup timed out")
++                    line = owner.stdout.readline()
++                match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
++                if not match:
++                    raise RuntimeError("secondary server failed startup")
++                stats = dict(startup_s=time.monotonic()-started, index=index)
++                check_ready(match[1])
++                yield match[1],stats
++                check_ready(match[1])
++                stats.update(server_resources(owner.pid))
++            finally:
++                stopping = time.monotonic()
++                if owner.poll() is None:
++                    owner.terminate()
++                try:
++                    owner.wait(timeout=60)
++                except subprocess.TimeoutExpired:
++                    owner.kill()
++                    owner.wait()
++                    raise
++                duration = time.monotonic() - stopping
++                log.seek(0)
++                events, _ = listener_events(log)
++                if owner.returncode or events:
++                    raise RuntimeError(f"secondary server {index} exit={owner.returncode} events={events}")
++            stats['shutdown_s'] = duration
++    client = {**env, "WAVE_WIDTH":str(width)}
++    companions=[]
++    with ExitStack() as owners:
++        for index in range(1,groups):
++            port,stats = owners.enter_context(companion(index))
++            client[f"WAVE_PORT_{index}"] = port
++            companions.append(stats)
++        r=single_owner(options, paths[0], client, verify)
++    assert len(companions)==groups-1
++    r.update(groups=groups, slots=slots, companions=companions)
++    return r
+diff --git a/Cargo.toml b/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "wave-load"
++edition = "2024"
++version = "0.1.0"
++publish = false
++
++[dependencies]
++bytes = "1"
++http-body-util = { version = "0.1", features = ["channel"] }
++hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
++hyper-util = { version = "0.1", features = ["server", "tokio"] }
++serde_json = "1"
++tokio = { version = "1", features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

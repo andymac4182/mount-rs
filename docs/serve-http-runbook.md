@@ -42,13 +42,18 @@ It does not open storage and does not read the token variables.
 
 Startup order:
 
-1. Parse and validate the config. Any error exits with code 2.
+1. Parse and validate the config. Configuration errors exit with code 2.
+   With `require_distinct_sqlite_files`, also check the SQLite paths
+   on the filesystem before opening storage.
 2. Read each drive's token from its environment variable or its token
    file.
 3. Install the SIGINT/SIGTERM handler.
-4. Open each drive in config order. A split-store drive acquires its writer
-   lease here. If any drive fails to open, the drives already opened are shut
-   down again and the process exits with code 1.
+4. Open drives in config order. A split-store drive acquires its writer
+   lease here. If `sqlite_open_parallelism` exceeds one, finish a group of
+   opens at a time. After an error or shutdown signal, finish the current
+   group, shut down every successfully opened drive in reverse config order
+   and exit with code 1. When checking for duplicate
+   SQLite files, recheck the newly opened drives before binding the listener.
 5. Bind the listener.
 6. Print the readiness line.
 
@@ -117,24 +122,31 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `allow_non_loopback` | boolean | `false` | | Lets `host` be a non-loopback address such as `0.0.0.0`. The listener stays cleartext. See [Listening beyond loopback](#listening-beyond-loopback). |
 | `port` | integer | `0` | 0-65535 | `0` picks an ephemeral port. Set a fixed port in production. |
 | `max_request_bytes` | integer | `8388608` (8 MiB) | >= 1 | Largest body received whole in memory: JSON bodies, session writes, and file uploads up to this size. A file upload above it is streamed to storage instead (see `max_upload_bytes`). Other larger requests get 413. |
-| `max_upload_bytes` | integer | `5368709120` (5 GiB) | >= `max_request_bytes` | Largest file a `PUT` may upload. Larger uploads get 413 and leave the target unchanged. Uploads above `max_request_bytes`, or without a `Content-Length` that grow past it, are stored as they arrive and published once complete: a split-store drive stores the blocks and publishes the file in one step; other drives write a hidden temporary file in up to 8 MiB writes and rename it over the target. |
+| `max_upload_bytes` | integer | `5368709120` (5 GiB) | >= `max_request_bytes` | Largest file a `PUT` may upload. Larger uploads get 413. The chunked filesystem stages blocks and publishes once, including through a symbolic link. Drivers without streamed replacement use a temporary sibling for a regular path and can update a link target in place. |
 | `max_buffered_upload_bytes` | integer | 4 x `max_request_bytes` | >= `max_request_bytes` (a smaller value is a config error, exit 2) | Upload bytes the server holds in memory across all in-flight `PUT`s. A `PUT` reserves its `Content-Length` (or `max_request_bytes` without one) before its body is read; a streamed upload reserves one write buffer (the smaller of 8 MiB and `max_request_bytes`). Uploads beyond the budget wait in arrival order, up to `request_timeout_ms`. |
 | `max_response_bytes` | integer | `33554432` (32 MiB) | >= 1 | Largest directory listing, or page of one (uncompressed JSON). Larger listings get 413; a consumer can then list in pages with `?limit=`. Does not limit file downloads. |
 | `max_directory_entries` | integer | `100000` | >= 1 | Largest directory that can be listed, in one response or in pages, and the largest page `limit`. Larger directories get 413. An entry is about 70 bytes of JSON with short names, so 100,000 entries is about 7 MB (0.3 MB gzipped from `/entries`). |
-| `read_chunk_bytes` | integer | `65536` | >= 1 | Read size per chunk when streaming a download. |
-| `request_timeout_ms` | integer | `30000` | >= 1 | Limit for one request up to its response headers, including receiving the body and waiting for upload budget; exceeding it returns 504. A streamed upload (above `max_request_bytes`, or without a `Content-Length`) has no overall limit: instead each piece of its body, each write to the drive and the final publication must happen within this time, or it gets 504 and leaves the target unchanged. Also the header-read and idle keep-alive timeout (the connection is closed without a response) and the time a download may make no progress before it is cut. |
+| `read_chunk_bytes` | integer | `65536` | >= 1 | Read size per chunk and upper bound for a one-frame GET. |
+| `request_timeout_ms` | integer | `30000` | >= 1 | Time to response headers, including receiving the body and waiting for upload budget. A streamed upload (above `max_request_bytes` or without `Content-Length`) gets this time for each piece of its body, each drive write and the final publication. A timeout returns 504. An incomplete body leaves a regular path unchanged. During publication the outcome may be unknown. The same limit applies to header reads, idle connections and stalled downloads. |
 | `drain_timeout_ms` | integer | `35000` | >= 1 | How long shutdown waits for in-flight requests before aborting them. Keep it above `request_timeout_ms`. |
 | `drive_shutdown_timeout_ms` | integer | `30000` | >= 1 | How long shutdown gives the drives, all together, to flush and release their writer leases once the listener has stopped. When it passes the process exits with code 1 without waiting further. See [Shutdown](#shutdown). |
-| `max_connections` | integer | `256` | >= 1 | Concurrent TCP connections. Excess connections are accepted and closed immediately with no HTTP response. |
+| `max_connections` | integer | `256` | >= 1 | Active TCP connections. When full, limits up to 256 reject new sockets immediately. Larger listeners allow up to 10 ms for a slot to open. Rejected sockets receive no HTTP response. Also sets separate limits for file downloads (including pending closes) and drive mutations during PUT, DELETE and `/ops` calls. Each can wait for a free slot within its timeout. |
+| `sqlite_workers` | integer | `64` on Linux, `8` elsewhere | >= 1 | Maximum SQLite workers across the server's snapshot and split-store databases. See [Capacity](#capacity). |
+| `sqlite_open_parallelism` | integer | `1` | 1–32, up to `sqlite_workers` | Number of independent SQLite drives to open together at startup. See [1,000 clients](#one-thousand-clients-with-separate-drives). |
+| `sqlite_wal` | boolean | `false` | `true` requires a SQLite database | Enable write-ahead logging on all SQLite drive databases. This persists on disk. The default preserves WAL and reuses rollback journals on pooled connections. |
 | `access_log` | boolean | `false` | | Writes one `http_request` JSON line per request to stderr. No path, query, token or header is written. See [Access log](#access-log). |
 | `metrics` | object | none | `{"listen": "IP:PORT"}`, optionally `"allow_non_loopback": true` | Serves Prometheus text at `GET /metrics` on a listener of its own, without a token. `listen` must be a loopback address unless `allow_non_loopback` is `true`. Off unless set. See [Metrics](#metrics). |
 | `token_reload_seconds` | integer | `30` | 0-3600 | How often the token files of the drives are looked at for a change. `0` turns the timer off, leaving SIGHUP as the only trigger. Only valid when a drive's token is a file. See [Rotation](#rotation). |
+| `require_distinct_tokens` | boolean | `false` | | Refuse a token already active on a different drive in this process, including either token in a rotation. See [Tokens](#tokens). |
+| `require_distinct_sqlite_files` | boolean | `false` | | Require a separate database and sidecar names for each SQLite provider, including both halves of a split store. See [Capacity](#capacity). |
 | `tcp_nodelay` | boolean | `true` | | Disables Nagle on accepted connections. |
 | `http2_prior_knowledge` | boolean | `false` | | `true` makes the listener cleartext HTTP/2 only (no HTTP/1.1). Leave `false` at launch; the reference proxy configs below speak HTTP/1.1 upstream. With HTTP/2 a stalled download releases its file handle but its connection is not dropped. |
 | `drives` | array | required | at least one drive; `[]` only with `forwarding` | See below. |
 | `cache_capacity` | object | none | `{"ram_bytes": n, "disk_bytes": n}`, both required, >= 0 | Validation only: startup is refused when the sum of the drives' configured block-cache and disk-cache sizes exceeds these numbers. |
 | `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives that configure a disk cache. |
 | `tidb_metadata_pool_limit` | integer | none | >= 1 | Shares one TiDB connection pool of this size between drives that use the same TiDB connection variable. Only for TiDB metadata. |
+| `require_distinct_tidb_keys` | boolean | `false` | | Require unique TiDB metadata keys and unique TiDB block keys across drives, regardless of connection variable. The two tables can use the same key. |
+| `tidb_block_pool_limit` | integer | none | >= 1 | Shares a separate TiDB block pool of this size per connection variable. Omit to retain private block pools. |
 | `cache_report_interval_seconds` | integer | none | >= 1 | Writes a `mount_cache_stats` JSON line per drive to stderr at this interval. Only drives with a block or disk cache report. |
 | `remote_sessions` | boolean | `false` | | Serves the session and handle routes. See [Cluster configuration reference](#cluster-configuration-reference). |
 | `sessions` | object | defaults | | Session limits; only with `remote_sessions`. Same reference. |
@@ -147,6 +159,8 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `id` | string | yes | 1-64 characters from `A-Z a-z 0-9 - _ .`; not `.` or `..`; unique in the file. It appears in URLs. |
 | `token` | object | yes | Exactly `{"env": "NAME"}` or exactly `{"file": "PATH"}`. The token itself cannot be written in the config. `env` names a variable read once at startup. `file` names a file that lists the drive's tokens and is read again while the server runs; a relative path is taken from the config file's directory. With `remote_sessions` every token in the file must have the form that option requires. See [Tokens](#tokens) and, for `remote_sessions` or `forwarding`, [Token rotation in a cluster](#token-rotation-in-a-cluster). |
 | `driver` | object | yes | A `memory`, `host`, `sqlite` or `splitstore` driver object, in the same shape as native mount configs. `remote` is rejected. |
+| `sqlite_block_page_bytes` | integer | no | Power of two from 512 through 65536. Requires `http.sqlite_wal: true` and a split store with SQLite blocks. The layout must match any existing block database. |
+| `sqlite_block_max_bytes` | integer | no | Optional size ceiling for the SQLite block database. Includes indexes and retained blocks. See [capacity planning](#one-thousand-clients-with-separate-drives). |
 
 `memory` drives lose all data on restart. Do not serve one in production.
 
@@ -215,8 +229,18 @@ explicitly (`max_request_bytes` 8388608, `max_upload_bytes` 5368709120,
   names the drive, the file and the line, never its contents.
 - A token is never printed, never written to the config, and never returned
   by the API.
-- Two drives may be given the same token. `GET /v1/drives` then lists both for
-  that token. Use distinct tokens unless one consumer owns both drives.
+- By default, two drives may accept the same token. `GET /v1/drives` then
+  lists both for that token. For private drives, set
+  `http.require_distinct_tokens` to `true`. At startup a duplicate value
+  across any two drives, from files or environment variables, exits with
+  code 2 before opening storage. `validate-config` checks the setting's type.
+  The service checks the actual credentials at startup.
+- With this setting enabled, a reload that conflicts with another drive
+  is refused in full and the previous values remain active. If two files
+  try to claim a new value at once, at most one can succeed. Replace
+  exposed values with fresh ones on every affected drive. Each server
+  checks its own active tokens. It cannot detect reuse across processes
+  or after a token has been removed.
 - A token grants full read and write access to its drive. There are no
   read-only tokens.
 - Deliver the variables through the service manager's secret mechanism (for
@@ -255,15 +279,27 @@ gone.
 
 What to know:
 
+- After startup, up to eight threads read token files independently.
+  One stalled file takes one reader. Other drives can still rotate if
+  a reader is available. A drive keeps its previous tokens until its
+  own read succeeds. Reloads on that drive are serialized. Overlapping
+  triggers can share a pending pass, with `SIGHUP` taking priority over
+  a timer tick. Check outcomes by drive ID because log order can vary.
+- With `require_distinct_sqlite_files`, a reload checks the replacement
+  against the reserved database and sidecar names before opening it.
+  On Unix a file with multiple hard links also requires a check against
+  the current file identities. Use regular files for inexpensive rotation.
+  A refused replacement leaves the previous credentials active.
 - **A file that is not valid changes nothing.** A file that cannot be read,
   or that does not list one or two valid tokens, is refused whole: the
   tokens accepted before stay accepted and one `refused` line is written.
   The timer reports a bad file once, not at every look; `SIGHUP` always
   reports. Deleting the file does not lock anyone out and does not revoke
   anything.
-- **To revoke a token at once**, write a file with only the new token and
-  send `SIGHUP`. There is no overlap and consumers holding the old token
-  get `401` from that moment.
+- **To revoke a token without an overlap period**, write a file with
+  only the new token and send `SIGHUP`. Confirm the drive reports
+  `reloaded` with one token. After that change, requests using the old
+  token get `401`.
 - A request is checked against the tokens in force when it arrives. A
   request already under way when its token is dropped finishes.
 - With a token file, `SIGHUP` reloads every token file and the process
@@ -427,15 +463,18 @@ and whether it clears by itself, depends on the drive's kind:
 
 | Drive kind | Not ready when | Noticed | Clears by itself? |
 | --- | --- | --- | --- |
-| `splitstore` | The drive has failed closed: it can no longer prove it holds its writer lease (a renewal failed or its outcome is unknown, typically because the metadata store was unreachable or too slow). Every request to it then returns `503 ESTALE`. | By the lease-renewal worker in the background, or by the operation that failed | **No. The process must be restarted.** |
+| `splitstore` | The drive failed closed after a failed or uncertain renewal or publication. Requests can return the underlying storage error, including `500 EIO` for a missing journal file or `503 ESTALE` for a lost lease. | By the lease-renewal worker in the background, or by the operation that failed | **No. Resolve the cause and restart the process.** |
 | `host` | The root directory cannot be opened: removed, renamed, unmounted, permission lost, or on a mount that has stopped answering | By a check every 2 seconds, off the request path | Yes, at the first check after the directory is back |
-| `sqlite` | The database file cannot be opened as a regular file (removed, renamed, its volume unmounted or not answering), **or** the most recent save to it failed (disk full, I/O error, the database changed underneath) | The file: by a check every 2 seconds. A failed save: at once | Yes: at the first check after the file is back, and at the first save that succeeds (any later write, or `POST .../ops/sync`) |
+| `sqlite` | The database path no longer points to a readable regular file, **or** the most recent save failed (disk full, I/O error, the database changed underneath) | Workers check the path every 2 seconds. A failed save counts immediately. | Yes, after the next successful check or save, respectively. A later write or `POST .../ops/sync` can retry a failed save. |
 | `memory` | Never. It has no storage that can be lost; its content lives and dies with the process. | | |
 
-The storage check of a `host` or `sqlite` drive opens the directory or the
-file and nothing more. One that has not returned after 5 seconds counts as a
-failure for as long as it stays out, which is how a hung network mount shows
-up. Each change is written to stderr as one line:
+Up to eight workers check `host` and `sqlite` drives. They open host directories
+and check database file type and read access. On Unix this avoids closing
+another descriptor for the database, which could release SQLite's process
+locks. A worker skips drives another worker is checking. The server
+reports a drive unhealthy if its check is more than five seconds overdue,
+including time spent waiting for a free worker. Each change in the outcome
+of a completed check goes to stderr.
 
 ```json
 {"event":"http_drive_storage","drive":"files","reachable":false,"error":"entity not found","check_ms":0}
@@ -475,9 +514,11 @@ Limits of `/readyz`, stated plainly:
   reported, but the process may still hold the deleted file open, and then
   saves to it appear to succeed. Stop the process and restore the file
   rather than waiting for readiness to return.
-- A split-store drive whose providers are local files (`sqlite` metadata or
-  blocks, `host-file` blocks) is covered by its lease renewal like any
-  other split-store drive, not by a file check.
+- Split stores with separate providers renew through the metadata store.
+  This does not prove that an idle block store is healthy. With
+  [local journals](local-journal.md#publication-and-recovery) each
+  renewal checks the directory and both files. Neither verifies every
+  block’s contents during renewal. A healthy drive can still be full.
 - `503 ESTALE` is also returned, rarely, for a stale-handle race on a healthy
   drive. One `503 ESTALE` in the proxy log with `/readyz` at 200 is that race;
   the client retries. `503 ESTALE` on every request with `/readyz` at 503 is a
@@ -497,8 +538,10 @@ platforms each release is tested on are in
 1. The listener stops accepting connections. New connections are refused.
 2. Idle keep-alive connections are closed without a response.
 3. An upload whose body is still being received is answered
-   `503 server is shutting down` with `Connection: close` and changes nothing
-   (PUT is atomic). A download in progress can be cut short; the client sees a
+   `503 server is shutting down` with `Connection: close`. The regular
+   destination stays unchanged. Drivers without streamed replacement
+   can leave a partial file when writing through a symbolic link.
+   A download can end early. The client sees a
    body shorter than `Content-Length` and retries. Other requests in progress
    get up to `drain_timeout_ms` to finish.
 4. Every drive is shut down in reverse config order. This flushes the storage
@@ -651,7 +694,8 @@ State of the default build, without qualification:
 | Lifecycle lines on stdout (`http listening at ...`, `http stopped`) | Yes |
 | Fatal error on stderr at exit | Yes |
 | `mount_cache_stats` JSON lines on stderr | Only with `cache_report_interval_seconds`, only for drives with a cache |
-| `{"event":"http_accept_failed","total":N}` JSON line on stderr | Yes, each time the count of failed `accept` calls rises |
+| `{"event":"http_accept_failed","total":N}` JSON line on stderr | When the count of failed `accept` calls rises. The server checks for changes every 100 ms and again after stopping the listener. |
+| `{"event":"http_connection_limit","total":N,"limit":L}` JSON line on stderr | When the listener closes excess connections. The total counts sockets refused since startup. Bursts are reported together, including any final change at shutdown. |
 | `{"event":"http_token_reload",...}` JSON line on stderr | Yes, each time a token file is reloaded or refused (see [Rotation](#rotation)) |
 | `{"event":"http_drive_storage",...}` JSON line on stderr | Yes, each time the storage of a `host` or `sqlite` drive becomes unreachable or reachable again (see [Health checks](#health-checks)) |
 | Per-request access log (`http_request` JSON lines on stderr) | Only with `"access_log": true`; off by default (see [Access log](#access-log)) |
@@ -698,7 +742,16 @@ line to stderr for every request, when the request is over:
 | `status` | The response status. `null` when there was no response: the client disconnected first, or shutdown ran out of drain time. |
 | `duration_ms` | From the request's arrival until its response body was sent in full or abandoned. For a download this includes the time the client took to read it. |
 | `bytes_in` | Request body bytes the server read. |
-| `bytes_out` | Response body bytes handed to the connection. `0` for `HEAD`; less than the file size for a download that was cut short. |
+| `bytes_out` | Response body bytes handed to the connection. Zero for `HEAD`. |
+| `expected_bytes` | Declared content length on file GETs with a `200` or `206` response. For a range this counts only the selected bytes. |
+| `download` | Present with `expected_bytes`. The value is `complete`, `timed_out`, `body_error` or `incomplete`. |
+
+A file GET can fail after sending success headers. The log keeps the
+original `status`. A timed-out read or close, or any other body error reaching the
+consumer takes precedence over the byte count. A length mismatch without
+an observed body error is `incomplete`. This includes a body dropped
+during shutdown or after a disconnect. A `complete` transfer handed
+the declared bytes to the connection. Only the peer can confirm receipt.
 
 What is never written: the request path, the query string, the bearer token,
 any request header, the client address, and the storage error behind a 500.
@@ -781,6 +834,7 @@ text format. It is off unless configured:
 | `mount_rs_http_requests_in_flight` | gauge | | Requests that have arrived and are not finished. |
 | `mount_rs_http_request_body_bytes_total` | counter | | Request body bytes read. |
 | `mount_rs_http_response_body_bytes_total` | counter | | Response body bytes handed to connections. |
+| `mount_rs_http_downloads_total` | counter | `outcome` | File GETs with `200` or `206` headers and a declared length, split by the four [download outcomes](#access-log). |
 | `mount_rs_http_forwarded_requests_total` | counter | | Requests this server received from another server of the cluster, which forwarded them here. They are in `mount_rs_http_requests_total` as well. Always 0 on a server that owns no drive of a forwarding cluster. See [Probes, logs and metrics in a cluster](#probes-logs-and-metrics-in-a-cluster). |
 | `mount_rs_http_drive_ready` | gauge | `drive` | 1 while the drive is ready as `/readyz` counts it, 0 while it is not (see [Health checks](#health-checks)). `drive` is the configured drive id. With `forwarding`, a server has a series for each drive it owns at the moment of the scrape and none for any other. |
 | `mount_rs_http_access_log_dropped_lines_total` | counter | | Access-log lines dropped because stderr was not being read. Present only with `"access_log": true`. |
@@ -801,7 +855,7 @@ Limits:
 - Scrapes are not counted: they do not pass through the API listener.
 - Requests refused before they are read (connections over
   `max_connections`, a connection that sends no valid request) are not
-  counted. `http_accept_failed` is still a stderr line only.
+  counted. `http_accept_failed` and `http_connection_limit` appear only on stderr.
 - With `remote_sessions` or `forwarding`, each server counts what it did
   itself, so a forwarded request is counted on two servers. What each
   counts, and how to add the servers up, is in
@@ -835,7 +889,7 @@ mount_rs_http_drive_ready == 0
 | Alert | Source | Meaning | First action |
 | --- | --- | --- | --- |
 | `/readyz` returns 503 for more than 1 minute | Load balancer or blackbox probe | A split-store drive has failed closed, or the storage of a `host` or `sqlite` drive is unreachable | Check storage. Restart for a split-store drive; a `host` or `sqlite` drive is ready again when its storage is |
-| `http_drive_storage` line with `"reachable":false` on stderr | Process stderr | The root directory of a `host` drive or the database file of a `sqlite` drive cannot be opened | Check the mount or volume named by the drive's config |
+| `http_drive_storage` line with `"reachable":false` on stderr | Process stderr | A host directory or SQLite file failed its storage check | Check the mount or volume named by the drive's config |
 | `/healthz` fails or times out | Probe | Process down or hung | Check the service manager; restart |
 | Process exits non-zero, or restart loop | Service manager | Startup failure | Read stderr; see exit codes |
 | 503 rate from upstream above baseline | Proxy log | Drive failed closed, contention, or draining | Check `/readyz` |
@@ -845,6 +899,7 @@ mount_rs_http_drive_ready == 0
 | 502 from the proxy | Proxy log | Connection limit reached, process down, or keep-alive race | Check connection count against `max_connections` and the proxy keep-alive timeout |
 | `http_access_log_dropped` line on stderr | Process stderr | Access-log lines were dropped because stderr was not being read fast enough | Check the log collector; requests were not affected |
 | `http_accept_failed` line on stderr | Process stderr | The process could not accept connections, usually out of file descriptors (`EMFILE`/`ENFILE`). It keeps retrying with a 10 ms to 1 s back-off; clients are turned away meanwhile | Raise `LimitNOFILE`; look for leaked connections |
+| `http_connection_limit` line on stderr | Process stderr | The configured number of sockets are already in use | Count idle pools and reconnects, then adjust `max_connections` and the descriptor budget together |
 | `drive shutdown timed out` on stderr at stop | Process stderr | A drive did not flush and release its lease within `drive_shutdown_timeout_ms`; the lease stays held until it expires | Check the storage of the drive named in the message; expect the restart to wait for the lease; raise the bound if the storage was only slow |
 | `HTTP server close timed out` on stderr at stop | Process stderr | The drain deadline passed and requests were aborted | Usually a stalled client; check that `drain_timeout_ms` exceeds `request_timeout_ms` |
 | 401 rate spike | Proxy log | Rotated token not picked up, or probing | Check with the consumer |
@@ -861,7 +916,7 @@ mount_rs_http_drive_ready == 0
 
 | Symptom | Cause | Recovery |
 | --- | --- | --- |
-| All requests to one drive return `503 ESTALE`; `/readyz` is 503 | The drive failed closed: its writer lease could not be renewed | Fix the storage or its connectivity. Restart the process with SIGTERM. Check `/readyz`. Data that was acknowledged is intact; clients were told to retry. |
+| Requests to one drive return `503 ESTALE` or `500 EIO` and `/readyz` is 503 | The drive may have lost its lease or access to its storage | Stop with SIGTERM. Restore the original storage, check the volume identity and restart after lease expiry. Verify `/readyz` and known data before admitting traffic. |
 | `/readyz` is 503 and stderr has `http_drive_storage` with `"reachable":false` | The root of a `host` drive or the database file of a `sqlite` drive is gone or not answering | Restore the mount, directory or file. No restart is needed: `/readyz` returns to 200 within a few seconds and a `"reachable":true` line follows. |
 | `/readyz` is 503 for a `sqlite` drive whose file is there | Its last save failed; writes to it answered `500` or `507` | Free space or fix the volume, then `POST /v1/drives/<id>/ops/sync`: a save that succeeds makes the drive ready. Until then what was written since the failure is in memory only. |
 | `503` with `EBADF` | The drive's filesystem was shut down under the server | Restart. |
@@ -875,11 +930,11 @@ mount_rs_http_drive_ready == 0
 | `HTTP listener exited unexpectedly`, exit 1 | The accept task ended | Restart. Accept errors, including `EMFILE`/`ENFILE`, are retried with back-off and logged as `http_accept_failed`; they do not cause this. |
 | `http_accept_failed` lines, clients time out connecting | Out of file descriptors | Raise `LimitNOFILE`; the listener recovers by itself when descriptors are free. |
 | Stop ends with code 1 and `drive shutdown timed out after N ms: drive 'X' did not finish` | The drive's storage did not answer in time while flushing or releasing the lease | Fix the storage. The lease of that drive, and of any drive named as not attempted, stays held until it expires, so restarts fail with `EAGAIN ... acquire writer` until then. Acknowledged durable writes are intact. |
-| Downloads cut off after `request_timeout_ms` | The client (or the proxy, if it buffers to a slow client) stopped reading | Expected: a download that makes no progress for `request_timeout_ms` is dropped to free its connection and file handle. |
-| 507 on writes | Storage full | Free space or grow the volume. No restart needed. |
-| Clients get connection resets or the proxy logs 502 | `max_connections` reached, or keep-alive idle race | Lower proxy keep-alive count and idle time, or raise `max_connections` and `LimitNOFILE`. |
+| Downloads cut off after `request_timeout_ms` | Storage stalled during a read or close, or the client or proxy stopped reading | Check `download` in the access log and storage latency. A timed-out close keeps a download slot until cleanup finishes. |
+| 507 on writes | Storage full or over quota | Restore space first. Check the file and drive readiness before retrying. For a failed lease or snapshot save, use the recovery steps above. |
+| Clients get connection resets or the proxy logs 502 | `max_connections` reached, or keep-alive idle race | Look for `http_connection_limit` on stderr. Lower proxy keep-alive count and idle time, or raise `max_connections` and `LimitNOFILE`. |
 | Uploads return 504 under load | Upload memory budget saturated or slow storage | Raise `max_buffered_upload_bytes` if memory allows; reduce upload concurrency at the proxy. |
-| A directory returns `413 EOVERFLOW` | More than `max_directory_entries` entries, or listing above `max_response_bytes` | Above `max_response_bytes` only: have the consumer list in pages (`?limit=N`). Above `max_directory_entries`: pagination does not help, because every page enumerates the whole directory; raise the limit (needs restart, and memory for one full enumeration per listing request in flight) or have the consumer restructure. |
+| A directory returns `413 EOVERFLOW` | More than `max_directory_entries` entries, or listing above `max_response_bytes` | If only the response is too large, have the consumer list in pages (`?limit=N`). Every page checks the entry cap against the entire directory, including temporary uploads. Split the directory or budget for larger listings and restart with a higher entry cap. |
 | A file starting with `.mount-rs-upload.` exists in a `host` drive's directory | The process was killed during a `PUT` on a `host` drive | It stays on disk, hidden from the API, and is removed when its otherwise-empty directory is deleted through the API. Safe to delete by hand while no upload to that directory is in flight. Only `host` drives create such files. |
 
 ### Lease takeover wait
@@ -908,12 +963,238 @@ after a kill is up to one full lifetime.
   before the one that succeeds.
 - Do not delete or edit the lease by hand.
 - A shorter `lease_ttl_ms` shortens recovery but leaves less headroom for slow
-  storage; a lease that cannot be renewed in time fails the drive closed.
+  storage. A lease that cannot be renewed in time fails the drive closed.
+  A lifetime of five seconds or less also fits entirely within the
+  renewal margin. Even a read can then trigger several synchronous
+  metadata writes. Check the cost of short leases under load.
 - Drives of kind `sqlite` (single-file snapshot) and `host` have no lease and
   reopen immediately. They also have no protection against two processes
   serving the same files; never run two.
 
 ## Capacity
+
+### One thousand clients with separate drives
+
+Give each client a distinct drive ID, token and storage paths. Enable
+[`http.require_distinct_tokens`](#tokens) to catch shared credentials at
+startup and during rotation. For the [local journal provider](local-journal.md)
+on Unix, use one private directory per drive. For repeated writes and
+deletes, [enable page reuse](local-journal.md#reuse-pages-after-deletes)
+and plan offline compaction if the file needs to shrink.
+For small namespaces, [paired checkpoints](local-journal.md#paired-checkpoints-for-small-drives)
+bound active metadata to 56 KiB while the records fit. A larger
+update can return the drive to ordinary logging. Keep a compatible
+reader available for crash recovery before enabling this option.
+After provisioning, [record each volume ID](local-journal.md#check-drive-identities-at-startup)
+to prevent a missing mount or swapped directory from serving the wrong
+contents. Keep journal directories separate from each other and from
+host drives and cache roots. Startup checks the configured paths even
+when SQLite checks are off. Keep token files outside all exported
+host roots. A server with a journal refuses a replacement token
+resolving inside a journal or host root. Existing tokens stay active.
+
+The [journal configuration example](local-journal.md#configure-the-server)
+includes cache and descriptor budgets. A SQLite split store needs separate
+metadata and block databases per drive. The server shares workers across
+drives while each database retains its own SQLite connection, transaction
+state and failure handling.
+
+- Set `http.require_distinct_sqlite_files` to `true` for private SQLite
+  drives. `validate-config` checks configured database names including
+  their `-wal`, `-shm` and `-journal` suffixes, even for files that do
+  not exist yet. Token files must also be separate from all those paths.
+  Startup also checks resolved paths and, on Unix,
+  existing file identities. After opening local drives the server checks
+  again before serving requests. Failover candidates that open storage
+  later get only the startup check. [Token rotations](#rotation) use
+  the names reserved at startup. These checks cover the configured
+  SQLite stores within one process. Keep the data directory private
+  and stable. They cannot protect against a concurrent change between
+  a check and an open, storage shared across processes or reused
+  locations on other providers.
+- Set `http.max_connections` to 1,024 for 1,000 clients holding one connection
+  each, with 24 slots left for probes and reconnects. For 32 additional
+  writers with their own sockets, use 1,056 to keep those 24 slots.
+  Size this by actual
+  socket count when clients or proxies open multiple connections. A pooled
+  client can briefly open a second socket while returning the first one.
+  Allow at least 2,048 slots if all clients need two.
+- Above 256 slots, up to eight loops accept connections on the same TCP
+  listener. They share one active connection limit. At 1,024 slots four
+  loops run on dedicated threads to keep accepting while request workers
+  are busy. If those threads cannot start, the runtime handles the
+  remaining loops. At capacity each loop can hold a single replacement
+  socket for up to 10 ms or the request timeout, whichever is shorter.
+  The server starts no HTTP work on it until a slot opens. Budget
+  up to eight extra descriptors for these waits. Shutdown cancels
+  them. If no slot opens, the server closes the socket and counts
+  a connection refusal. This only helps with brief overlaps.
+  The server requests a listen backlog equal to the slot count, bounded
+  to 128–4,096 sockets.
+  The operating system can impose a lower pending connection limit.
+  [Stagger connection setup and reconnects](request-performance.md#reconnecting-1000-http-clients),
+  especially after a service restart. The benchmark opens up to 32
+  connections at a time, then uses all 1,000 together.
+  A socket reset before the process accepts a connection can
+  be invisible in the service's rejection count. Check client errors too.
+  After losing the reply to a write, check the stored state before retrying.
+- Budget file descriptors for sockets, both databases, active journals and
+  other process files. For example, 1,000 split stores in WAL mode can need
+  around 6,000 descriptors for database files and sidecars alone. The
+  example systemd unit sets `LimitNOFILE=65536`. Check the effective limit
+  in containers too. With 1,000 active sockets and two SQLite files per
+  drive on macOS, the highest samples were 3,018 open descriptors in
+  rollback mode and [7,018 with WAL](request-performance.md#memory-and-shutdown).
+  Allow room for peaks and other files.
+- The default `http.sqlite_workers` limit is 64 on Linux and eight elsewhere.
+  Benchmark on the intended filesystem. [Worker counts on Linux](request-performance.md#linux-container)
+  and [the macOS sweep](request-performance.md#sqlite-workers-and-disk-syncs-on-macos) gave
+  different results, especially for writes. The server starts at most one
+  worker per configured SQLite database. At or below the limit, the default
+  journal policy keeps dedicated workers unless a drive has a block
+  database limit. Above the limit, idle
+  databases use no worker and busy ones take turns. Pools of four or more
+  reserve one worker for block reads. The other workers take both reads and
+  writes. Workers serve different databases independently. A single database
+  still processes one transaction at a time. A busy database can delay
+  another if all eligible workers are busy.
+- To [reduce startup time](request-performance.md#opening-1000-sqlite-drives)
+  try `http.sqlite_open_parallelism` of two or four. Values above one
+  require `require_distinct_sqlite_files` and independent local SQLite
+  drives. Use only SQLite snapshots or split stores with both providers
+  on SQLite, without failover, concurrent writes, delegation, writeback
+  or a disk cache. Each batch may use that many extra threads. The server
+  waits for every open in a batch before processing a shutdown signal or
+  starting the next batch. A failed start can still leave files, schema
+  changes and journal settings on any drive in that batch. Check startup
+  and shutdown times on your filesystem. Leave the default of one if
+  strict initialization order matters.
+- Pooled connections to databases in SQLite's default DELETE mode use
+  TRUNCATE for the lifetime of the connection. Instead of repeatedly
+  creating and removing a rollback journal, SQLite truncates the file
+  to zero on commit. An empty `-journal` file may remain after shutdown.
+  Leave journal management and crash recovery to SQLite. Dedicated
+  connections and existing WAL databases keep their usual journal mode.
+- Above 256 pooled SQLite connections, the server divides a 500 MiB page
+  cache target among them, with a minimum of 256 KiB per connection. For
+  2,000 connections this gives 256 KiB each. SQLite uses this as a hint.
+  Process memory also includes file metadata, network buffers, the runtime
+  and any configured block caches. A local mixed load with eight work
+  paths per drive reached 819 MiB sampled RSS in rollback mode and 883 MiB
+  with WAL. With 128 KiB files on three paths per drive, the median
+  samples after the workload reached 1,304 and 1,235 MiB respectively.
+  Monitor actual resident memory as the working set grows.
+- The optional `driver.storage.block_cache` applies to **each drive**.
+  For example, `{"max_bytes":1048576,"max_entries":16}` allows up to
+  1,000 MiB of cached payload across 1,000 drives, plus overhead.
+  In a [75% read test](request-performance.md#per-drive-block-cache)
+  with WAL it used 341 MiB more resident memory at the end of the
+  workload. GET p99 fell from 21.5 to 9.44 ms while overall p99 rose.
+  Check both latency and available memory before enabling it.
+- On local storage, try `http.sqlite_wal: true` for higher write throughput.
+  Enabling it persists across restarts, including for files opened before a
+  later startup failure. Setting it back to false leaves WAL enabled on disk.
+  Both modes use `synchronous=FULL`. When databases outnumber workers the
+  server staggers checkpoints by database path. With up to 256 connections
+  the threshold is 600–999 WAL pages per database. It scales down with the
+  cache budget to 96–159 pages at 2,000 connections. Long-lived transactions can prevent
+  checkpoints and allow the WAL to grow further. Budget separately for the
+  databases, sidecars, immutable blocks and backups. Keep each database with
+  its sidecars and follow the [cold backup procedure](#backup-and-restore-sqlite-backed-drives).
+  For measurements and the load test, see [request performance](request-performance.md).
+- Leave `http.drives[].sqlite_block_page_bytes` unset for the mixed load.
+  For a **new** drive with many large concurrent PUTs,
+  [test 16384-byte pages](request-performance.md#sqlite-block-pages-with-32-writers)
+  on that drive alone. This setting goes beside `driver`. It leaves
+  metadata, snapshots, storage chunk size and other drives unchanged.
+  Larger pages can use more space. While set, the checkpoint threshold
+  for this block database also stays within 4 MiB of page data. The
+  actual WAL can be larger. SQLite keeps the layout even if the option
+  is removed. An incompatible existing database fails to open. Changing
+  the option cannot migrate files. To revert a configuration change,
+  restore the matching value or omit the option.
+- Size SQLite block databases for cumulative writes. Deleting a file or
+  replacing it removes the old path or layout from the live namespace.
+  Its immutable blocks can still occupy the database. SQLite split stores
+  currently have no automatic reclamation. In the [storage audit](request-performance.md#storage-after-deletes),
+  154 MB of live files occupied 1.71 GB of databases after 72 cycles of
+  different-size writes, reads and deletes per client. At 216 cycles
+  that rose to 4.57 GB for the same live data.
+- For whole-file PUTs, multiply successful PUTs/s by their mean byte
+  length to estimate payload growth. The 34-second mixed run averaged
+  6,287 PUTs/s at 18.8 KiB each, about 121 MB/s. **If sustained for an
+  hour, that would add roughly 436 GB of payload** before database
+  overhead, incomplete uploads and temporary journals. This is an
+  extrapolation. Measure the production write mix and available space
+  before sizing a host. Include sidecars in disk monitoring. Checkpointing
+  WAL does not reclaim stored blocks. For dedicated unversioned split
+  stores, see [making a compact copy offline](#making-a-compact-copy-offline).
+- To contain growth on a drive with a dedicated SQLite block store,
+  put `"sqlite_block_max_bytes": 10737418240` beside its `driver` for
+  a 10 GiB ceiling. Omit the key for SQLite's usual limit. Either
+  journal mode works. The setting enables pooled connections for that
+  drive. On every open the server sets `max_page_count`, rounding down
+  to whole pages and respecting SQLite's own maximum. Include room for
+  the schema and indexes. An existing database larger than the ceiling
+  fails to open. Restart with a larger value to raise the ceiling.
+  DELETE does not free old blocks. Changing the value never shrinks
+  the database.
+- This ceiling applies only to the logical size of the block database
+  through this connection. Other processes and tools can still grow it.
+  Keep space for metadata, journals, the WAL and any writeback cache.
+  A large PUT can store some blocks before a later batch fails. Use
+  filesystem quotas or separate volumes for hard limits on total space.
+- A SQLite block insert, single-writer publication or snapshot save that
+  returns `SQLITE_FULL` reports `ENOSPC` (HTTP 507). A healthy lease and
+  a successful readiness probe can coexist with a full block database.
+  Monitor free space directly. A full metadata database can also prevent
+  a lease renewal or release. Leave room for those writes during shutdown.
+
+#### Generate a 1,000-drive HTTP configuration
+
+This example writes a new `fleet.json` in the current directory. It
+selects WAL for **new local databases**. Check the journal and backup
+requirements above before using it. The script only writes configuration.
+It creates no credentials, directories or databases.
+
+```sh
+python3 -I - <<'PY'
+import json
+from pathlib import Path
+
+drives = []
+for i in range(1000):
+    name = f"drive-{i:04}"
+    storage = {
+        "metadata": {"kind": "sqlite", "path": f"/var/lib/mount-rs/{name}-meta.db"},
+        "blocks": {"kind": "sqlite", "path": f"/var/lib/mount-rs/{name}-blocks.db"},
+    }
+    drives.append({
+        "id": name,
+        "token": {"file": f"/etc/mount-rs/tokens/{name}"},
+        "driver": {"kind": "splitstore", "storage": storage},
+    })
+
+http = {
+    "host": "127.0.0.1", "port": 8080,
+    "require_distinct_tokens": True, "require_distinct_sqlite_files": True,
+    "max_connections": 1024, "sqlite_wal": True,
+    "drives": drives,
+}
+with Path("fleet.json").open("x") as output:
+    json.dump({"version": 1, "http": http}, output, indent=2)
+PY
+mount-rs validate-config --config fleet.json
+```
+
+Provision a distinct [token file](#provisioning) for each drive, from
+`drive-0000` through `drive-0999`. Keep each client's mapping stable across
+changes to the fleet. Reassigning a number would give the new holder the
+previous drive's contents. The service needs read access to the token
+files and write access to its private data directory. Validation checks
+the configuration. Startup verifies the files, tokens and storage.
+
+### Other limits
 
 - **Connections.** At most `max_connections` (256). Each uses a file
   descriptor; each open download or upload uses more inside the storage layer.
@@ -926,8 +1207,10 @@ after a kill is up to one full lifetime.
   roughly twice the budget, because the drive copies the data while
   publishing it; plan for about 64 MiB with the defaults. Uploads beyond the
   budget wait in arrival order, and fail with 504 if the wait exceeds the
-  request timeout. With the defaults, four uploads at a time are received;
-  raise the budget if consumers upload many files in parallel.
+  request timeout. By default the budget fits four simultaneous 8 MiB
+  buffers. Smaller declared bodies reserve only their length rounded
+  up to the next KiB, with a minimum of one KiB. A thousand declared
+  4 KiB requests need about 4 MiB of this budget.
 - **Large uploads.** A split-store drive stores a streamed upload's blocks as
   they arrive and publishes the file once, so throughput and memory do not
   grow with the file. Measured on a SQLite split-store drive on one Mac,
@@ -936,9 +1219,12 @@ after a kill is up to one full lifetime.
   as the file grew), and at 275 MiB/s with 1 MiB chunks. Larger chunks are
   still faster for drives that hold mostly large files, because each block
   costs a put. Other drives write a streamed upload through a file handle to
-  a temporary file. Block reconciliation keeps an in-progress upload's
-  blocks; an abandoned upload's blocks are reclaimed like any other
-  unreferenced block.
+  a temporary file. Providers that support block reconciliation protect
+  in-progress uploads during a pass. The SQLite block provider has no
+  reconciliation pass. Budget space for **all bytes written**, including
+  abandoned uploads, overwrites and files later deleted, plus database and
+  journal overhead. Monitor free space and the main databases as well as
+  WAL files. Checkpointing alone cannot reclaim unreferenced block rows.
 - **Listing memory.** A listing is built in memory, up to `max_response_bytes`
   per request, and is not covered by the upload budget. Gzip compression runs
   on at most four listings at a time; waiting requests keep their listing in
@@ -947,13 +1233,24 @@ after a kill is up to one full lifetime.
   directories concurrently. Measured on a SQLite split-store drive, listing a
   100,000-entry directory took 16 ms and produced 6.8 MB of JSON; the entries
   and their JSON are held together while the response is built, so budget
-  about 15-20 MB for each such listing in flight. A paginated listing
-  (`?limit=N`) sends less but does not cost less: each page enumerates the
-  whole directory and keeps its entries in memory while it picks the page,
-  so reading a directory of E entries in pages of N costs E/N enumerations.
-  Pagination is for bounding response size, not server work.
-- **Download memory.** About two chunks of `read_chunk_bytes` per active
-  download.
+  about 15-20 MB for each such listing in flight. With `?limit=N`,
+  memory, SQLite snapshot and split-store drives scan the names and
+  build at most N entries per page. Allow space for up to one reference
+  per name during selection. Other drivers may still build the entire
+  listing each time. Prefer [larger pages](request-performance.md#walking-a-directory-in-pages)
+  when the response budget permits.
+- **Download memory.** A small full GET on a split store with an
+  exclusive owner, a trusted heartbeat and `noatime` can return one
+  buffer up to `read_chunk_bytes` long. The server finishes reading the
+  file before sending the headers. See [one-frame reads](request-performance.md#one-frame-reads).
+  For streamed responses, allow for two queued chunks, a pending send and
+  the read buffer per stream, plus transport buffers. A short range uses
+  a buffer no larger than the selected length. The final chunk waits for
+  the file to close. A storage read or close that exceeds
+  `request_timeout_ms` fails the body. Even after a disconnect a pending
+  close counts against the download limit. This bounds retained handles
+  across all drives and HTTP/2 streams. Check pending storage work if
+  GETs time out while HEAD and other operations still work.
 - **Throughput.** One process, one writer per drive. Capacity is added by
   putting drives in separate processes, not by adding replicas of one drive.
 - **Forwarding clusters.** Put drives on different owners to add write
@@ -1014,6 +1311,57 @@ Notes:
   applies.
 - Drives on other providers (TiDB, PGlite, FoundationDB, object stores) are
   backed up with those systems' tools; see the provider runbooks in `docs/`.
+
+### Making a compact copy offline
+
+The instructions here keep the SQLite format. See the [local journal
+guide](local-journal.md#import-a-stopped-sqlite-drive) to import a stopped
+SQLite drive into the journal format or reclaim space on a stopped journal.
+
+The [SQLite example](../examples/sqlite_compact_copy.rs) creates a new
+pair of databases containing the current metadata and only the immutable
+blocks referenced by that namespace. It leaves both originals in place.
+Disk usage increases until you retire a copy. Allow space for the
+output, transaction journal and a separate complete backup.
+
+Use it only on a trusted, **stopped** unversioned SQLite split store
+with a single writer and two dedicated local files on Unix. Exclude
+shared block stores, snapshots, clusters, concurrent or delegated
+writers, and stores with version history. The tool cannot discover
+other users of a shared store. It checks for unsupported metadata,
+active leases and sidecars, but cannot establish exclusive access
+to an arbitrary path. Keep every process that could open this drive
+stopped through verification and cutover.
+
+1. Shut down cleanly and take a full cold backup as above. If either
+   database still has a WAL, shared memory file or nonempty rollback
+   journal, stop here. Never delete sidecars to get past this check.
+2. From the repository root, supply a matching pair of regular files
+   and a **new** directory in an existing private parent. Run as the
+   service user, replacing these example paths.
+
+   ```sh
+   . ./scripts/cargo-shared-env.sh
+   ./scripts/cargo-shared build --release --locked -p mount-rs-core --example sqlite_compact_copy
+   "$CARGO_TARGET_DIR/release/examples/sqlite_compact_copy" \
+     /var/lib/mount-rs/drive-0000-meta.db \
+     /var/lib/mount-rs/drive-0000-blocks.db \
+     /var/lib/mount-rs/compact-0000
+   ```
+
+3. Require exit code zero and the JSON report. The example checks
+   SQLite structure, extent bounds and every copied block against
+   the original bytes. It preserves the journal modes, page sizes
+   and volume identity. Keep any configured `sqlite_block_page_bytes`
+   for the copy. It cannot detect pre-existing content corruption with
+   the correct length. Never use a partial result after a failure.
+4. To use the copy, configure **both** paths together, pointing to
+   `compact-0000/drive/meta.db` and `compact-0000/drive/blocks.db` in
+   the example. The command never switches traffic. Never run both
+   copies or promote this copy to concurrent mode. Start the server
+   with clients held back, check readiness, known files and access
+   controls, and retain the full backup. Switching back to an older
+   pair after accepting new writes would lose those writes.
 
 ## Clusters
 

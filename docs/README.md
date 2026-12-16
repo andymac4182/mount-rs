@@ -2,6 +2,10 @@
 
 - [Code architecture](code-architecture.md): workspace map, dependency direction
   and extension recipes.
+- [Request performance and reliability](request-performance.md) traces the
+  data paths, records local measurements and prioritises follow-up tests.
+- [Local journals](local-journal.md) covers a single-host storage option,
+  the 1,000-drive configuration, page reuse, recovery, imports and compaction.
 - [macOS usage](macos-usage.md): native NFS mount, Finder path, and backend
   prerequisites.
 - [Storage composition and durability](../ARCHITECTURE.md): provider roles,

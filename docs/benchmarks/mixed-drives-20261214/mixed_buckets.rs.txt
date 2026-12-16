@@ -1,0 +1,119 @@
+//! In-process diagnostic. See the accompanying benchmark notes.
+use futures_core::Stream;
+use mount_rs_core::FsDriver;
+use mount_rs_memfs::MemoryFs;
+use mount_rs_s3::{S3RequestHead, S3Session};
+use std::{
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Instant,
+};
+use tokio::sync::Barrier;
+
+struct Body(Option<Vec<u8>>);
+
+impl Stream for Body {
+    type Item = Result<Vec<u8>, String>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(self.0.take().map(Ok))
+    }
+}
+
+async fn run(count: usize, cycles: usize, stream: bool, conditional: bool) {
+    let buckets = (0..count).map(|i| {
+        let fs: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
+        (format!("drive-{i:04}"), fs)
+    });
+    let session = Arc::new(S3Session::from_buckets(buckets));
+    let ready = Arc::new(Barrier::new(count + 1));
+    let start = Arc::new(Barrier::new(count + 1));
+    let mut clients = tokio::task::JoinSet::new();
+    for i in 0..count {
+        let ready = ready.clone();
+        let start = start.clone();
+        let session = session.clone();
+        clients.spawn(async move {
+            let mut times = Vec::with_capacity(cycles);
+            let mut bytes = vec![0u8; 4096];
+            bytes[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let paths: Vec<_> = (0..8)
+                .map(|slot| format!("/drive-{i:04}/work-{slot}"))
+                .collect();
+            ready.wait().await;
+            start.wait().await;
+            for cycle in 0..cycles {
+                let tick = Instant::now();
+                let path = &paths[cycle % 8];
+                bytes[8..16].copy_from_slice(&(cycle as u64).to_le_bytes());
+                let mut head =
+                    S3RequestHead::new("PUT", path).with_header("content-length", "4096");
+                if conditional {
+                    head = head.with_header("if-none-match", "*");
+                }
+                let status = if stream {
+                    session
+                        .handle_request_stream(head, Box::pin(Body(Some(bytes.clone()))))
+                        .await
+                        .status
+                } else {
+                    session.handle_request(head, bytes.clone()).await.status
+                };
+                assert_eq!(status, 200);
+                let got = session
+                    .handle_request(S3RequestHead::new("GET", path), Vec::new())
+                    .await;
+                assert_eq!(got.status, 200);
+                assert_eq!(got.body, bytes);
+                let deleted = session
+                    .handle_request(S3RequestHead::new("DELETE", path), Vec::new())
+                    .await;
+                assert_eq!(deleted.status, 204);
+                times.push(tick.elapsed().as_nanos() as u64);
+                tokio::task::yield_now().await;
+            }
+            times
+        });
+    }
+    ready.wait().await;
+    let begin = Instant::now();
+    start.wait().await;
+    let mut times = Vec::with_capacity(count * cycles);
+    while let Some(client) = clients.join_next().await {
+        times.extend(client.unwrap());
+    }
+    let elapsed = begin.elapsed().as_nanos();
+    let ops = count * cycles * 3;
+    assert_eq!(times.len(), count * cycles);
+    let stats = session.stats().await;
+    assert_eq!(stats.requests as usize, ops);
+    assert_eq!(stats.replies as usize, ops);
+    assert_eq!(stats.errors, 0);
+    for i in 0..count {
+        for slot in 0..8 {
+            let path = format!("/drive-{i:04}/work-{slot}");
+            assert_eq!(
+                session
+                    .handle_request(S3RequestHead::new("GET", path), Vec::new())
+                    .await
+                    .status,
+                404
+            );
+        }
+    }
+    session.close().await.unwrap();
+    times.sort_unstable();
+    let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+    println!("{count} {cycles} {stream} {conditional} {ops} {elapsed} {p99}");
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 8)]
+async fn main() {
+    let quick = std::env::args().nth(1).is_some_and(|s| s == "check");
+    for (count, cycles) in [(1, 4096), (32, 512), (1000, 16)] {
+        for (stream, conditional) in [(false, false), (true, false), (true, true)] {
+            run(count, if quick { 8 } else { cycles }, stream, conditional).await;
+        }
+    }
+}

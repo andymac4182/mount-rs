@@ -1,0 +1,5 @@
+suite,pairs,denials,restart_denials,extra_puts,extra_reopened,clients,cycles,reads_per_cycle,workers,journal,existing_wal,operations,seconds,iops,p50_us,p99_us,max_us,put_p99_us,get_p99_us,delete_p99_us,active_s,active_min,active_max,active_ops,active_iops,startup_s,setup_s,pre_measurement_s,shutdown_s,rss_kib,threads,reopened,restart_s,reclose_s
+pair4,12,36,36,8,2,4,4,1,,wal,False,48,0.033606167,1428.309,1921,6325,6325,6325,3216,2743,,,,,,0.0637,0.0408,0.0441,0.0319,19156,20,4,0.0173,0.0316
+pair1000,999000,2997000,2997000,128,32,1000,4,1,,wal,False,12000,2.38514021,5031.151,178086,458738,648037,502688,158583,387787,,,,,,11.6085,3.9112,30.3014,4.7988,827860,80,1000,3.3429,2.9901
+mac4,12,36,36,8,2,4,4,1,,wal,False,48,0.008207042,5848.636,348,2226,2226,2226,348,629,,,,,,0.0592,0.0155,0.0179,0.0189,21456,27,4,0.0152,0.0106
+mac1000,999000,2997000,2997000,128,32,1000,4,1,,wal,False,12000,0.799198958,15015.035,59045,166168,236392,199416,13347,129341,,,,,,2.7809,1.2233,27.1924,1.8525,807856,31,1000,1.2303,1.2403

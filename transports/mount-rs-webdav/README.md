@@ -18,6 +18,10 @@ body chunk, matching the pinned oracle: a request-body failure may therefore
 leave the bytes already written, and this transport does not claim atomic PUT
 publication. Regular-file GET responses are streamed with positional reads
 and are closed on completion or connection shutdown.
+On chunked and memory-backed drives that implement `pin_read_version`,
+a GET retains the version used for its headers through the last range
+read. That version may already contain a partial WebDAV PUT if a writer
+was in progress when the GET started.
 When a driver advertises `Capabilities::durable_writes`, every successful
 filesystem mutation awaits that driver's `syncfs` barrier before WebDAV
 acknowledges it; an unsupported or failed barrier is returned as a request
@@ -32,6 +36,14 @@ that need shared-resource write coordination must use a WebDAV write lock and
 submit its token through `If`; the concurrent lock regression verifies that
 unsubmitted writes are rejected together. This is a supported-scope boundary,
 not a claim of linearizable ordering or durable locks.
+
+`COPY` and `MOVE` reject an overwrite that would remove the source
+or one of its parent collections. Collection checks reject ambiguous
+paths through directory links, including some otherwise disjoint paths.
+Use direct paths. When the driver supports atomic rename, moving
+a file over a file replaces the destination in a single rename.
+COPY, collection replacement and drivers without atomic rename
+can still fail after removing the destination.
 
 The HTTP integration tests bind an ephemeral loopback TCP socket and run as an
 ordinary user on both macOS and Linux. They are protocol tests; they do not

@@ -44,7 +44,15 @@ Phase-aligned host storage-driver counters measured 3,714 reads/sec and 4,116 wr
 
 Full coverage of a resulting fixed-size chunk now skips the old data read, including short EOF chunks. Partial boundary chunks retain old reads. The regression failed first (one get instead of zero), then 52 chunked tests passed; the extended 12 KiB cross-chunk case preserves both 2 KiB edges and expects exactly two old gets.
 
-The Unix catalog now reuses eight connections, queries fresh grant/policy data on every authorization, and checks backing-file identity before and after the operation. There is no permission TTL cache. New tests cover connection reuse, external revocation and replacement rejection. Non-Unix retains fresh connections. The SQLite trace registry also prunes expired weak entries when registering connections, preventing unsampled open/close cycles from accumulating entries.
+The Unix catalog used eight connections for these measurements. It now
+uses a single owner per open catalog. Requests already queued together
+can share a fresh query, with backing file identity checked before and
+after it. See [catalog freshness](zero-allocation-metadata.md). Each
+authorization evaluates the current grants and policy. Tests cover
+connection reuse, external revocation and replacement rejection. Non-Unix
+retains fresh connections. The SQLite trace registry also prunes expired
+weak entries when registering connections, preventing unsampled
+open/close cycles from accumulating entries.
 
 The same Q100 SQLite workload after the overwrite and catalog fixes passed with 100 freshly verified files and zero errors:
 

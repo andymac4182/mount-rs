@@ -11,6 +11,25 @@ The crate supports the core object operations, ListObjectsV2, ranges and HTTP
 conditionals, copy, DeleteObjects, and multipart create/upload/list/complete/
 abort using the driver's reserved `.mountx-multipart` staging tree.
 
+A regular object GET with a body evaluates conditions and ranges on
+the same open handle that supplies its bytes. The chunked and memory
+drivers retain that file version while the response is read. Other
+drivers keep their own handle semantics.
+
+A buffered `GET` returns `500 InternalError` if storage ends before the
+requested object or byte range is complete. A streaming caller receives
+`UnexpectedEof` after the available bytes. The HTTP adapter closes a
+truncated response, even if its success headers have already been sent.
+
+For operations that collect a request body before dispatch, the HTTP
+gateway limits the sum of buffered input bytes across the session and
+its clones to `max_body_bytes` (512 MiB by default). A single request
+over the limit gets `EntityTooLarge`. When concurrent requests exhaust
+the shared budget a new piece of input can fail with `SlowDown`.
+The charge lasts until dispatch completes or the request is dropped.
+This measures incoming bytes, excluding allocator slack, decoding,
+responses and buffers already supplied to the in-process API.
+
 Streaming PUT, multipart part replacement, and multipart completion publish
 through private staging files and an atomic rename, so a failed integrity check,
 cancelled request, or part read does not replace an existing object. Drivers
@@ -20,6 +39,23 @@ staging buffer is bounded by `read_chunk_bytes`.
 CopyObject uses the same bounded, cross-driver staging path and atomic
 publication contract, so large copies do not accumulate the source object in
 memory and failed copies do not replace an existing destination.
+The opened source must match the size and ETag checked before copying.
+The gateway also checks the opened parts against the requested ETags
+during multipart completion. A mismatch returns `OperationAborted`.
+If the driver fails to close a new finalization marker or the caller
+cancels that wait, the gateway attempts to remove its marker so that a
+later completion or abort can retry.
+
+Within a session and its clones, writers to the same driver instance and
+path take turns publishing the object. A streamed conditional PUT checks
+the key before receiving the body and checks it again under that guard
+before rename. A slow upload does not reserve the key for its entire
+duration. This coordination includes ordinary PUT, delete, copy and
+multipart completion. It cannot coordinate separate sessions, separate
+driver instances or aliases through different filesystem paths. ETags
+derive from device, inode, size and the modification time in milliseconds.
+Equal-sized in-place changes within a timestamp tick can share a tag.
+
 ListObjectsV2 uses continuation-aware depth-first traversal with prefix pruning
 and retains at most one page plus one look-ahead candidate in memory; empty
 directories and `/` delimiter common prefixes retain their S3 response shape.
@@ -28,6 +64,14 @@ Multipart and temporary streaming staging are bounded by
 after `multipart_staging_ttl_ms` (24 hours by default) when the driver advertises
 timestamp support. Drivers without usable timestamps retain the quota bound and
 explicit cleanup contract but are not reaped based on an unavailable mtime.
+The limit counts logical bytes. Concurrent uploads using the same driver
+instance share a reservation counter, including across bucket aliases of
+that instance. Writes reserve space before sending bytes to storage. A
+successful publication to a public key or confirmed removal of its
+temporary file releases the reservation. Replaced parts, removed manifests
+and failed cleanup may count until all overlapping uploads finish and the
+next upload scans staging again. Leave room to assemble the new object
+alongside its parts. Separate sessions do not share this counter.
 Capacity failures return `SlowDown`; `DeleteObjects` removes the corresponding
 backing staging tree or returns an error instead of reporting an unperformed
 deletion.

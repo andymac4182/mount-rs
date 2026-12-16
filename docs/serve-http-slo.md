@@ -22,18 +22,17 @@ it writes one line per request to stderr (status, duration, route template,
 byte counts, request id), and with `http.metrics` it serves counters and a
 duration histogram in the Prometheus text format on a loopback listener of
 its own. Both are off by default. The runbook's "Observability" section
-describes them. The server's figures cover what the server did; a request
-that never reached it (refused by the proxy, lost on the way, turned away
-at `max_connections`) is in none of them, so the reverse proxy stays the
-source for what clients experienced. Every indicator below is measured at
-one of these places:
+describes them. The listener reports sockets refused at `max_connections`
+on stderr, before HTTP processing. Requests lost in transit or refused by
+the proxy never reach the server. Use the proxy to measure what clients
+experienced.
 
 | Source | Gives |
 | --- | --- |
 | The reverse proxy or load balancer | Per-request status, method, path, upstream response time, bytes |
 | The server's metrics (`http.metrics`) | Requests by route template, method and status class; a duration histogram by route template; requests in flight; body bytes; readiness per drive |
 | A probe (load balancer health check or blackbox prober) | `/healthz` and `/readyz` status over time; a synthetic read-after-write |
-| The service manager and process stderr | Exits, restarts, `http_accept_failed` lines, `mount_cache_stats` lines if enabled |
+| The service manager and process stderr | Exits, restarts, `http_accept_failed`, `http_connection_limit` and optional `mount_cache_stats` lines |
 
 ## Service-level indicators
 
@@ -49,7 +48,8 @@ Classifying a request from the proxy log:
 
 | Status seen by the client | Counts as | Reason |
 | --- | --- | --- |
-| `2xx`, `304`, `206` | Good | |
+| Complete `2xx` responses and `304` | Good | A complete `206` includes all bytes of the selected range |
+| File `GET` cut short by the upstream after `200` or `206` | Bad | A storage failure or read timeout can occur after the headers went out |
 | `400`, `401`, `403`, `404`, `405`, `406`, `409`, `412`, `413`, `414`, `416`, `501` | Good (the service answered correctly) | The contract defines these as caller-correctable. Track `401` and `413` separately as signals, as the runbook's alert table does. |
 | `500`, `504` | Bad | Storage or server failure; request timeout |
 | `503` | Bad | A drive failed closed (`ESTALE`), contention (`EAGAIN`/`EBUSY`), or shutdown |
@@ -61,6 +61,15 @@ Notes:
 
 - Exclude `/healthz` and `/readyz` from request availability; they are
   probes.
+- For file downloads compare the upstream body length with its declared
+  `Content-Length` before any proxy transformation. Track client disconnects
+  separately. A `HEAD` response intentionally has no body.
+- Investigate increases in `mount_rs_http_downloads_total{outcome!="complete"}`.
+  The counter covers file GETs with a declared length and `200` or `206`
+  headers. A `timed_out` or `body_error` result means the HTTP body
+  consumer saw an error. An `incomplete` result can also mean a disconnect
+  or shutdown. Join the [access log](serve-http-runbook.md#access-log)
+  with the proxy's observations by request ID before assigning a cause.
 - The proxy log has the drive id in the path (`/v1/drives/<id>/...`), so
   availability can be split per drive. The server gives no per-drive figure.
 - `/readyz` has limits the runbook states plainly: the probe does no I/O;
@@ -269,8 +278,8 @@ table, or follow from it.
 | Trace headers in responses | **Not implemented** | |
 | Time spent in storage per request | **Not implemented** | Storage-side metrics |
 | Lease renewal latency or margin before a drive fails closed | **Not implemented.** The only signal is `/readyz` turning `503` after the fact | Monitor the metadata store's latency directly |
-| Health of `sqlite`-kind and `host` drives | Partly. `/readyz`, and `mount_rs_http_drive_ready` per drive with `http.metrics`, follow whether the database file or root directory can be opened, and a `sqlite` drive's last save. Not whether a `host` drive can be written. A `memory` drive has nothing to lose | Synthetic read-after-write |
-| Current connection count against `max_connections` | **Not implemented** | Count upstream connections at the proxy or on the host |
+| Health of `sqlite` and `host` drives | `/readyz` and the per-drive `mount_rs_http_drive_ready` metric track readable database paths, the latest snapshot save and whether host directories can be opened. A host directory can pass this check even when writes fail. | Synthetic read-after-write |
+| Current connection count against `max_connections` | `http_connection_limit` on stderr gives cumulative rejections. There is no current-count gauge. | Count upstream connections at the proxy or on the host |
 | Upload memory budget in use; requests waiting for it | **Not implemented.** Saturation shows only as `504` on uploads | Watch upload `504`s and upload concurrency at the proxy |
 | Per-drive figures | Readiness only: `mount_rs_http_drive_ready{drive=...}` with `http.metrics`. Request counts and durations are **not** split by drive | Split the proxy log by the drive id in the path, or the access log by its `drive` field |
 | Access-log lines lost | Available with `http.metrics` and `"access_log": true`: `mount_rs_http_access_log_dropped_lines_total` | |
@@ -325,7 +334,7 @@ metadata and block databases together, start the service.
 | Copying the SQLite files while the service runs | **Not qualified.** The metadata and block databases are one unit and must be consistent with each other; the runbook says a mismatched pair produces missing-block or hash-mismatch errors. It also notes that a copy taken from a running process carries a live lease, so a start from it first waits for the lease to expire. |
 | SQLite's online backup API, `VACUUM INTO`, or `sqlite3 .backup` against a live drive | **Not tested.** Each could give a consistent copy of one database; nothing coordinates the pair. |
 | A filesystem or volume snapshot taken while the service runs | **Not tested.** The runbook accepts a snapshot only "while the process is stopped". |
-| A backup through the API (listing and downloading every file) | **Not qualified as a backup.** Downloads are not snapshot-isolated, listings fail above the entry limit and a paginated listing is not a snapshot either, and there is no change feed. It yields a file-level copy with no consistent point in time. |
+| A backup through the API (listing and downloading every file) | **Not qualified as a backup.** The split store can retain a version for one file GET. Listings and separate downloads have no shared point in time. Listings can fail above the entry limit and there is no change feed. |
 | Drives on TiDB, PGlite, FoundationDB or object stores | **No procedure in this repository for `serve-http`.** The runbook defers to those systems' own tools. The same pairing concern applies in principle: a metadata store restored to a point in time must still find every block it references in the block store. Whether a given provider pair tolerates a metadata restore without a matching block restore was not examined here. |
 | Point-in-time recovery, incremental backup, continuous replication to a standby | **Not implemented** in `mount-rs`. |
 

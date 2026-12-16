@@ -1,0 +1,15 @@
+label,version,clients,setup_width,cycles,mode,first_failure_stage,first_error
+sdkbase32-1-head,sdkhead,32,32,64,dedicated,sign-in,Authentication
+sdkbase128-1-head,sdkhead,128,128,24,dedicated,sign-in,Authentication
+sdkbase256-1-head,sdkhead,256,256,16,dedicated,sign-in,Authentication
+sdkbase1000-1-head,sdkhead,1000,1000,4,dedicated,sign-in,Authentication
+sdkramp128-1-head,sdkhead,128,2,4,dedicated,write,Eio
+sdkramp256-1-head,sdkhead,256,2,4,dedicated,neighbour checks,missing expected denial
+sdkramp1000-1-head,sdkhead,1000,2,4,dedicated,neighbour checks,missing expected denial
+sdkretry128-1-head,sdkheadv2,128,2,16,dedicated,write,Eio
+sdkretry256-1-head,sdkheadv2,256,2,8,dedicated,neighbour checks,Transport
+sdkretry1000-1-head,sdkheadv2,1000,2,4,dedicated,neighbour checks,Transport
+sdksurge32-1-head,sdkheadv2,32,32,64,dedicated,sign-in,Authentication
+sdksurge128-1-head,sdkheadv2,128,128,24,dedicated,sign-in,Authentication
+sdksurge256-1-head,sdkheadv2,256,256,16,dedicated,sign-in,Authentication
+sdksurge1000-1-head,sdkheadv2,1000,1000,4,dedicated,sign-in,Authentication

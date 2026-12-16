@@ -319,9 +319,12 @@ A file's `GET`, `HEAD` and `PUT` responses carry an `ETag`. On a split-store
 drive the tag is derived from the file's content: it changes whenever the
 bytes change, including a rewrite of the same size within the same
 millisecond, it stays the same for metadata changes, links and renames, and
-it is the same after a restart and from every node of a cluster. On other
-drives it is derived from the file's metadata and changes when the file's
-size or modification time does, which has a resolution of a millisecond.
+it is the same after a restart and from every node of a cluster.
+MemoryFs and PersistedFs cache a SHA-256 tag on each version of a
+file. The first tag lookup hashes the bytes outside the filesystem
+lock. A download keeps the tag for the bytes it pinned. Drivers
+without content tags fall back to metadata. A same-size rewrite
+can then go undetected within one timestamp tick.
 Treat tags as opaque. Directories have no tag.
 
 | Header | On `GET`, `HEAD` | On `PUT`, `DELETE` |
@@ -339,21 +342,64 @@ Checking and publishing are one step with respect to every other `PUT` and
 `If-Match` and the same tag exactly one succeeds. Writers that reach the
 drive another way, such as a mount, are not covered.
 
-**Downloads are not snapshot-isolated.** A `GET` that overlaps a `PUT`,
-`truncate` or `DELETE` of the same file can return a mixture of old and new
-bytes, or a body shorter than `Content-Length`. If you need a consistent copy,
-check that the received length equals `Content-Length`, and re-read when the
-file may have been replaced meanwhile (compare `size` and `mtime_ms` from
-`stat` before and after the download). Writers that publish under a new name
-and never modify a published file avoid the problem.
+**One version per file GET.** On the chunked split store, MemoryFs and
+its persisted wrappers, the server selects one version before
+evaluating conditions and ranges. The length, tag and
+successful body refer to that version even if a writer replaces,
+truncates or unlinks the file during transfer. The split store keeps
+the inode and its immutable block references. Local block reconciliation,
+where supported, counts them as live through close or abandonment.
+MemoryFs shares the old buffer until the last reader lets it go. Slow
+readers can therefore retain storage. The download does not extend a
+lease, prevent fencing or protect blocks against external removal.
 
-A client that stops reading a download for longer than the request timeout is
-disconnected.
+For an unconditional full GET that fits in one read chunk, a driver can
+return the bytes, length and tag together through
+`FsDriver::read_file_snapshot`. The split store uses this path for
+regular files under an exclusive owner with a trusted heartbeat and
+`noatime`. It holds off block reclamation until the read finishes. It
+uses a download slot and the request deadline, and finishes storage
+work before sending headers. A failed read can therefore return an
+HTTP error directly. Larger downloads, ranges and conditional requests
+still use an open handle.
+
+A file HEAD on the split store obtains the length and content tag from
+one lookup without opening a download. The same lookup checks write
+preconditions. Drivers offering independent content tags should implement
+`FsDriver::stat_with_content_tag` to return them with the matching stats.
+
+Drivers without `FileHandle::pin_read_version` keep their normal open
+handle semantics. In-place writes on those drivers can mix old and new
+bytes in one response even when the length matches. Publish immutable
+files under new names when you need consistent copies on those drives.
+Separate requests, including separate ranges, may select different
+versions. Use `If-Match` with the split-store tag to resume a download.
+
+During a streamed download, the request timeout applies separately to each storage
+read, closing the file and waiting for the client to take another chunk.
+The server releases the final chunk only after the handle closes. If a read
+or close fails or times out after headers, the response body fails. The client
+may already have received `200` or `206` and must check the complete transfer.
+For an empty file or a `304` the close finishes before the response starts.
+A pending close keeps its download slot even after a disconnect or timeout.
+This bounds cleanup work when storage is slow. The limit applies across all
+drives, including multiplexed requests. `HEAD` does not use a download slot.
+A client that stops reading for longer than the timeout is disconnected.
+An access log can implement `AccessLog::record_download` to receive the
+declared length and [body outcome](../../docs/serve-http-runbook.md#access-log)
+for file GETs. The default forwards each such record to `record`.
 
 `HEAD` returns the headers `GET` would return and no body, including for error
 responses.
 
 ### Writing with PUT
+
+The atomicity guarantees below apply to regular paths. The chunked
+filesystem also stages a streamed upload through a symbolic link,
+preserving the link and publishing the target at commit. A driver
+without streamed replacement can update a link target in place.
+Opening that target can truncate it. A failed upload through such
+a link can leave an empty file or a prefix of the new data.
 
 - **Atomic.** The server receives the whole body, then publishes it in one
   step. Readers see the old content or the new content, never a prefix. A
@@ -363,7 +409,20 @@ responses.
   published at all.
 - **Lost response means unknown outcome.** After a `504`, a `500` or a dropped
   connection on `PUT`, the file has either the old content or the complete new
-  content. Read it back, or send the `PUT` again, before assuming either.
+  content. Check the path before retrying. If a concurrent change must
+  survive, use a conditional request.
+- **Disconnect during publication.** The server keeps waiting for
+  a submitted change, including a streamed commit, temporary file
+  rename or a handle write that publishes metadata. It retains the
+  original deadline, path lock and upload reservation. The driver can learn the
+  result even when the client has gone. A disconnect while receiving
+  a body or waiting for the path lock still cancels the request.
+  For split stores and persisted snapshots, a pending handle write
+  finishes only the current call. Other blocked staging writes cancel
+  promptly. No further body data is written. Cleanup still runs.
+  If the actual deadline expires with the result unknown, a
+  split-store drive can still fail closed. Check `/readyz` before
+  trying another mutation.
 - **Durable before `200`.** A `200` means the content is durable. You do not
   need to call `sync` after a successful `PUT`. Two operator choices change
   this: a drive on memory storage is volatile, and a split-store drive with
@@ -375,14 +434,18 @@ responses.
 - **Concurrent PUTs.** Two overlapping `PUT`s to one path leave exactly one of
   the two bodies, never a mix. Without preconditions, which one is not
   defined. With `If-Match`, only a write based on the current tag succeeds.
+  Publication locks are specific to the drive and path. Writes to different
+  paths can still queue for upload memory or at the storage provider. See
+  the [concurrent write measurements](../../docs/request-performance.md#buffered-http-writes-sharing-one-drive).
 - **Parents.** The parent directory must exist (`404 ENOENT` otherwise). Use
   `mkdir` with `recursive: true` first.
 - **Target is a directory** (including the drive root). `409 EISDIR`.
 - **Size.** One request body, at most the server's upload limit (5 GiB by
-  default). A body up to the request limit (8 MiB by default) is received in
-  full and published in one step; a larger one is written to a hidden
-  temporary file as it arrives and renamed over the target once complete,
-  with the same guarantees. There is no ranged, resumable or multipart upload.
+  default). The server buffers a body up to the request limit
+  (8 MiB by default). For larger bodies it can stage blocks as
+  they arrive and publish them together or write a hidden temporary
+  file and rename it over the target. There is no ranged, resumable
+  or multipart upload.
 - **Send `Content-Length`.** A declared length above the upload limit is
   refused with `413` without storing anything. The server reads and drops up to
   64 MiB (or 5 seconds) of the refused body first, so a client that sends
@@ -390,10 +453,12 @@ responses.
   a connection reset; past that the connection is closed. The server also bounds the total upload
   bytes it buffers and admits uploads in arrival order; an upload without
   `Content-Length` reserves the full limit and waits longer under load.
-- **Time.** An upload up to the request limit, including waiting for buffer
-  space, must finish within the request timeout (30 s by default), or the
-  server answers `504`. A larger upload may take as long as it needs, but
-  each piece of its body must arrive within the request timeout of the last.
+- **Time.** For an upload with a declared size up to the request limit,
+  the request timeout (30 s by default) includes the wait for buffer space
+  and all work through response headers. For a larger upload or one
+  without `Content-Length`, the timeout applies separately to the wait for
+  space, receiving each piece, writing to storage and publishing the
+  result. A timeout returns `504`.
 - **Response.** `{"path":"/a/b","bytes":N}` where `N` is the body length,
   with the new file's `ETag`. Any request `Content-Type` is accepted and
   ignored. It is not stored.
@@ -520,14 +585,14 @@ What a walk through the pages guarantees, and what it does not:
 - A directory that is deleted during the walk answers `404` on the next
   page.
 
-What pagination does not change: the server still enumerates the whole
-directory for every page, so a directory with more entries than the
-directory entry limit still returns `413 EOVERFLOW`, with or without
-`limit`, and a page of a large directory costs the server about as much as
-the whole listing. Pagination bounds the size of each response, lifts the
-response-size limit for directories within the entry limit, and gives a
-stable order; it does not make very large directories cheap. Prefer a
-`limit` of a few thousand.
+The server checks the entry limit against the entire directory before
+filtering internal names or applying the cursor. A directory above
+that limit still returns `413 EOVERFLOW`. Memory, SQLite snapshot and
+split-store drives scan the names and build entries only for the
+requested page. Other drivers can use the default implementation of
+`FsDriver::readdir_page_bounded`, which selects a page from a complete
+bounded listing. Prefer a `limit` of a few thousand when it fits the
+response budget. This reduces repeated scans and round trips.
 
 With `Accept-Encoding: gzip`, listings of 1 KiB or more are returned with
 `Content-Encoding: gzip`. Without the header the response is plain JSON. All
@@ -539,23 +604,23 @@ route are never compressed.
 | Request | Idempotent | Retrying after a lost response |
 | --- | --- | --- |
 | `GET`, `HEAD` | Yes | Safe |
-| `PUT` | Yes | Safe. It can overwrite a newer write by another client, unless sent with `If-Match`; then a `412` on the retry may mean the first attempt succeeded |
-| `DELETE` | Effect yes, status no | A `404` on the retry means the first attempt succeeded |
+| `PUT` | Yes | Use `If-Match` to protect newer writes or `If-None-Match: *` to create only. After `412`, check the current version. |
+| `DELETE` | Effect yes, status no | A `404` means the path is absent. Use `If-Match` to avoid deleting a replacement. |
 | `mkdir`, `recursive: true` | Yes | Safe |
-| `mkdir`, non-recursive | No | `409 EEXIST` on the retry means the first attempt succeeded |
-| `rename` | No | `404 ENOENT` on the retry: check whether `to` exists |
-| `truncate` | Yes | Safe |
+| `mkdir`, non-recursive | No | After `409 EEXIST`, check what now occupies the path. |
+| `rename` | No | Check both `from` and `to` before retrying. |
+| `truncate` | Yes | Check for intervening writes first. |
 | `sync` | Yes | Safe |
 
-Rules:
+Idempotency assumes no intervening changes. Another writer can replace
+the file, create the directory or remove the path between two attempts.
 
-- Retry `503` and connection failures with exponential back-off and jitter.
-  Honour `Retry-After` when present.
-- After a `504`, a `500` or a dropped connection, the outcome of a mutating
-  call is unknown. A `PUT` was either fully published or not at all, never
-  partially: read the file back, or resend the `PUT`. For the other calls use
-  the table above.
-- Treat every `503` as retryable with back-off, whatever its code. A drive
+- After a `504`, a `500` or a dropped connection, the server may still
+  be finishing a submitted change. Check the result and use conditional
+  requests where available. Writes through symbolic links can leave
+  a partial result.
+- When a retry is safe, use exponential back-off with jitter for `503`
+  and connection failures. Honour `Retry-After` when present. A drive
   that stays at `503 ESTALE` needs the operator.
 - Do not retry `4xx` other than a `400 EIO` body-read failure.
 - `413`, `503 shutting down` and `504` close the connection. Open a new one.
@@ -598,11 +663,22 @@ Defaults; the operator can change them.
 | Listing `limit` | 1 to the directory entry limit | `400 EINVAL` |
 | Request time | 30 s | `504 ETIMEDOUT`, connection closed |
 | Idle keep-alive, time to send request headers | 30 s | Connection closed without a response |
+| Download waiting for a storage read or close | 30 s per operation | Response body fails after headers |
 | Download stalled by the client | 30 s without progress | Connection closed |
 | Concurrent connections | 256 | New connections closed without a response |
+| File download handles, including pending closes | Connection limit | A new GET waits for a slot within its request timeout |
+| Drive mutations during PUT, DELETE and `/ops`, including after a disconnect | Connection limit | A new publication waits for a separate slot within its request timeout |
 | Buffered upload bytes, all requests | 4 x request body limit | `PUT` waits in arrival order; counts against request time |
 | Download size | None | |
 | Drive id | 1-64 of `A-Z a-z 0-9 - _ .` | |
+
+Above 256 connections, up to eight accept loops share the limit.
+When all slots are busy, each loop can hold one socket for at most
+10 ms or the request timeout, whichever is shorter. This allows a
+replacement to take the slot of a connection that is closing.
+The server only starts HTTP processing once a slot is free.
+Otherwise it closes the socket without a response. Use staggered
+reconnects and leave spare capacity for probes.
 
 ## Not supported at launch
 
@@ -622,7 +698,7 @@ Defaults; the operator can change them.
 - Token expiry and revocation lists. A token is valid until the operator
   rotates it.
 - Change notifications, locking, and cross-request transactions.
-- Snapshot-isolated downloads.
+- A consistent snapshot across requests or on every driver.
 - Names beginning with `.mount-rs-upload.`.
 
 ## Sessions and handles

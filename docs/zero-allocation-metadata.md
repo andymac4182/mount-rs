@@ -6,7 +6,24 @@ Successful QUIC read/write request metadata encoding and decoding now allocate *
 
 The server also avoids owned session identity clones, per-request drive lookup keys, policy trees, grant vectors, temporary JSON-pointer strings and audit JSON trees. Allocator regressions measure zero for borrowed policy matching, claim lookup, audit serialization and unchanged catalog data selection. Changed catalogs and control/session setup allocate. Async scheduling, provider futures, transport buffers and payload ownership are outside those zero-allocation measurements.
 
-SQLite checks the backing identity and reads the authoritative revision and complete document bytes on every request. Only an exact revision AND byte match reuses the decoded Arc snapshot; same-revision changes, malformed documents and revocations are tested. This removes repeated catalog decoding without a freshness window.
+Every request requires a complete, authoritative catalog read that starts
+after the request arrives. On Unix one thread owns the SQLite connection
+per open catalog. Up to eight already queued requests can share a read,
+with backing file identity checks before and after. The owner never waits
+for more requests. An arrival during the read gets a new query, as does
+the first load after a write attempt or failed query. Other platforms
+open a fresh connection per operation. Reusing a decoded snapshot requires
+both its revision and its complete document bytes to match. Tests cover
+same-revision changes, malformed documents and revocations.
+
+For shared snapshots with at least 16 grants the dispatcher builds an
+ordered list of candidate grant IDs per Partition and Drive on first use.
+It reuses that list only for the same immutable snapshot. A changed catalog
+can allocate a new index. Authorization and the audit serializer both
+look up the candidates in the current request's snapshot and evaluate its
+policy, claims and Drive membership. The index holds no decisions about
+individual clients. Small catalogs and providers returning a fresh owned
+snapshot per request use a direct scan.
 
 ## Codec allocations per operation
 

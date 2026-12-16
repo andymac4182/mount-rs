@@ -19,9 +19,51 @@ Release `wire_profile`, uniform bytes 0..255, 1,000 iterations at 4 KiB. Prepara
 
 Read replies are 4,128 bytes instead of the historical 14,680-byte numeric JSON frame (71.9% reduction); typed write requests are 4,180 instead of 14,766 bytes for the measured metadata. The retained profile includes 64 KiB and 1 MiB sizes. At 1 MiB, binary read decode still allocates zero while JSON requests 135,266,560 allocation bytes. This is cumulative allocator traffic, not peak memory.
 
+## Small files
+
+With the `inline_file_io` capability, a whole-file `write` can carry
+`data_base64` instead of the legacy numeric `data` array. Sending both
+is invalid. The maximum decoded length is 8 KiB. An `open_read` request
+names a canonical path and always opens in mode `r`. A complete reply
+contains the base64 data under `complete`. Otherwise `more` contains a
+nonzero `handle` and `data_base64`. The maximum prefix is 8 KiB. Encoding
+uses the standard alphabet and padding. A read that fills the prefix
+needs another request to establish EOF. A short read can use a second
+local read to check for EOF before responding.
+
+Each operation passes normal catalog, identity, grant and definition
+checks. The audit log records `write` and `open_read` under their usual
+write and read permissions respectively. A continuing handle is tied to
+the session, drive and revision. Malformed replies invalidate the client
+connection. There is no automatic retry on the handle path. Existing
+clients still use normal opens, binary reads or writes, and close.
+
 ## Admission boundaries
 
-`RemoteServer::bind_with_transfer_limits` configures server-wide independent ingress and egress pools. Defaults are 1 GiB data and 64 MiB control in each direction, with 64 data and 32 control operations. Admission is fail fast before body allocation. Parsed generic data requests move from the reserved control lane to data admission. A per-connection cap admits at most 32 data operations after parsing headers; 40 transport streams provide control and Quinn stream-credit batching slack. This reserves capacity for normal saturated data workloads, not for a peer deliberately occupying every stream without sending headers. Response capacity is reserved before dispatch; owned queued response bytes hold the outbound charge until Quinn releases them. Generic JSON charges account conservatively for `Value` expansion.
+Independent global ingress and egress pools default to 1 GiB data and
+64 MiB control in each direction, with 64 data and 32 control operations.
+With `RemoteServer::bind` and `bind_with_options`, a validated header can
+wait up to five seconds for a global operation slot before body allocation.
+The explicit `bind_with_transfer_limits` entry point retains immediate
+rejection on saturation.
+Byte limits and the 32-data-stream limit per connection reject excess
+immediately. Waiting data streams count towards the per-connection limit.
+Forty transport streams allow room for renewal and batched stream credits.
+A peer that opens every stream without sending a header can still exhaust
+its own transport credit.
+
+Small JSON envelopes use control credit until the server knows the message
+kind. Before a parsed data request waits for a data slot, the server charges
+its decoded body to data and returns both control permits. An admission
+for up to 64 KiB of JSON retains the full JSON expansion allowance plus
+64 KiB for transient input bytes. Either supported byte encoding occupies
+at least one wire byte per decoded byte. Larger frames keep the 1 MiB
+transient allowance. Read buffers are charged separately on egress. An admission
+timeout drops the stream before dispatch. Response capacity is reserved
+before any operation starts. Hello, renewal and denial replies need at most
+1 KiB of JSON. The initial charge covers serialization and `Value` expansion.
+Once serialization finishes, the queued buffer retains a charge for its full
+allocated capacity until Quinn releases the last reference.
 
 Transport windows bound buffered but unconsumed stream data separately. Limits cover wire bodies, decoded control envelopes and queued responses; provider caches, provider-returned metadata, connection bookkeeping and transport windows are additional memory. These limits are not a whole-process RSS bound.
 

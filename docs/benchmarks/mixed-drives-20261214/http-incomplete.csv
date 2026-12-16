@@ -1,0 +1,4 @@
+suite,version,clients,cycles,files,payload_bytes,trial,drive,request,idle_us,error
+sustained delivered,head,1000,72,8,4096,1,122,GET work-1,,ChannelClosed
+sustained delivered,head,1000,72,8,4096,2,122,GET work-1,41372831,ChannelClosed
+sustained delivered,head,1000,72,8,4096,3,122,GET work-1,37151665,ChannelClosed

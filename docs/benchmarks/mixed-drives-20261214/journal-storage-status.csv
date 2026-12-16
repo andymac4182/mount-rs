@@ -1,0 +1,5 @@
+label,build,sha,component,per_file_limit,offset,acknowledged,pack_before,log_before,pack_after,log_after,failed_put,ready,read_before_restart,first_exit,reopened,verified_after_retry
+jfaultmapped,journalreuse,3c6a8aab50a23607cd52882ec3c18f8e7d6daa8c39b624129bd4b9aace5f374d,pack,65633,97,1,4101,61440,65633,65536,507,503,500,1,4,2
+jfaultmapped,journalreuse,3c6a8aab50a23607cd52882ec3c18f8e7d6daa8c39b624129bd4b9aace5f374d,metadata,65633,97,1,4101,61440,8392,65633,507,503,500,1,4,2
+jfaultpubmapped,journalreuse,3c6a8aab50a23607cd52882ec3c18f8e7d6daa8c39b624129bd4b9aace5f374d,metadata,65633,97,12,49352,65536,53448,65633,507,503,507,1,4,2
+jfaultpubmappedlast,journalreuse,3c6a8aab50a23607cd52882ec3c18f8e7d6daa8c39b624129bd4b9aace5f374d,metadata,69631,4095,12,49352,65536,53448,69631,507,503,507,1,4,2

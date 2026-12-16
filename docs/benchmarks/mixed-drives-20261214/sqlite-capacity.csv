@@ -1,0 +1,13 @@
+suite,trial,build,uncapped,wal,drives,workers,writer_count,bytes_per_put,cap_pages,http,block_rows_before,block_rows_after_failure,block_rows_after_retry,reopened_unchanged,reopened_new,independent_puts,wrong_token
+quotatestbefore,1,quota0,routes,False,32,8,32,131072,4,500,32,32,64,32,32,31,1
+quotatestbefore,2,quota0,routes,True,32,8,32,131072,4,500,32,32,64,32,32,31,1
+quotatestbefore,3,quota0,routes,True,32,8,32,131072,4,500,32,32,64,32,32,31,1
+quotatestbefore,4,quota0,routes,False,32,8,32,131072,4,500,32,32,64,32,32,31,1
+quotatestafter,1,quota1,routes,False,32,8,32,131072,4,507,32,32,64,32,32,31,1
+quotatestafter,2,quota1,routes,True,32,8,32,131072,4,507,32,32,64,32,32,31,1
+quotatestafter,3,quota1,routes,True,32,8,32,131072,4,507,32,32,64,32,32,31,1
+quotatestafter,4,quota1,routes,False,32,8,32,131072,4,507,32,32,64,32,32,31,1
+quotatestlarge,1,quota1,fleet,False,1000,8,32,131072,4,507,32,32,64,32,32,999,1
+quotatestlarge,2,quota1,fleet,True,1000,8,32,131072,4,507,32,32,64,32,32,999,1
+quotatestlarge,3,quota1,fleet,True,1000,8,32,131072,4,507,32,32,64,32,32,999,1
+quotatestlarge,4,quota1,fleet,False,1000,8,32,131072,4,507,32,32,64,32,32,999,1
