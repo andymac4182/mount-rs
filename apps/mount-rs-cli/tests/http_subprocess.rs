@@ -3340,6 +3340,59 @@ fn a_drive_that_cannot_shut_down_in_time_ends_the_process_with_a_failure() {
 }
 
 #[test]
+fn idle_ram_cache_releases_blocks_and_the_next_read_refills_it() {
+    let root = temporary_root();
+    let path = write_http_config(&root);
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let drive = config["http"]["drives"][2].take();
+    config["http"]["drives"] = serde_json::json!([drive]);
+    config["http"]["cache_report_interval_seconds"] = 1.into();
+    config["http"]["block_cache_idle_seconds"] = 1.into();
+    config["http"]["drives"][0]["driver"]["storage"]["block_cache"] =
+        serde_json::json!({"max_bytes":4096,"max_entries":8});
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let child = HttpChild::start(&path, root);
+    let (address, _) = child.ready();
+    let path = "/v1/drives/splitstore/fs/idle";
+    let token = "splitstore-test-token-for-sessions";
+    let put = request(address, "PUT", path, token, b"keep me");
+    assert!((200..300).contains(&put.status));
+    let read = || assert_eq!(request(address, "GET", path, token, &[]).body, b"keep me");
+    read();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let report = || loop {
+        let line = child
+            .stderr
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .expect("cache report");
+        if let Ok(r) = serde_json::from_str::<serde_json::Value>(&line)
+            && r["event"] == "mount_cache_stats"
+            && r["drive"] == "splitstore"
+        {
+            break r;
+        }
+    };
+    loop {
+        let r = report();
+        if r["ram"]["hits"].as_u64().unwrap() > 0 && r["ram"]["resident_entries"] == 0 {
+            assert_eq!(r["ram"]["resident_bytes"], 0);
+            assert_eq!(r["ram"]["backing_gets_completed"], 0);
+            break;
+        }
+    }
+    read();
+    read();
+    loop {
+        let r = report();
+        if r["ram"]["backing_gets_completed"] == 1 {
+            assert_eq!(r["ram"]["backing_read_bytes"], 7);
+            assert!(r["ram"]["hits"].as_u64().unwrap() >= 2);
+            break;
+        }
+    }
+}
+
+#[test]
 // The disk cache needs directory synchronization, which it only has on Unix;
 // elsewhere it refuses to open and the CLI exits before it is ready.
 #[cfg_attr(

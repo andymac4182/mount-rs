@@ -329,7 +329,7 @@ Listener and limit keys, all optional:
 
 Numeric values must be positive integers. The runbook lists the remaining keys
 (`cache_capacity`, `disk_cache_budget`, `tidb_metadata_pool_limit`, `tidb_block_pool_limit`,
-`cache_report_interval_seconds`, `remote_sessions`, `forwarding`).
+`cache_report_interval_seconds`, `block_cache_idle_seconds`, `remote_sessions`, `forwarding`).
 
 For 1,000 clients with one persistent HTTP/1.1 connection each, set
 `max_connections` to at least 1,024. Allocate a separate token and storage
@@ -1451,6 +1451,21 @@ the current remote client honors smaller advertised limits and may return short
 reads/writes accordingly. Very small limits can also reject control operations
 whose JSON exceeds the configured bound.
 
+
+For listeners with many intermittently used drives, set
+`http.block_cache_idle_seconds` to a positive integer to release idle
+RAM block caches. Omit the setting to retain cached blocks until
+ordinary eviction or shutdown. The setting has no effect on drives
+without a RAM block cache. It is independent of statistics reporting.
+
+One timer checks all open drives, including drives acquired through
+failover. Each drive needs a full interval with no observed cache
+hits, misses or insertions. The first observation starts that interval.
+The server checks every quarter of the interval, up to 30 seconds
+between scheduled checks. A busy index can defer eviction. After
+eviction the next read has to fetch the block again. Disk caches,
+open drives, leases and stored data are unchanged. A freed allocation
+can still contribute to resident memory.
 
 Set `http.cache_report_interval_seconds` to a positive integer to have
 `serve-http` write periodic JSON records to stderr for drives with a configured

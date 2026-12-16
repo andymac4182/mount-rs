@@ -334,6 +334,7 @@ pub(crate) struct HttpServiceConfig {
     pub tidb_metadata_pool_limit: Option<usize>,
     pub tidb_block_pool_limit: Option<usize>,
     pub cache_report_interval_seconds: Option<u64>,
+    pub block_cache_idle_seconds: Option<u64>,
 }
 
 /// Remote session limits (`http.sessions`). The defaults are the values that
@@ -793,6 +794,7 @@ fn parse_http(value: &Value, base_dir: &Path) -> Result<HttpServiceConfig, Confi
             "tidb_metadata_pool_limit",
             "tidb_block_pool_limit",
             "cache_report_interval_seconds",
+            "block_cache_idle_seconds",
             "remote_sessions",
             "sessions",
             "forwarding",
@@ -1171,6 +1173,10 @@ fn parse_http(value: &Value, base_dir: &Path) -> Result<HttpServiceConfig, Confi
         tidb_block_pool_limit: object
             .get("tidb_block_pool_limit")
             .map(|v| positive_usize(v, "config.http.tidb_block_pool_limit"))
+            .transpose()?,
+        block_cache_idle_seconds: object
+            .get("block_cache_idle_seconds")
+            .map(|value| positive_u64(value, "config.http.block_cache_idle_seconds"))
             .transpose()?,
         cache_report_interval_seconds: object
             .get("cache_report_interval_seconds")
@@ -5915,6 +5921,36 @@ mod tests {
         value["drive_shutdown_timeout"] = 30.into();
         let error = parse_http(&value, Path::new("/tmp")).unwrap_err();
         assert!(error.to_string().contains("unknown field"), "{error}");
+    }
+
+    #[test]
+    fn http_idle_cache_timeout_is_optional_and_positive() {
+        let mut value = serde_json::json!({
+            "drives":[{"id":"memory","token":{"env":"TEST_TOKEN"},"driver":{"kind":"memory"}}]
+        });
+        let timeout = |v: &Value| {
+            parse_http(v, Path::new("."))
+                .unwrap()
+                .block_cache_idle_seconds
+        };
+        assert_eq!(timeout(&value), None);
+        value["block_cache_idle_seconds"] = 5.into();
+        assert_eq!(timeout(&value), Some(5));
+        for bad in [
+            0.into(),
+            (-1).into(),
+            1.5.into(),
+            "1".into(),
+            true.into(),
+            Value::Null,
+        ] {
+            value["block_cache_idle_seconds"] = bad;
+            let err = parse_http(&value, Path::new(".")).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("config.http.block_cache_idle_seconds")
+            );
+        }
     }
 
     #[test]

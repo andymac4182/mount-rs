@@ -322,6 +322,19 @@ impl Filesystem {
         }
     }
 
+    /// Sample the local RAM block cache and clear it if successive
+    /// observations span at least `period` without activity. Call
+    /// periodically. Returns false for a busy, empty or absent cache.
+    pub fn clear_idle_block_cache(&self, period: std::time::Duration) -> bool {
+        match &self.inner {
+            FilesystemInner::Split(_, resources) => resources
+                .cache
+                .as_ref()
+                .is_some_and(|cache| cache.clear_if_idle(period)),
+            _ => false,
+        }
+    }
+
     /// Counters for the optional persistent disk cache (independent of RAM).
     pub async fn disk_cache_stats(&self) -> Result<Option<DiskCacheStats>> {
         if let FilesystemInner::Split(_, resources) = &self.inner

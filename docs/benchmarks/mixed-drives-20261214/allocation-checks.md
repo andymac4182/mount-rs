@@ -257,3 +257,188 @@ higher p99. The earlier [admission counters](README.md#recovering-a-write-queue-
 show why that difference alone does not implicate the handoff.
 None of the one-file probes entered it. The longer queue trials
 look better, but changes of that size also occurred in the controls.
+
+## What stays allocated after the clients leave
+
+The same instrumented server ran four 36-cycle trials with 1,000
+private drives and the 12-entry, 768 KiB block cache on each
+drive. Four more trials used the same server with the cache off.
+These series ran consecutively. The allocation comparison holds
+the binary and data mix fixed. Use the separate uninstrumented
+runs for throughput.
+
+Each trial included 108,000 timed requests. We disconnected all
+clients, sampled at exit and after 0.1, 1 and 5 seconds, then ran
+the file and isolation checks four times on new connections. Each
+pass checked all 1,000 drives without restarting the server.
+After the last pass we sampled at 0.1, 1, 5 and 15 seconds, then
+restarted the server and verified every drive again.
+
+The eight trials checked 864,000 timed operations, 8,000 reopens
+after restart, 32,000 extra reconnects and 144,000 expected denials
+across all phases. Every sample after the first disconnect had
+3,011 open descriptors. This covers four reconnects per drive.
+It cannot exclude slower growth over a longer deployment.
+
+### Median server memory in MiB
+
+| Phase | Cache | Live Rust | Native in use | Native reserved | RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Ready, before load | On | 30.85 | 32.10 | 72 | 52.95 |
+| Ready, before load | Off | 27.56 | 28.81 | 68 | 49.53 |
+| Clients left | On | 198.70 | 201.49 | 338 | 307.11 |
+| Clients left | Off | 40.25 | 42.24 | 176 | 162.38 |
+| Idle for 5 s | On | 198.70 | 201.49 | 338 | 285.33 |
+| Idle for 5 s | Off | 40.25 | 42.24 | 176 | 149.70 |
+| 100 ms after four reconnects | On | 212.76 | 215.56 | 360 | 308.18 |
+| 100 ms after four reconnects | Off | 40.25 | 42.25 | 176 | 149.78 |
+| 15 s after four reconnects | On | 212.76 | 215.56 | 360 | 153.60 |
+| 15 s after four reconnects | Off | 40.25 | 42.25 | 176 | 149.77 |
+
+The median live difference was 172.51 MiB at the last sample.
+Allocations of exactly 4,096, 16,384 and 65,536 bytes accounted for
+32.81, 53.13 and 75.00 MiB respectively with the cache on. The
+same sizes together accounted for less than 0.01 MiB with it off.
+Between the two idle points, the 16 KiB class grew by 14.06 MiB,
+enough to explain the increase in live bytes. A size class can
+include multiple types of allocation.
+
+The cached server still owned 212.76 MiB even though median RSS
+fell by 154.58 MiB between the last two cached rows. The resident
+portion can change while the same allocations remain live. The
+native measurement uses the process allocator and resident size
+as in the peak study. File descriptors and threads are separate
+samples. The instrumentation itself contributes to the totals.
+
+### Input files
+
+* With cache, [runs](journal-alloc-idles-mixed.csv), [allocator calls](journal-alloc-idles-mixed-counts.csv), [live bytes](journal-alloc-idles-mixed-live.csv),
+  [sizes](journal-alloc-idles-mixed-sizes.csv), [peaks](journal-alloc-idles-mixed-peaks.csv), [ranges](journal-alloc-idles-mixed-ranges.csv),
+  [native samples](journal-alloc-idles-mixed-allocator.csv), [native summary](journal-alloc-idles-mixed-allocator-summary.csv),
+  [idle phases](journal-alloc-idles-mixed-phases.csv), [idle summary](journal-alloc-idles-mixed-idle.csv), [idle sizes](journal-alloc-idles-mixed-idle-sizes.csv).
+* Without cache, [runs](journal-alloc-idleoff-mixed.csv), [allocator calls](journal-alloc-idleoff-mixed-counts.csv), [live bytes](journal-alloc-idleoff-mixed-live.csv),
+  [sizes](journal-alloc-idleoff-mixed-sizes.csv), [peaks](journal-alloc-idleoff-mixed-peaks.csv), [ranges](journal-alloc-idleoff-mixed-ranges.csv),
+  [native samples](journal-alloc-idleoff-mixed-allocator.csv), [native summary](journal-alloc-idleoff-mixed-allocator-summary.csv),
+  [idle phases](journal-alloc-idleoff-mixed-phases.csv), [idle summary](journal-alloc-idleoff-mixed-idle.csv), [idle sizes](journal-alloc-idleoff-mixed-idle-sizes.csv).
+
+## Releasing blocks on idle drives
+
+Set `http.block_cache_idle_seconds` to a positive integer to try
+this policy. The default keeps idle blocks until normal eviction
+or shutdown. One timer samples all the open drives. A busy index
+can defer a check. The first observation starts the interval.
+Only a whole interval with no observed lookup or insertion makes a
+drive eligible to drop its cached blocks. A read racing eviction
+can finish on its existing reference. A later read may have to go
+back to storage. See the [listener configuration](../../../apps/mount-rs-cli/README.md)
+for the sampling interval.
+
+In four pairs of trials, the same instrumented executable ran the
+1,000-drive mix above, alternating which setting went first. Each
+drive had a RAM block cache of 12 entries and 768 KiB. Only the
+two-second idle setting varied. These trials verified 864,000
+timed operations, 8,000 reopens after restart, 32,000 further
+reconnects and 144,000 expected denials. There were 3,011 server
+descriptors at every sample after the first disconnect.
+
+### Server memory with expiry
+
+All figures are medians in MiB. The final samples followed
+four reconnects per drive. The sample 100 ms after those reconnects
+lets the last connection handlers finish.
+
+| Phase | Expiry | Live Rust | Native in use | Native reserved | RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Ready | Off | 30.87 | 32.12 | 72 | 52.85 |
+| Ready | 2 s | 30.87 | 32.12 | 70 | 52.95 |
+| Clients left | Off | 198.82 | 201.61 | 352 | 330.92 |
+| Clients left | 2 s | 198.82 | 201.62 | 340 | 326.98 |
+| Idle for 5 s | Off | 198.82 | 201.61 | 352 | 315.19 |
+| Idle for 5 s | 2 s | 45.21 | 47.21 | 340 | 327.02 |
+| 100 ms after reconnects | Off | 212.88 | 215.68 | 372 | 334.52 |
+| 100 ms after reconnects | 2 s | 185.99 | 188.45 | 400 | 389.05 |
+| 15 s after reconnects | Off | 212.88 | 215.68 | 372 | 299.49 |
+| 15 s after reconnects | 2 s | 59.27 | 61.27 | 400 | 323.59 |
+
+Expiry saved 153.61 MiB of live allocations at both idle points.
+At the last sample that was a 72.2% reduction. Every pair reached
+59.13–59.35 MiB with expiry and 212.76–212.98 MiB without it.
+Native bytes in use also fell. The allocator reserved more space
+after the cold rereads, and median resident memory finished
+24.10 MiB higher with expiry. This setting makes memory available
+for reuse inside the process. It gives no guarantee that RSS falls.
+
+The first reconnect and verification pass across all 1,000 drives
+took a median 227.9 ms with expiry off and 226.2 ms with it on.
+The fourth took 194.8 and 192.7 ms respectively. These include
+connection and verification work with local storage. They give
+little information about a cold read on a high-latency provider.
+
+Expiry comparison, [runs](journal-alloc-sweepcheck-mixed.csv), [allocator calls](journal-alloc-sweepcheck-mixed-counts.csv), [live bytes](journal-alloc-sweepcheck-mixed-live.csv),
+[sizes](journal-alloc-sweepcheck-mixed-sizes.csv), [peaks](journal-alloc-sweepcheck-mixed-peaks.csv), [ranges](journal-alloc-sweepcheck-mixed-ranges.csv),
+[native samples](journal-alloc-sweepcheck-mixed-allocator.csv), [native summary](journal-alloc-sweepcheck-mixed-allocator-summary.csv),
+[idle phases](journal-alloc-sweepcheck-mixed-phases.csv), [idle summary](journal-alloc-sweepcheck-mixed-idle.csv), [idle sizes](journal-alloc-sweepcheck-mixed-idle-sizes.csv).
+
+### Throughput with the idle policy
+
+The release comparisons use the ordinary server without allocator
+instrumentation. The control is the server code at `0b73437b`.
+The candidate adds only the idle-cache change. Both use the same
+load client, 1,000 isolated private journal drives, paired checkpoints,
+64 KiB chunk and reuse settings, 12 cache entries and 768 KiB per
+drive. There are ten runtime workers and at most 32 concurrent
+drive setups. Neither server uses the Redis failover path in these
+tests. All rows count successful HTTP operations per second.
+
+The two short series alternated order within pairs. Each run had
+36 cycles per client and 108,000 timed operations. The changes in
+the last two columns are medians of the ratios within pairs.
+
+| Comparison | Pairs | Control ops/s | New ops/s | Control p99 ms | New p99 ms | Paired rate | Paired p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [2 s expiry](journal-alloc-sweepgain-mixed.csv) | 6 | 35,667 | 34,960 | 85.70 | 89.09 | −1.09% | +3.60% |
+| [Default off](journal-alloc-sweepcost-mixed.csv) | 4 | 39,775 | 39,507 | 65.82 | 70.79 | −6.44% | +15.00% |
+
+Every client completed work in the two-second active window. Both
+series include slow controls. In round four of the first series,
+the control reached 16,258 ops/s with p99 of 359.76 ms. In the second
+series the control reached 25,654 ops/s in round two. These short
+trials make it difficult to attribute a rate change to the setting.
+
+### Sustained runs in all six orders
+
+We repeated the comparison with 216 cycles per drive, 648,000
+requests per run and a common 12-second activity window. Each
+round ran all three configurations on fresh drives. Every order
+occurred once, putting each configuration first twice and last
+twice. The two new configurations used one release binary with
+identical SHA-256. The [18 runs](journal-alloc-sweepdeep-long.csv)
+are in execution order. We retained every result.
+
+| Setting | Median ops/s | Range of ops/s | Active ops/s | p99 ms | Sampled peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before expiry support | 30,841 | 25,877–44,101 | 31,693 | 248.52 | 427.93 |
+| New default | 33,032 | 24,777–43,510 | 32,855 | 190.43 | 396.12 |
+| 2 s expiry | 31,585 | 25,064–44,240 | 33,134 | 187.84 | 388.42 |
+
+All 1,000 clients completed work during the common window in all
+18 runs. Reopen and isolation checks passed. Together with the two
+short series this covers 13,824,000 timed requests, 38,000 reopens
+and 228,000 expected denials. These comparisons isolate the cache
+policy on the journal. The original SQLite server is a separate
+control in the [storage comparison](README.md).
+
+The paired median for the new default versus the earlier build
+was +0.68% throughput and −0.24% p99. The rate was higher in
+three pairs and lower in three. With the same executable, enabling
+two-second expiry changed throughput by −17.67% to +29.78% across
+rounds, with a median of +2.63%. Paired p99 changed by a median
+of −6.68%. Comparing expiry directly with the earlier build gave a
+median rate change of −4.32%. The median of paired ratios can
+differ in sign from the ratio of two medians.
+
+Run-to-run variation on this shared development host was large.
+The sustained trial did not reproduce a consistent default slowdown
+or establish a speedup. Choose expiry based on idle memory demand
+and the cost of a cold read. Keep the default for drives that
+benefit from holding blocks across gaps in activity.

@@ -1812,6 +1812,7 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     };
     let signal_result = tokio::select! {
         _ = report_cache_stats(http, &runtimes, &server), if http.cache_report_interval_seconds.is_some() => unreachable!(),
+        _ = clear_idle_caches(http,&runtimes,&server), if http.block_cache_idle_seconds.is_some() => unreachable!(),
         result = ctrl_c.wait_for_stop() => result,
         reason = async {
             loop {
@@ -1873,6 +1874,36 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     signal_result?;
     println!("http stopped");
     Ok(())
+}
+
+// One timer for the listener, including volumes acquired after startup.
+// This future is dropped before draining the listener and releasing leases.
+async fn clear_idle_caches(
+    config: &HttpServiceConfig,
+    runtimes: &[(&str, DriverRuntime)],
+    server: &crate::http_sessions::Service,
+) {
+    let idle = Duration::from_secs(
+        config
+            .block_cache_idle_seconds
+            .expect("idle expiry enabled"),
+    );
+    let sample = (idle / 4).min(Duration::from_secs(30));
+    loop {
+        tokio::time::sleep(sample).await;
+        let owners = server.failover_filesystems();
+        let caches = runtimes
+            .iter()
+            .filter_map(|(_, runtime)| runtime.local())
+            .chain(owners.iter().map(|(_, fs)| fs));
+        for (index, fs) in caches.enumerate() {
+            fs.clear_idle_block_cache(idle);
+            // Give shutdown and other work a turn on a large listener.
+            if index % 32 == 31 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
 }
 
 async fn report_cache_stats(

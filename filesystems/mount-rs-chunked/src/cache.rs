@@ -443,9 +443,19 @@ struct State {
     /// Advances by two on each insertion, so the odd value a hit records is
     /// always newer than every link made before it. Hits only read it.
     sequence: AtomicU64,
+    // The last sweep uses existing lookup counters and the insertion
+    // sequence. The request path needs no clock reads or extra counters.
+    idle: Option<IdleSample>,
     /// Evictions and residency are maintained under the index turn.
     stats: BlockCacheStats,
 }
+struct IdleSample {
+    since: std::time::Instant,
+    hits: u64,
+    misses: u64,
+    sequence: u64,
+}
+
 impl State {
     // Reuse the lookup table allocated for this drive. A default State
     // would also allocate a temporary table and discard it immediately.
@@ -455,8 +465,32 @@ impl State {
             recency: Recency::new(),
             front,
             sequence: AtomicU64::new(0),
+            idle: None,
             stats: BlockCacheStats::default(),
         }
+    }
+
+    fn idle_for(&mut self, now: std::time::Instant, period: std::time::Duration) -> bool {
+        if self.entries.is_empty() {
+            self.idle = None;
+            return false;
+        }
+        let stats = self.front.stats();
+        let sequence = *self.sequence.get_mut();
+        if let Some(previous) = &self.idle
+            && previous.hits == stats.hits
+            && previous.misses == stats.misses
+            && previous.sequence == sequence
+        {
+            return now.saturating_duration_since(previous.since) >= period;
+        }
+        self.idle = Some(IdleSample {
+            since: now,
+            hits: stats.hits,
+            misses: stats.misses,
+            sequence,
+        });
+        false
     }
 
     fn retire(&mut self, entry: Entry) -> Arc<Vec<u8>> {
@@ -497,6 +531,7 @@ impl State {
             .map(|entry| self.retire(entry))
             .collect();
         *self.sequence.get_mut() = 0;
+        self.idle = None;
         self.front.epoch.store(0, Ordering::Relaxed);
         (payloads, std::mem::take(&mut self.recency))
     }
@@ -742,12 +777,16 @@ impl Index {
     /// A concurrent arrival that remains queued must still pass the
     /// generation check when it is filed.
     fn exclusive<R>(&self, work: impl FnOnce(&mut State) -> R) -> R {
-        let mut state = loop {
+        let state = loop {
             if let Some(state) = self.try_turn() {
                 break state;
             }
             std::thread::yield_now();
         };
+        self.run_turn(state, work)
+    }
+
+    fn run_turn<R>(&self, mut state: Turn<'_>, work: impl FnOnce(&mut State) -> R) -> R {
         let (_, retired) = self.file_arrivals(&mut state, usize::MAX);
         let result = work(&mut state);
         drop(state);
@@ -861,6 +900,27 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
         self.index.insert(id.clone(), cached, generation);
         result
     }
+    /// Sample activity and clear the RAM cache after a full interval
+    /// with no observed lookup or insertion. Call periodically. The first
+    /// observation starts the timer. Busy indexes skip this sweep.
+    /// A racing read can still use an entry while it is being evicted.
+    /// Returns true if this call discarded resident entries.
+    pub fn clear_if_idle(&self, period: std::time::Duration) -> bool {
+        self.sweep(std::time::Instant::now(), period)
+    }
+
+    fn sweep(&self, now: std::time::Instant, period: std::time::Duration) -> bool {
+        let Some(turn) = self.index.try_turn() else {
+            return false;
+        };
+        // As with an explicit clear, invalidate in-flight fills and
+        // release payloads only after giving up the index turn.
+        let retired = self.index.run_turn(turn, |state| {
+            state.idle_for(now, period).then(|| state.invalidate_all())
+        });
+        retired.is_some()
+    }
+
     /// Drops only cached copies; authoritative backing data is untouched.
     pub async fn clear(&self) {
         // A miss or a put in flight is not cached when it completes.
@@ -977,6 +1037,102 @@ mod tests {
                 .window(Fills::key(last))
                 .all(|fill| fill.sharers.load(Ordering::Relaxed) == 0)
         );
+    }
+
+    #[tokio::test]
+    async fn idle_sweeps_respect_reads_inserts_and_explicit_clears() {
+        let backing = MemoryBlockStore::new();
+        let cache = CachedBlockStore::new(backing.clone(), 128, 12);
+        let start = std::time::Instant::now();
+        let period = std::time::Duration::from_secs(10);
+        let sweep = |step: u32| cache.sweep(start + period * step, period);
+        assert!(!sweep(0));
+        let a = cache.put(b"old").await.unwrap();
+        assert!(!sweep(1));
+        assert_eq!(cache.clone().get(&a).await.unwrap(), b"old");
+        assert!(!sweep(2));
+        let b = cache.put(b"new").await.unwrap();
+        assert!(!sweep(3));
+        assert_eq!(cache.stats().await.resident_entries, 2);
+        assert!(!cache.sweep(
+            start + period * 4 - std::time::Duration::from_nanos(1),
+            period
+        ));
+        assert!(sweep(4));
+        assert!(!sweep(5));
+        let stats = cache.stats().await;
+        assert_eq!(
+            (
+                stats.hits,
+                stats.misses,
+                stats.resident_bytes,
+                stats.resident_entries
+            ),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(backing.get(&a).await.unwrap(), b"old");
+        assert_eq!(cache.get(&b).await.unwrap(), b"new");
+        assert_eq!(cache.stats().await.misses, 1);
+        assert!(!sweep(6));
+        // A clear can reset the insertion sequence. One new entry
+        // with unchanged lookup counters must get its full interval.
+        cache.clear().await;
+        cache.put(b"again").await.unwrap();
+        assert!(!sweep(7));
+        assert!(sweep(8));
+    }
+
+    #[tokio::test]
+    async fn idle_sweeps_skip_a_busy_index_and_count_pending_inserts() {
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), 128, 12);
+        let start = std::time::Instant::now();
+        let period = std::time::Duration::from_secs(10);
+        cache.put(b"first").await.unwrap();
+        assert!(!cache.sweep(start, period));
+        let turn = cache.index.try_turn().unwrap();
+        let id = cache.put(b"second").await.unwrap();
+        assert!(!cache.sweep(start + period, period));
+        assert!(cache.index.has_pending());
+        drop(turn);
+        assert!(!cache.sweep(start + period, period));
+        assert!(!cache.index.has_pending());
+        assert_eq!(cache.stats().await.resident_entries, 2);
+        assert!(cache.sweep(start + period * 2, period));
+        assert_eq!(cache.get(&id).await.unwrap(), b"second");
+    }
+
+    #[tokio::test]
+    async fn an_inflight_fill_cannot_undo_an_idle_clear() {
+        let backing = MemoryBlockStore::new();
+        let id = backing.put(b"late").await.unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let stall = Arc::new(AtomicBool::new(false));
+        let cache = CachedBlockStore::new(
+            StalledIo {
+                inner: backing,
+                stall: stall.clone(),
+                entered: entered.clone(),
+                resume: resume.clone(),
+            },
+            128,
+            12,
+        );
+        cache.put(b"early").await.unwrap();
+        let start = std::time::Instant::now();
+        let period = std::time::Duration::from_secs(10);
+        assert!(!cache.sweep(start, period));
+        stall.store(true, Ordering::SeqCst);
+        let reader = cache.clone();
+        let pending = tokio::spawn(async move { reader.get(&id).await });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        assert!(!cache.sweep(start + period, period));
+        assert!(cache.sweep(start + period * 2, period));
+        resume.notify_one();
+        assert_eq!(pending.await.unwrap().unwrap(), b"late");
+        assert_eq!(cache.stats().await.resident_entries, 0);
     }
 
     #[tokio::test]

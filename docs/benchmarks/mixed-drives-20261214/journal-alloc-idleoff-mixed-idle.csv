@@ -1,0 +1,5 @@
+round,position,version,reopened,denials,live_bytes_warm,live_bytes_repeat,inuse_bytes_warm,inuse_bytes_repeat,reserved_bytes_warm,reserved_bytes_repeat,rss_bytes_warm,rss_bytes_repeat,threads_warm,threads_repeat,descriptors_warm,descriptors_repeat
+1,1,nativepeakzoneidle,4000,12000,13334654,384,14119728,384,117440512,0,50249728,3784704,-1,0,-1,0
+2,1,nativepeakzoneidle,4000,12000,13299990,896,14084992,896,104857600,0,117342208,-49152,-1,0,-1,0
+3,1,nativepeakzoneidle,4000,12000,13313234,128,14098720,128,104857600,0,117293056,16384,-1,0,-1,0
+4,1,nativepeakzoneidle,4000,12000,13295202,128,14078592,128,142606336,0,93257728,147456,-1,0,-1,0

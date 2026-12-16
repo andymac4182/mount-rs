@@ -147,6 +147,7 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `tidb_metadata_pool_limit` | integer | none | >= 1 | Shares one TiDB connection pool of this size between drives that use the same TiDB connection variable. Only for TiDB metadata. |
 | `require_distinct_tidb_keys` | boolean | `false` | | Require unique TiDB metadata keys and unique TiDB block keys across drives, regardless of connection variable. The two tables can use the same key. |
 | `tidb_block_pool_limit` | integer | none | >= 1 | Shares a separate TiDB block pool of this size per connection variable. Omit to retain private block pools. |
+| `block_cache_idle_seconds` | integer | off | >= 1 | Drop a drive's RAM block-cache entries after a full interval without observed cache lookups or insertions. Busy indexes can defer expiry. The next read may need the disk cache or backing provider. |
 | `cache_report_interval_seconds` | integer | none | >= 1 | Writes a `mount_cache_stats` JSON line per drive to stderr at this interval. Only drives with a block or disk cache report. |
 | `remote_sessions` | boolean | `false` | | Serves the session and handle routes. See [Cluster configuration reference](#cluster-configuration-reference). |
 | `sessions` | object | defaults | | Session limits; only with `remote_sessions`. Same reference. |
