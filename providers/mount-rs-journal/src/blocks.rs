@@ -322,6 +322,9 @@ struct Put {
 struct Pending {
     scheduled: bool,
     waiting: Vec<Put>,
+    // A full pack can reject one block while the rest of the file is
+    // still in this queue. All affected callers can wait on one close.
+    drained: Option<tokio::sync::watch::Sender<()>>,
 }
 
 /// The block half of a [local journal volume](crate::open).
@@ -377,10 +380,39 @@ impl Writer {
         Ok(())
     }
 
+    // Wait for writes already submitted to this volume. A caller can
+    // cancel its put future, but cannot cancel an append already queued
+    // on a worker. An early reuse scan would either skip the active
+    // batch or let a delayed put consume a newly reclaimed page.
+    #[cold]
+    fn pending_turn(&self) -> Result<Option<tokio::sync::watch::Receiver<()>>> {
+        let mut pending = self
+            .pending
+            .lock()
+            .map_err(|_| invalid("journal block queue failed"))?;
+        self.pack.healthy()?;
+        if !pending.scheduled {
+            return Ok(None);
+        }
+        let done = pending
+            .drained
+            .get_or_insert_with(|| tokio::sync::watch::channel(()).0);
+        Ok(Some(done.subscribe()))
+    }
+
+    // Keep the watch and error out of the ordinary put future.
+    async fn full(&self, error: FsError) -> Result<BlockId> {
+        if let Some(mut done) = self.pending_turn()? {
+            let _ = done.changed().await;
+            self.pack.healthy()?;
+        }
+        Err(error)
+    }
+
     fn turn(self: Arc<Self>) {
-        let mut batch = {
+        let (mut batch, drained) = {
             let mut pending = self.pending.lock_recovered();
-            std::mem::take(&mut pending.waiting)
+            (std::mem::take(&mut pending.waiting), pending.drained.take())
         };
         // The first put on a quiet drive starts immediately. Later arrivals
         // can share this turn. Let the next block or metadata job use that
@@ -392,19 +424,24 @@ impl Writer {
             self.pack.append(&mut batch)
         }))
         .unwrap_or_else(|_| Err(invalid("journal block worker failed")));
-        {
+        let idle = {
             let mut pending = self.pending.lock_recovered();
             if result.is_err() {
                 // An ambiguous write must never make its offset available
                 // to a later caller. Reopen from the actual file length.
                 self.pack.failed.store(true, Ordering::Release);
                 pending.waiting.clear();
-            } else if pending.waiting.is_empty() {
-                pending.scheduled = false;
-            } else {
-                let _ = self.schedule(&mut pending);
             }
-        }
+            if pending.waiting.is_empty() || self.schedule(&mut pending).is_err() {
+                pending.scheduled = false;
+                pending.drained.take()
+            } else {
+                None
+            }
+        };
+        // Wake outside the lock. A waiter joining during this turn
+        // waits at most one further batch, even under continuous load.
+        drop((drained, idle));
         drop(self);
         for put in batch {
             let response = result
@@ -460,9 +497,18 @@ impl BlockStore for JournalBlocks {
             _local: local,
             _shared: shared,
         })?;
-        reply
+        // Drop the reply temporaries before waiting. Otherwise a
+        // capacity error inflates the future allocated by every put.
+        let full = match reply
             .await
             .map_err(|_| invalid("journal block worker dropped the request"))?
+        {
+            Err(error) if error.code == ErrorCode::Enospc && self.0.pack.reuse.get().is_some() => {
+                error
+            }
+            result => return result,
+        };
+        Box::pin(self.0.full(full)).await
     }
 
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
@@ -575,6 +621,97 @@ async fn a_batch_can_only_bypass_a_finite_number_of_other_turns() {
     blocks.put(b"two").await.unwrap();
     assert!(!pack.take_batch_turn());
     assert!(!pack.take_batch_turn());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_full_pack_reports_pressure_after_its_submitted_siblings_finish() {
+    use mount_rs_core::storage::MetadataStore;
+    use std::{task::Poll, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let (metadata, mut blocks, reuse) =
+        crate::open_with_reuse(tmp.path().join("v"), Some(2 * PAGE), None, PAGE)
+            .await
+            .unwrap();
+    Arc::get_mut(&mut blocks.0).unwrap().workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let lease = metadata
+        .acquire_writer("owner", Duration::from_secs(30))
+        .await
+        .unwrap();
+    let key = blocks.put(b"old").await.unwrap();
+    let workers = &blocks.0.workers;
+    // Complete one rejected put on the worker but leave its caller
+    // unpolled while we submit a sibling to the next turn.
+    let start = workers.writes.pause();
+    let mut first = blocks.put(b"first");
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    start.send(()).unwrap();
+    workers.writes.run(|| Ok(())).await.unwrap();
+    let release = workers.writes.pause();
+    let mut sibling = blocks.put(b"second");
+    std::future::poll_fn(|cx| {
+        assert!(sibling.as_mut().poll(cx).is_pending());
+        assert!(
+            first.as_mut().poll(cx).is_pending(),
+            "the first error raced a queued sibling"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    drop(sibling);
+    assert_eq!(blocks.get(&key).await.unwrap(), b"old");
+    release.send(()).unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Enospc);
+    reuse
+        .reclaimer
+        .apply(&lease, 0, Default::default())
+        .unwrap();
+    let new = blocks.put(b"retry").await.unwrap();
+    assert_eq!(blocks.get(&new).await.unwrap(), b"retry");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn cancelled_pressure_waiters_do_not_mask_a_later_append_failure() {
+    use std::{task::Poll, time::Duration};
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut blocks, _) =
+        crate::open_with_reuse(tmp.path().join("v"), Some(2 * PAGE), None, PAGE)
+            .await
+            .unwrap();
+    Arc::get_mut(&mut blocks.0).unwrap().workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let release = blocks.0.workers.writes.pause();
+    let mut put = blocks.put(b"stalled");
+    let full = || Box::pin(blocks.0.full(FsError::new(ErrorCode::Enospc)));
+    let mut canceled = full();
+    let mut waiter = full();
+    std::future::poll_fn(|cx| {
+        assert!(put.as_mut().poll(cx).is_pending());
+        assert!(canceled.as_mut().poll(cx).is_pending());
+        assert!(waiter.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(canceled);
+    blocks.0.pack.failed.store(true, Ordering::Release);
+    release.send(()).unwrap();
+    for result in [
+        tokio::time::timeout(Duration::from_secs(5), waiter).await,
+        tokio::time::timeout(Duration::from_secs(5), put).await,
+    ] {
+        assert_eq!(result.unwrap().unwrap_err().code, ErrorCode::Eio);
+    }
+    assert!(blocks.0.pending.lock().unwrap().drained.is_none());
+    blocks.0.workers.writes.run(|| Ok(())).await.unwrap();
+    assert_eq!(blocks.0.pages.available_permits(), LOCAL_PAGES);
 }
 
 #[cfg(test)]

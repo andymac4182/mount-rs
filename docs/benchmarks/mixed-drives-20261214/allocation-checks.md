@@ -2153,3 +2153,171 @@ where the retry can still fail. A miss describes one attempted
 block allocation. Several can belong to one file and the server
 may retry preparation once. The `failed_at_cycle` value −1 denotes
 a setup refusal.
+
+## A full journal can race a second queued block
+
+A multi-block PUT can have several writes in progress when one
+block fails. The filesystem has to report that failure even if
+another provider never answers. Dropping the remaining futures
+does not cancel journal jobs already accepted by a worker.
+
+At the nine-file limit above, a journal could report a capacity
+error from one batch while another batch from the same file was
+still writing. The reuse worker correctly declined to scan an
+active pack. The one retry could then see the old free list. A
+queued block could also start after a scan and take space the
+retry needed.
+
+We made the race deterministic by pausing a journal worker between
+two submitted batches. The previous implementation reported the
+first error before the second batch finished. Now only a capacity
+error from a journal with reuse enabled checks for an outstanding
+turn. It waits for the current batch and at most one more batch of
+queued work, even if writers keep arriving. Waiters on the same
+turn share a signal. An append failure takes priority over a space
+error. Readers, successful puts and other providers do not join
+this wait. This bounds the work ahead of a retry. A disk stall
+can still delay it.
+
+### Reproducing the race on private drives
+
+We repeated the 196,721-byte test above with 32 clients. The only
+change between the two builds was the wait on a full pack.
+`pendingtrace` and `jointrace` counted allocation misses, scans
+skipped because the pack was active, and blocks whose caller was
+already gone when the worker started processing them. The order
+alternated every trial. Incomplete runs stopped on 507. A value
+of −1 in the cycle field means the refusal happened during setup.
+
+| Pack pages | Cycles per drive | Trials completed before → after | Scans skipped before → after | Block misses before → after |
+| --- | ---: | ---: | ---: | ---: |
+| [393](journal-alloc-joineight.csv) | 64 | 0/2 → 0/2 | 8 → 0 | [364 → 344](journal-alloc-joineight-misses.csv) |
+| [442](journal-alloc-joinnine.csv) | 64 | 0/8 → 8/8 | 8 → 0 | [1,595 → 21,850](journal-alloc-joinnine-misses.csv) |
+| [491](journal-alloc-jointen.csv) | 64 | 6/6 → 6/6 | 0 → 0 | [8 → 0](journal-alloc-jointen-misses.csv) |
+| [512](journal-alloc-jointail.csv) | 384 | 4/4 → 4/4 | 0 → 0 | [16 → 14](journal-alloc-jointail-misses.csv) |
+
+At 442 pages every stopped trial recorded one skipped scan. The
+old build only reached cycles 1–18 before failing. The new build
+ran all 64 cycles each time. It still often had to retry, hence
+the many allocation misses. The linked miss tables group identical
+block observations within a trial. Miss counts cannot be compared
+as rates across trials of different lengths. At 393 pages the
+marker and eight paths physically cannot fit.
+
+The probes change the timing. We also tested [ten pairs without
+probes](journal-alloc-pushtight.csv) at 442 pages and 64 cycles.
+The release build at `cb738d56` (`nextframe`) completed two of ten
+trials. The fix (`jointproof`) completed ten of ten, including
+61,440 timed requests, 320 reopens and 1,920 cross-drive denials.
+The allocation-misses column is unobserved in these release runs.
+
+### Same-file contention
+
+Four rounds of the HTTP replacement test used 32 writers, rotating
+both builds through both positions. Each file was 128 KiB, the HTTP
+read chunk was 64 KiB, and the cache held up to twelve blocks.
+Each drive could hold two, six or 64 complete versions plus a header.
+
+| Two-version pack with four readers | PUTs | 507 before | 507 after |
+| --- | ---: | ---: | ---: |
+| 16 KiB storage chunks | 2,048 per build | 48 | 2 |
+| 64 KiB storage chunks | 2,048 per build | 0 | 0 |
+| Both | 4,096 per build | 1.17% | 0.05% |
+
+In the [overlapping test](journal-alloc-guards-drainread.csv),
+all 156,853 GETs matched the complete version identified by the ETag.
+Neither build refused ordinary PUTs with space for six or 64 versions.
+[Without readers](journal-alloc-guards-drainalone.csv) all 24,576
+ordinary replacements succeeded. A slow reader can pin another
+version even after all submitted writes finish. The change cannot
+guarantee space for a replacement while that version is still live.
+
+Across both sets we checked 96 reopens, 32 interrupted bodies,
+64 deliberately oversized writes and 256 conditional races. In each
+race just one of the 32 writers succeeded. The 7,936 other conditional
+requests returned 412. These runs test outcomes under pressure.
+The number of overlapping reads changes with scheduling and duration.
+
+### Longer runs and the cost of the first fix
+
+At the nine-file limit, the earlier release stopped on 507 in all
+[eight 384-cycle runs](journal-alloc-pushlong.csv). The first fix
+completed all eight, then completed another [four 1,024-cycle
+runs](journal-alloc-pushdeep.csv) on its own. These 688,128 timed
+operations also passed verification after restart. These builds did
+not collect page traces.
+
+Most drives should never have to wait for a space error. To check
+the common path we ran [four pairs](journal-alloc-drainfull-mixed.csv)
+with allocation accounting on 1,000 private drives, 36 cycles of
+the ordinary mix and 128 KiB HTTP reads. The 864,000 requests passed,
+along with 8,000 reopens and 48,000 denials. The median allocation
+count stayed at 78.93 per request, but requested bytes rose from
+59,914 to 59,979. See the [counters](journal-alloc-drainfull-mixed-counts.csv),
+[size groups](journal-alloc-drainfull-mixed-sizes.csv) and
+[live samples](journal-alloc-drainfull-mixed-live.csv).
+
+The [size groups](journal-alloc-drainfull-mixed-sizes.csv) showed
+a shift of approximately 0.367 allocations per operation from the
+group ending at 255 bytes to the one ending at 511. This matches
+the number of block writes in the mix. Nine files out of ten need
+one block, one needs two and each cycle contributes three requests.
+
+A release test called `std::mem::size_of_val` on the future behind
+`JournalBlocks::put` before polling it. The first fix matched on
+the worker reply and waited inside a match arm. Its temporary
+result lived across the wait, increasing the future from 160 to
+272 bytes on this build. Ending the match before the wait restored
+160 bytes. That removes 112 bytes per block write, or about 41
+requested bytes per operation for this mix. The other differences
+in the aggregate counters include run-to-run variation.
+
+### Moving the wait outside the match
+
+The resulting release (`joinlight`) completed all [ten 384-cycle
+trials at 442 pages](journal-alloc-pushscoped.csv) and all 320
+reopen checks. That covers 368,640 timed requests and 1,920 cross-drive
+denials. The paired build at `cb738d56` stopped on 507 in all ten
+trials. The page probe was disabled for both releases.
+
+We then repeated two rounds per build of the same-file test with
+32 writers at all three capacities. With [four overlapping
+readers](journal-alloc-guards-scopedread.csv), the earlier build
+refused 11 of 6,144 ordinary PUTs. All refusals came with room for
+two versions and 16 KiB storage chunks. The final build accepted
+6,144 of 6,144. We verified 76,219 overlapping downloads.
+[Without readers](journal-alloc-guards-scopedalone.csv) the two
+builds accepted all 12,288 ordinary replacements. All 48 restart
+checks passed. The two rounds cannot establish a zero refusal
+rate under sustained pressure.
+
+### Allocation check on 1,000 drives
+
+[Three rounds](journal-alloc-sizedwait-mixed.csv) rotated the
+previous release, the first wait implementation and the final build
+through all positions. The same 36-cycle mix verified 972,000 timed
+requests, 9,000 reopens and 54,000 cross-drive denials. Compare the
+[counters](journal-alloc-sizedwait-mixed-counts.csv),
+[allocation sizes](journal-alloc-sizedwait-mixed-sizes.csv) and
+[live samples](journal-alloc-sizedwait-mixed-live.csv).
+
+| Median per trial | Before | First fix | Final |
+| --- | ---: | ---: | ---: |
+| Future size, measured separately in bytes | 160 | 272 | 160 |
+| Calls/request in group ending at 255 B | 10.3242 | 9.9576 | 10.3242 |
+| Calls/request in group ending at 511 B | 5.6993 | 6.0678 | 5.6993 |
+| Total calls/request | 78.94 | 78.97 | 78.94 |
+| Total requested B/request | 59,976 | 60,003 | 59,913 |
+| Sampled peak live MiB | 279.04 | 282.10 | 265.10 |
+| Live MiB at finish | 220.40 | 220.16 | 220.33 |
+| Sampled peak RSS MiB | 331.33 | 335.55 | 322.25 |
+| Requests/s | 24,143 | 26,331 | 21,415 |
+| p99 ms | 205.83 | 142.81 | 134.91 |
+
+The columns correspond to `nativeidleput`, `nativejoinput` and
+`nativelightput`. Moving the wait restored both size groups to
+the original call rates. The final build was faster in two of three
+rounds but had a lower overall median rate. The observed reduction
+in peak memory also varied. The repeatable gain here was the
+removed allocation overhead on an ordinary put, with fewer failures
+at the capacity boundary.

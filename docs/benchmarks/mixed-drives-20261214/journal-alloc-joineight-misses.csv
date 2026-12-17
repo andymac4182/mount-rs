@@ -1,0 +1,9 @@
+version,trial,misses,need_pages,end_pages,limit_pages,writes_since_scan_pages,allocations_since_scan,known_blocks,free_pages,holes,largest_hole_pages,total_unused_pages
+pendingtrace,1,47,1,393,393,0,0,32,0,0,0,0
+pendingtrace,1,141,16,393,393,0,0,32,0,0,0,0
+jointrace,1,43,1,393,393,0,0,32,0,0,0,0
+jointrace,1,129,16,393,393,0,0,32,0,0,0,0
+jointrace,2,43,1,393,393,0,0,32,0,0,0,0
+jointrace,2,129,16,393,393,0,0,32,0,0,0,0
+pendingtrace,2,44,1,393,393,0,0,32,0,0,0,0
+pendingtrace,2,132,16,393,393,0,0,32,0,0,0,0

@@ -1,0 +1,5 @@
+version,trial,misses,need_pages,end_pages,limit_pages,writes_since_scan_pages,allocations_since_scan,known_blocks,free_pages,holes,largest_hole_pages,total_unused_pages
+pendingtrace,4,1,1,491,491,49,4,40,0,0,0,0
+pendingtrace,4,3,16,491,491,49,4,40,0,0,0,0
+pendingtrace,5,1,1,491,491,49,4,40,0,0,0,0
+pendingtrace,5,3,16,491,491,49,4,40,0,0,0,0
