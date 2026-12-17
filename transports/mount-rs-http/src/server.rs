@@ -2405,33 +2405,37 @@ async fn handle_file(
     config: &RequestConfig,
     publication: Option<&Publication>,
 ) -> Result<Response<HttpBody>, RequestError> {
-    match (parts.method, publication) {
+    let method = parts.method;
+    let mut headers = parts.headers;
+    // URI and header bytes can pin the socket's entire read buffer.
+    // Routing and authentication are done. Keep the declared length
+    // and the early refusal policy before releasing any headers.
+    let info = UploadInfo {
+        declared: if method == Method::PUT {
+            declared_length(&headers)
+        } else {
+            None
+        },
+        discard_refused: parts.extensions.get::<ConnectionKill>().is_some()
+            && !headers.contains_key(header::EXPECT),
+    };
+    if (method != Method::PUT || info.declared.is_some_and(|n| n <= 16 * 1024))
+        && !conditional::is_conditional(&headers)
+        && !headers.contains_key(header::RANGE)
+    {
+        headers = hyper::HeaderMap::new();
+    }
+    drop(parts.uri);
+    match (method, publication) {
         (method @ (Method::GET | Method::HEAD), _) => {
             let kill = parts.extensions.get::<ConnectionKill>().cloned();
-            handle_file_read(
-                method == Method::HEAD,
-                &parts.headers,
-                drive,
-                path,
-                config,
-                kill,
-            )
-            .await
+            handle_file_read(method == Method::HEAD, &headers, drive, path, config, kill).await
         }
         (Method::PUT, Some(publication)) => {
-            handle_file_write(
-                &parts.headers,
-                &parts.extensions,
-                body,
-                drive,
-                path,
-                config,
-                publication,
-            )
-            .await
+            handle_file_write(&headers, info, body, drive, path, config, publication).await
         }
         (Method::DELETE, Some(publication)) => {
-            handle_file_delete(&parts.headers, drive, path, config, publication).await
+            handle_file_delete(&headers, drive, path, config, publication).await
         }
         _ => Err(RequestError::method_not_allowed("GET, HEAD, PUT, DELETE")),
     }
@@ -2540,13 +2544,13 @@ async fn handle_file_read(
         None => head_tag,
     };
     let etag = conditional::entity_tag(&stats, content);
-    match conditional::evaluate(headers, &Current::Tagged(etag.clone()), true) {
+    match conditional::evaluate(headers, &Current::Tagged(etag.as_str().into()), true) {
         Outcome::Proceed => {}
         Outcome::NotModified => {
             if let Some(guard) = opened {
                 guard.close_before_headers().await?;
             }
-            return Ok(not_modified(&etag));
+            return Ok(not_modified(etag));
         }
         Outcome::Failed => return Err(RequestError::precondition_failed()),
     }
@@ -2579,7 +2583,7 @@ async fn handle_file_read(
         None => (0, stats.size, StatusCode::OK, None),
     };
 
-    let mut builder = file_response(status, length, &etag);
+    let mut builder = file_response(status, length, etag);
     if let Some(content_range) = content_range {
         builder = builder.header(header::CONTENT_RANGE, content_range);
     }
@@ -2662,7 +2666,7 @@ async fn try_file_snapshot(
         return Err(RequestError::Fs(FsError::backend("invalid file snapshot")));
     }
     let etag = conditional::entity_tag(&stats, tag);
-    file_response(StatusCode::OK, stats.size, &etag)
+    file_response(StatusCode::OK, stats.size, etag)
         .body(body)
         .map(Some)
         .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")))
@@ -2696,13 +2700,18 @@ impl HttpBodyTrait for CachedBody {
     }
 }
 
-fn file_response(status: StatusCode, length: u64, etag: &str) -> hyper::http::response::Builder {
+fn file_response(status: StatusCode, length: u64, etag: String) -> hyper::http::response::Builder {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, length.to_string())
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ETAG, etag)
+}
+
+struct UploadInfo {
+    declared: Option<u64>,
+    discard_refused: bool,
 }
 
 /// Replace a file with the request body, in one step.
@@ -2719,7 +2728,7 @@ fn file_response(status: StatusCode, length: u64, etag: &str) -> hyper::http::re
 /// published or not, as the driver got to it.
 async fn handle_file_write(
     headers: &hyper::HeaderMap,
-    extensions: &hyper::http::Extensions,
+    info: UploadInfo,
     body: HttpBody,
     drive: &DriveConfig,
     path: String,
@@ -2736,12 +2745,12 @@ async fn handle_file_write(
         // send-first client can lose the 412 to a TCP reset if we close
         // with unread bytes. Never solicit a body with 100 Continue or
         // poll an in-process caller's body after a failed condition.
-        if extensions.get::<ConnectionKill>().is_some() && !headers.contains_key(header::EXPECT) {
+        if info.discard_refused {
             Box::pin(discard_body(body, &config.control)).await;
         }
         return Err(error);
     }
-    let declared = declared_length(headers);
+    let declared = info.declared;
     let (source, permit) =
         if declared.is_some_and(|length| length > config.max_request_bytes as u64) {
             // Streaming holds one write buffer, not the body.
@@ -2780,7 +2789,7 @@ async fn handle_file_write(
     trace.stage("published", format_args!("bytes={written}"));
     // Read under the lock, so the tag is of this write and not a later one.
     let etag = match current_state(drive.driver.as_ref(), &path, config).await {
-        Ok(Current::Tagged(etag)) => Some(etag),
+        Ok(Current::Tagged(etag)) => Some(etag.into_owned()),
         _ => None,
     };
     drop(lock);
@@ -2790,7 +2799,7 @@ async fn handle_file_write(
     })
     .map_err(|_| RequestError::Fs(FsError::backend("failed to encode write result")))?;
     let mut response = json_response(StatusCode::OK, Bytes::from(payload), false);
-    if let Some(value) = etag.and_then(|etag| header::HeaderValue::from_str(&etag).ok()) {
+    if let Some(value) = etag.and_then(|etag| header::HeaderValue::try_from(etag).ok()) {
         response.headers_mut().insert(header::ETAG, value);
     }
     trace.finish(format_args!("bytes={written}"));
@@ -2902,25 +2911,25 @@ async fn current_state(
     driver: &dyn FsDriver,
     path: &str,
     config: &RequestConfig,
-) -> Result<Current, RequestError> {
+) -> Result<Current<'static>, RequestError> {
     let missing = |error: &RequestError| {
         matches!(error, RequestError::Fs(error)
             if matches!(error.code, ErrorCode::Enoent | ErrorCode::Enotdir))
     };
     match bounded(config, driver.stat_with_content_tag(path)).await {
-        Ok((stats, content)) if stats.is_file() => {
-            Ok(Current::Tagged(conditional::entity_tag(&stats, content)))
-        }
+        Ok((stats, content)) if stats.is_file() => Ok(Current::Tagged(
+            conditional::entity_tag(&stats, content).into(),
+        )),
         Ok(_) => Ok(Current::Untagged),
         Err(error) if missing(&error) => Ok(Current::Missing),
         Err(error) => Err(error),
     }
 }
 
-fn not_modified(etag: &str) -> Response<HttpBody> {
+fn not_modified(etag: String) -> Response<HttpBody> {
     let mut response = Response::new(full_body(Bytes::new()));
     *response.status_mut() = StatusCode::NOT_MODIFIED;
-    if let Ok(value) = header::HeaderValue::from_str(etag) {
+    if let Ok(value) = header::HeaderValue::try_from(etag) {
         response.headers_mut().insert(header::ETAG, value);
     }
     response
@@ -4990,6 +4999,50 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let _next = bucket.target("files", "/c");
         assert_eq!(bucket.0.lock_recovered().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_routed_put_releases_the_header_buffer_but_remembers_the_length() {
+        // A short header value can share the receive buffer with the
+        // URI and body. Check its lifetime inside the first body poll.
+        struct EarlyEof(Bytes);
+        impl HttpBodyTrait for EarlyEof {
+            type Data = Bytes;
+            type Error = BoxError;
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+                assert!(self.0.is_unique(), "request still holds the receive buffer");
+                Poll::Ready(None)
+            }
+        }
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let drive = DriveConfig::new("private", Arc::new(MemoryFs::empty()), "test-token").unwrap();
+        let mut data = vec![b'x'; 64 * 1024];
+        data[0] = b'/';
+        let data = Bytes::from(data);
+        let uri = hyper::Uri::from_maybe_shared(data.slice(..100)).unwrap();
+        let extra = header::HeaderValue::from_maybe_shared(data.slice(100..200)).unwrap();
+        assert!(!data.is_unique());
+        let (parts, body) = Request::put(uri)
+            .header("x-extra", extra)
+            .header(header::CONTENT_LENGTH, "3")
+            .body(EarlyEof(data).boxed_unsync())
+            .unwrap()
+            .into_parts();
+        let response = handle_file(
+            parts,
+            body,
+            &drive,
+            "/file".into(),
+            &server.state.config,
+            Some(&Publication::default()),
+        )
+        .await;
+        assert!(
+            matches!(response,Err(RequestError::Client { status: StatusCode::BAD_REQUEST,ref message,.. }) if message.contains("Content-Length"))
+        );
     }
 
     #[tokio::test]

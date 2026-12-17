@@ -3,16 +3,17 @@
 use hyper::HeaderMap;
 use hyper::header::{self, HeaderName};
 use mount_rs_core::Stats;
+use std::borrow::Cow;
 
 /// What a conditional request is evaluated against.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Current {
+pub(crate) enum Current<'a> {
     /// Nothing is at the path.
     Missing,
     /// Something is at the path that has no entity tag: a directory.
     Untagged,
     /// A file, with its entity tag, quotes included.
-    Tagged(String),
+    Tagged(Cow<'a, str>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +30,15 @@ pub(crate) enum Outcome {
 /// one made from the metadata that changes when they are written.
 pub(crate) fn entity_tag(stats: &Stats, content: Option<String>) -> String {
     match content {
-        Some(tag) if usable(&tag) => format!("\"{tag}\""),
+        Some(mut tag) if usable(&tag) => {
+            // Reuse an owned tag for the response. A driver can return
+            // a short string with a much larger backing allocation.
+            tag.reserve_exact(2);
+            tag.insert(0, '"');
+            tag.push('"');
+            tag.shrink_to_fit();
+            tag
+        }
         _ => format!(
             "\"m{:x}-{:x}-{:x}-{:x}-{:x}\"",
             stats.dev, stats.ino, stats.size, stats.mtime_ms, stats.ctime_ms
@@ -53,7 +62,7 @@ pub(crate) fn is_conditional(headers: &HeaderMap) -> bool {
 
 /// Evaluate `If-Match`, then `If-None-Match`. `safe` is a GET or HEAD,
 /// which a matching `If-None-Match` answers with 304 rather than 412.
-pub(crate) fn evaluate(headers: &HeaderMap, current: &Current, safe: bool) -> Outcome {
+pub(crate) fn evaluate(headers: &HeaderMap, current: &Current<'_>, safe: bool) -> Outcome {
     if let Some(value) = joined(headers, &header::IF_MATCH)
         && !matches(&value, current, true)
     {
@@ -85,20 +94,21 @@ pub(crate) fn range_applies(headers: &HeaderMap, etag: &str) -> bool {
 }
 
 /// Every instance of a list header, joined as one list.
-fn joined(headers: &HeaderMap, name: &HeaderName) -> Option<String> {
-    let mut values = headers.get_all(name).iter().peekable();
-    values.peek()?;
-    Some(
-        values
-            .map(|value| value.to_str().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join(","),
-    )
+fn joined<'a>(headers: &'a HeaderMap, name: &HeaderName) -> Option<Cow<'a, str>> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next()?.to_str().unwrap_or("");
+    let mut joined = Cow::Borrowed(first);
+    for value in values {
+        let output = joined.to_mut();
+        output.push(',');
+        output.push_str(value.to_str().unwrap_or(""));
+    }
+    Some(joined)
 }
 
 /// Whether a list of entity tags, or `*`, matches. Strong comparison
 /// ignores weak tags; weak comparison compares the quoted values only.
-fn matches(value: &str, current: &Current, strong: bool) -> bool {
+fn matches(value: &str, current: &Current<'_>, strong: bool) -> bool {
     if value.trim() == "*" {
         return *current != Current::Missing;
     }
@@ -111,18 +121,29 @@ fn matches(value: &str, current: &Current, strong: bool) -> bool {
 /// The entity tags in a list, each with whether it is weak and its quoted
 /// value. An entry that is not an entity tag is skipped.
 fn entity_tags(value: &str) -> impl Iterator<Item = (bool, &str)> {
-    value.split(',').filter_map(|entry| {
-        let entry = entry.trim();
-        let (weak, quoted) = match entry.strip_prefix("W/") {
-            Some(rest) => (true, rest),
-            None => (false, entry),
-        };
-        (quoted.len() >= 2
-            && quoted.starts_with('"')
-            && quoted.ends_with('"')
-            && !quoted[1..quoted.len() - 1].contains('"'))
-        .then_some((weak, quoted))
-    })
+    // A driver tag can contain commas. Only commas outside the
+    // opaque tag separate list members. A backslash is a literal
+    // character here and cannot escape the closing quote.
+    let mut inside = false;
+    value
+        .split(move |ch| {
+            if ch == '"' {
+                inside = !inside;
+            }
+            ch == ',' && !inside
+        })
+        .filter_map(|entry| {
+            let entry = entry.trim();
+            let (weak, quoted) = match entry.strip_prefix("W/") {
+                Some(rest) => (true, rest),
+                None => (false, entry),
+            };
+            (quoted.len() >= 2
+                && quoted.starts_with('"')
+                && quoted.ends_with('"')
+                && !quoted[1..quoted.len() - 1].contains('"'))
+            .then_some((weak, quoted))
+        })
 }
 
 #[cfg(test)]
@@ -138,8 +159,8 @@ mod tests {
         headers
     }
 
-    fn tagged(tag: &str) -> Current {
-        Current::Tagged(tag.to_owned())
+    fn tagged(tag: &str) -> Current<'_> {
+        Current::Tagged(tag.into())
     }
 
     #[test]
@@ -210,6 +231,28 @@ mod tests {
     }
 
     #[test]
+    fn quoted_commas_are_part_of_a_driver_tag() {
+        // A comma is valid in the content tags accepted by entity_tag.
+        assert!(usable("a,b"));
+        let current = tagged("\"a,b\"");
+        let strong = headers(&[
+            (header::IF_MATCH, "\"old\""),
+            (header::IF_MATCH, "\"a,b\", \"next\""),
+        ]);
+        assert_eq!(evaluate(&strong, &current, false), Outcome::Proceed);
+        assert_eq!(evaluate(&strong, &tagged("\"a\""), false), Outcome::Failed);
+        let weak = headers(&[(header::IF_NONE_MATCH, "W/\"a,b\", \"other\"")]);
+        assert_eq!(evaluate(&weak, &current, true), Outcome::NotModified);
+        assert_eq!(evaluate(&weak, &current, false), Outcome::Failed);
+        let strong_only = headers(&[(header::IF_MATCH, "W/\"a,b\"")]);
+        assert_eq!(evaluate(&strong_only, &current, false), Outcome::Failed);
+        assert_eq!(
+            evaluate(&weak, &tagged("\"other\""), true),
+            Outcome::NotModified
+        );
+    }
+
+    #[test]
     fn a_driver_tag_that_cannot_be_quoted_falls_back_to_metadata() {
         let stats = Stats {
             dev: 1,
@@ -228,6 +271,18 @@ mod tests {
             birthtime_ms: 0,
         };
         assert_eq!(entity_tag(&stats, Some("abc".into())), "\"abc\"");
+        let mut tag = String::with_capacity(34);
+        tag.push_str("0123456789abcdef0123456789abcdef");
+        let ptr = tag.as_ptr();
+        let quoted = entity_tag(&stats, Some(tag));
+        assert_eq!(quoted, "\"0123456789abcdef0123456789abcdef\"");
+        let value = HeaderValue::try_from(quoted).unwrap();
+        assert_eq!(ptr, value.as_bytes().as_ptr(), "reallocated the validator");
+        let mut oversized = String::with_capacity(1 << 20);
+        oversized.push_str("small");
+        let quoted = entity_tag(&stats, Some(oversized));
+        assert_eq!(quoted, "\"small\"");
+        assert!(quoted.capacity() <= 130);
         let fallback = "\"m1-2-3-5-6\"";
         assert_eq!(entity_tag(&stats, None), fallback);
         assert_eq!(entity_tag(&stats, Some("a\"b".into())), fallback);

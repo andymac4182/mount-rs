@@ -6477,10 +6477,12 @@ fn layout_tag(node: &NodeMetadata) -> Option<String> {
         digest.update(extent.block.0.as_bytes());
     }
     let hash = digest.finalize();
-    let mut tag = String::with_capacity(32);
-    for byte in &hash[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(tag, "{byte:02x}");
+    // Leave room for a transport to quote this validator in place.
+    let mut tag = String::with_capacity(34);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in &hash[..16] {
+        tag.push(HEX[usize::from(byte >> 4)] as char);
+        tag.push(HEX[usize::from(byte & 15)] as char);
     }
     Some(tag)
 }

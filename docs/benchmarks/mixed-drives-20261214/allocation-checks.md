@@ -2743,3 +2743,168 @@ conditional races, 5,952 refused contenders, 24 interrupted bodies,
 In [six pairs at 442 pages per drive](journal-alloc-blockbarrier.csv)
 both servers passed all 256 cycles on each of 32 private drives.
 We checked 294,912 mixed operations, 384 reopens and 2,304 denials.
+
+## ETags and how long headers keep a socket buffer live
+
+The filesystem already owns a 32-character tag. Leaving two bytes
+for the quotes lets the HTTP server reuse the string. A comparison
+can borrow an existing validator and a single conditional header.
+Multiple field lines still form a single list. A regression test
+checks a driver tag containing a comma, which the server accepted
+but previously split in the middle when matching a precondition.
+The parser now separates list members at commas outside quotes.
+
+The header experiment releases the URI and, for an ordinary read
+or delete, the headers after authentication and routing. A second
+variant does this on PUT with a declared size of at most 16 KiB
+too, preserving the length and the refusal behavior for
+`Expect: 100-continue`. Conditional and range requests keep their
+header values. The goal is to let the socket reuse its allocation
+sooner, before publication or a slow storage operation.
+
+Each of the [25 runs](journal-alloc-cutpairs-mixed.csv) used the
+same 36 cycles per client with 1,000 drives and eight rotating
+paths. All five builds ran once in each position. Across these
+runs we verified 2,700,000 requests, 25,000 reopens and 150,000
+denials. See the [counters](journal-alloc-cutpairs-mixed-counts.csv),
+[size groups](journal-alloc-cutpairs-mixed-sizes.csv) and
+[live samples](journal-alloc-cutpairs-mixed-live.csv).
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativeinoutmap`, before grouped PUTs | 73.76 | 48,313 | 257.05 | 313.64 | 22,934 | 245.01 |
+| `nativebusycohort`, grouped PUTs | 73.50 | 48,235 | 252.72 | 307.94 | 22,463 | 155.67 |
+| `nativecohorttags`, reuse ETags | 70.84 | 48,217 | 258.31 | 311.92 | 26,656 | 125.83 |
+| `nativecohortreads`, also release GET and DELETE headers | 70.83 | 48,216 | 251.98 | 303.31 | 28,163 | 121.55 |
+| `nativecohorttrim`, also release small PUT headers | 70.77 | 48,190 | 245.00 | 284.00 | 22,371 | 156.81 |
+
+The ETag change alone saved 2.66 calls per request at the medians.
+Releasing headers changed very little in cumulative bytes. Compared
+with grouped PUTs alone, both header variants reduced sampled peak
+RSS in all five rounds. The small-PUT variant had lower peak live
+bytes in four rounds. At the end of the timed window it held 218.64
+MiB, close to the 218.07 MiB of the grouped build.
+
+### The same mix without allocation counters
+
+[Eight rounds](journal-alloc-headroom-mixed.csv) placed each server
+twice in each position. The runs checked 3,456,000 requests, 32,000
+reopens and 192,000 denials. The [client rows](journal-alloc-headroom-clients.csv)
+show the spread across drives. Rates below are requests per second.
+
+| Variant | First two seconds | Including setup | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `busycohort`, grouped PUTs | 27,224 | 23,718 | 305.12 | 28,841 | 110.83 |
+| `cohorttags`, reuse ETags | 26,004 | 24,291 | 312.16 | 30,244 | 106.31 |
+| `cohortreads`, also release GET and DELETE headers | 26,086 | 23,652 | 305.99 | 28,519 | 113.93 |
+| `cohorttrim`, also release small PUT headers | 32,855 | 24,547 | 302.41 | 34,598 | 82.89 |
+
+The small-PUT variant led the grouped build on throughput in five
+rounds and on p99 in six. Median paired changes were +14.33% on
+throughput (range −4.09% to +48.19%), −20.50% on p99 and −1.88% on
+sampled peak RSS. Including setup left just +0.69% at the median of
+the paired changes with four wins. Differences of column medians
+and medians of paired differences need not agree.
+
+The [host samples](journal-alloc-headroom-mixed-host.csv) and
+[31 preceding windows](journal-alloc-headroom-mixed-pre.csv)
+show compression and swapping. The first run has no preceding
+window. The eight slowest and eight fastest runs with a preceding
+window had respective median rates of 25,348 and 36,375 requests/s
+across variants. Treat this as a noisy timing check. The clear
+allocation result is fewer calls to construct validators.
+
+### Where the server still allocates
+
+We ran three rotations with a separate macOS build that sampled
+up to 36 return addresses after an allocation. The [nine trials](journal-alloc-currentcost-mixed.csv)
+counted 71,633,617 calls over 972,000 requests. The [stack groups](journal-alloc-currentcost-mixed-stacks.csv)
+cover 211,399 samples with no lost records. The sampling probability
+was 1/512 below 1 KiB, 1/128 from 1 KiB, 1/32 from 8 KiB and 1/8
+from 64 KiB. We multiplied each sample by the inverse probability
+and divided group totals by requests across all three runs of a
+build. Optimizations can inline a callee into its parent. Use these
+group estimates to locate large costs. For totals use the
+[allocation counts](journal-alloc-currentcost-mixed-counts.csv),
+[size classes](journal-alloc-currentcost-mixed-sizes.csv) and
+[live samples](journal-alloc-currentcost-mixed-live.csv).
+
+| Build | Median calls/request | Median B/request | HTTP receive B/request | Block writes B/request | File snapshot B/request | Pack reads B/request |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativetracesources`, 8bbdae77 | 76.53 | 59,559 | 18,287 | 13,266 | 6,391 | 4,456 |
+| `nativetraceowners`, c4f34564 | 73.79 | 48,328 | 18,202 | 4,648 | 4,234 | 4,411 |
+| `nativetracetagged`, grouped PUTs and ETag changes | 70.76 | 48,280 | 18,268 | 4,694 | 4,234 | 4,463 |
+
+HTTP receive covers `BytesMut::reserve_inner` with Hyper reading
+from the socket. Block writes combine the individual journal and
+cache PUTs with the shared, queued and grouped block calls. The
+biggest byte reduction came from sharing immutable block data.
+In the last build, HTTP receives accounted for about 38% of all
+requested bytes. In contrast, `NodeMap::get_mut` accounted for
+about 9.11 calls per request and just 656 bytes. This distinction
+matters when deciding between reducing allocation count and
+reducing memory traffic. Neither measures resident memory.
+
+### Validators under contention
+
+The [instrumented writer runs](journal-alloc-writer-meter-tagwrites.csv)
+compare `nativebusycohort` and `nativecohorttrim` on the same drive.
+The files were 128 KiB except where marked. Each pair alternated
+which build ran first. We counted 106,496 PUTs and checked 1,320
+files after restart. The [size breakdown](journal-alloc-writer-buckets-tagwrites.csv)
+keeps the allocation, zeroed allocation and resize counts separate.
+
+| Writers and paths | Chunk | Pairs | Calls/PUT | Allocated B/PUT | Peak live MiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One | 16 KiB | 4 | 194.87 → 190.93 | 550,519 → 544,264 | 0.80 → 0.84 | 0.95 → 1.06 |
+| One | 64 KiB | 4 | 126.96 → 123.03 | 519,503 → 514,401 | 1.37 → 1.08 | 0.67 → 0.64 |
+| 32 separate | 16 KiB | 6 | 168.65 → 164.90 | 700,530 → 696,440 | 16.10 → 16.79 | 18.45 → 14.31 |
+| 32 separate | 64 KiB | 6 | 111.81 → 107.65 | 636,985 → 635,846 | 12.98 → 12.71 | 6.77 → 7.98 |
+| 32 shared | 16 KiB | 6 | 191.66 → 187.67 | 563,697 → 561,938 | 14.31 → 13.82 | 15.95 → 15.02 |
+| 32 shared | 64 KiB | 6 | 123.76 → 119.46 | 550,672 → 557,221 | 14.81 → 15.38 | 13.77 → 11.26 |
+| 32 separate, 4 KiB files | 64 KiB | 4 | 94.71 → 90.75 | 36,215 → 36,292 | 1.34 → 1.18 | 7.15 → 6.87 |
+| 32 separate, 32 blocks | 4 KiB | 4 | 343.13 → 339.61 | 712,905 → 715,305 | 15.97 → 16.85 | 21.55 → 18.96 |
+
+All eight cases saved 3.5 to 4.3 calls at the medians. The
+reduction on large PUTs comes from the validator path. Those PUTs
+still keep the body headers. Requested bytes and peak live bytes
+did not consistently go down.
+
+Both servers accepted all 12,288 replacements
+[without readers](journal-alloc-guards-taggedalone.csv). With
+[four readers](journal-alloc-guards-taggedread.csv), the grouped
+build completed 6,141 of 6,144 attempts and the header build
+completed all 6,144. The three 507 responses were at 64 KiB
+chunks with room for just two versions. We verified 125,904
+overlapping GETs. Across the two runs, 128 races with matching
+validators each had one winner and 31 refusals. Checks also
+covered 16 interrupted uploads, 32 deliberate out-of-space
+responses and 48 reopens.
+
+### Rechecking the release server with 32 writers
+
+[The first 40 runs](journal-alloc-writers-taggedcohorttrim.csv)
+suggested a p99 regression at 64 KiB when all writers replaced
+one file. We ran [104 additional trials](journal-alloc-writers-retestheaders.csv)
+with the same binaries before deciding on the change. These
+measurements exclude the allocation counters. Every PUT replaced
+128 KiB. Four readers shared the file in the cases marked with
+readers. In all we checked 589,824 PUTs, 388,902 overlapping
+GETs and 1,384 files after restart.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 12 | 3,620 → 3,713 | +2.29% | 7 | 16.33 → 16.86 | −11.18% |
+| 16 KiB, one with readers | 12 | 2,355 → 2,371 | +1.85% | 7 | 25.84 → 25.92 | −3.11% |
+| 16 KiB, separate | 8 | 6,366 → 6,275 | −1.11% | 4 | 14.89 → 12.38 | −7.14% |
+| 64 KiB, one | 16 | 3,349 → 3,461 | +2.17% | 9 | 20.32 → 23.62 | +2.56% |
+| 64 KiB, one with readers | 12 | 2,929 → 3,146 | +1.26% | 7 | 23.16 → 17.87 | −11.82% |
+| 64 KiB, separate | 12 | 7,791 → 7,914 | +3.47% | 7 | 9.73 → 10.05 | +1.74% |
+
+For one file without readers at 64 KiB, the first four pairs had
+median p99s of 10.10 and 14.21 ms. The next twelve had 28.54 and
+28.20 ms. Across all sixteen, paired p99 rose by 2.56% with lower
+latency in seven pairs. With readers at 64 KiB, paired PUT p99
+improved 11.82% while GET throughput fell 1.22%. Separate files
+at 16 KiB had a small throughput loss. The results support fewer
+allocation calls, with no consistent change in replacement latency.
