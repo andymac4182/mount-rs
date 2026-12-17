@@ -1637,6 +1637,16 @@ struct StreamedWrites {
     active: mount_rs_core::park_cell::ParkCell<HashMap<u64, Vec<BlockExtent>>>,
 }
 
+// The first nonempty piece already owns an allocation. Move it
+// into the upload instead of allocating another vector for its contents.
+fn append_extents(stored: &mut Vec<BlockExtent>, extents: Vec<BlockExtent>) {
+    if stored.is_empty() {
+        *stored = extents;
+    } else {
+        stored.extend(extents);
+    }
+}
+
 impl StreamedWrites {
     fn lock(&self) -> mount_rs_core::park_cell::ParkCellGuard<'_, HashMap<u64, Vec<BlockExtent>>> {
         // The map holds plain data; a panic mid-update cannot break it.
@@ -1649,9 +1659,11 @@ impl StreamedWrites {
         id
     }
 
-    fn extend(&self, id: u64, extents: impl IntoIterator<Item = BlockExtent>) {
-        if let Some(stored) = self.lock().get_mut(&id) {
-            stored.extend(extents);
+    fn extend(&self, id: u64, extents: Vec<BlockExtent>) {
+        if !extents.is_empty()
+            && let Some(stored) = self.lock().get_mut(&id)
+        {
+            append_extents(stored, extents);
         }
     }
 
@@ -6650,6 +6662,24 @@ where
     M: MetadataStore + 'static,
     B: BlockStore + 'static,
 {
+    fn new(
+        fs: &ChunkedFs<M, B>,
+        path: String,
+        chunker: mount_rs_core::chunking::ChunkerConfig,
+        chunk_size: usize,
+    ) -> Self {
+        Self {
+            fs: fs.clone(),
+            path,
+            chunker,
+            chunk_size,
+            carry: Vec::new(),
+            length: 0,
+            id: fs.inner.streamed.register(),
+            broken: false,
+        }
+    }
+
     fn too_big(&self) -> FsError {
         error_with_path(ErrorCode::Efbig, "write", &self.path)
     }
@@ -6659,6 +6689,32 @@ where
             return Err(error_with_path(ErrorCode::Eio, "write", &self.path)
                 .with_message("an earlier write of this upload failed"));
         }
+        Ok(())
+    }
+
+    // An empty upload or an exact sequence of whole chunks needs no
+    // scratch buffer. Grow only on a split chunk and keep the capacity
+    // for later splits. A short tail need not allocate a full chunk.
+    fn keep_partial(&mut self, piece: &[u8]) -> Result<()> {
+        let needed = self.carry.len() + piece.len();
+        debug_assert!(needed <= self.chunk_size);
+        if needed > self.carry.capacity() {
+            // Keep the first fragment cheap. When input arrives a byte at
+            // a time, avoid a realloc at every tiny power of two.
+            let grow = if self.carry.is_empty() {
+                needed
+            } else {
+                needed.max(256)
+            };
+            let target = grow
+                .checked_next_power_of_two()
+                .unwrap_or(self.chunk_size)
+                .min(self.chunk_size);
+            self.carry
+                .try_reserve_exact(target - self.carry.len())
+                .map_err(|_| error_with_path(ErrorCode::Enomem, "write", &self.path))?;
+        }
+        self.carry.extend_from_slice(piece);
         Ok(())
     }
 
@@ -6673,25 +6729,24 @@ where
         let mut rest = data;
         if !self.carry.is_empty() {
             let take = (self.chunk_size - self.carry.len()).min(rest.len());
-            self.carry.extend_from_slice(&rest[..take]);
+            self.keep_partial(&rest[..take])?;
             rest = &rest[take..];
             if self.carry.len() == self.chunk_size {
-                extents.extend(
-                    store_fixed_chunks(
-                        self.fs.inner.blocks.as_ref(),
-                        &self.path,
-                        file_offset,
-                        size,
-                        std::iter::once(self.carry.as_slice()),
-                    )
-                    .await?,
-                );
+                extents = store_fixed_chunks(
+                    self.fs.inner.blocks.as_ref(),
+                    &self.path,
+                    file_offset,
+                    size,
+                    std::iter::once(self.carry.as_slice()),
+                )
+                .await?;
                 file_offset += size;
                 self.carry.clear();
             }
         }
         let whole = rest.len() - rest.len() % self.chunk_size;
-        extents.extend(
+        append_extents(
+            &mut extents,
             store_fixed_chunks(
                 self.fs.inner.blocks.as_ref(),
                 &self.path,
@@ -6701,7 +6756,7 @@ where
             )
             .await?,
         );
-        self.carry.extend_from_slice(&rest[whole..]);
+        self.keep_partial(&rest[whole..])?;
         Ok(extents)
     }
 }
@@ -6775,7 +6830,7 @@ where
                 .map_err(|error| with_context(error, "block-flush", Some(&self.path)))?;
         }
         let mut extents = fs.inner.streamed.take(self.id);
-        extents.extend(tail);
+        append_extents(&mut extents, tail);
         let layout = FileLayout {
             chunker: self.chunker.clone(),
             extents,
@@ -6973,20 +7028,9 @@ where
         let Some(chunk_size) = fixed_chunk_size(&chunker)? else {
             return Ok(None);
         };
-        let mut carry = Vec::new();
-        carry
-            .try_reserve_exact(chunk_size)
-            .map_err(|_| error_with_path(ErrorCode::Enomem, "write", &normalized))?;
-        Ok(Some(Box::new(ChunkedStreamedWrite {
-            fs: self.clone(),
-            path: normalized,
-            chunker,
-            chunk_size,
-            carry,
-            length: 0,
-            id: self.inner.streamed.register(),
-            broken: false,
-        })))
+        Ok(Some(Box::new(ChunkedStreamedWrite::new(
+            self, normalized, chunker, chunk_size,
+        ))))
     }
 
     fn write_file_is_atomic(&self) -> bool {
@@ -13122,6 +13166,81 @@ mod tests {
             assert!(!fs.lock_state().unwrap().any_open());
         }
         block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn streamed_scratch_only_grows_for_partial_chunks_and_is_reused() {
+        // Crossing the boundary of a non-power-of-two chunk must cap growth.
+        let size = 60 * 1024 + 1;
+        let opts = ChunkedOptions::fixed("stream-scratch", size).unwrap();
+        let chunker = opts.chunker.config();
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            opts,
+        ))
+        .unwrap();
+        let mut write = Box::new(ChunkedStreamedWrite::new(
+            &fs,
+            "/aligned".into(),
+            chunker,
+            size,
+        ));
+        assert_eq!(write.carry.capacity(), 0);
+        let first = vec![13; size];
+        block_on(write.write(&first)).unwrap();
+        block_on(write.write(&[])).unwrap();
+        assert_eq!(write.carry.capacity(), 0);
+        block_on(write.write(&[8; 17])).unwrap();
+        assert_eq!(write.carry.len(), 17);
+        assert!(write.carry.capacity() < size);
+        block_on(write.write(&first[17..])).unwrap();
+        assert!(write.carry.is_empty());
+        assert_eq!(write.carry.capacity(), size);
+        let allocation = write.carry.as_ptr();
+        block_on(write.write(&[9; 11])).unwrap();
+        assert_eq!(write.carry.as_ptr(), allocation);
+        assert_eq!(block_on(write.commit()).unwrap(), (size * 2 + 11) as u64);
+        let mut expected = first.clone();
+        expected.extend([8; 17]);
+        expected.extend_from_slice(&first[17..]);
+        expected.extend([9; 11]);
+        assert_eq!(read_whole(&fs, "/aligned"), expected);
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn the_upload_keeps_the_first_allocated_extent_list() {
+        let blocks = MemoryBlockStore::new();
+        let uploads = StreamedWrites::default();
+        let id = uploads.register();
+        let first = block_on(store_fixed_chunks(
+            &blocks,
+            "/move",
+            0,
+            4,
+            b"abcdefgh".chunks(4),
+        ))
+        .unwrap();
+        let allocation = first.as_ptr();
+        uploads.extend(id, Vec::new());
+        uploads.extend(id, first);
+        uploads.extend(id, Vec::new());
+        let mut live = BTreeSet::new();
+        uploads.collect_roots(&mut live);
+        assert_eq!(live.len(), 2);
+        let mut kept = uploads.take(id);
+        assert_eq!(kept.as_ptr(), allocation);
+        append_extents(
+            &mut kept,
+            block_on(store_fixed_chunks(&blocks, "/move", 8, 4, b"ij".chunks(4))).unwrap(),
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|e| (e.file_offset, e.length))
+                .collect::<Vec<_>>(),
+            [(0, 4), (4, 4), (8, 2)]
+        );
     }
 
     #[test]

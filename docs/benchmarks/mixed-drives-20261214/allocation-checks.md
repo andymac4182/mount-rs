@@ -1349,3 +1349,238 @@ uploads and 12 restarts. Of 6,144 ordinary PUTs, 239 returned
 507, all on drives limited to two full versions. Eight additional
 requests too large for the pack failed without changing its
 visible file.
+
+### Short runs with duplicate executables
+
+We repeated the [same four rounds](journal-alloc-slotburst-mixed.csv)
+with 36 cycles per drive. A and B still have the same meanings as
+above. We used 40 seconds between starts throughout. The
+[client and process checks](journal-alloc-slotburst-clients.csv)
+cover 1,728,000 requests, 16,000 reopens and 96,000 expected denials.
+
+| Measure | A | B | Paired change | Improved | Same build gap, A / B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed operations/s | 34,473 | 19,643 | −24.44% | 0/4 | 38.92% / 57.52% |
+| First 2 s, operations/s | 31,224 | 23,433 | −9.46% | 0/4 | 39.49% / 50.77% |
+| p99, ms | 172.05 | 345.22 | +62.63% | 0/4 | 65.34% / 47.70% |
+| PUT p99, ms | 290.39 | 386.04 | +44.15% | 0/4 | 49.17% / 59.22% |
+| GET p99, ms | 11.33 | 12.47 | +1.11% | 2/4 | 16.95% / 28.00% |
+| DELETE p99, ms | 80.50 | 311.46 | +107.63% | 1/4 | 70.00% / 51.89% |
+| Peak resident MiB | 358.85 | 362.05 | +0.95% | 2/4 | 9.42% / 4.21% |
+
+The short runs give the opposite result to the 216-cycle runs.
+B was slower in all four rounds. Dividing total requests by total
+time gives 29,568 operations/s for A and 21,726 for B. DELETE
+latency contributed to that difference. Even two copies of A
+differed by 39% on throughput at the median. These trials justify
+checking the changes independently, especially for short bursts.
+They do not identify which change caused the difference.
+
+### Testing the two queue changes independently
+
+To follow up on the short runs, we tested four release builds of
+the local journal server. A uses the code in `485ab202` before
+the queue changes.
+B adds the writer batch limit and cancellation handling. C adds
+the reader changes, including reusable slots for waiting readers.
+D combines both, including the marker bound in `5c4c2088`.
+Each of the eight rounds ran all four builds on fresh drives. Each
+build appeared in each position twice. We used the same
+client binary, 36 cycles, a minimum spacing of 40 seconds
+between starts and no allocation probe.
+
+The [request results](journal-alloc-queuecost-mixed.csv) and
+[client checks](journal-alloc-queuecost-clients.csv) cover
+3,456,000 operations, 32,000 reopens and 192,000
+expected cross-drive denials. The least active client completed
+15 operations in the first two seconds of its run.
+Rates are HTTP operations/s. Pooled rate divides all operations
+by total measured time for a build. Other values are medians
+of run summaries.
+
+| Build | Rate | First 2 s | Including client setup | Pooled rate | p99 ms | PUT p99 ms | DELETE p99 ms | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A (`allcut`) | 36,456 | 36,999 | 28,748 | 30,860 | 80.24 | 89.67 | 73.95 | 330.09 |
+| B (`receiptcheck`) | 32,374 | 32,463 | 26,820 | 27,302 | 83.27 | 90.59 | 81.09 | 332.25 |
+| C (`safeguard`) | 33,743 | 33,220 | 26,325 | 28,155 | 118.61 | 131.81 | 103.33 | 328.48 |
+| D (`shelfguard`) | 35,709 | 36,405 | 27,133 | 32,591 | 82.75 | 96.12 | 73.24 | 335.96 |
+
+The next table gives the median of the percentage changes within
+each round. The last two rows first average the two runs with a
+change and the two without it, then compare these means within
+each round. This gives equal weight to both settings of the other
+change. The last columns count rounds with higher throughput
+and lower p99.
+
+| Change | Rate | First 2 s | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS | Faster | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A → B | -9.00% | -7.76% | +1.13% | -3.00% | +14.07% | -5.15% | -1.88% | 3/8 | 3/8 |
+| C → D | +12.91% | +10.90% | -10.65% | -9.25% | +53.09% | -19.88% | +4.44% | 6/8 | 6/8 |
+| A → C | -0.77% | -6.63% | +12.54% | +14.44% | -25.31% | +13.01% | -2.83% | 3/8 | 3/8 |
+| B → D | +8.63% | +11.04% | -2.94% | -5.34% | -29.36% | -3.45% | +1.15% | 5/8 | 4/8 |
+| A → D | +0.50% | -1.45% | +2.67% | +3.70% | -16.56% | -13.13% | -0.19% | 4/8 | 3/8 |
+| Writer change, both reader settings | -0.46% | -1.55% | -1.55% | -1.65% | +30.16% | -15.10% | -0.15% | 4/8 | 5/8 |
+| Reader change, both writer settings | +3.54% | +3.99% | +1.86% | -0.07% | -19.59% | -5.23% | +0.35% | 6/8 | 3/8 |
+
+The combined change was faster in four rounds. Its throughput
+change ranged from −29.02% to +71.10%. GET p99 improved in
+seven rounds with the reader change averaged across both writer
+settings. The writer change alone lowered throughput against A
+in five rounds, yet improved it against C in six. This experiment
+did not reproduce the consistent short-run penalty. It also gives
+no clear overall throughput advantage. The reason to keep the
+queue changes is bounded work and prompt cancellation.
+
+The [host samples](journal-alloc-queuecost-mixed-host.csv) come
+from `vm_stat` and `iostat -I -c 1 disk0` every 500 ms. The launcher
+recorded the client start time just before starting each client
+process. We added the reported time before measurement, then
+excluded 150 ms at both ends of the estimated window. Process
+startup and argument parsing introduce some uncertainty in that
+alignment. We used differences of cumulative counters between the
+first and last retained samples. The memory rates use 16 KiB
+pages. These are machine-wide figures, including other activity.
+
+| Group | Rate | p99 ms | Disk transfers/s | Disk MiB/s | Compressed MiB/s | Decompressed MiB/s | 1-min load |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 36,456 | 80.24 | 60,392 | 770.4 | 86.5 | 89.0 | 11.88 |
+| B | 32,374 | 83.27 | 53,295 | 677.0 | 192.6 | 60.2 | 11.71 |
+| C | 33,743 | 118.61 | 55,858 | 728.0 | 116.5 | 44.8 | 13.17 |
+| D | 35,709 | 82.75 | 59,104 | 754.9 | 184.7 | 127.9 | 11.27 |
+| Slowest quarter | 20,312 | 370.68 | 33,314 | 428.4 | 215.3 | 180.5 | 11.92 |
+| Fastest quarter | 38,213 | 73.59 | 64,299 | 819.7 | 124.9 | 89.9 | 10.63 |
+
+Each run contributed at least four samples. Collecting the
+209 samples took 3.04% of the sampled time in total. The machine
+swapped in 232 pages and swapped out none during those spans.
+The workload itself generates disk traffic. Higher disk throughput
+during faster runs cannot establish the cause of a stall.
+
+We also looked at [host activity before each run](journal-alloc-queuecost-mixed-pre.csv).
+We estimated server start by subtracting the recorded startup
+time from the first client launch. We used 307 samples from
+three to eight seconds before that estimate. The sampler began
+too late for this check on the first run. For the remaining
+31 runs, median compression before the eight slowest runs was
+63.24 MiB/s. Before the fastest eight it was zero. Disk traffic
+was 6.94 and 8.94 MiB/s respectively over the same intervals.
+Memory pressure is a plausible source of noise. These counters
+do not attribute it to a specific process.
+
+## Allocations during streamed uploads
+
+### Memory held by open uploads
+
+The fixed chunk writer used to allocate a chunk for leftover
+bytes at open, including for files written in whole chunks. We
+tried delaying that allocation until a partial chunk arrives
+(`justcarry`) and transferring the first vector of block extents
+to its owner (`justmove`). The first experiment ran the four
+combinations in rotating order over eight rounds. See the
+[phase counts for 288,000 uploads](journal-alloc-stream-pendingcarry.csv).
+
+A one-byte write followed by 255 more one-byte writes needed
+325 allocator calls with both changes (`freshstream`), up from
+318 before (`allcut`). The [second experiment](journal-alloc-stream-stepcarry.csv)
+covered 72,000 uploads in four rounds. It compared `freshstream`
+with `steptail`, which allows a 256-byte minimum **on growth**
+after the first fragment. The configured chunk size still caps
+this reservation. The shared build had matching median call
+counts and growth in both experiments.
+
+These are release builds on a single runtime thread, with
+in-memory metadata and blocks. Each sample opened a write on
+each of 1,000 independent drives, delivered every piece, paused,
+then committed all writes. We verified each file byte for byte.
+Input, drive construction and verification fall outside the
+counters. Calls include allocations and reallocations through
+commit per file. Growth in bytes per file counts new allocations
+and only the increase for a resize. Paused MiB measures the
+change in live requested bytes across all drives before commit,
+including the in-memory blocks. The chunk size was 64 KiB unless
+specified. Values are medians of each cohort's figures.
+
+| Input | Calls before | Calls steptail | Growth before | Growth steptail | Paused MiB before | Paused MiB steptail |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Empty | 44 | 43 | 72,079 | 6,543 | 63.15 | 0.65 |
+| 1 KiB | 63 | 62 | 75,558 | 10,854 | 63.15 | 1.62 |
+| 64 KiB | 64 | 61 | 140,262 | 74,342 | 127.18 | 64.55 |
+| 128 KiB | 79 | 76 | 207,781 | 141,861 | 191.04 | 128.54 |
+| 128 KiB, 16 KiB chunks | 163 | 160 | 169,951 | 152,799 | 152.46 | 136.83 |
+| Six pieces across two boundaries | 100 | 100 | 211,859 | 211,427 | 191.04 | 191.04 |
+| 32 × 4 KiB | 111 | 113 | 221,917 | 221,485 | 191.04 | 191.04 |
+| 256 × 1 B | 318 | 318 | 191,070 | 125,598 | 63.15 | 0.89 |
+| 17 B, 256 KiB chunks | 63 | 62 | 271,159 | 8,855 | 250.65 | 0.68 |
+
+The six pieces were 1, 4,095, 61,440, 65,535, 1 and 7 bytes.
+For the 32-frame workload the buffer grew to the full chunk and
+cost two more calls. Uploads that stay aligned never needed this
+buffer. Before any input, the 1,000 uploads at 64 KiB used
+63.15 MiB before and 0.65 MiB with the change. The HTTP path
+has separate buffering, admission and transport costs.
+
+### Keeping 1,000 streamed HTTP uploads open
+
+The [HTTP trial](journal-alloc-pause-privatepaced.csv) used
+separate journal volumes, credentials and HTTP/1.1 connections.
+Each drive held a different seed. A client started a replacement
+with an explicit length of one chunk plus 113 bytes. We sampled
+all 1,000 requests after 100 Continue, checked that one chunk per
+drive reached the pack, then sampled again. Each client still saw
+the old bytes and tag. One in four closed early. The others
+sent the final 113 bytes and checked the 200 response and new
+tag. All clients checked their file, tag and denial on another
+drive both before and after a clean server restart.
+
+We set the HTTP request buffer to the chunk size and allowed
+1,000 such buffers in the shared budget. The CLI normally
+allows 256 connections and budgets four maximum-size buffers.
+The comparison uses the same server allocation probe on both
+builds, before (`nativepeakzoneidlecut`) and with the filesystem
+changes (`nativepeakzoneidlecarry`). These builds use the earlier
+queues. The table gives medians across four rounds with alternating
+order. Live counts Rust allocations still outstanding across the
+server. RSS includes resident memory from other sources.
+
+| Chunk KiB | Phase | Live before, MiB | Live after, MiB | RSS before, MiB | RSS after, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | Before data | 91.96 | 76.34 | 116.59 | 99.96 |
+| 16 | One chunk | 124.17 | 108.41 | 155.45 | 136.23 |
+| 16 | After readback | 37.67 | 37.67 | 158.30 | 139.45 |
+| 64 | Before data | 185.71 | 123.21 | 85.19 | 84.94 |
+| 64 | One chunk | 354.11 | 292.06 | 274.95 | 272.89 |
+| 64 | After readback | 84.60 | 84.61 | 288.38 | 273.79 |
+| 256 | Before data | 560.71 | 310.71 | 86.74 | 85.42 |
+| 256 | One chunk | 1,188.86 | 961.51 | 504.45 | 554.26 |
+| 256 | After readback | 278.01 | 278.01 | 581.20 | 628.15 |
+
+The 24 runs covered 18,000 commits, 6,000 abandoned uploads,
+72,000 read checks, 48,000 expected denials and 24,000 reopens.
+At 256 KiB, reserving less saved 250 MiB while waiting for data.
+Many reserved pages had yet to be touched, so a reduction of
+that size need not show up in the resident set. At one chunk
+the 256 KiB build with the change actually had **higher** median
+RSS by 49.81 MiB. Both builds had 278.01 MiB live after the
+readback. This is a reduction in the bytes requested by active
+uploads. There was no consistent RSS improvement.
+
+An earlier attempt lost a connection while sending 256 KiB per
+client. We reproduced macOS error 55 (no buffer space) at the
+load generator's send call with the server still running.
+We repeated every case, keeping all 1,000 connections open
+and draining groups of 32 sends with an 8 ms pause between
+groups. The final 256 KiB run still hit error 55. Four client
+sockets had a send error and the server was alive. We kept the
+23 complete runs and reran the failed slot with exactly the
+same probe, binary and settings on fresh drives. These
+measurements describe memory at specific points in the upload.
+Use the separate release trials for throughput.
+
+Pairing runs within each round illustrates the variation. At
+one chunk the 256 KiB change saved between 199.14 and 256.33 MiB
+of live allocations across all four pairs. RSS fell in two pairs
+and rose in two. Its paired median **fell** 7.48 MiB, with changes
+from −95.56 to +193.64 MiB. At 16 and 64 KiB both measures fell
+in all four pairs. Median RSS fell 19.29 and 2.34 MiB respectively
+within rounds. We keep the separate medians above so the effect
+of the calculation is visible.
