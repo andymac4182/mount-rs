@@ -2639,6 +2639,15 @@ the cache kept the saving after use.
 | One cache miss per drive | 289.98 | 165.11 | 55.99 |
 | One open handle per drive | 291.10 | 291.23 | 64.92 |
 
+A [later footprint test](benchmarks/mixed-drives-20261214/allocation-checks.md#memory-across-1000-open-files)
+compared `73ef6a95` with a build that allocates waiter queues on
+first contention and skips the access-time table on `noatime`
+drives. Across 1,000 cached drives, live memory at mount went
+from 26.92 to 15.84 MiB. With one file open on every drive it
+went from 64.10 to 37.76 MiB. The first contended wait on a
+gate costs one extra allocation. Strict access-time tracking
+still has its table.
+
 For the HTTP tests, we counted allocator calls and bytes in the
 server during verified PUT, GET and DELETE requests on separately
 authenticated local journals. The [full candidate](benchmarks/mixed-drives-20261214/README.md#reducing-allocation-traffic-during-requests)

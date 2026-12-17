@@ -482,10 +482,16 @@ const ATIME_PROBES: usize = 8;
 const ATIME_CLOSED: i64 = i64::MIN;
 
 impl PendingAtimes {
-    fn new() -> Self {
+    fn new(policy: AtimePolicy) -> Self {
+        // Mount policy is fixed. A noatime drive never records access
+        // times and needs no table, even after a cold read.
+        let count = match policy {
+            AtimePolicy::NoAtime => 0,
+            AtimePolicy::Strict => ATIME_SLOTS,
+        };
         Self {
             occupied: AtomicBool::new(false),
-            slots: (0..ATIME_SLOTS)
+            slots: (0..count)
                 .map(|_| arc_swap::ArcSwapOption::empty())
                 .collect(),
         }
@@ -493,7 +499,8 @@ impl PendingAtimes {
 
     fn window(&self, inode: InodeId) -> impl Iterator<Item = &arc_swap::ArcSwapOption<AtimeSlot>> {
         let start = (inode.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize;
-        (0..ATIME_PROBES).map(move |probe| &self.slots[(start + probe) % ATIME_SLOTS])
+        (0..ATIME_PROBES.min(self.slots.len()))
+            .map(move |probe| &self.slots[start.wrapping_add(probe) % ATIME_SLOTS])
     }
 
     /// Records without the mutex; `false` means the table has no room and
@@ -816,7 +823,7 @@ impl FastRefs {
 }
 
 impl StateCell {
-    fn new(state: RuntimeState) -> Self {
+    fn new(state: RuntimeState, atime_policy: AtimePolicy) -> Self {
         Self {
             published: arc_swap::ArcSwap::new(Arc::clone(&state.namespace)),
             revision: std::sync::atomic::AtomicU64::new(state.revision),
@@ -826,7 +833,7 @@ impl StateCell {
             retained: std::sync::atomic::AtomicU64::new(retained_filter(&state)),
             next_fd: Padded(std::sync::atomic::AtomicU64::new(3)),
             downloads: Default::default(),
-            atimes: PendingAtimes::new(),
+            atimes: PendingAtimes::new(atime_policy),
             atime_overflow: AtomicBool::new(!state.pending_atime.is_empty()),
             mutex: mount_rs_core::park_cell::ParkCell::new(state),
         }
@@ -1774,22 +1781,25 @@ where
                 delegation_generation: std::sync::atomic::AtomicU64::new(0),
                 pending_checkout: arc_swap::ArcSwapOption::empty(),
                 delegation_draining: AtomicBool::new(false),
-                options,
                 gate: AsyncGate::new(),
                 lifecycle: mount_rs_core::drain_gate::DrainGate::striped(),
-                state: StateCell::new(RuntimeState {
-                    inode_revisions: Arc::default(),
-                    selected_inodes: HashMap::new(),
-                    namespace: Arc::new(namespace),
-                    revision: loaded.revision,
-                    persisted_revision: loaded.revision,
-                    pending_namespace: false,
-                    open_refs: HashMap::new(),
-                    pending_atime: HashMap::new(),
-                    orphans: Orphans::default(),
-                    failure: None,
-                    closed: false,
-                }),
+                state: StateCell::new(
+                    RuntimeState {
+                        inode_revisions: Arc::default(),
+                        selected_inodes: HashMap::new(),
+                        namespace: Arc::new(namespace),
+                        revision: loaded.revision,
+                        persisted_revision: loaded.revision,
+                        pending_namespace: false,
+                        open_refs: HashMap::new(),
+                        pending_atime: HashMap::new(),
+                        orphans: Orphans::default(),
+                        failure: None,
+                        closed: false,
+                    },
+                    options.atime_policy,
+                ),
+                options,
                 lease: arc_swap::ArcSwapOption::empty(),
                 lease_gate: Default::default(),
                 lease_renewed: AtomicBool::new(false),
@@ -2332,22 +2342,25 @@ where
                         delegation_generation: std::sync::atomic::AtomicU64::new(0),
                         pending_checkout: arc_swap::ArcSwapOption::empty(),
                         delegation_draining: AtomicBool::new(false),
-                        options,
                         gate: AsyncGate::new(),
                         lifecycle: mount_rs_core::drain_gate::DrainGate::striped(),
-                        state: StateCell::new(RuntimeState {
-                            inode_revisions: Arc::new(inode_revisions),
-                            selected_inodes: HashMap::new(),
-                            namespace: Arc::new(namespace),
-                            revision,
-                            persisted_revision: revision,
-                            pending_namespace: false,
-                            open_refs: HashMap::new(),
-                            pending_atime: HashMap::new(),
-                            orphans: Orphans::default(),
-                            failure: None,
-                            closed: false,
-                        }),
+                        state: StateCell::new(
+                            RuntimeState {
+                                inode_revisions: Arc::new(inode_revisions),
+                                selected_inodes: HashMap::new(),
+                                namespace: Arc::new(namespace),
+                                revision,
+                                persisted_revision: revision,
+                                pending_namespace: false,
+                                open_refs: HashMap::new(),
+                                pending_atime: HashMap::new(),
+                                orphans: Orphans::default(),
+                                failure: None,
+                                closed: false,
+                            },
+                            options.atime_policy,
+                        ),
+                        options,
                         lease: arc_swap::ArcSwapOption::empty(),
                         lease_gate: Default::default(),
                         lease_renewed: AtomicBool::new(false),
@@ -2420,22 +2433,25 @@ where
                 delegation_generation: std::sync::atomic::AtomicU64::new(0),
                 pending_checkout: arc_swap::ArcSwapOption::empty(),
                 delegation_draining: AtomicBool::new(false),
-                options,
                 gate: AsyncGate::new(),
                 lifecycle: mount_rs_core::drain_gate::DrainGate::striped(),
-                state: StateCell::new(RuntimeState {
-                    inode_revisions: Arc::default(),
-                    selected_inodes: HashMap::new(),
-                    namespace: Arc::new(namespace.clone()),
-                    revision: loaded.revision,
-                    persisted_revision: loaded.revision,
-                    pending_namespace: false,
-                    open_refs: HashMap::new(),
-                    pending_atime: HashMap::new(),
-                    orphans: Orphans::default(),
-                    failure: None,
-                    closed: false,
-                }),
+                state: StateCell::new(
+                    RuntimeState {
+                        inode_revisions: Arc::default(),
+                        selected_inodes: HashMap::new(),
+                        namespace: Arc::new(namespace.clone()),
+                        revision: loaded.revision,
+                        persisted_revision: loaded.revision,
+                        pending_namespace: false,
+                        open_refs: HashMap::new(),
+                        pending_atime: HashMap::new(),
+                        orphans: Orphans::default(),
+                        failure: None,
+                        closed: false,
+                    },
+                    options.atime_policy,
+                ),
+                options,
                 lease: arc_swap::ArcSwapOption::from_pointee(lease.clone()),
                 lease_gate: Default::default(),
                 lease_renewed: AtomicBool::new(false),
@@ -11454,7 +11470,7 @@ mod tests {
 
     #[test]
     fn pending_atime_sweeps_skip_an_empty_table() {
-        let atimes = PendingAtimes::new();
+        let atimes = PendingAtimes::new(AtimePolicy::Strict);
         let occupied = |atimes: &PendingAtimes| atimes.occupied.load(Ordering::SeqCst);
         assert!(!occupied(&atimes));
         assert_eq!(atimes.entries().count(), 0);
@@ -11482,7 +11498,7 @@ mod tests {
         use std::sync::atomic::AtomicI64;
         const INODES: u64 = 3000;
         const SPAN: i64 = 1 << 32;
-        let atimes = PendingAtimes::new();
+        let atimes = PendingAtimes::new(AtimePolicy::Strict);
         let published: Vec<AtomicI64> = (0..INODES).map(|_| AtomicI64::new(0)).collect();
         // What the table had no room for, as `RuntimeState::pending_atime`.
         let overflow = std::sync::Mutex::new(HashMap::<u64, i64>::new());
@@ -11837,6 +11853,49 @@ mod tests {
         assert!(!state.any_open());
         assert!(state.orphans.is_empty());
         assert_eq!(fs.inner.state.handle_seq.load(Ordering::SeqCst) & 1, 0);
+    }
+
+    #[test]
+    fn access_time_slots_follow_the_mount_policy() {
+        async fn check<M: MetadataStore + 'static, B: BlockStore + 'static>(
+            fs: ChunkedFs<M, B>,
+            policy: AtimePolicy,
+        ) {
+            let atimes = &fs.inner.state.atimes;
+            let slots = if policy == AtimePolicy::NoAtime {
+                0
+            } else {
+                ATIME_SLOTS
+            };
+            assert_eq!(atimes.slots.len(), slots);
+            fs.write_file("/file", b"contents").await.unwrap();
+            let inode = fs.stat("/file").await.unwrap().ino;
+            assert_eq!(fs.read_file("/file").await.unwrap(), b"contents");
+            if policy == AtimePolicy::NoAtime {
+                assert_eq!(atimes.get(inode), None);
+                assert!(!fs.lock_state().unwrap().has_pending_atime());
+            }
+            assert_eq!(atimes.slots.len(), slots);
+            fs.shutdown().await.unwrap();
+        }
+        block_on(async {
+            for policy in [AtimePolicy::NoAtime, AtimePolicy::Strict] {
+                let setup = || options("atime-slots").with_atime_policy(policy);
+                let exclusive =
+                    ChunkedFs::open(MemoryMetadataStore::new(), MemoryBlockStore::new(), setup())
+                        .await
+                        .unwrap();
+                check(exclusive, policy).await;
+                let shared = ChunkedFs::open(
+                    ConditionalRevisionMetadata::new(),
+                    SharedTestBlockStore::new(),
+                    setup().with_concurrent_writes(true),
+                )
+                .await
+                .unwrap();
+                check(shared, policy).await;
+            }
+        });
     }
 
     #[test]

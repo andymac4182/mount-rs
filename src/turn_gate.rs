@@ -2,9 +2,8 @@
 //!
 //! General-purpose async mutexes keep their waiters in a list behind an
 //! ordinary mutex, which every release takes. Here the gate is one atomic
-//! flag and a lock-free queue of waiters: taking a free gate is a single
-//! compare-and-swap, and releasing one that nobody waits for is a store and
-//! a look at the queue.
+//! flag and a lock-free queue of waiters. Taking a free gate is a single
+//! compare-and-swap. Only gates that have seen a waiter have a queue.
 //!
 //! A release hands the gate straight to the oldest waiter that is still
 //! waiting, so waiters are served in arrival order. A caller that finds the
@@ -17,7 +16,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering},
     },
     task::{Context, Poll},
 };
@@ -31,10 +30,84 @@ struct Waiter {
     waker: AtomicWaker,
 }
 
+// SegQueue pads its head and tail separately. A drive can have hundreds
+// of gates and most never see a waiter. Publish a queue on first use and
+// keep it until the gate is dropped. A thread racing the first push can
+// install its own queue without waiting for another thread to allocate.
+pub(crate) struct Waiters<T> {
+    ptr: AtomicPtr<SegQueue<T>>,
+    // Preserve ownership and the Send/Sync bounds of the queue.
+    _queue: std::marker::PhantomData<Box<SegQueue<T>>>,
+}
+
+impl<T> Default for Waiters<T> {
+    fn default() -> Self {
+        Self {
+            ptr: AtomicPtr::default(),
+            _queue: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<T> Waiters<T> {
+    fn get(&self) -> Option<&SegQueue<T>> {
+        // The first push and the check after releasing held must use
+        // the same ordering as the gate, even when no queue exists yet.
+        let ptr = self.ptr.load(Ordering::SeqCst);
+        // SAFETY: once non-null, this pointer names a fully initialized
+        // queue. It never changes or gets freed while borrowed.
+        unsafe { ptr.as_ref() }
+    }
+
+    #[cold]
+    fn initialize(&self) -> &SegQueue<T> {
+        let fresh = Box::into_raw(Box::<SegQueue<T>>::default());
+        let ptr = match self.ptr.compare_exchange(
+            std::ptr::null_mut(),
+            fresh,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => fresh,
+            Err(installed) => {
+                // SAFETY: the losing allocation was never published.
+                unsafe { drop(Box::from_raw(fresh)) };
+                installed
+            }
+        };
+        // SAFETY: a strong CAS against null either published fresh or
+        // observed the winner. Both stay valid until exclusive drop.
+        unsafe { &*ptr }
+    }
+
+    pub(crate) fn pop(&self) -> Option<T> {
+        self.get().and_then(SegQueue::pop)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.get().is_none_or(SegQueue::is_empty)
+    }
+
+    pub(crate) fn push(&self, waiter: T) {
+        self.get().unwrap_or_else(|| self.initialize()).push(waiter);
+    }
+}
+
+impl<T> Drop for Waiters<T> {
+    fn drop(&mut self) {
+        let ptr = *self.ptr.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: the one published Box belongs to this slot.
+            // Exclusive access excludes outstanding references.
+            unsafe { drop(Box::from_raw(ptr)) };
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TurnGate {
     held: AtomicBool,
-    waiters: SegQueue<Arc<Waiter>>,
+    waiters: Waiters<Arc<Waiter>>,
 }
 
 /// Exclusive admission; released on drop.
@@ -105,7 +178,7 @@ impl<'a> Future for TurnWait<'a> {
         let waiter = match &self.waiter {
             Some(waiter) => {
                 waiter.waker.register(context.waker());
-                Arc::clone(waiter)
+                waiter
             }
             None => {
                 if gate.try_acquire() {
@@ -118,7 +191,9 @@ impl<'a> Future for TurnWait<'a> {
                 });
                 waiter.waker.register(context.waker());
                 gate.waiters.push(Arc::clone(&waiter));
-                self.waiter = Some(Arc::clone(&waiter));
+                // The future and the queue each need one reference. Poll
+                // borrows the future's reference, including on re-polls.
+                let waiter = self.waiter.insert(waiter);
                 // The holder may have released between the attempt above and
                 // the push. Holding the gate now, nobody can grant this
                 // waiter, so withdrawing it cannot fail.
@@ -470,6 +545,95 @@ mod tests {
         ));
         drop(waiting);
         assert!(gate.try_lock().is_some());
+    }
+
+    #[test]
+    fn a_queue_is_allocated_only_on_contention() {
+        let gate = TurnGate::new();
+        let w = wakes();
+        for _ in 0..4 {
+            let mut wait = gate.lock();
+            assert!(poll(&mut wait, &w).is_ready());
+            let _held = gate.try_lock().unwrap();
+            assert!(gate.try_lock().is_none());
+        }
+        assert!(gate.waiters.get().is_none());
+        let held = gate.try_lock().unwrap();
+        let mut first = gate.lock();
+        assert!(poll(&mut first, &w).is_pending());
+        assert_eq!(gate.waiters.get().unwrap().len(), 1);
+        drop(held);
+        assert_eq!(w.0.load(Ordering::SeqCst), 1);
+        drop(first);
+        assert!(gate.try_lock().is_some());
+        assert!(gate.waiters.get().unwrap().is_empty());
+    }
+
+    #[test]
+    fn racing_initializers_share_a_queue_and_release_all_waiters() {
+        let weak = {
+            let waiters = Waiters::default();
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let waiter = Arc::new(Waiter {
+                                state: AtomicU8::new(WAITING),
+                                waker: AtomicWaker::new(),
+                            });
+                            let weak = Arc::downgrade(&waiter);
+                            barrier.wait();
+                            // Force the compare-exchange even if someone has won.
+                            let queue = waiters.initialize();
+                            queue.push(waiter);
+                            assert!(std::ptr::eq(queue, waiters.get().unwrap()));
+                            weak
+                        })
+                    })
+                    .collect();
+                let weak: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+                assert_eq!(waiters.get().unwrap().len(), 8);
+                assert!(weak.iter().all(|w| w.strong_count() == 1));
+                weak
+            })
+        };
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+    }
+
+    #[test]
+    fn release_races_the_first_waiter_on_fresh_gates() {
+        // Exercise initialization on every handoff. A persistent
+        // queue would only see the race once in the stress test.
+        let gates: Vec<_> = (0..512).map(|_| TurnGate::new()).collect();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut stranded = 0;
+                for gate in &gates {
+                    let w = wakes();
+                    let mut wait = gate.lock();
+                    barrier.wait();
+                    let turn = poll(&mut wait, &w);
+                    barrier.wait();
+                    // Do not panic while the main thread needs the barrier.
+                    if turn.is_pending()
+                        && (w.0.load(Ordering::SeqCst) != 1 || poll(&mut wait, &w).is_pending())
+                    {
+                        stranded += 1;
+                    }
+                }
+                stranded
+            });
+            for gate in &gates {
+                let held = gate.try_lock().unwrap();
+                barrier.wait();
+                drop(held);
+                barrier.wait();
+            }
+            assert_eq!(worker.join().unwrap(), 0);
+        });
+        assert!(gates.iter().all(|gate| gate.try_lock().is_some()));
     }
 
     #[test]

@@ -18,9 +18,8 @@
 //! Exclusive entry is first-come-first-served and takes priority: once a
 //! transition is queued, new shared entries wait until every queued
 //! transition has finished. Both futures are cancellation-safe.
-use crate::turn_gate::{TurnGate, TurnWait};
+use crate::turn_gate::{TurnGate, TurnWait, Waiters};
 use atomic_waker::AtomicWaker;
-use crossbeam_queue::SegQueue;
 use std::{
     future::Future,
     pin::Pin,
@@ -56,7 +55,7 @@ pub struct DrainGate<const N: usize = 1> {
     /// The transition that has its turn, waiting for shared holders to leave.
     drain: AtomicWaker,
     /// Shared entries waiting for the transitions to finish.
-    shared: SegQueue<Waker>,
+    shared: Waiters<Waker>,
 }
 
 /// Shared admission; released on drop.
@@ -78,7 +77,7 @@ impl<const N: usize> Default for DrainGate<N> {
             draining: AtomicUsize::new(0),
             turn: TurnGate::new(),
             drain: AtomicWaker::new(),
-            shared: SegQueue::new(),
+            shared: Waiters::default(),
         }
     }
 }
@@ -378,6 +377,39 @@ mod tests {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("future must be ready"),
         }
+    }
+
+    #[test]
+    fn releasing_the_first_transition_wakes_a_racing_reader() {
+        let gates: Vec<_> = (0..512).map(|_| DrainGate::new()).collect();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut stranded = 0;
+                for gate in &gates {
+                    let flag = Arc::new(Flag(AtomicBool::new(false)));
+                    let waker = Waker::from(Arc::clone(&flag));
+                    let mut read = gate.read();
+                    barrier.wait();
+                    let shared = Pin::new(&mut read).poll(&mut Context::from_waker(&waker));
+                    barrier.wait();
+                    if shared.is_pending()
+                        && (!flag.0.load(Ordering::SeqCst) || poll(&mut read).is_pending())
+                    {
+                        stranded += 1;
+                    }
+                }
+                stranded
+            });
+            for gate in &gates {
+                let held = gate.try_write().unwrap();
+                barrier.wait();
+                drop(held);
+                barrier.wait();
+            }
+            assert_eq!(reader.join().unwrap(), 0);
+        });
+        assert!(gates.iter().all(|g| g.try_write().is_some()));
     }
 
     #[test]

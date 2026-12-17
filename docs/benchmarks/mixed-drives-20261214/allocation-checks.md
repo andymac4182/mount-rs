@@ -485,3 +485,137 @@ first observations took slightly longer. A preferred owner with
 nobody ahead of it already avoided the temporary list allocation.
 Other cluster work, including retrieving the candidate list, still
 allocates.
+
+## Finding retained memory after cold reads
+
+The server starting at `73ef6a95` can evict idle blocks. A drive
+still holds a table for coalescing simultaneous reads of the same
+block. With a 12-entry cache, the first miss allocates 32 slots.
+On this machine each slot took 512 bytes, including a 384-byte
+`TurnGate`. Most of the gate's space was for the separately padded
+head and tail of its waiter queue.
+
+We tested two ways to save that space. The first allocated each
+slot's gate on demand. The second kept a small gate in place and
+allocated its queue only when someone had to wait. The latter probe
+used `OnceLock` and two atomic swaps to publish the first queue.
+It also affected gates outside the block cache.
+
+All six server orders ran with the two-second expiry policy and
+the same client against instrumented servers. The 18 trials verified 1,944,000
+timed requests, 72,000 extra reconnects, 18,000 reopens after
+restart and 324,000 expected denials. Every sample after the
+first disconnect had 3,011 open descriptors.
+
+| Per drive or median across 1,000 drives | Original | Gate per used slot | Queue on contention |
+| --- | ---: | ---: | ---: |
+| Bytes for a 32-slot table, excluding separate allocations | 16,384 | 1,024 | 1,280 |
+| Live MiB at startup | 30.87 | 30.87 | 25.15 |
+| Live MiB after 5 s idle | 45.26 | 44.93 | 37.57 |
+| Live MiB 15 s after four reconnects | 59.32 | 48.18 | 38.67 |
+| Native in-use MiB at that point | 61.32 | 51.33 | 40.29 |
+| Resident MiB at that point | 370.26 | 369.08 | 370.23 |
+| First batch of 1,000 reconnects, ms | 214.3 | 218.0 | 224.6 |
+| Fourth batch, ms | 186.3 | 185.3 | 186.5 |
+
+With the original layout, live 16,384-byte allocations went
+from 1.56 MiB after the initial idle period to 15.63 MiB after
+the reconnects. Cold reads populated tables on the remaining
+drives. The smaller gate saved 20.65 MiB of live allocations
+after reconnects, with almost no difference in final RSS.
+The first reconnect batch took 10.3 ms longer in that probe.
+
+Source data, [runs](journal-alloc-gatedram-mixed.csv), [allocator calls](journal-alloc-gatedram-mixed-counts.csv), [live bytes](journal-alloc-gatedram-mixed-live.csv),
+[sizes](journal-alloc-gatedram-mixed-sizes.csv), [peaks](journal-alloc-gatedram-mixed-peaks.csv), [ranges](journal-alloc-gatedram-mixed-ranges.csv),
+[native samples](journal-alloc-gatedram-mixed-allocator.csv), [native summary](journal-alloc-gatedram-mixed-allocator-summary.csv),
+[idle phases](journal-alloc-gatedram-mixed-phases.csv), [idle summary](journal-alloc-gatedram-mixed-idle.csv), [idle sizes](journal-alloc-gatedram-mixed-idle-sizes.csv).
+
+### Measuring handoff and cancellation separately
+
+The [gate measurements](journal-alloc-gate-handoffs.csv) run
+the same standalone Rust probe against `73ef6a95` and six
+isolated changes. Each comparison alternates order in eight
+pairs, four in each order. Each invocation constructs 1,000
+gates. A single thread polls each waiter until pending, releases
+the holder, and checks that each waiter can take its turn. The
+32-waiter cancellation case drops every other waiter just after
+it receives ownership. The counter charges allocations and
+resizes at full requested size and checks that the live balance
+returns to zero on drop.
+
+The first two variants initialize with `OnceLock`. One uses an
+atomic swap on release, the other publishes a separate ready
+flag. The third publishes the queue with one compare-and-swap.
+A fourth keeps the original queue and avoids cloning the waiter's
+reference on each poll. The last two combine atomic publication
+and borrowing, first for `TurnGate` alone, then also for the shared
+waiters of `DrainGate`. The table below uses the last comparison.
+It measures `TurnGate` directly. The corresponding `DrainGate`
+layout went from 896 to 256 bytes.
+
+| Phase | Units per trial | Original ns per unit | Candidate ns per unit |
+| --- | ---: | ---: | ---: |
+| Initialize in one vector | 1,000 | 36.35 | 1.90 |
+| Try and release before first wait | 1,024,000 | 7.15 | 3.57 |
+| First wait | 1,000 | 204.90 | 227.08 |
+| Repeated one-waiter handoff | 64,000 | 146.97 | 126.74 |
+| 32 queued, per waiter | 32,000 | 118.92 | 110.93 |
+| 32 queued with cancellations, per waiter | 32,000 | 119.29 | 112.76 |
+| Try and release after queue drained | 1,024,000 | 7.11 | 7.69 |
+| Drop | 1,000 | 21.79 | 27.21 |
+
+The vector shrank from 384,000 to 16,000 bytes. The first
+wait per gate cost three allocations for 808 bytes, up from
+two for 552 bytes. Subsequent waits and the cancellation case
+made the same number of allocation calls for the same number
+of bytes. Both uncontended phases allocated nothing.
+
+A separate threaded check ran 32 workers through a `TurnLock`,
+checking all 32,768 increments each time. The threaded times
+include startup and scheduler variation. The table measures
+the single-threaded cases and includes allocator bookkeeping.
+Use the full HTTP measurements to assess request performance.
+
+### Memory across 1,000 open files
+
+The [footprint measurements](journal-alloc-gatemount.csv) compare
+six release builds at 1, 32 and 1,000 drives. Each used the
+in-memory metadata and block stores, one runtime thread, 64 KiB
+chunks, the 12-entry cache and `noatime`. One 4 KiB file on each
+drive was written, read from cache and read again after clearing
+the cache. Every read was checked. We then held one file open on
+each drive, read it, closed all the handles and shut down the
+filesystems. The table shows live MiB at each step and allocation
+calls, including resizes, during two of the steps.
+
+| Build | Mounted | Cache hit | Cache miss | Handles open | Handles closed | Mount calls | Miss calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Control at `73ef6a95` | 26.92 | 39.54 | 55.17 | 64.10 | 62.98 | 62,011 | 17,000 |
+| Gate per used slot | 26.92 | 39.54 | 40.89 | 49.82 | 48.70 | 62,011 | 18,000 |
+| Turn gate | 23.90 | 36.52 | 37.50 | 46.06 | 45.31 | 62,011 | 17,000 |
+| Both gates | 23.66 | 36.28 | 37.25 | 45.57 | 45.07 | 62,011 | 17,000 |
+| Omit unused access-time table | 19.11 | 31.73 | 47.35 | 56.29 | 55.17 | 61,011 | 17,000 |
+| Both gates and omit unused table | 15.84 | 28.46 | 29.44 | 37.76 | 37.25 | 61,011 | 17,000 |
+
+Omitting the 1,024 access-time slots on each `noatime` drive
+saved exactly 8,192,000 bytes in both comparisons. Strict mounts
+still allocate their slots. With both changes, live bytes fell
+41.15% on mount, 46.63% after the cache miss and 41.09% with one
+open handle per drive. All six builds were 8,320 bytes above the
+starting level 100 ms after shutdown. These are live allocations
+above the initial snapshot, excluding the HTTP server and storage
+provider processes.
+
+Reproduce the footprint for the current checkout with
+
+```sh
+./scripts/cargo-shared run --locked --release -p mount-rs-core \
+  --example dispatch_baseline -- --drive-footprint 1000
+```
+
+In 128 repetitions of the combined release tests, the first
+`TurnGate` waiter raced release on 65,536 new gates and the first
+shared reader raced the end of a transition on another 65,536.
+Each pending future had to receive a wakeup and finish on its
+next poll. The tests also forced eight threads to publish a queue
+at once and checked that all eight waiters were freed on drop.
