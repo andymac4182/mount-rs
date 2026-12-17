@@ -2648,6 +2648,19 @@ went from 64.10 to 37.76 MiB. The first contended wait on a
 gate costs one extra allocation. Strict access-time tracking
 still has its table.
 
+A [follow-up using HTTP](benchmarks/mixed-drives-20261214/allocation-checks.md#idle-memory-after-the-queue-change)
+measured live allocations of 59.21 and 29.88 MiB after four
+rounds of reconnects and 15 seconds idle, both with two-second
+cache expiry. RSS was 428.25 and 391.56 MiB respectively.
+The [release throughput comparison](benchmarks/mixed-drives-20261214/allocation-checks.md#release-results-with-1000-independent-clients)
+showed considerable variation. The median paired change relative
+to the previous journal server was +3.72% over 36 cycles and
+−7.23% over 216 cycles. A [repeat with identical copies of
+each server](benchmarks/mixed-drives-20261214/allocation-checks.md#repeating-the-long-run-with-identical-executables)
+covered another 20,736,000 operations. Paired throughput
+changed by −1.21% and p99 rose by 17.54%. The median absolute
+throughput gap between identical copies was 17–19%.
+
 For the HTTP tests, we counted allocator calls and bytes in the
 server during verified PUT, GET and DELETE requests on separately
 authenticated local journals. The [full candidate](benchmarks/mixed-drives-20261214/README.md#reducing-allocation-traffic-during-requests)

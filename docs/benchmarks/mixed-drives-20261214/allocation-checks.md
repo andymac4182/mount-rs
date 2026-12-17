@@ -619,3 +619,233 @@ shared reader raced the end of a transition on another 65,536.
 Each pending future had to receive a wakeup and finish on its
 next poll. The tests also forced eight threads to publish a queue
 at once and checked that all eight waiters were freed on drop.
+
+### Comparing the two releases with 32 writers
+
+The release builds used the Rust sources and Cargo manifests
+from `73ef6a95` (`swapnew`) and `b02a4b06` (`allcut`). We checked
+all 556 pinned files against those commits and the binary digests
+against the run records. Both builds used local journals. These
+tests measure 32 writers on **one** drive. The comparison to
+the original server uses 1,000 drives and a different workload.
+
+The [uncached runs](journal-alloc-writers-allcut.csv) and
+[cached runs](journal-alloc-writers-cacheallcut.csv) varied
+the number of files, storage chunk size and reuse threshold.
+These rows use 128 KiB PUTs and a 64 KiB reuse threshold.
+In the one-file cases four readers checked overlapping writes.
+Each pair ran in alternating order with fresh drives.
+
+| Cache KiB | Files | Chunk KiB | Pairs | PUT/s before → after | PUT p99 ms before → after | Paired PUT/s | Paired p99 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 32 | 16 | 8 | 5,732 → 5,799 | 9.78 → 9.75 | +0.23% | −0.32% |
+| 0 | 32 | 64 | 8 | 8,310 → 8,152 | 9.06 → 9.67 | −1.18% | +6.33% |
+| 0 | 1 | 16 | 6 | 2,175 → 2,266 | 17.01 → 15.01 | +3.07% | −10.87% |
+| 0 | 1 | 64 | 6 | 3,162 → 3,186 | 11.21 → 11.13 | +0.62% | −1.40% |
+| 768 | 32 | 16 | 8 | 5,536 → 5,664 | 10.51 → 9.27 | +3.42% | −10.33% |
+| 768 | 32 | 64 | 8 | 8,701 → 8,665 | 6.19 → 5.86 | +0.54% | −2.51% |
+| 768 | 1 | 16 | 8 | 2,430 → 2,400 | 14.69 → 15.12 | −1.05% | +2.93% |
+| 768 | 1 | 64 | 8 | 3,527 → 3,499 | 10.17 → 10.58 | −1.02% | +4.03% |
+
+We [repeated the one-file test](journal-alloc-writers-lengthboth.csv)
+without the cache. Over 12 pairs of 1,024 PUTs at 64 KiB per
+chunk, paired throughput rose 0.44% and p99 rose 0.77%.
+Over eight pairs of 4,096 PUTs it rose 4.05% and p99 fell
+10.24%. Median PUT/s went from 3,020 to 3,142 over the longer
+runs. Median writer p99 went from 13.50 to 12.13 ms, and
+reader p99 from 1.58 to 1.51 ms.
+
+A separate build (`proofcut`) kept eager queues for shared
+readers while using lazy queues for exclusive turns and omitting
+unused access-time slots. Switching from this build to `allcut`
+isolates the remaining queue change. In the [longer uncached
+runs](journal-alloc-writers-lengthreader.csv), median throughput
+went from 3,178 to 3,179 PUT/s. Only two of eight pairs were
+faster. Paired p99 rose 1.73%. With the [cache enabled](journal-alloc-writers-cachereader.csv)
+and four overlapping readers, throughput rose in six of eight
+pairs with 64 KiB chunks and three of eight with 16 KiB chunks.
+The five datasets together cover 416 runs, 655,360 PUTs,
+465,316 verified GETs and 5,872 file checks after reopen.
+The consistent benefit was less memory per drive. Write
+latency depended on cache settings, file sharing and run length.
+
+### Release results with 1,000 independent clients
+
+The [36-cycle runs](journal-alloc-queuesize-mixed.csv) and
+[216-cycle runs](journal-alloc-queuesize-long.csv) used all six
+orders of the two release builds and `atimecut`. That third build
+omitted the unused access-time table and kept the previous
+wait queues. Cache expiry was off. Each row gives the median
+of six runs. The active column covers the first two or twelve
+seconds respectively, with every client still working.
+
+| Cycles | Build | Ops/s | Active ops/s | p99 ms | PUT p99 ms | GET p99 ms | DELETE p99 ms | Peak RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 36 | Previous | 30,744 | 26,946 | 217.66 | 254.40 | 16.74 | 97.19 | 364.65 |
+| 36 | Table change | 19,593 | 30,673 | 389.32 | 436.69 | 14.31 | 295.51 | 364.98 |
+| 36 | Both changes | 32,218 | 33,532 | 91.90 | 102.25 | 17.75 | 93.74 | 329.60 |
+| 216 | Previous | 30,934 | 32,728 | 220.93 | 318.40 | 20.95 | 192.65 | 402.34 |
+| 216 | Table change | 34,571 | 38,560 | 165.80 | 309.37 | 19.32 | 175.18 | 416.42 |
+| 216 | Both changes | 28,194 | 34,153 | 282.80 | 358.00 | 19.21 | 229.48 | 361.90 |
+
+Relative to `73ef6a95`, the median paired change in throughput
+with both changes was +3.72% over 36 cycles and −7.23% over
+216 cycles. Individual long pairs ranged from −40.0% to +63.9%.
+The corresponding changes in p99 were −28.88% and +10.66%.
+Median paired peak RSS fell 5.81% and 12.93% respectively,
+with lower peaks in four of six pairs in each test. Peak RSS
+includes retained allocator space and other process memory.
+
+The [client and resource checks](journal-alloc-queuesize-clients.csv)
+covered 13,608,000 timed operations, 36,000 reopens and 216,000
+cross-drive denials. With both changes even the least active
+client made 28 completions in the two-second interval and 168
+in the twelve-second interval. The first client finished after
+2.705 and 14.397 seconds at the earliest. The server reached
+4,010 descriptors and 35 threads in the samples. The client
+ran in a separate process on the same machine.
+
+### Idle memory after the queue change
+
+We repeated the disconnect and reconnect test with the same
+three builds and the two-second block cache expiry policy. The
+server allocation counters were on for these measurements. There
+were six runs per build, one of each order. We checked 1,944,000
+timed operations, 72,000 extra reconnects, 18,000 drives after
+restart and 324,000 expected denials across all phases. Each
+sample after the first disconnect showed 3,011 descriptors.
+
+| Median across six runs | Previous | Table change | Both changes |
+| --- | ---: | ---: | ---: |
+| Rust allocations per request | 80.20 | 80.22 | 80.25 |
+| Bytes requested per request | 60,612 | 60,618 | 60,070 |
+| Peak sampled live MiB during traffic | 299.69 | 290.95 | 282.41 |
+| Live MiB before connecting | 30.87 | 23.06 | 16.68 |
+| Live MiB immediately after disconnect | 198.75 | 191.00 | 182.61 |
+| Live MiB after 5 s idle | 45.14 | 37.39 | 29.00 |
+| Live MiB 15 s after four reconnects | 59.21 | 51.45 | 29.88 |
+| Native in-use MiB at that point | 61.20 | 53.45 | 31.81 |
+| Resident MiB at that point | 428.25 | 414.88 | 391.56 |
+| First batch of 1,000 reconnects, ms | 209.7 | 214.5 | 207.7 |
+| Fourth batch, ms | 194.9 | 187.7 | 183.8 |
+
+The main saving was in the memory still held between requests.
+Live Rust allocations after the final rest ranged from 59.11 to
+59.36 MiB for the previous build and from 29.44 to 29.91 MiB
+for the new one. The median fell 49.5%. The former had 15.625
+MiB of live 16,384-byte allocations after reconnects, consistent
+with one 32-slot table per drive. The new build had none in that
+size class. RSS fell 8.6% by the same comparison and remained
+well above the amount the server had in use.
+
+The inputs include [runs](journal-alloc-gatepubcut-mixed.csv), [allocator calls](journal-alloc-gatepubcut-mixed-counts.csv), [live bytes](journal-alloc-gatepubcut-mixed-live.csv),
+[sizes](journal-alloc-gatepubcut-mixed-sizes.csv), [peaks](journal-alloc-gatepubcut-mixed-peaks.csv), [ranges](journal-alloc-gatepubcut-mixed-ranges.csv),
+[native samples](journal-alloc-gatepubcut-mixed-allocator.csv), [native summary](journal-alloc-gatepubcut-mixed-allocator-summary.csv),
+[idle phases](journal-alloc-gatepubcut-mixed-phases.csv), [idle summary](journal-alloc-gatepubcut-mixed-idle.csv), [idle sizes](journal-alloc-gatepubcut-mixed-idle-sizes.csv).
+
+### Server allocations with one and 32 writers
+
+The [allocation counters during PUTs](journal-alloc-writer-meter-allcut.csv)
+covered 106,496 verified writes in 80 runs and 1,320 files
+verified again after restart. Both builds used the cache. No
+reader ran alongside the writers in this test. The counters
+include work the server did on behalf of all the writers. The
+table reports medians across trials, with 64 KiB chunks.
+
+| Writers | Files | PUT KiB | Calls per PUT before → after | Bytes per PUT before → after | Peak live MiB before → after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 128 | 166.12 → 165.99 | 623,438 → 632,261 | 1.45 → 1.47 |
+| 32 | 32 | 128 | 143.62 → 143.51 | 701,548 → 699,856 | 17.66 → 17.03 |
+| 32 | 1 | 128 | 163.80 → 163.87 | 681,119 → 680,105 | 14.38 → 14.05 |
+| 32 | 32 | 4 | 122.52 → 122.39 | 48,205 → 47,624 | 1.48 → 1.52 |
+
+The single writer requested more bytes per 128 KiB PUT in all
+four pairs, while the call count barely moved. Changing the
+queue layout leaves most of the allocation traffic in the
+HTTP, block and metadata paths.
+
+### Rechecking small writes with 32 separate files
+
+With the cache disabled, the first six pairs in the
+[uncached comparison](journal-alloc-writers-allcut.csv)
+put the new build behind in every trial with 4 KiB payloads.
+Median throughput fell from 10,396 to 9,785 PUT/s. PUT p99 rose
+from 6.93 to 7.65 ms. With the cache on, the corresponding
+medians went from 9,964 to 10,258 PUT/s and from 7.44 to 7.26 ms.
+
+We repeated the uncached case with alternating run order in a
+[forward comparison](journal-alloc-writers-minornew.csv) and a
+[reverse comparison](journal-alloc-writers-minorreverse.csv). The [previous executable](journal-alloc-writers-minorcontrol.csv)
+and [current executable](journal-alloc-writers-minorsame.csv)
+also ran against themselves, using the same path for both labels.
+The 192 additional runs verified 983,040 writes and 6,144 files
+after restart. No outliers were removed.
+
+| Writes per run | Pairs | Faster after | Paired PUT/s change | Paired p99 change | Typical absolute PUT/s gap for identical builds |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 24 | 7 | −0.81% | +2.05% | 0.80% previous, 3.18% current |
+| 8,192 | 24 | 8 | −1.25% | +1.01% | 1.61% previous, 3.68% current |
+
+Each control used 12 pairs. The last column is the median of
+the absolute changes within each control. The repeat suggests
+a smaller penalty than the first six pairs. Its size is hard to
+separate from trial variation. The previous build reached 603 ms
+p99 in one longer run. The new build fell to 3,456 PUT/s in
+another while p99 stayed at 7.37 ms. A stall affecting less than
+1% of requests can lengthen a run without moving p99 much.
+
+### Repeating the long run with identical executables
+
+We ran the [216-cycle HTTP comparison](journal-alloc-calibrated-long.csv)
+in eight rounds of four. Each used two copies of `73ef6a95`
+(A, `swapnew`) and two of `b02a4b06` (B, `allcut`). The
+`repeat` labels used byte-identical server binaries, checked by
+SHA-256. The load generator was identical throughout. Odd rounds
+ran ABBA and even rounds BAAB, with a fresh storage directory for
+each run. Both builds used local journals with the same sync,
+page reuse and cache settings as the earlier release comparison.
+Allocation counters were off.
+
+The two build columns show medians over 16 runs each. Within
+each round we divided the mean for B by the mean for A. The
+next two columns show the median percentage change and how often
+the new build had higher throughput or lower latency or memory
+use. For the last column we divided the repeat by the other run
+of the same build in each round and took the median absolute
+percentage difference.
+
+| Measure | Previous | Both changes | Paired change | Improved | Same build gap, A / B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed operations/s | 30,718 | 32,928 | −1.21% | 4/8 | 19.06% / 17.01% |
+| First 12 s, operations/s | 25,891 | 28,761 | −1.76% | 4/8 | 20.66% / 33.26% |
+| p99, ms | 212.80 | 262.14 | +17.54% | 3/8 | 48.09% / 24.56% |
+| PUT p99, ms | 388.51 | 380.15 | +21.77% | 3/8 | 23.74% / 19.30% |
+| GET p99, ms | 11.75 | 11.79 | −6.05% | 6/8 | 41.30% / 24.66% |
+| DELETE p99, ms | 193.91 | 217.27 | +8.24% | 4/8 | 27.84% / 18.78% |
+| Peak resident MiB | 412.82 | 426.55 | −0.87% | 4/8 | 7.81% / 21.12% |
+
+The complete runs ranged from 20,780 to 48,286 operations/s
+on the previous build and from 19,087 to 48,417 on the new one.
+Dividing total operations by total measured seconds across
+all 16 runs per build gave 30,614 and 29,807 operations/s.
+
+The [per-client checks](journal-alloc-calibrated-clients.csv)
+covered 20,736,000 requests, 32,000 reopens and 192,000
+expected cross-drive denials. All 1,000 clients were still
+active after 12 seconds. The least active client completed
+at least 171 requests in this interval on A and 175 on B.
+
+The new build won four of eight rounds on throughput. The
+paired changes ranged from −32.30% to +32.28%. The sign of
+the difference even depends on whether we compare the pooled
+medians or all requests divided by total time. The gap between
+identical executables was often larger than the observed
+difference. These trials give no clear evidence of a throughput
+gain. Overall p99 rose in five rounds, including one where it
+rose almost sixfold. Peak RSS during traffic also varied widely.
+The repeatable reduction was in live allocations after the
+clients disconnected, measured separately above.
+
+Both versions already contain the journal optimizations. For
+the comparison with the original SQLite server defaults, see
+[the earlier baseline runs](README.md#rechecking-the-smaller-cache-against-the-original).
