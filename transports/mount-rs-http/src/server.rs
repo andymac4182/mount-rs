@@ -2452,19 +2452,9 @@ async fn handle_file_read(
     if !head
         && !headers.contains_key(header::RANGE)
         && !conditional::is_conditional(headers)
-        && let Some(file) = try_file_snapshot(drive, &path, config).await?
+        && let Some(response) = try_file_snapshot(drive, &path, config).await?
     {
-        let length = file.stats.size;
-        if !file.stats.is_file()
-            || file.bytes.len() > config.read_chunk_bytes
-            || file.bytes.len() as u64 != length
-        {
-            return Err(RequestError::Fs(FsError::backend("invalid file snapshot")));
-        }
-        let etag = conditional::entity_tag(&file.stats, file.content_tag);
-        return file_response(StatusCode::OK, length, &etag)
-            .body(full_body(Bytes::from(file.bytes)))
-            .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")));
+        return Ok(response);
     }
     let (stats, head_tag) = if head {
         // HEAD consumes no download slot. Ask for both headers in one
@@ -2624,7 +2614,7 @@ async fn try_file_snapshot(
     drive: &DriveConfig,
     path: &str,
     config: &RequestConfig,
-) -> Result<Option<mount_rs_core::FileReadSnapshot>, RequestError> {
+) -> Result<Option<Response<HttpBody>>, RequestError> {
     let Ok(_slot) = Arc::clone(&config.download_handles).try_acquire_owned() else {
         return Ok(None);
     };
@@ -2635,12 +2625,74 @@ async fn try_file_snapshot(
     if config.control.closing.load(Ordering::Acquire) != 0 {
         return Err(RequestError::server_closing());
     }
-    tokio::select! {
-        biased;
-        result = drive.driver.read_file_snapshot(path, config.read_chunk_bytes) => {
-            result.map_err(RequestError::Fs)
-        }
-        () = shutdown => Err(RequestError::server_closing()),
+    let (stats, tag, length, body) = if let Some(file) = drive
+        .driver
+        .try_cached_file_snapshot(path, config.read_chunk_bytes)
+        .map_err(RequestError::Fs)?
+    {
+        let len = file
+            .bytes
+            .iter()
+            .try_fold(0usize, |n, b| n.checked_add(b.as_ref().len()))
+            .ok_or_else(|| RequestError::Fs(FsError::backend("invalid file snapshot")))?;
+        let body = CachedBody {
+            blocks: file.bytes.into_iter(),
+            remaining: len as u64,
+        };
+        (file.stats, file.content_tag, len, body.boxed_unsync())
+    } else {
+        let file = tokio::select! {
+            biased;
+            result = drive.driver.read_file_snapshot(path, config.read_chunk_bytes) => {
+                result.map_err(RequestError::Fs)
+            }
+            () = shutdown => Err(RequestError::server_closing()),
+        }?;
+        let Some(file) = file else { return Ok(None) };
+        let len = file.bytes.len();
+        (
+            file.stats,
+            file.content_tag,
+            len,
+            full_body(Bytes::from(file.bytes)),
+        )
+    };
+
+    if !stats.is_file() || length > config.read_chunk_bytes || length as u64 != stats.size {
+        return Err(RequestError::Fs(FsError::backend("invalid file snapshot")));
+    }
+    let etag = conditional::entity_tag(&stats, tag);
+    file_response(StatusCode::OK, stats.size, &etag)
+        .body(body)
+        .map(Some)
+        .map_err(|_| RequestError::Fs(FsError::backend("failed to build HTTP response")))
+}
+
+/// These owners have no open handle or lease. Hyper can keep a block
+/// alive through a partial socket write without pinning the full file.
+struct CachedBody {
+    blocks: std::vec::IntoIter<mount_rs_core::storage::SharedBlock>,
+    remaining: u64,
+}
+impl HttpBodyTrait for CachedBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let Some(block) = self.blocks.next() else {
+            return Poll::Ready(None);
+        };
+        let bytes = Bytes::from_owner(block);
+        self.remaining -= bytes.len() as u64;
+        Poll::Ready(Some(Ok(Frame::data(bytes))))
+    }
+    fn is_end_stream(&self) -> bool {
+        self.remaining == 0
+    }
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining)
     }
 }
 
@@ -3198,17 +3250,18 @@ async fn publish_upload<'a>(
     config: &RequestConfig,
     publication: &Publication,
 ) -> Result<(usize, TurnLockGuard<'a, ()>), RequestError> {
-    if let UploadSource::Whole(data) = &source
-        && driver.write_file_is_atomic()
+    if driver.write_file_is_atomic()
+        && let UploadSource::Whole(data) = source
     {
         let mut trace = RequestTrace::new("http", "atomic_write");
         let lock = preconditions.lock(driver.as_ref(), config).await?;
         trace.stage("locked", format_args!(""));
+        let len = data.len();
         publication
-            .submit(config, driver.write_file(path, data))
+            .submit(config, driver.write_file_owned(path, data))
             .await?;
-        trace.finish(format_args!("bytes={}", data.len()));
-        return Ok((data.len(), lock));
+        trace.finish(format_args!("bytes={len}"));
+        return Ok((len, lock));
     }
     // A staged upload owns a stream, a temporary file or several
     // pending handle operations. Reserve their space only on this path.
@@ -4843,6 +4896,81 @@ fn unbracket_host(host: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pinned_body_disconnect_drops_all_unsent_blocks() {
+        let first = Arc::new(vec![1u8; 4]);
+        let last = Arc::new(vec![2u8; 3]);
+        let body = || {
+            let blocks = vec![
+                mount_rs_core::storage::SharedBlock(first.clone()),
+                mount_rs_core::storage::SharedBlock(last.clone()),
+            ];
+            CachedBody {
+                blocks: blocks.into_iter(),
+                remaining: 7,
+            }
+        };
+        drop(body());
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert_eq!(Arc::strong_count(&last), 1);
+        let mut response = body();
+        let frame = response
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        drop(response);
+        assert_eq!(Arc::strong_count(&last), 1);
+        assert_eq!(Arc::strong_count(&first), 2);
+        assert_eq!(frame.as_ptr(), first.as_ptr());
+        drop(frame);
+        assert_eq!(Arc::strong_count(&first), 1);
+    }
+
+    #[tokio::test]
+    async fn pinned_body_releases_each_owner_after_its_final_frame() {
+        let first = Arc::new(vec![1u8; 4]);
+        let last = Arc::new(vec![2u8; 3]);
+        let blocks = vec![
+            mount_rs_core::storage::SharedBlock(first.clone()),
+            mount_rs_core::storage::SharedBlock(last.clone()),
+        ];
+        let mut response = CachedBody {
+            blocks: blocks.into_iter(),
+            remaining: 7,
+        };
+        assert_eq!(response.size_hint().exact(), Some(7));
+        let frame = response
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(frame.as_ptr(), first.as_ptr());
+        assert_eq!(response.size_hint().exact(), Some(3));
+        assert_eq!(Arc::strong_count(&first), 2);
+        drop(frame);
+        assert_eq!(Arc::strong_count(&first), 1);
+        let tail = response
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(tail.as_ptr(), last.as_ptr());
+        assert!(response.is_end_stream());
+        assert_eq!(response.size_hint().exact(), Some(0));
+        assert!(response.frame().await.is_none());
+        drop(response);
+        assert_eq!(Arc::strong_count(&last), 2);
+        drop(tail);
+        assert_eq!(Arc::strong_count(&last), 1);
+    }
     use mount_rs_memfs::MemoryFs;
 
     #[test]

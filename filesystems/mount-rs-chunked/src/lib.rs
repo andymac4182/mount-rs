@@ -1217,6 +1217,61 @@ enum WholeFileReply {
     Replay(FileLayout),
 }
 
+enum ReplacementBytes<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl ReplacementBytes<'_> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+
+    // Only a dense, complete fixed-size block can use one allocation
+    // from the request all the way through to a cached reply.
+    async fn prepare<B: BlockStore>(
+        &self,
+        blocks: &Arc<B>,
+        mut layout: FileLayout,
+        path: &str,
+    ) -> Result<FileLayout> {
+        let data = self.as_slice();
+        if let Self::Shared(bytes) = self
+            && let Some(limit) = fixed_chunk_size(&layout.chunker)?
+            && data.len() <= limit
+            && let Some(writer) = blocks.shared_writer()
+        {
+            if data.iter().any(|byte| *byte != 0) {
+                let block = writer
+                    .put_shared(bytes)
+                    .await
+                    .map_err(|error| with_context(error, "block-put", Some(path)))?;
+                layout.extents.push(BlockExtent {
+                    file_offset: 0,
+                    block,
+                    block_offset: 0,
+                    length: data.len() as u64,
+                });
+            }
+            return Ok(layout);
+        }
+        rewrite_layout(
+            blocks,
+            &layout,
+            0,
+            0,
+            data,
+            u64::try_from(data.len())
+                .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?,
+            path,
+        )
+        .await
+    }
+}
+
 struct WholeFileMutation {
     path: String,
     inode: InodeId,
@@ -3106,6 +3161,48 @@ where
             return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
         }
         Ok(())
+    }
+
+    fn file_snapshot_source(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<
+        Option<(
+            mount_rs_core::drain_gate::DrainShared<'_, LIFECYCLE_STRIPES>,
+            NodeSnapshot,
+        )>,
+    > {
+        if !self.lock_free_reads()
+            || self.inner.options.atime_policy != AtimePolicy::NoAtime
+            || self.inner.options.read_lease_cache_window.is_zero()
+        {
+            return Ok(None);
+        }
+        // The read holds the lifecycle gate through block I/O. Reconciliation
+        // cannot remove the blocks until the bytes are owned, even if an
+        // unlink races the read. A multi-frame download instead needs a
+        // handle and a registered version between reads.
+        let Some(lifecycle) = self.inner.lifecycle.try_read() else {
+            return Ok(None);
+        };
+        let node = {
+            if !self.lease_is_cached() {
+                return Ok(None);
+            }
+            let Some(view) = self.inner.state.published() else {
+                return Ok(None);
+            };
+            let inode = resolve(&view, path, false, "lstat")?;
+            let Some(node) = view.nodes.snapshot_node(&inode) else {
+                return Ok(None);
+            };
+            node
+        };
+        if node.stats.size > max_bytes as u64 {
+            return Ok(None);
+        }
+        Ok(Some((lifecycle, node)))
     }
 
     // A retained inode skips lookup in the published namespace. Honor
@@ -5321,12 +5418,12 @@ where
             .with_message("another writer repeatedly changed the file"))
     }
 
-    async fn write_file_atomic(&self, path: &str, data: &[u8]) -> Result<()> {
+    async fn write_file_atomic(&self, path: &str, content: ReplacementBytes<'_>) -> Result<()> {
         let mut once = true;
         loop {
             let mut scan = None;
             let result = self
-                .try_write_file_atomic(path, data, once.then_some(&mut scan))
+                .try_write_file_atomic(path, &content, once.then_some(&mut scan))
                 .await;
             // The attempt dropped every guard, including preparation and
             // lifecycle. Wait for a scan only after that boundary. On
@@ -5342,9 +5439,10 @@ where
     async fn try_write_file_atomic(
         &self,
         path: &str,
-        data: &[u8],
+        content: &ReplacementBytes<'_>,
         retry: Option<&mut Option<tokio::sync::oneshot::Receiver<()>>>,
     ) -> Result<()> {
+        let data = content.as_slice();
         let mut trace = RequestTrace::new("chunked", "whole_write");
         let normalized = normalize_path(path);
         let _writers = self.admit_reuse_writer().await;
@@ -5412,17 +5510,9 @@ where
         let new_layout = if data.is_empty() {
             empty_layout
         } else {
-            match rewrite_layout(
-                &self.inner.blocks,
-                &empty_layout,
-                0,
-                0,
-                data,
-                u64::try_from(data.len())
-                    .map_err(|_| error_with_path(ErrorCode::Efbig, "write", &normalized))?,
-                &normalized,
-            )
-            .await
+            match content
+                .prepare(&self.inner.blocks, empty_layout, &normalized)
+                .await
             {
                 Ok(layout) => layout,
                 Err(error) if retry.is_some() && error.code == ErrorCode::Enospc => {
@@ -7525,44 +7615,71 @@ where
         .await
     }
 
-    async fn read_file_snapshot(
+    fn try_cached_file_snapshot(
         &self,
         path: &str,
         max_bytes: usize,
-    ) -> Result<Option<mount_rs_core::FileReadSnapshot>> {
-        if !self.lock_free_reads()
-            || self.inner.options.atime_policy != AtimePolicy::NoAtime
-            || self.inner.options.read_lease_cache_window.is_zero()
-        {
+    ) -> Result<Option<mount_rs_core::driver::CachedFileSnapshot>> {
+        let Some((_lifecycle, node)) = self.file_snapshot_source(path, max_bytes)? else {
             return Ok(None);
-        }
-        // The read holds the lifecycle gate through block I/O. Reconciliation
-        // cannot remove the blocks until the bytes are owned, even if an
-        // unlink races the read. A multi-frame download instead needs a
-        // handle and a registered version between reads.
-        let Some(_lifecycle) = self.inner.lifecycle.try_read() else {
-            return Ok(None);
-        };
-        let node = {
-            if !self.lease_is_cached() {
-                return Ok(None);
-            }
-            let Some(view) = self.inner.state.published() else {
-                return Ok(None);
-            };
-            let inode = resolve(&view, path, false, "lstat")?;
-            let Some(node) = view.nodes.snapshot_node(&inode) else {
-                return Ok(None);
-            };
-            node
         };
         let NodeData::File(layout) = &node.data else {
             return Ok(None);
         };
         let size = node.stats.size;
-        if size > max_bytes as u64 {
+        // Do not pin a large allocation for a small slice. Let the
+        // regular reader handle holes, partial blocks and long lists.
+        let extents = &layout.extents;
+        if extents.is_empty() || extents.len() > 8 {
             return Ok(None);
         }
+        let mut end = 0;
+        for e in extents {
+            if e.file_offset != end || e.block_offset != 0 || e.length == 0 || e.length > size - end
+            {
+                return Ok(None);
+            }
+            end += e.length;
+        }
+        if end != size {
+            return Ok(None);
+        }
+        let Some(bytes) = self.inner.blocks.try_share_blocks(extents) else {
+            return Ok(None);
+        };
+        // Check the provider's result before exposing a complete file.
+        if bytes.len() != extents.len()
+            || bytes
+                .iter()
+                .zip(extents)
+                .any(|(block, e)| block.as_ref().len() as u64 != e.length)
+        {
+            return Err(FsError::backend("invalid cached block lengths"));
+        }
+        // Expiry requires the async lease check in the normal reader.
+        if !self.lease_is_cached() {
+            return Ok(None);
+        }
+        self.check_download_runtime()?;
+        Ok(Some(mount_rs_core::driver::CachedFileSnapshot {
+            bytes,
+            stats: node.stats.clone(),
+            content_tag: layout_tag(&node),
+        }))
+    }
+
+    async fn read_file_snapshot(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<mount_rs_core::FileReadSnapshot>> {
+        let Some((_lifecycle, node)) = self.file_snapshot_source(path, max_bytes)? else {
+            return Ok(None);
+        };
+        let NodeData::File(layout) = &node.data else {
+            return Ok(None);
+        };
+        let size = node.stats.size;
         let mut bytes = vec![0; size as usize];
         read_layout_into(
             &self.inner.blocks,
@@ -7655,7 +7772,21 @@ where
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
-        self.write_file_atomic(path, data).await
+        self.write_file_atomic(path, ReplacementBytes::Borrowed(data))
+            .await
+    }
+
+    async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        if !data.is_empty()
+            && data.len() == data.capacity()
+            && self.inner.blocks.shared_writer().is_some()
+        {
+            self.write_file_atomic(path, ReplacementBytes::Shared(Arc::new(data)))
+                .await
+        } else {
+            self.write_file_atomic(path, ReplacementBytes::Borrowed(&data))
+                .await
+        }
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
@@ -15076,6 +15207,157 @@ mod tests {
         assert!(fs.inner.lifecycle.try_write().is_some());
         fs.shutdown().await.ok();
         metadata.release_writer(&newer).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_snapshots_pin_only_whole_blocks_across_replacement_and_unlink() {
+        let blocks = CachedBlockStore::new(MemoryBlockStore::new(), 64, 16);
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/file", b"abcd1234").await.unwrap();
+        fs.symlink("/file", "/alias").await.unwrap();
+        for (name, max) in [("/", 8), ("/alias", 8), ("/file", 7)] {
+            assert!(fs.try_cached_file_snapshot(name, max).unwrap().is_none());
+        }
+        let held = fs.inner.lifecycle.write().await;
+        assert!(fs.try_cached_file_snapshot("/file", 8).unwrap().is_none());
+        drop(held);
+        let before = blocks.stats().await;
+        let file = fs.try_cached_file_snapshot("/file", 8).unwrap().unwrap();
+        let another = fs.try_cached_file_snapshot("/file", 8).unwrap().unwrap();
+        assert_eq!(blocks.stats().await.hits - before.hits, 4);
+        assert_eq!(file.bytes.len(), 2);
+        for (a, b) in file.bytes.iter().zip(&another.bytes) {
+            assert!(Arc::ptr_eq(&a.0, &b.0));
+        }
+        let regular = fs.read_file_snapshot("/file", 8).await.unwrap().unwrap();
+        assert_eq!(file.content_tag, regular.content_tag);
+        assert_eq!(file.stats, regular.stats);
+        assert_eq!(regular.bytes, b"abcd1234");
+        fs.write_file("/file", b"efgh5678").await.unwrap();
+        let latest = fs.try_cached_file_snapshot("/file", 8).unwrap().unwrap();
+        assert_ne!(latest.content_tag, file.content_tag);
+        assert_eq!(latest.bytes[0].as_ref(), b"efgh");
+        fs.truncate("/file", 6).await.unwrap();
+        assert!(fs.try_cached_file_snapshot("/file", 8).unwrap().is_none());
+        assert_eq!(
+            fs.read_file_snapshot("/file", 8)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"efgh56"
+        );
+        fs.write_file("/many", &[42; 36]).await.unwrap();
+        assert!(fs.try_cached_file_snapshot("/many", 36).unwrap().is_none());
+        fs.write_file("/hole", b"abcd").await.unwrap();
+        fs.truncate("/hole", 8).await.unwrap();
+        assert!(fs.try_cached_file_snapshot("/hole", 8).unwrap().is_none());
+        fs.write_file("/file", b"short").await.unwrap();
+        blocks.clear().await;
+        assert!(fs.try_cached_file_snapshot("/file", 8).unwrap().is_none());
+        assert_eq!(
+            fs.read_file_snapshot("/file", 8)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            b"short"
+        );
+        fs.unlink("/file").await.unwrap();
+        fs.shutdown().await.unwrap();
+        assert_eq!(file.bytes[0].as_ref(), b"abcd");
+        assert_eq!(file.bytes[1].as_ref(), b"1234");
+    }
+
+    #[tokio::test]
+    async fn shared_reads_reject_incomplete_or_misaligned_provider_results() {
+        use mount_rs_core::storage::{BlockId, SharedBlock};
+        struct Bad(MemoryBlockStore, bool);
+        #[async_trait]
+        impl BlockStore for Bad {
+            fn durable(&self) -> bool {
+                self.0.durable()
+            }
+            async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
+                self.0.put(bytes).await
+            }
+            async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
+                self.0.get(id).await
+            }
+            async fn flush(&self) -> Result<()> {
+                self.0.flush().await
+            }
+            async fn delete(&self, id: &BlockId) -> Result<()> {
+                self.0.delete(id).await
+            }
+            fn try_share_blocks(&self, extents: &[BlockExtent]) -> Option<Vec<SharedBlock>> {
+                assert_eq!(extents.len(), 2);
+                // The total of six bytes is correct even when the two
+                // block boundaries are wrong (3+3 instead of 4+2).
+                Some(if self.1 {
+                    vec![]
+                } else {
+                    vec![SharedBlock(Arc::new(vec![0; 3])); 2]
+                })
+            }
+        }
+        for empty in [false, true] {
+            let fs = ChunkedFs::open(
+                MemoryMetadataStore::new(),
+                Bad(MemoryBlockStore::new(), empty),
+                snapshot_options(),
+            )
+            .await
+            .unwrap();
+            fs.write_file("/file", b"abcdef").await.unwrap();
+            assert_eq!(
+                fs.try_cached_file_snapshot("/file", 6).unwrap_err().code,
+                ErrorCode::Eio
+            );
+            assert_eq!(
+                fs.read_file_snapshot("/file", 6)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                b"abcdef"
+            );
+            fs.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_reads_obey_the_snapshot_lease_and_atime_rules() {
+        for (options, enabled) in [
+            (snapshot_options(), true),
+            (
+                snapshot_options().with_atime_policy(AtimePolicy::Strict),
+                false,
+            ),
+            (
+                snapshot_options().with_read_lease_cache_window(Duration::ZERO),
+                false,
+            ),
+        ] {
+            let blocks = CachedBlockStore::new(MemoryBlockStore::new(), 64, 16);
+            let fs = ChunkedFs::open(MemoryMetadataStore::new(), blocks, options)
+                .await
+                .unwrap();
+            fs.write_file("/file", b"test").await.unwrap();
+            assert_eq!(
+                fs.try_cached_file_snapshot("/file", 4).unwrap().is_some(),
+                enabled
+            );
+            fs.cache_lease_deadline(None);
+            assert!(fs.try_cached_file_snapshot("/file", 4).unwrap().is_none());
+            fs.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test]

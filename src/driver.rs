@@ -251,6 +251,15 @@ pub struct FileReadSnapshot {
     pub bytes: Vec<u8>,
 }
 
+/// A snapshot whose bytes are held by their immutable cache entries.
+/// The blocks, in order, cover the file exactly.
+#[derive(Debug)]
+pub struct CachedFileSnapshot {
+    pub stats: Stats,
+    pub content_tag: Option<String>,
+    pub bytes: Vec<crate::storage::SharedBlock>,
+}
+
 /// The async filesystem driver contract shared by every backend.
 #[async_trait]
 pub trait FsDriver: Send + Sync {
@@ -397,6 +406,18 @@ pub trait FsDriver: Send + Sync {
         Err(crate::FsError::enotsup("open").with_path(path))
     }
 
+    /// Like [`Self::read_file_snapshot`], with the same admission, freshness
+    /// and length checks. Serve from immutable resident blocks without
+    /// waiting for I/O. Callers may still have the blocks after eviction.
+    /// Use None to take the ordinary snapshot or handle path.
+    fn try_cached_file_snapshot(
+        &self,
+        _path: &str,
+        _max_bytes: usize,
+    ) -> Result<Option<CachedFileSnapshot>> {
+        Ok(None)
+    }
+
     /// Optionally read a small regular file and its metadata in one
     /// operation. Return `None` to use the ordinary stat and handle path.
     /// Implementations must respect normal read admission and freshness,
@@ -424,6 +445,13 @@ pub trait FsDriver: Send + Sync {
     /// namespace publication is fenced and durable.
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         write_file_through_handle(self, path, data).await
+    }
+
+    /// The same operation as [`Self::write_file`] with ownership
+    /// of the payload. A driver may hand the allocation to a write
+    /// queue or cache. The default delegates to the borrowed method.
+    async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        self.write_file(path, &data).await
     }
 
     /// Creates a directory, returning the first created path for recursive

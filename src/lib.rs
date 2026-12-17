@@ -26,9 +26,10 @@ pub mod versioning;
 pub mod wait_timing;
 
 pub use driver::{
-    DirectoryPage, FileHandle, FileReadSnapshot, FsDriver, GuardedDirectoryEntry, GuardedMutation,
-    GuardedMutationResult, GuardedRead, GuardedReadResult, GuardedSetattr, Loopback, ObservedEntry,
-    PathGuard, PathIdentity, StreamedFileWrite, collect_bounded_dir_entries,
+    CachedFileSnapshot, DirectoryPage, FileHandle, FileReadSnapshot, FsDriver,
+    GuardedDirectoryEntry, GuardedMutation, GuardedMutationResult, GuardedRead, GuardedReadResult,
+    GuardedSetattr, Loopback, ObservedEntry, PathGuard, PathIdentity, StreamedFileWrite,
+    collect_bounded_dir_entries,
 };
 pub use error::{ErrorCode, FsError, Result, backend_error};
 pub use handle::OpenFlags;

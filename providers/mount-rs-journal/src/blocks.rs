@@ -309,8 +309,24 @@ impl Pack {
     }
 }
 
+enum Payload {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl std::ops::Deref for Payload {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 struct Put {
-    bytes: Vec<u8>,
+    bytes: Payload,
     digest: Option<sha2::digest::Output<Sha256>>,
     id: Option<BlockId>,
     response: oneshot::Sender<Result<BlockId>>,
@@ -341,7 +357,72 @@ struct Writer {
     pages: Arc<Semaphore>,
 }
 
+#[async_trait]
+impl mount_rs_core::storage::SharedBlockWriter for JournalBlocks {
+    async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+        self.queue_put(bytes, Some(bytes)).await
+    }
+}
+
 impl JournalBlocks {
+    async fn queue_put(&self, bytes: &[u8], owner: Option<&Arc<Vec<u8>>>) -> Result<BlockId> {
+        if bytes.len() > MAX_BLOCK_BYTES {
+            return Err(FsError::new(ErrorCode::Efbig));
+        }
+        let pages = (bytes.len().max(1) as u64).div_ceil(PAGE) as u32;
+        let local = self
+            .0
+            .pages
+            .clone()
+            .acquire_many_owned(pages)
+            .await
+            .map_err(|_| invalid("journal queue closed"))?;
+        let shared = self
+            .0
+            .workers
+            .pages
+            .clone()
+            .acquire_many_owned(pages)
+            .await
+            .map_err(|_| invalid("journal workers closed"))?;
+        let (response, reply) = oneshot::channel();
+        // Overlap a bounded hash with work already queued on this
+        // drive. For a quiet drive leave it on the blocking writer.
+        // Available permits are only a hint. The puts own both their
+        // bytes and their permits through the end of the write turn.
+        const MAX_INLINE_BYTES: usize = 64 * 1024;
+        let busy = self.0.pages.available_permits()
+            < LOCAL_PAGES - pages as usize - MAX_INLINE_BYTES / PAGE as usize;
+        let digest = (busy && bytes.len() <= MAX_INLINE_BYTES).then(|| Sha256::digest(bytes));
+        self.0.enqueue(Put {
+            bytes: match owner {
+                // A tiny slice of a large allocation cannot consume
+                // more queue memory than its page permits allow.
+                Some(owner) if owner.capacity() == bytes.len() => {
+                    Payload::Shared(Arc::clone(owner))
+                }
+                _ => Payload::Owned(bytes.to_vec()),
+            },
+            digest,
+            id: None,
+            response,
+            _local: local,
+            _shared: shared,
+        })?;
+        // Drop the reply temporaries before waiting. Otherwise a
+        // capacity error inflates the future allocated by every put.
+        let full = match reply
+            .await
+            .map_err(|_| invalid("journal block worker dropped the request"))?
+        {
+            Err(error) if error.code == ErrorCode::Enospc && self.0.pack.reuse.get().is_some() => {
+                error
+            }
+            result => return result,
+        };
+        Box::pin(self.0.full(full)).await
+    }
+
     pub(crate) fn new(pack: Arc<Pack>, workers: Arc<Workers>) -> Self {
         Self(Arc::new(Writer {
             pack,
@@ -460,55 +541,12 @@ impl BlockStore for JournalBlocks {
     fn put_includes_flush_barrier(&self) -> bool {
         true
     }
+    fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
+        Some(self)
+    }
+
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        if bytes.len() > MAX_BLOCK_BYTES {
-            return Err(FsError::new(ErrorCode::Efbig));
-        }
-        let pages = (bytes.len().max(1) as u64).div_ceil(PAGE) as u32;
-        let local = self
-            .0
-            .pages
-            .clone()
-            .acquire_many_owned(pages)
-            .await
-            .map_err(|_| invalid("journal queue closed"))?;
-        let shared = self
-            .0
-            .workers
-            .pages
-            .clone()
-            .acquire_many_owned(pages)
-            .await
-            .map_err(|_| invalid("journal workers closed"))?;
-        let (response, reply) = oneshot::channel();
-        // Overlap a bounded hash with work already queued on this
-        // drive. For a quiet drive leave it on the blocking writer.
-        // Available permits are only a hint. The puts own both their
-        // bytes and their permits through the end of the write turn.
-        const MAX_INLINE_BYTES: usize = 64 * 1024;
-        let busy = self.0.pages.available_permits()
-            < LOCAL_PAGES - pages as usize - MAX_INLINE_BYTES / PAGE as usize;
-        let digest = (busy && bytes.len() <= MAX_INLINE_BYTES).then(|| Sha256::digest(bytes));
-        self.0.enqueue(Put {
-            bytes: bytes.to_vec(),
-            digest,
-            id: None,
-            response,
-            _local: local,
-            _shared: shared,
-        })?;
-        // Drop the reply temporaries before waiting. Otherwise a
-        // capacity error inflates the future allocated by every put.
-        let full = match reply
-            .await
-            .map_err(|_| invalid("journal block worker dropped the request"))?
-        {
-            Err(error) if error.code == ErrorCode::Enospc && self.0.pack.reuse.get().is_some() => {
-                error
-            }
-            result => return result,
-        };
-        Box::pin(self.0.full(full)).await
+        self.queue_put(bytes, None).await
     }
 
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
@@ -712,6 +750,38 @@ async fn cancelled_pressure_waiters_do_not_mask_a_later_append_failure() {
     assert!(blocks.0.pending.lock().unwrap().drained.is_none());
     blocks.0.workers.writes.run(|| Ok(())).await.unwrap();
     assert_eq!(blocks.0.pages.available_permits(), LOCAL_PAGES);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn queue_shares_only_tightly_sized_cache_allocations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut blocks) = crate::open(tmp.path().join("v"), None).await.unwrap();
+    let writer = Arc::get_mut(&mut blocks.0).unwrap();
+    writer.workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let shared = blocks.shared_writer().unwrap();
+    let release = blocks.0.workers.writes.pause();
+    let mut wide = Vec::with_capacity(1 << 20);
+    wide.extend_from_slice(b"123");
+    let a = Arc::new(b"abc".to_vec());
+    let b = Arc::new(wide);
+    let mut canceled = shared.put_shared(&a);
+    let mut live = shared.put_shared(&b);
+    std::future::poll_fn(|cx| {
+        assert!(canceled.as_mut().poll(cx).is_pending());
+        assert!(live.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(Arc::strong_count(&a), 2);
+    assert_eq!(Arc::strong_count(&b), 1);
+    drop(canceled);
+    release.send(()).unwrap();
+    let id = live.await.unwrap();
+    assert_eq!(blocks.get(&id).await.unwrap(), b"123");
+    assert_eq!(Arc::strong_count(&a), 1);
+    let same = shared.put_shared(&a).await.unwrap();
+    assert_eq!(blocks.get(&same).await.unwrap(), b"abc");
 }
 
 #[cfg(test)]

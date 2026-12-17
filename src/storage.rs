@@ -1270,8 +1270,32 @@ pub struct BlockRead<'a> {
     pub buffer: &'a mut [u8],
 }
 
+/// An immutable, complete block. Holding this owner pins the bytes, even
+/// if the entry leaves the cache or its file is removed.
+#[derive(Debug, Clone)]
+pub struct SharedBlock(pub std::sync::Arc<Vec<u8>>);
+
+impl AsRef<[u8]> for SharedBlock {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+/// A block store that can share an immutable cache allocation with
+/// its write queue. The same durability, admission and error contracts
+/// apply as for a normal put. A queue retaining a different capacity
+/// must account for that capacity or copy only the visible bytes.
+#[async_trait]
+pub trait SharedBlockWriter: Send + Sync {
+    async fn put_shared(&self, bytes: &std::sync::Arc<Vec<u8>>) -> Result<BlockId>;
+}
+
 #[async_trait]
 pub trait BlockStore: Send + Sync {
+    /// Optional support for sharing the caller's immutable allocation.
+    fn shared_writer(&self) -> Option<&dyn SharedBlockWriter> {
+        None
+    }
     fn durable(&self) -> bool;
     /// Establish and return the stable identity of this shared block authority.
     async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
@@ -1295,6 +1319,12 @@ pub trait BlockStore: Send + Sync {
         false
     }
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>>;
+    /// Try to pin a short sequence of whole blocks from memory. Return
+    /// one owner for each extent in order, with exactly its byte length.
+    /// For a miss or partial block, return None without starting I/O.
+    fn try_share_blocks(&self, _extents: &[BlockExtent]) -> Option<Vec<SharedBlock>> {
+        None
+    }
     /// Fill `buffer` from block `id` starting at byte `offset`, failing with
     /// `EIO` when the range is outside the immutable block. The default
     /// fetches the whole block; stores that already hold the bytes override

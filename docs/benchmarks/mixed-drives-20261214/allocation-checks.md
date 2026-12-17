@@ -2460,3 +2460,159 @@ successful restart checks. With 32 private drives and [442 pages
 per drive](journal-alloc-shiftlong.csv), all eight 256-cycle
 trials passed. We verified 196,608 mixed requests, 256 reopens
 and 1,536 denials across these separate-drive runs.
+
+## Sharing immutable blocks between HTTP, the journal and the cache
+
+We started with `8bbdae77`. When a small whole-file PUT already
+owns an exact-size buffer, the filesystem can pass it on to the
+journal and cache. A borrowed PUT can also share a copy between
+the queue and the cache. Pending copies must fit both the cache
+byte and entry budgets. A full budget keeps the ordinary path.
+The journal still admits work by pages and answers after sync.
+The cache still checks delete generations before insertion.
+
+On GET, a short, dense file can use up to eight complete resident
+blocks. An immutable owner keeps each frame valid through writes
+to the socket, even after eviction or unlink. Misses, holes, partial
+blocks and expired read leases take the regular read path. The
+index stores the hot entry directly in eviction order and avoids
+copying each candidate ID during a collision.
+
+The [mixed runs](journal-alloc-combinedio-mixed.csv) covered
+3,888,000 timed requests, 36,000 drive reopens and 216,000 denied
+requests. Six rotations placed each build in each position once.
+Each trial ran 36 cycles per drive on 1,000 separate drives with
+eight rotating paths, 64 KiB storage chunks, 128 KiB HTTP reads,
+paired checkpoints, reuse after 64 KiB and 12 cache entries
+(768 KiB) per drive. We measured [allocation totals](journal-alloc-combinedio-mixed-counts.csv),
+[size classes](journal-alloc-combinedio-mixed-sizes.csv) and
+[live bytes](journal-alloc-combinedio-mixed-live.csv). The table
+gives medians with counters enabled.
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativemovedreply`, before | 76.52 | 59,564 | 259.71 | 317.40 | 30,245 | 107.99 |
+| `nativeoutonly`, share resident GETs | 75.96 | 57,105 | 264.72 | 320.04 | 31,795 | 102.31 |
+| `nativeputshare`, share queued blocks with the cache | 76.16 | 53,121 | 256.58 | 303.21 | 24,275 | 154.84 |
+| `nativeinonly`, also transfer single-block PUTs | 74.80 | 50,984 | 260.82 | 317.70 | 29,205 | 113.51 |
+| `nativeinout`, both GET and PUT changes | 74.28 | 48,546 | 257.71 | 311.34 | 30,283 | 92.38 |
+| `nativeinoutmap`, both plus the cache index | 73.77 | 48,350 | 254.25 | 309.73 | 32,126 | 99.03 |
+
+The last build reduced allocation calls and bytes in every round,
+saving 2.75 calls and 11,213 bytes per request at the medians.
+Allocation volume fell 18.8%. Sampled peak RSS fell 2.4%, with
+five of six pairs using less. A byte allocated and released many
+times counts each time in volume. Peak memory counts only what
+coexists at a sample. The queue-only change cost throughput in
+all six comparisons. In the complete change, three of six rounds
+improved throughput and the median paired change was −1.4%.
+
+### Repeated PUTs on one drive
+
+The [writer profiles](journal-alloc-writer-meter-cachewrites.csv)
+compare the first and last builds in alternating order. Across 80
+trials we measured 106,496 PUTs and verified 1,320 files after
+restart. All use the same block cache. Files are 128 KiB unless
+specified. The 32-block case requests reuse at 2 MiB. Others request
+it at 64 KiB. See the [allocation size groups](journal-alloc-writer-buckets-cachewrites.csv).
+
+| Writers and paths | Chunk | Pairs | Calls/PUT | Allocated B/PUT | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One | 16 KiB | 4 | 243.00 → 230.36 | 681,045 → 550,852 | 0.87 → 0.85 |
+| One | 64 KiB | 4 | 135.54 → 135.98 | 661,639 → 524,561 | 0.55 → 0.85 |
+| 32 separate | 16 KiB | 6 | 208.55 → 208.48 | 704,269 → 676,806 | 18.59 → 16.01 |
+| 32 separate | 64 KiB | 6 | 117.03 → 118.69 | 697,156 → 646,374 | 8.63 → 10.88 |
+| 32 shared | 16 KiB | 6 | 239.76 → 227.37 | 707,674 → 572,365 | 16.64 → 15.66 |
+| 32 shared | 64 KiB | 6 | 132.89 → 132.82 | 689,560 → 563,395 | 12.61 → 16.30 |
+| 32 separate, 4 KiB files | 64 KiB | 4 | 102.18 → 94.92 | 45,313 → 36,374 | 7.69 → 7.60 |
+| 32 separate, 32 blocks | 4 KiB | 4 | 531.45 → 529.47 | 791,047 → 795,017 | 47.92 → 29.56 |
+
+Allocated bytes fell in 37 of 40 pairs. At 64 KiB per chunk, 32
+writers on separate paths saved about 50 KiB per PUT, but made
+more allocation calls and had higher p99 latency. With 32 blocks
+per file the cache cannot hold a full file. Allocated bytes rose
+in three of four pairs. We measured the release builds separately.
+
+### Release timings with two copies of each server
+
+The [16 mixed runs](journal-alloc-shareboth-mixed.csv) repeated
+the same 36-cycle workload in four rotations. Each executable
+appeared twice per round, with matching SHA-256s. Across the
+set we verified 1,728,000 requests, 16,000 reopens and 96,000
+denials. The [client results](journal-alloc-shareboth-clients.csv)
+include rates per client. For each label we show medians over
+its four positions. The first two rate columns are requests/s
+in the first two seconds and over setup plus timed service.
+
+| Variant | First two seconds | Including setup | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `movedreply`, before | 35,416 | 27,633 | 316.66 | 35,843 | 96.91 |
+| `repeatlayout`, same as before | 24,518 | 21,128 | 312.32 | 28,471 | 112.72 |
+| `inoutmap`, shared buffers | 25,124 | 19,071 | 319.09 | 24,521 | 143.19 |
+| `repeatshare`, same shared build | 33,764 | 24,273 | 306.65 | 34,748 | 84.87 |
+
+Pooling the eight measurements per binary gave median rates of
+31,903 and 28,836 requests/s and p99 of 100.22 and 105.92 ms.
+Comparing the mean of each binary's two rates per round gave
+a median paired change of −7.93%, spanning −25.02% to +35.21%.
+Two rounds improved. The typical absolute change between two
+runs of the *same* binary was 17.51% before and 44.16% after.
+We cannot establish a throughput improvement from this test.
+
+The [host samples](journal-alloc-shareboth-mixed-host.csv)
+cover all 16 runs. Of the 15 with [preceding samples](journal-alloc-shareboth-mixed-pre.csv),
+the eight lowest rates followed a median one-minute load of
+19.7 and the eight highest followed 11.1. The middle run belongs
+to both groups. We kept all the results.
+
+### Readers and writers under a capacity limit
+
+All 12,288 ordinary 128 KiB replacements [without readers](journal-alloc-guards-ownershipalone.csv)
+succeeded. With [four readers and a 64 KiB read buffer](journal-alloc-guards-ownershipread.csv),
+the original build returned two 507 responses and the new build
+returned one across 6,144 attempts each. All three occurred at
+16 KiB chunks with only two versions' worth of space, where an
+open reader can pin the previous version. Both builds accepted
+every PUT with room for six or 64 versions. The readers verified
+113,548 GETs against the version tags.
+
+With [128 KiB HTTP reads](journal-alloc-guards-ownershipwhole.csv)
+a whole file can fit in one snapshot. Both builds passed all
+12,288 ordinary replacements and 61,711 overlapping GETs. This
+run checked correctness. The readers stop with the writers,
+so the GET counts alone cannot establish a change in read rate.
+
+Across all three tests we checked 192 conditional races with a
+single winner in each, 5,952 rejected contenders, 24 interrupted
+uploads, 48 deliberate oversized writes and 72 successful reopens.
+On 32 separate drives we also repeated the nine-file limit of 442
+pages per drive. All [five 64-cycle pairs](journal-alloc-tightio.csv)
+and [four 256-cycle pairs](journal-alloc-cachelong.csv) passed,
+covering 258,048 timed requests, 576 reopens and 3,456 denials.
+
+### Replacement latency with 32 writers
+
+In the [initial pairs](journal-alloc-writers-ownedinoutmap.csv)
+at 16 KiB per chunk, PUT rate with four readers fell in all four
+pairs and p99 increased. We ran [eight more pairs](journal-alloc-writers-secondowner.csv)
+per 16 KiB case. Seven of the additional eight shared-file pairs
+with readers improved in rate. The table includes both sets. We
+verified 360,448 PUTs, 276,675 overlapping GETs and 832 reopened
+files across 88 trials. Each writer used a persistent connection
+and issued one 128 KiB PUT at a time.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 12 | 2,541 → 2,832 | +0.40% | 6 | 38.01 → 24.16 | −18.61% |
+| 16 KiB, one with readers | 12 | 2,206 → 2,253 | +1.21% | 7 | 29.87 → 24.23 | +2.33% |
+| 16 KiB, separate | 8 | 3,379 → 3,643 | +3.18% | 4 | 28.55 → 22.85 | −15.18% |
+| 64 KiB, one | 4 | 3,865 → 3,886 | +2.87% | 3 | 15.20 → 17.38 | −6.11% |
+| 64 KiB, one with readers | 4 | 3,152 → 3,350 | +4.28% | 4 | 20.74 → 14.89 | −17.02% |
+| 64 KiB, separate | 4 | 7,467 → 8,155 | +9.48% | 3 | 11.69 → 7.27 | −19.02% |
+
+At 16 KiB the paired p99 change with readers was still positive,
+even though the median p99 by build fell. These summaries can
+differ because each pair experienced different load. The median
+paired change in GET rate was −0.50% at 16 KiB and +0.86% at 64
+KiB. We kept the shared owners for their consistent reduction
+in bytes allocated per mixed request.

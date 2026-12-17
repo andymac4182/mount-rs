@@ -635,6 +635,19 @@ impl BlockStore for ErasedBlockStore {
         self.inner.get_for_migration(id).await
     }
 
+    fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
+        // Keep normal byte counts, errors and operation timing when
+        // observability or server profiling is enabled.
+        #[cfg(feature = "observability")]
+        if self.telemetry.is_enabled() {
+            return None;
+        }
+        if mount_rs_core::diagnostics::profile::enabled() {
+            return None;
+        }
+        self.inner.shared_writer()
+    }
+
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
         let _profile = Span::new(Event::BlockPut).units(bytes.len() as u64);
         #[cfg(feature = "observability")]
@@ -692,6 +705,22 @@ impl BlockStore for ErasedBlockStore {
         }
         #[cfg(not(feature = "observability"))]
         self.inner.read_into(id, offset, buffer).await
+    }
+
+    fn try_share_blocks(
+        &self,
+        extents: &[mount_rs_core::storage::BlockExtent],
+    ) -> Option<Vec<mount_rs_core::storage::SharedBlock>> {
+        // Instrumented reads still use read_batch so their timing, byte,
+        // and operation accounting follow the regular provider path.
+        #[cfg(feature = "observability")]
+        if self.telemetry.is_enabled() {
+            return None;
+        }
+        if mount_rs_core::diagnostics::profile::enabled() {
+            return None;
+        }
+        self.inner.try_share_blocks(extents)
     }
 
     fn read_batch_size(&self) -> usize {
@@ -1224,6 +1253,45 @@ mod tests {
                 .code,
             ErrorCode::Estale
         );
+    }
+
+    #[tokio::test]
+    async fn erased_blocks_forward_shared_reads_without_bypassing_telemetry() {
+        let store = SqliteBlockStore::open(":memory:").unwrap();
+        let cache = mount_rs_chunked::CachedBlockStore::new(store, 64, 16);
+        let id = cache.put(b"abcd").await.unwrap();
+        let extents = [mount_rs_core::storage::BlockExtent {
+            file_offset: 0,
+            block: id,
+            block_offset: 0,
+            length: 4,
+        }];
+        let inner = Arc::new(cache.clone()) as Arc<dyn BlockStore>;
+        #[cfg(feature = "observability")]
+        {
+            let telemetry = Telemetry::new(mount_rs_observability::TelemetryConfig::enabled(
+                "shared-block-test",
+            ));
+            let observed = ErasedBlockStore::new(inner.clone(), telemetry.clone());
+            assert!(observed.try_share_blocks(&extents).is_none());
+            assert_eq!(observed.get(&extents[0].block).await.unwrap(), b"abcd");
+            assert_eq!(telemetry.snapshot().operations, 1);
+        }
+        #[cfg(feature = "observability")]
+        let erased = ErasedBlockStore::new(inner, Telemetry::disabled());
+        #[cfg(not(feature = "observability"))]
+        let erased = ErasedBlockStore::new(inner);
+        if mount_rs_core::diagnostics::profile::enabled() {
+            assert!(erased.try_share_blocks(&extents).is_none());
+            return;
+        }
+        let pinned = erased.try_share_blocks(&extents).unwrap();
+        let direct = cache.try_share_blocks(&extents).unwrap();
+        assert!(Arc::ptr_eq(&pinned[0].0, &direct[0].0));
+        drop(direct);
+        cache.clear().await;
+        assert!(erased.try_share_blocks(&extents).is_none());
+        assert_eq!(pinned[0].as_ref(), b"abcd");
     }
 
     #[tokio::test]

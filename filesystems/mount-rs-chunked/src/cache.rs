@@ -75,7 +75,11 @@ pub struct BlockCacheStats {
     pub backing_get_nanoseconds: u64,
 }
 
-type Recency = BTreeMap<(u64, u64), BlockId>;
+// Keep the block in the eviction order. The lookup index only
+// needs its position. A hit looks only at the shared front table.
+type Position = (u64, u64);
+type Positions = BTreeMap<BlockId, Position>;
+type Recency = BTreeMap<Position, Arc<Hot>>;
 
 const FILL_SLOTS: usize = 256;
 const FILL_PROBE: usize = 8;
@@ -212,12 +216,6 @@ impl Hot {
             self.used.store(epoch, Ordering::Relaxed);
         }
     }
-}
-
-struct Entry {
-    hot: Arc<Hot>,
-    /// Key under which `recency` currently links this entry. Writers only.
-    linked: (u64, u64),
 }
 
 const FRONT_PROBE: usize = 8;
@@ -382,6 +380,16 @@ impl Front {
     /// Runs `read` on the cached block, if it is published here.
     #[inline]
     fn hit<R>(&self, id: &BlockId, count_hit: bool, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.with_bytes(id, count_hit, |bytes| read(bytes.as_slice()))
+    }
+
+    #[inline]
+    fn with_bytes<R>(
+        &self,
+        id: &BlockId,
+        count_hit: bool,
+        read: impl FnOnce(&Arc<Vec<u8>>) -> R,
+    ) -> Option<R> {
         for slot in self.window(id) {
             let hot = slot.load();
             if let Some(hot) = hot.as_deref()
@@ -399,17 +407,19 @@ impl Front {
 
     /// Index only. When the block's probe window has no free slot, returns
     /// the least recently used block in it, which the index evicts.
-    fn crowded(&self, id: &BlockId) -> Option<BlockId> {
-        let mut oldest: Option<(u64, BlockId)> = None;
+    fn crowded(&self, id: &BlockId) -> Option<Arc<Hot>> {
+        // The index turn keeps slot membership stable. Avoid copying
+        // every candidate ID, especially if a later slot turns out
+        // to be free and we never evict anything.
+        let mut oldest = None;
         for slot in self.window(id) {
             let hot = slot.load();
-            let hot = hot.as_deref()?;
-            let used = hot.used.load(Ordering::Relaxed);
+            let used = hot.as_deref()?.used.load(Ordering::Relaxed);
             if oldest.as_ref().is_none_or(|(least, _)| used < *least) {
-                oldest = Some((used, hot.id.clone()));
+                oldest = Some((used, slot));
             }
         }
-        oldest.map(|(_, id)| id)
+        oldest?.1.load_full()
     }
 
     /// Index only, after `crowded` returned `None` for this block.
@@ -434,7 +444,7 @@ impl Front {
 }
 
 struct State {
-    entries: BTreeMap<BlockId, Entry>,
+    entries: Positions,
     /// Eviction order by (epoch of last known use, link sequence). A key may
     /// trail its entry's `used` epoch; eviction re-links such entries before
     /// choosing a victim, so hits never write to this map.
@@ -493,21 +503,24 @@ impl State {
         false
     }
 
-    fn retire(&mut self, entry: Entry) -> Arc<Vec<u8>> {
-        self.front.retract(&entry.hot);
-        self.stats.resident_bytes -= entry.hot.bytes.len();
+    fn retire(&mut self, hot: Arc<Hot>) -> Arc<Vec<u8>> {
+        self.front.retract(&hot);
+        self.stats.resident_bytes -= hot.bytes.len();
         self.stats.resident_entries -= 1;
         // The table's reference is gone; a hit that still guards the block
         // keeps it alive until it has copied its range.
-        match Arc::try_unwrap(entry.hot) {
+        match Arc::try_unwrap(hot) {
             Ok(hot) => hot.bytes,
             Err(hot) => Arc::clone(&hot.bytes),
         }
     }
     fn remove(&mut self, id: &BlockId) -> Option<Arc<Vec<u8>>> {
-        let entry = self.entries.remove(id)?;
-        self.recency.remove(&entry.linked);
-        Some(self.retire(entry))
+        let position = self.entries.remove(id)?;
+        let hot = self
+            .recency
+            .remove(&position)
+            .expect("cached block has an eviction position");
+        Some(self.retire(hot))
     }
     /// One phase of a delete: makes every entry for this block's stripe
     /// that is still on its way to the index stale, and removes the block.
@@ -517,7 +530,7 @@ impl State {
         self.remove(id)
     }
     /// Empties the cache and makes every entry still on its way stale.
-    fn invalidate_all(&mut self) -> (Vec<Arc<Vec<u8>>>, Recency) {
+    fn invalidate_all(&mut self) -> (Vec<Arc<Vec<u8>>>, Positions) {
         for stripe in self.front.deletes.iter() {
             stripe.fetch_add(1, Ordering::SeqCst);
         }
@@ -525,15 +538,15 @@ impl State {
     }
     /// Empties the cache, returning what the caller should free once it
     /// has released the index lock.
-    fn clear(&mut self) -> (Vec<Arc<Vec<u8>>>, Recency) {
-        let payloads = std::mem::take(&mut self.entries)
+    fn clear(&mut self) -> (Vec<Arc<Vec<u8>>>, Positions) {
+        let payloads = std::mem::take(&mut self.recency)
             .into_values()
-            .map(|entry| self.retire(entry))
+            .map(|hot| self.retire(hot))
             .collect();
         *self.sequence.get_mut() = 0;
         self.idle = None;
         self.front.epoch.store(0, Ordering::Relaxed);
-        (payloads, std::mem::take(&mut self.recency))
+        (payloads, std::mem::take(&mut self.entries))
     }
     fn next_sequence(&mut self) -> u64 {
         let sequence = self.sequence.get_mut();
@@ -558,16 +571,19 @@ impl State {
     /// were hit in a later epoch than the one they are filed under.
     fn evict_oldest(&mut self) -> Option<Arc<Vec<u8>>> {
         loop {
-            let (key, id) = self.recency.pop_first()?;
-            let used = self.entries.get(&id)?.hot.used.load(Ordering::Relaxed);
+            let (key, hot) = self.recency.pop_first()?;
+            let used = hot.used.load(Ordering::Relaxed);
             if used > key.0 {
                 let linked = (used, self.next_sequence());
-                self.entries.get_mut(&id)?.linked = linked;
-                self.recency.insert(linked, id);
+                *self
+                    .entries
+                    .get_mut(&hot.id)
+                    .expect("cached block is indexed") = linked;
+                self.recency.insert(linked, hot);
                 continue;
             }
-            let entry = self.entries.remove(&id)?;
-            return Some(self.retire(entry));
+            self.entries.remove(&hot.id);
+            return Some(self.retire(hot));
         }
     }
     fn insert(
@@ -597,7 +613,7 @@ impl State {
             self.stats.evictions = self.stats.evictions.saturating_add(1);
         }
         while let Some(crowding) = self.front.crowded(&id) {
-            let Some(evicted) = self.remove(&crowding) else {
+            let Some(evicted) = self.remove(&crowding.id) else {
                 break;
             };
             retired.push(evicted);
@@ -606,14 +622,14 @@ impl State {
         self.stats.resident_bytes += bytes.len();
         self.stats.resident_entries += 1;
         let linked = (sequence, sequence);
-        self.recency.insert(linked, id.clone());
         let hot = Arc::new(Hot {
             id: id.clone(),
             bytes,
             used: AtomicU64::new(sequence),
         });
         self.front.publish(&hot);
-        self.entries.insert(id, Entry { hot, linked });
+        self.recency.insert(linked, hot);
+        self.entries.insert(id, linked);
         retired
     }
 }
@@ -634,6 +650,7 @@ struct Index {
     state: std::cell::UnsafeCell<State>,
     // Only contended drives need storage for entries awaiting the index.
     arriving: std::sync::OnceLock<PendingFills>,
+    sharing: AtomicUsize,
     max_bytes: usize,
     max_entries: usize,
 }
@@ -667,7 +684,41 @@ impl Drop for Turn<'_> {
     }
 }
 
+// A cache miss should not require two independent copies of each
+// queued write. Bound extra bytes held by callers waiting for the
+// provider, including completed futures that have not been polled.
+struct Sharing<'a> {
+    total: &'a AtomicUsize,
+    charge: usize,
+}
+
+impl Drop for Sharing<'_> {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.charge, Ordering::Relaxed);
+    }
+}
+
 impl Index {
+    fn reserve_share(&self, len: usize) -> Option<Sharing<'_>> {
+        // Called only for cacheable puts. Charge at least one slot, even
+        // for empty data. One atomic then bounds both bytes and entries.
+        let limit = self.max_entries.min(super::MAX_WRITE_PUTS);
+        if limit == 0 || self.max_bytes == 0 {
+            return None;
+        }
+        let charge = len.max(self.max_bytes.div_ceil(limit));
+        self.sharing
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(charge)
+                    .filter(|next| *next <= self.max_bytes)
+            })
+            .ok()?;
+        Some(Sharing {
+            total: &self.sharing,
+            charge,
+        })
+    }
+
     fn try_turn(&self) -> Option<Turn<'_>> {
         self.busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -812,6 +863,7 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
                 busy: std::sync::atomic::AtomicBool::new(false),
                 state: std::cell::UnsafeCell::new(State::new(Arc::clone(&front))),
                 arriving: std::sync::OnceLock::new(),
+                sharing: AtomicUsize::new(0),
                 max_bytes,
                 max_entries,
             }),
@@ -931,7 +983,36 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
     }
 }
 #[async_trait]
+impl<B: BlockStore + ?Sized> mount_rs_core::storage::SharedBlockWriter for CachedBlockStore<B> {
+    async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+        // Caller-owned buffers already live through the await. Share
+        // only an exact allocation, never a small prefix of a large
+        // request. Each pending worker still charges its own permits.
+        if bytes.capacity() != bytes.len() {
+            return self.put(bytes).await;
+        }
+        let generations = self.front.generations();
+        let id = match self.backing.shared_writer() {
+            Some(shared) => shared.put_shared(bytes).await?,
+            None => self.backing.put(bytes).await?,
+        };
+        if self.cacheable(bytes) {
+            self.index.insert(
+                id.clone(),
+                Arc::clone(bytes),
+                generations[Front::stripe(&id)],
+            );
+        }
+        Ok(id)
+    }
+}
+
+#[async_trait]
 impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
+    fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
+        Some(self)
+    }
+
     fn durable(&self) -> bool {
         self.backing.durable()
     }
@@ -940,21 +1021,56 @@ impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
         self.backing.put_includes_flush_barrier()
     }
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        // Before the backing call: see `Front::deletes`. The id, and so the
-        // stripe, is not known until the backing store answers.
-        let generations = self.front.generations();
-        let id = self.backing.put(bytes).await?;
-        // Allocate/copy before taking the shared cache-state lock.
-        if self.cacheable(bytes) {
-            // A busy index can skip the cache copy at capacity.
-            self.index.insert(
-                id.clone(),
-                Arc::new(bytes.to_vec()),
-                generations[Front::stripe(&id)],
-            );
+        if !self.cacheable(bytes) {
+            return self.backing.put(bytes).await;
         }
+        // Snapshot the delete generations before submitting the put.
+        // The block's stripe is only known once the store answers.
+        let generations = self.front.generations();
+        let (id, stored) = if let Some(writer) = self.backing.shared_writer()
+            && let Some(_budget) = self.index.reserve_share(bytes.len())
+        {
+            let shared = Arc::new(bytes.to_vec());
+            let id = writer.put_shared(&shared).await?;
+            (id, shared)
+        } else {
+            // An exhausted cache budget must not delay a normal write.
+            let id = self.backing.put(bytes).await?;
+            (id, Arc::new(bytes.to_vec()))
+        };
+        self.index
+            .insert(id.clone(), stored, generations[Front::stripe(&id)]);
         Ok(id)
     }
+    fn try_share_blocks(
+        &self,
+        extents: &[mount_rs_core::storage::BlockExtent],
+    ) -> Option<Vec<mount_rs_core::storage::SharedBlock>> {
+        // Account for successful reads only once. A partial hit falls
+        // back to the normal path, which counts each lookup itself.
+        if self.max_entries == 0 || self.max_bytes == 0 || extents.is_empty() {
+            return None;
+        }
+        let mut pinned = Vec::new();
+        for extent in extents {
+            if extent.block_offset != 0 {
+                return None;
+            }
+            let bytes = self.front.with_bytes(&extent.block, false, Arc::clone)?;
+            if extent.length != bytes.len() as u64 {
+                return None;
+            }
+            if pinned.is_empty() {
+                pinned.reserve_exact(extents.len())
+            }
+            pinned.push(mount_rs_core::storage::SharedBlock(bytes));
+        }
+        self.front.lanes[read_lane()]
+            .hits
+            .fetch_add(pinned.len() as u64, Ordering::Relaxed);
+        Some(pinned)
+    }
+
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
         if let Some(bytes) = self.lookup(id, <[u8]>::to_vec) {
             return Ok(bytes);
@@ -1301,6 +1417,61 @@ mod tests {
         assert_eq!(after.resident_entries, 0);
     }
 
+    #[test]
+    fn shared_write_budget_is_bounded_even_for_empty_blocks_and_large_limits() {
+        for (bytes, entries) in [(1, 1), (10, 3), (1 << 20, 1000), (usize::MAX, 16)] {
+            let cache = CachedBlockStore::new(MemoryBlockStore::new(), bytes, entries);
+            let index = &cache.index;
+            let slots = entries.min(super::super::MAX_WRITE_PUTS);
+            let guards: Vec<_> = (0..=slots).filter_map(|_| index.reserve_share(0)).collect();
+            assert!(!guards.is_empty() && guards.len() <= slots);
+            assert!(index.reserve_share(1).is_none());
+            drop(guards);
+            let full = index.reserve_share(bytes).unwrap();
+            assert!(index.reserve_share(0).is_none());
+            drop(full);
+            assert_eq!(index.sharing.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_puts_cannot_block_a_cacheable_write_or_strand_shared_space() {
+        let stall = Arc::new(AtomicBool::new(true));
+        let resume = Arc::new(tokio::sync::Notify::new());
+        let cache = CachedBlockStore::new(
+            StalledIo {
+                inner: MemoryBlockStore::new(),
+                stall: stall.clone(),
+                resume: resume.clone(),
+                entered: Arc::new(tokio::sync::Notify::new()),
+            },
+            8,
+            2,
+        );
+        let mut blocked = cache.put(b"first");
+        assert!(
+            futures_lite::future::poll_once(&mut blocked)
+                .await
+                .is_none()
+        );
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 5);
+        assert!(cache.index.reserve_share(4).is_none());
+        stall.store(false, Ordering::SeqCst);
+        let id = cache.put(b"next").await.unwrap();
+        assert_eq!(cache.get(&id).await.unwrap(), b"next");
+        assert_eq!(cache.stats().await.hits, 1);
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 5);
+        drop(blocked);
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 0);
+        stall.store(true, Ordering::SeqCst);
+        let mut put = cache.put(b"ok");
+        assert!(futures_lite::future::poll_once(&mut put).await.is_none());
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 4);
+        resume.notify_one();
+        put.await.unwrap();
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn ranged_reads_copy_only_the_requested_bytes_on_hit_and_miss() {
         let backing = MemoryBlockStore::new();
@@ -1347,7 +1518,7 @@ mod tests {
         // Eviction and deletion retract a block before its payload is freed.
         let payload = cache
             .index
-            .exclusive(|state| Arc::downgrade(&state.entries[&second].hot.bytes));
+            .exclusive(|state| Arc::downgrade(&state.recency[&state.entries[&second]].bytes));
         let third = cache.put(b"third").await.unwrap();
         assert!(cache.front.hit(&first, false, <[u8]>::len).is_none());
         assert_eq!(cache.front.hit(&third, false, <[u8]>::len), Some(5));
@@ -1379,6 +1550,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_eviction_position_has_one_live_block_even_after_relink_and_rollover() {
+        let front = Arc::new(Front::new(16));
+        let mut state = State::new(Arc::clone(&front));
+        let keys: Vec<_> = (0..127)
+            .map(|i| BlockId(format!("entry-{i:08x}")))
+            .collect();
+        // A short address space revisits entries, forces front collisions
+        // and evicts several small blocks when a larger one arrives.
+        let mut visits = 0;
+        for step in 0..8192usize {
+            let id = &keys[(step * 71 + step / 5) % keys.len()];
+            match step % 13 {
+                1 => {
+                    state.invalidate(id);
+                }
+                12 if step.is_multiple_of(37) => {
+                    state.invalidate_all();
+                }
+                _ => {
+                    let len = if step.is_multiple_of(31) {
+                        63
+                    } else {
+                        step % 8
+                    };
+                    state.insert(id.clone(), Arc::new(vec![step as u8; len]), 64, 16);
+                    assert_eq!(
+                        front.hit(id, false, <[u8]>::to_vec),
+                        Some(vec![step as u8; len])
+                    );
+                }
+            }
+            if step.is_multiple_of(17)
+                && let Some((_, hot)) = state.recency.first_key_value()
+            {
+                assert!(
+                    front
+                        .hit(&hot.id, false, |data| data == hot.bytes.as_slice())
+                        .unwrap()
+                );
+                visits += 1;
+            }
+            if step % 503 == 502 {
+                *state.sequence.get_mut() = u64::MAX / 2;
+            }
+            assert_eq!(state.entries.len(), state.recency.len());
+            assert_eq!(state.stats.resident_entries, state.entries.len());
+            assert!(state.stats.resident_entries <= 16);
+            let mut used = 0;
+            for (position, hot) in &state.recency {
+                assert_eq!(state.entries[&hot.id], *position);
+                assert!(
+                    front
+                        .hit(&hot.id, false, |data| data == hot.bytes.as_slice())
+                        .unwrap()
+                );
+                used += hot.bytes.len();
+            }
+            assert_eq!(state.stats.resident_bytes, used);
+            assert!(used <= 64);
+        }
+        assert!(visits > 100);
+        state.clear();
+        for id in &keys {
+            assert!(front.hit(id, false, <[u8]>::len).is_none())
+        }
+        assert_eq!(state.stats.resident_bytes, 0);
+        assert_eq!(state.stats.resident_entries, 0);
+    }
+
     #[tokio::test]
     async fn eviction_and_replacement_return_payloads_for_unlocked_reclamation() {
         let backing = mount_rs_memory::MemoryBlockStore::new();
@@ -1395,14 +1636,14 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(retired);
         assert!(weak.upgrade().is_none());
-        let old = Arc::downgrade(&state.entries[&second].hot.bytes);
+        let old = Arc::downgrade(&state.recency[&state.entries[&second]].bytes);
         let retired = state.insert(second.clone(), Arc::new(vec![3; 4]), 16, 1);
         assert_eq!(state.stats.resident_bytes, 4);
         assert_eq!(state.stats.evictions, 1);
         assert!(old.upgrade().is_some());
         drop(retired);
         assert!(old.upgrade().is_none());
-        let old = Arc::downgrade(&state.entries[&second].hot.bytes);
+        let old = Arc::downgrade(&state.recency[&state.entries[&second]].bytes);
         let retired = state.remove(&second);
         assert_eq!(state.stats.resident_entries, 0);
         assert_eq!(state.stats.resident_bytes, 0);
@@ -1497,7 +1738,7 @@ mod tests {
             assert_eq!(cache.stats().await.backing_gets_completed, 1);
             assert_eq!(cache.stats().await.backing_read_bytes, 6);
             cache.index.exclusive(|state| {
-                assert_eq!(state.entries[&id].hot.bytes.capacity(), 6);
+                assert_eq!(state.recency[&state.entries[&id]].bytes.capacity(), 6);
             });
         }
     }
@@ -1542,7 +1783,18 @@ mod tests {
         }
     }
     #[async_trait]
+    impl mount_rs_core::storage::SharedBlockWriter for StalledIo {
+        async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+            self.put(bytes).await
+        }
+    }
+
+    #[async_trait]
     impl BlockStore for StalledIo {
+        fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
+            Some(self)
+        }
+
         fn durable(&self) -> bool {
             false
         }
@@ -1565,6 +1817,103 @@ mod tests {
             self.wait().await;
             self.inner.delete(id).await
         }
+    }
+
+    #[tokio::test]
+    async fn an_owned_upload_can_become_a_single_cached_block_without_copying() {
+        use crate::{ChunkedFs, ChunkedOptions};
+        use mount_rs_core::FsDriver;
+        use mount_rs_memory::MemoryMetadataStore;
+
+        let cache = CachedBlockStore::new(MemoryBlockStore::new(), 16384, 16);
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            cache.clone(),
+            ChunkedOptions::fixed("shared", 4096).unwrap(),
+        )
+        .await
+        .unwrap();
+        for n in [1, 111, 4096] {
+            cache.clear().await;
+            let data = vec![7; n];
+            let ptr = data.as_ptr() as usize;
+            fs.write_file_owned("/one", data).await.unwrap();
+            cache.index.exclusive(|state| {
+                assert_eq!(state.entries.len(), 1);
+                let hot = state.recency.values().next().unwrap();
+                assert_eq!(hot.bytes.as_ptr() as usize, ptr);
+                assert_eq!(hot.bytes.capacity(), n);
+            });
+            assert_eq!(fs.read_file("/one").await.unwrap(), vec![7; n]);
+            // Clearing the cache must not change the authoritative bytes.
+            cache.clear().await;
+            assert_eq!(fs.read_file("/one").await.unwrap(), vec![7; n]);
+        }
+        cache.clear().await;
+        let mut extra = Vec::with_capacity(1 << 18);
+        extra.extend_from_slice(b"tail");
+        fs.write_file_owned("/one", extra).await.unwrap();
+        cache.index.exclusive(|state| {
+            assert_eq!(state.recency.values().next().unwrap().bytes.capacity(), 4);
+        });
+        assert_eq!(fs.read_file("/one").await.unwrap(), b"tail");
+
+        cache.clear().await;
+        for bytes in [vec![0; 4096], Vec::new()] {
+            fs.write_file_owned("/one", bytes.clone()).await.unwrap();
+            assert_eq!(fs.read_file("/one").await.unwrap(), bytes);
+            assert_eq!(cache.stats().await.resident_entries, 0);
+        }
+        let mut split = vec![4; 4097];
+        split[4096] = 8;
+        fs.write_file_owned("/one", split.clone()).await.unwrap();
+        assert_eq!(cache.stats().await.resident_entries, 2);
+        assert_eq!(fs.read_file("/one").await.unwrap(), split);
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_canceled_owned_upload_does_not_enter_the_cache_or_replace_the_file() {
+        use crate::{ChunkedFs, ChunkedOptions};
+        use mount_rs_core::FsDriver;
+        use mount_rs_memory::MemoryMetadataStore;
+        let stall = Arc::new(AtomicBool::new(false));
+        let cache = CachedBlockStore::new(
+            StalledIo {
+                inner: MemoryBlockStore::new(),
+                stall: stall.clone(),
+                resume: Arc::new(tokio::sync::Notify::new()),
+                entered: Arc::new(tokio::sync::Notify::new()),
+            },
+            4096,
+            4,
+        );
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            cache.clone(),
+            ChunkedOptions::fixed("drop", 4096).unwrap(),
+        )
+        .await
+        .unwrap();
+        fs.write_file_owned("/file", b"before".to_vec())
+            .await
+            .unwrap();
+        stall.store(true, Ordering::SeqCst);
+        let mut canceled = fs.write_file_owned("/file", b"after".to_vec());
+        assert!(
+            futures_lite::future::poll_once(&mut canceled)
+                .await
+                .is_none()
+        );
+        drop(canceled);
+        stall.store(false, Ordering::SeqCst);
+        assert_eq!(cache.stats().await.resident_entries, 1);
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"before");
+        fs.write_file_owned("/file", b"done".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"done");
+        fs.shutdown().await.unwrap();
     }
 
     #[tokio::test]
