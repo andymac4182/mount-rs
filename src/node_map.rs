@@ -184,6 +184,13 @@ impl NodeMap {
     }
 
     pub fn insert(&mut self, key: InodeId, value: NodeMetadata) -> Option<NodeMetadata> {
+        self.insert_snapshot(key, value).map(|old| unshare(old.0))
+    }
+
+    /// Insert a node and return the previous leaf, if any, without
+    /// copying it. A full replacement need not clone all old extents
+    /// just to discard them. Existing snapshots keep the old version.
+    pub fn insert_snapshot(&mut self, key: InodeId, value: NodeMetadata) -> Option<NodeSnapshot> {
         while !self.covers(key) {
             // One more level on top; the old root becomes its first child.
             let below = std::mem::take(&mut self.root);
@@ -197,7 +204,7 @@ impl NodeMap {
         let previous = branch.take(index);
         branch.set(index, Slot::Leaf(Arc::new((key, value))));
         match previous {
-            Some(Slot::Leaf(entry)) => Some(unshare(entry)),
+            Some(Slot::Leaf(entry)) => Some(NodeSnapshot(entry)),
             _ => {
                 self.len += 1;
                 None
@@ -587,6 +594,27 @@ mod tests {
         }
         assert!(map.is_empty());
         assert_eq!(map.root.occupied, 0);
+    }
+
+    #[test]
+    fn replacing_one_leaf_returns_the_existing_snapshot_at_every_height() {
+        let mut map = NodeMap::default();
+        let mut unique = keys();
+        unique.sort_unstable();
+        unique.dedup();
+        for key in unique {
+            let len = map.len();
+            assert!(map.insert_snapshot(key, node(10)).is_none());
+            let pinned = map.snapshot_node(&key).unwrap();
+            let old = map.clone();
+            let previous = map.insert_snapshot(key, node(20)).unwrap();
+            assert!(std::ptr::eq(&*previous, &*pinned));
+            assert!(std::ptr::eq(&*previous, &old[&key]));
+            assert_eq!(map.len(), len + 1);
+            assert_eq!(old[&key].stats.size, 10);
+            assert_eq!(map[&key].stats.size, 20);
+            assert_eq!(map.insert(key, node(30)).unwrap(), node(20));
+        }
     }
 
     #[test]

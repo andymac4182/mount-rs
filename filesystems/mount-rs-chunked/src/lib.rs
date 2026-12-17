@@ -1210,20 +1210,44 @@ enum WholeFileMutationResult {
     Conflict,
 }
 
+// Only the final batch decision may transfer the flushed layout.
+// Interim CAS attempts still need the whole request for replay.
+enum WholeFileReply {
+    Committed,
+    Replay(FileLayout),
+}
+
 struct WholeFileMutation {
     path: String,
     inode: InodeId,
     expected_revision: u64,
     new_inode: bool,
-    original: Option<NodeMetadata>,
+    original: Option<NodeSnapshot>,
     layout: FileLayout,
     data_length: u64,
+}
+
+impl WholeFileMutation {
+    // An exclusive owner's batch has just one publication attempt.
+    // Hand it the prepared extents and block IDs. A multi-writer
+    // batch can lose its CAS and must keep them for another attempt.
+    fn layout_for_attempt(&mut self, concurrent: bool) -> FileLayout {
+        if concurrent {
+            self.layout.clone()
+        } else {
+            FileLayout {
+                chunker: self.layout.chunker.clone(),
+                extents: std::mem::take(&mut self.layout.extents),
+            }
+        }
+    }
 }
 
 enum MutationRequest {
     WholeFile {
         mutation: Box<WholeFileMutation>,
-        reply: tokio::sync::oneshot::Sender<Result<MutationResult>>,
+        retry_busy: bool,
+        reply: tokio::sync::oneshot::Sender<Result<WholeFileReply>>,
         committed: Arc<AtomicBool>,
     },
     Unlink {
@@ -1236,7 +1260,8 @@ enum MutationRequest {
 impl MutationRequest {
     fn cancelled(&self) -> bool {
         match self {
-            Self::WholeFile { reply, .. } | Self::Unlink { reply, .. } => reply.is_closed(),
+            Self::WholeFile { reply, .. } => reply.is_closed(),
+            Self::Unlink { reply, .. } => reply.is_closed(),
         }
     }
 
@@ -4441,29 +4466,23 @@ where
     async fn submit_whole_file_mutation(
         &self,
         mutation: WholeFileMutation,
-    ) -> Result<WholeFileMutationResult> {
+    ) -> Result<WholeFileReply> {
         let (reply, response) = tokio::sync::oneshot::channel();
         let committed = Arc::new(AtomicBool::new(false));
         let mut acknowledgement =
             MutationAcknowledgementGuard::new(&self.inner.state, Arc::clone(&committed));
         self.enqueue_mutation(MutationRequest::WholeFile {
             mutation: Box::new(mutation),
+            retry_busy: self.inner.options.concurrent_writes,
             reply,
             committed,
         })
-        .await?;
-        match response
+        .await;
+        let result = response
             .await
-            .map_err(|_| FsError::new(ErrorCode::Eio).with_message("mutation batch stopped"))??
-        {
-            MutationResult::WholeFile(result) => {
-                acknowledgement.disarm();
-                Ok(result)
-            }
-            MutationResult::Unit => Err(FsError::new(ErrorCode::Eio)
-                .with_syscall("write")
-                .with_message("mutation batch returned the wrong result type")),
-        }
+            .map_err(|_| FsError::new(ErrorCode::Eio).with_message("mutation batch stopped"))??;
+        acknowledgement.disarm();
+        Ok(result)
     }
 
     async fn submit_unlink_mutation(&self, path: String) -> Result<()> {
@@ -4476,7 +4495,7 @@ where
             reply,
             committed,
         })
-        .await?;
+        .await;
         match response
             .await
             .map_err(|_| FsError::new(ErrorCode::Eio).with_message("mutation batch stopped"))??
@@ -4501,16 +4520,19 @@ where
         }
     }
 
-    async fn enqueue_mutation(&self, request: MutationRequest) -> Result<()> {
-        let Ok(run) = self.inner.mutations.push(request) else {
-            return Err(
-                FsError::new(ErrorCode::Eagain).with_message("mutation queue is at capacity")
-            );
-        };
-        if run {
-            self.run_mutation_batches(false).await;
+    async fn enqueue_mutation(&self, request: MutationRequest) {
+        match self.inner.mutations.push(request) {
+            Ok(true) => self.run_mutation_batches(false).await,
+            Ok(false) => {}
+            Err(request) => {
+                // Return the original layout on a full queue as well.
+                mutation_reply(
+                    request,
+                    Err(FsError::new(ErrorCode::Eagain)
+                        .with_message("mutation queue is at capacity")),
+                );
+            }
         }
-        Ok(())
     }
 
     /// The runner role, already claimed, carried on by a task of its own.
@@ -4591,7 +4613,7 @@ where
         }
     }
 
-    async fn apply_mutation_batch(&self, requests: Vec<MutationRequest>) {
+    async fn apply_mutation_batch(&self, mut requests: Vec<MutationRequest>) {
         let mut trace = RequestTrace::new("chunked", "apply_batch");
         let gate_profile = Span::new(Event::GateWait);
         let _gate = self.inner.gate.lock().await;
@@ -4618,7 +4640,8 @@ where
             let mut changed = false;
             let mut responses = Vec::with_capacity(requests.len());
 
-            for request in &requests {
+            let shared_batch = requests.len() > 1;
+            for request in &mut requests {
                 if request.cancelled() {
                     responses.push(None);
                     continue;
@@ -4635,7 +4658,7 @@ where
                         // A failed unlink can leave a half-detached inode.
                         // Only a batch needs a copy to protect its other
                         // requests. A lone failure discards the snapshot.
-                        let mut copy = (requests.len() > 1).then(|| namespace.clone());
+                        let mut copy = shared_batch.then(|| namespace.clone());
                         let candidate = copy.as_mut().unwrap_or(&mut namespace);
                         apply_unlink_mutation(self, candidate, path).map(|()| {
                             if let Some(next) = copy {
@@ -5348,7 +5371,7 @@ where
             if let Some(inode) = entry.node {
                 let node = namespace
                     .nodes
-                    .get(&inode)
+                    .snapshot_node(&inode)
                     .ok_or_else(|| error_with_path(ErrorCode::Estale, "open", &entry.path))?;
                 let chunker = match &node.data {
                     NodeData::File(layout) => layout.chunker.clone(),
@@ -5362,7 +5385,7 @@ where
                         return Err(error_with_path(ErrorCode::Eio, "open", &entry.path));
                     }
                 };
-                (chunker, Some(node.clone()), inode, revision, false)
+                (chunker, Some(node), inode, revision, false)
             } else {
                 let parent = namespace
                     .nodes
@@ -5414,10 +5437,6 @@ where
                 Err(error) => return Err(error),
             }
         };
-        // Full replacement blocks depend only on the input bytes and the
-        // selected chunker. A known namespace CAS miss can reuse this flushed
-        // immutable layout after rebasing the path and inode metadata.
-        let replay_layout = new_layout.clone();
         trace.stage("blocks", format_args!(""));
         if !data.is_empty() {
             self.flush_mutation_blocks()
@@ -5441,16 +5460,13 @@ where
         // do not count this request while it waits for the shared publication
         // response; otherwise the first runner would wait on itself.
         preparation.release();
-        match self.submit_whole_file_mutation(mutation).await {
-            Ok(WholeFileMutationResult::Committed) => {
+        let replay_layout = match self.submit_whole_file_mutation(mutation).await? {
+            WholeFileReply::Committed => {
                 trace.finish(format_args!("bytes={}", data.len()));
                 return Ok(());
             }
-            Ok(WholeFileMutationResult::Conflict) => {}
-            Err(error)
-                if self.inner.options.concurrent_writes && error.code == ErrorCode::Eagain => {}
-            Err(error) => return Err(error),
-        }
+            WholeFileReply::Replay(layout) => layout,
+        };
 
         // Another publication won the optimistic race. Rebase onto the
         // winner and publish the replacement in one step, whatever the write
@@ -8243,9 +8259,30 @@ fn apply_mknod_mutation(
 
 fn mutation_reply(request: MutationRequest, result: Result<MutationResult>) -> bool {
     match request {
-        MutationRequest::WholeFile { reply, .. } | MutationRequest::Unlink { reply, .. } => {
-            reply.send(result).is_ok()
+        MutationRequest::WholeFile {
+            mutation,
+            reply,
+            retry_busy,
+            ..
+        } => {
+            let answer = match result {
+                Ok(MutationResult::WholeFile(WholeFileMutationResult::Committed)) => {
+                    Ok(WholeFileReply::Committed)
+                }
+                Ok(MutationResult::WholeFile(WholeFileMutationResult::Conflict)) => {
+                    Ok(WholeFileReply::Replay(mutation.layout))
+                }
+                Err(error) if retry_busy && error.code == ErrorCode::Eagain => {
+                    Ok(WholeFileReply::Replay(mutation.layout))
+                }
+                Err(error) => Err(error),
+                Ok(MutationResult::Unit) => Err(FsError::new(ErrorCode::Eio)
+                    .with_syscall("write")
+                    .with_message("mutation batch returned the wrong result type")),
+            };
+            reply.send(answer).is_ok()
         }
+        MutationRequest::Unlink { reply, .. } => reply.send(result).is_ok(),
     }
 }
 
@@ -8254,7 +8291,7 @@ fn mutation_reply(request: MutationRequest, result: Result<MutationResult>) -> b
 fn apply_whole_file_mutation(
     namespace: &mut Namespace,
     current_revision: u64,
-    mutation: &WholeFileMutation,
+    mutation: &mut WholeFileMutation,
     options: &ChunkedOptions,
 ) -> Result<WholeFileMutationResult> {
     let concurrent = options.concurrent_writes;
@@ -8281,7 +8318,7 @@ fn apply_whole_file_mutation(
             S_IFREG | (0o666 & !namespace.umask & 0o7777),
             namespace.default_uid,
             namespace.default_gid,
-            mutation.layout.clone(),
+            mutation.layout_for_attempt(concurrent),
         );
         set_file_size(&mut node.stats, mutation.data_length);
         touch_modified(&mut node.stats, concurrent)?;
@@ -8318,7 +8355,7 @@ fn apply_whole_file_mutation(
     {
         return Ok(WholeFileMutationResult::Conflict);
     }
-    let Some(target) = namespace.nodes.get_mut(&mutation.inode) else {
+    let Some(target) = namespace.nodes.get(&mutation.inode) else {
         return Ok(WholeFileMutationResult::Conflict);
     };
     if !mutation
@@ -8328,9 +8365,17 @@ fn apply_whole_file_mutation(
     {
         return Ok(WholeFileMutationResult::Conflict);
     }
-    touch_modified(&mut target.stats, concurrent)?;
-    target.data = NodeData::File(mutation.layout.clone());
-    set_file_size(&mut target.stats, mutation.data_length);
+    // Keep the up-to-date attributes, including any intervening
+    // metadata changes. Neither conflict checks nor replacement
+    // need to take a private copy of the old block layout.
+    let mut stats = target.stats.clone();
+    touch_modified(&mut stats, concurrent)?;
+    set_file_size(&mut stats, mutation.data_length);
+    let replacement = NodeMetadata {
+        stats,
+        data: NodeData::File(mutation.layout_for_attempt(concurrent)),
+    };
+    namespace.nodes.insert_snapshot(mutation.inode, replacement);
     Ok(WholeFileMutationResult::Committed)
 }
 
@@ -10652,6 +10697,167 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_moves_exclusive_extents_and_retains_concurrent_ones_for_cas_retry() {
+        for concurrent in [false, true] {
+            let options = options("batch-extents").with_concurrent_writes(concurrent);
+            let mut namespace = initial_namespace(&options).unwrap();
+            for new_inode in [true, false] {
+                let inode = if new_inode {
+                    namespace.next_inode
+                } else {
+                    resolve(&namespace, "/file", true, "test").unwrap()
+                };
+                let mut change = WholeFileMutation {
+                    path: "/file".into(),
+                    inode,
+                    expected_revision: 1,
+                    new_inode,
+                    original: namespace.nodes.snapshot_node(&inode),
+                    layout: FileLayout {
+                        chunker: namespace.default_chunker.clone(),
+                        extents: vec![BlockExtent {
+                            file_offset: 0,
+                            block: mount_rs_core::storage::BlockId(format!("block-{new_inode}")),
+                            block_offset: 0,
+                            length: 4,
+                        }],
+                    },
+                    data_length: 4,
+                };
+                let prepared = change.layout.clone();
+                let at = change.layout.extents.as_ptr();
+                let mut retried = namespace.clone();
+                assert!(matches!(
+                    apply_whole_file_mutation(&mut namespace, 1, &mut change, &options).unwrap(),
+                    WholeFileMutationResult::Committed
+                ));
+                let NodeData::File(layout) = &namespace.nodes.get(&inode).unwrap().data else {
+                    panic!("missing layout")
+                };
+                assert_eq!(*layout, prepared);
+                if concurrent {
+                    assert_eq!(change.layout, prepared);
+                    assert!(matches!(
+                        apply_whole_file_mutation(&mut retried, 1, &mut change, &options).unwrap(),
+                        WholeFileMutationResult::Committed
+                    ));
+                    assert_eq!(
+                        retried.nodes.get(&inode).unwrap().data,
+                        NodeData::File(prepared)
+                    );
+                } else {
+                    assert_eq!(layout.extents.as_ptr(), at);
+                    assert!(change.layout.extents.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_batch_queue_only_replays_multi_writer_replacements() {
+        fn check<M: MetadataStore + 'static, B: BlockStore + 'static>(
+            fs: ChunkedFs<M, B>,
+            concurrent: bool,
+        ) {
+            block_on(fs.write_file("/original", b"old")).unwrap();
+            let q = &fs.inner.mutations;
+            for i in 0..MAX_PENDING_MUTATIONS {
+                let request = MutationRequest::Unlink {
+                    path: i.to_string(),
+                    reply: tokio::sync::oneshot::channel().0,
+                    committed: Arc::new(AtomicBool::new(false)),
+                };
+                assert_eq!(q.push(request).ok(), Some(i == 0));
+            }
+            let result = block_on(fs.write_file("/original", b"new content"));
+            if concurrent {
+                result.unwrap();
+                assert_eq!(read_whole(&fs, "/original"), b"new content");
+            } else {
+                assert_eq!(result.unwrap_err().code, ErrorCode::Eagain);
+                assert_eq!(read_whole(&fs, "/original"), b"old");
+            }
+            assert_eq!(q.drain().count(), MAX_PENDING_MUTATIONS);
+            assert!(!q.release());
+            block_on(fs.write_file("/original", b"accepted")).unwrap();
+            assert_eq!(read_whole(&fs, "/original"), b"accepted");
+            block_on(fs.shutdown()).unwrap();
+        }
+        check(
+            block_on(ChunkedFs::open(
+                MemoryMetadataStore::new(),
+                MemoryBlockStore::new(),
+                options("exclusive-full"),
+            ))
+            .unwrap(),
+            false,
+        );
+        check(
+            block_on(ChunkedFs::open(
+                RevisionRaceMetadata::new(),
+                SharedTestBlockStore::new(),
+                options("shared-full").with_concurrent_writes(true),
+            ))
+            .unwrap(),
+            true,
+        );
+    }
+
+    #[test]
+    fn a_batch_returns_the_original_layout_only_for_replayable_results() {
+        let ns = initial_namespace(&options("batch-reply")).unwrap();
+        for retry_busy in [false, true] {
+            for code in [
+                None,
+                Some(ErrorCode::Eagain),
+                Some(ErrorCode::Eio),
+                Some(ErrorCode::Enospc),
+            ] {
+                let mutation = Box::new(WholeFileMutation {
+                    path: "/file".into(),
+                    inode: ns.next_inode,
+                    expected_revision: 7,
+                    new_inode: true,
+                    original: None,
+                    layout: FileLayout {
+                        chunker: ns.default_chunker.clone(),
+                        extents: vec![BlockExtent {
+                            file_offset: 0,
+                            block: mount_rs_core::storage::BlockId("prepared".to_owned()),
+                            block_offset: 0,
+                            length: 8,
+                        }],
+                    },
+                    data_length: 8,
+                });
+                let original = mutation.layout.extents.as_ptr();
+                let (answer, mut rx) = tokio::sync::oneshot::channel();
+                let request = MutationRequest::WholeFile {
+                    mutation,
+                    retry_busy,
+                    reply: answer,
+                    committed: Arc::new(AtomicBool::new(false)),
+                };
+                let result = match code {
+                    None => Ok(MutationResult::WholeFile(WholeFileMutationResult::Conflict)),
+                    Some(err) => Err(FsError::new(err)),
+                };
+                assert!(mutation_reply(request, result));
+                let reply = rx.try_recv().unwrap();
+                if code.is_none() || (retry_busy && code == Some(ErrorCode::Eagain)) {
+                    let WholeFileReply::Replay(layout) = reply.unwrap() else {
+                        panic!("lost layout")
+                    };
+                    assert_eq!(layout.extents.as_ptr(), original);
+                    assert_eq!(layout.extents[0].block.0, "prepared");
+                } else {
+                    assert_eq!(reply.err().map(|e| e.code), code);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejected_batch_writes_leave_the_pending_directory_and_file_unchanged() {
         let options = options("rejected-batch").with_concurrent_writes(true);
         let mut namespace = initial_namespace(&options).unwrap();
@@ -10675,7 +10881,7 @@ mod tests {
         namespace.nodes.get_mut(&root).unwrap().stats.ctime_ms = i64::MAX;
         let before = namespace.nodes.clone();
         assert!(matches!(
-            apply_whole_file_mutation(&mut namespace, 1, &change, &options),
+            apply_whole_file_mutation(&mut namespace, 1, &mut change, &options),
             Err(error) if error.is(ErrorCode::Eoverflow)
         ));
         assert_eq!(namespace.nodes, before);
@@ -10683,19 +10889,19 @@ mod tests {
 
         namespace.nodes.get_mut(&root).unwrap().stats.ctime_ms = 0;
         assert!(matches!(
-            apply_whole_file_mutation(&mut namespace, 1, &change, &options),
+            apply_whole_file_mutation(&mut namespace, 1, &mut change, &options),
             Ok(WholeFileMutationResult::Committed)
         ));
         // A failed replacement must preserve that successful create,
         // including its size, times and original layout.
         let target = namespace.nodes.get_mut(&inode).unwrap();
         target.stats.ctime_ms = i64::MAX;
-        change.original = Some(target.clone());
+        change.original = Some(target.clone().into());
         change.new_inode = false;
         change.data_length = 5;
         let before = namespace.nodes.clone();
         assert!(matches!(
-            apply_whole_file_mutation(&mut namespace, 1, &change, &options),
+            apply_whole_file_mutation(&mut namespace, 1, &mut change, &options),
             Err(error) if error.is(ErrorCode::Eoverflow)
         ));
         assert_eq!(namespace.nodes, before);
@@ -10720,12 +10926,12 @@ mod tests {
         let NodeData::File(layout) = &original.data else {
             panic!("victim must be a file")
         };
-        let mutation = WholeFileMutation {
+        let mut mutation = WholeFileMutation {
             path: "/victim".to_owned(),
             inode,
             expected_revision: revision,
             new_inode: false,
-            original: Some(original.clone()),
+            original: Some(original.clone().into()),
             layout: layout.clone(),
             data_length: original.stats.size,
         };
@@ -10736,7 +10942,7 @@ mod tests {
             "concurrent tombstone remains"
         );
         assert!(matches!(
-            apply_whole_file_mutation(&mut candidate, revision, &mutation, &fs.inner.options)
+            apply_whole_file_mutation(&mut candidate, revision, &mut mutation, &fs.inner.options)
                 .expect("prepared write outcome"),
             WholeFileMutationResult::Conflict,
         ));

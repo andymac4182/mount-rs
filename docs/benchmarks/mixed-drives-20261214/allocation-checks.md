@@ -2321,3 +2321,142 @@ rounds but had a lower overall median rate. The observed reduction
 in peak memory also varied. The repeatable gain here was the
 removed allocation overhead on an ordinary put, with fewer failures
 at the capacity boundary.
+
+## Transferring the prepared block list
+
+For a file replacement, the filesystem used to copy the prepared
+extent list twice. It kept one copy for a potential conflict and
+installed a second copy in the new inode. It also copied the old
+file's metadata and extents when preparing and replacing a file.
+
+We compared six implementations on the same `b02a4b06` base before
+applying the changes to the newer journal. The [36 runs](journal-alloc-movelay-mixed.csv)
+used six rotations, 36 cycles of the standard 1,000-drive mix,
+eight rotating paths and 128 KiB HTTP reads. We verified 3,888,000
+timed requests, 36,000 reopens and 216,000 denials. See the
+[allocation totals](journal-alloc-movelay-mixed-counts.csv),
+[size groups](journal-alloc-movelay-mixed-sizes.csv) and
+[live samples](journal-alloc-movelay-mixed-live.csv).
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativevalidator`, before | 80.27 | 59,906 | 264.28 | 319.08 | 26,953 | 95.85 |
+| `nativemovelayout`, move exclusive extents | 79.57 | 59,883 | 262.51 | 317.78 | 27,517 | 98.88 |
+| `nativereplayowned`, also return the layout on conflict | 77.87 | 59,646 | 264.44 | 319.11 | 29,324 | 140.12 |
+| `nativepinsource`, also pin the previous inode | 77.87 | 59,445 | 264.41 | 320.17 | 33,337 | 88.38 |
+| `nativepinwrite`, also replace the old leaf directly | 77.86 | 59,505 | 265.20 | 326.55 | 36,443 | 95.61 |
+| `nativereturnfull`, return the layout with the final batch decision | 77.85 | 59,461 | 258.28 | 314.80 | 28,349 | 94.27 |
+
+All figures are medians. The last design saved 2.42 allocations per
+request and reduced allocated bytes in all six comparisons. Rotating
+creates rarely replace an existing file, so the last three designs
+are close on these measures. Their timing results varied. Returning
+the layout only with the final decision avoids keeping a second
+copy in the caller even when an optimistic multi-writer batch can
+retry. The batch retains its own original across intermediate
+compare-and-swap attempts. An exclusive writer moves the extents
+on its one publication attempt.
+
+### Replacements with allocation counters
+
+Each [writer trial](journal-alloc-writer-meter-laymove.csv)
+ran on one private drive with a 12-entry, 768 KiB block cache and
+paired checkpoints. The two builds were `nativevalidator` and
+`nativereturnfull`. We measured 106,496 PUTs over 80 trials and
+verified 1,320 final files after reopening. The [size groups](journal-alloc-writer-buckets-laymove.csv)
+separate allocation and reallocation counts. The larger files
+were 128 KiB. All cases requested page reuse after 64 KiB apart
+from the 32-block case, which used 2 MiB.
+
+| Writers and path layout | Chunk | Pairs | Median calls/PUT | Median allocated B/PUT | Median p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One | 16 KiB | 4 | 313.23 → 267.89 | 723,768 → 722,503 | 1.25 → 1.26 |
+| 32 separate paths | 16 KiB | 6 | 275.45 → 230.70 | 772,798 → 764,114 | 17.07 → 18.00 |
+| 32 on one path | 16 KiB | 6 | 309.95 → 265.60 | 743,621 → 731,281 | 22.89 → 23.67 |
+| One | 64 KiB | 4 | 162.32 → 141.33 | 704,995 → 700,394 | 1.09 → 1.06 |
+| 32 separate paths | 64 KiB | 6 | 143.91 → 122.51 | 746,657 → 744,160 | 13.99 → 13.08 |
+| 32 on one path | 64 KiB | 6 | 160.22 → 139.02 | 712,221 → 712,935 | 16.89 → 18.10 |
+| 32 separate paths, 4 KiB files | 64 KiB | 4 | 120.39 → 103.87 | 45,796 → 42,906 | 11.51 → 12.52 |
+| 32 separate paths, 32 blocks each | 4 KiB | 4 | 794.40 → 658.58 | 882,999 → 871,380 | 25.10 → 26.95 |
+
+Every pair reduced allocation calls. Bytes per PUT rose slightly
+on one shared-path workload, and p99 rose on most instrumented
+workloads. We checked the release builds separately.
+
+### Mixed requests with counters disabled
+
+We built `movedreply` by adding the last layout change set to
+`a1e51e86` (`joinlight`). Four [rotations of four builds](journal-alloc-frameandlayout-mixed.csv)
+covered 1,728,000 requests, 16,000 successful reopens and 96,000
+cross-drive denials. Two slots used the **same** `28772bb6`
+server binary under different names. Each build ran in all four
+positions. This comparison includes the download, block ID, scan
+and full-pack changes since that release. The next writer comparison
+isolates the layout implementation.
+
+| Server | Median requests/s | First two seconds | Including setup | p99 ms | GET p99 ms | Sampled peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `scanreply` | 28,196 | 27,419 | 21,807 | 102.55 | 39.72 | 318.94 |
+| `repeatscanreply`, same binary | 27,213 | 26,431 | 21,049 | 111.49 | 34.50 | 322.90 |
+| `nextframe`, `cb738d56` | 26,291 | 25,761 | 20,046 | 114.88 | 34.04 | 313.20 |
+| `movedreply` | 27,959 | 27,358 | 21,430 | 98.73 | 41.09 | 308.06 |
+
+See [client progress](journal-alloc-frameandlayout-clients.csv),
+[host samples before each run](journal-alloc-frameandlayout-mixed-pre.csv)
+and [host activity during each run](journal-alloc-frameandlayout-mixed-host.csv).
+The three rate columns use requests per second. Compared with the
+mean of the two identical controls in each round, peak RSS fell
+in all four rounds by a median 4.54%. The candidate beat that rate
+in one of four rounds, with a median difference of −3.68%.
+GET p99 usually rose. Each series has four observations. Variance
+between the identical controls precludes a strong speed conclusion.
+
+### Replacing 128 KiB files without allocation counters
+
+The [first 40 runs](journal-alloc-writers-layoutmovedreply.csv)
+compared `joinlight` and `movedreply` in alternating order.
+All four single-path, writer-only pairs at 16 KiB chunks got
+slower. The medians went from 2,091 to 1,918 PUTs/s. We therefore
+ran [48 more 16 KiB cases](journal-alloc-writers-secondlayout.csv)
+including separate files, and retained the first results. The
+second group alone went from 2,823 to 3,237 PUTs/s on that path.
+All runs used 32 writers. Four readers, where present, read the
+same file. Checks covered 360,448 PUTs, 252,878 overlapping
+GETs and 832 final files after reopening.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 12 | 2,158 → 2,410 | −1.68% | 5 | 28.52 → 28.54 | +4.25% |
+| 16 KiB, one with readers | 12 | 1,460 → 1,485 | +4.09% | 7 | 40.35 → 39.29 | −1.10% |
+| 16 KiB, separate | 8 | 3,460 → 3,330 | −4.19% | 3 | 24.09 → 24.01 | −6.50% |
+| 64 KiB, one | 4 | 1,780 → 1,957 | +10.83% | 4 | 49.84 → 36.22 | −10.23% |
+| 64 KiB, one with readers | 4 | 1,819 → 2,060 | +4.55% | 4 | 50.64 → 30.74 | −25.89% |
+| 64 KiB, separate | 4 | 5,099 → 5,559 | +12.82% | 3 | 21.27 → 13.82 | −29.18% |
+
+The rates and latencies are medians by build. The percentages use
+the median of within-pair changes. These measures can differ when
+both builds run faster or slower together. With overlapping GETs,
+the median paired read rate changed by −0.62% at 16 KiB and +2.45%
+at 64 KiB. We kept the layout change for the consistent reduction
+in allocation calls. The release results depend on the storage
+chunk size, scheduling and reader load.
+
+### Disk limits, concurrent readers and guarded writes
+
+Both release builds accepted every ordinary PUT from 32 writers
+[without readers](journal-alloc-guards-transferalone.csv), 12,288
+in all. With [four readers](journal-alloc-guards-transferread.csv),
+`joinlight` accepted 6,143 of 6,144 and `movedreply` accepted
+6,140 of 6,144. All five 507 responses were on 16 KiB chunks
+with room for only two versions. None occurred with six or 64
+versions. The readers verified 53,770 GETs. This test keeps
+the default 64 KiB HTTP read buffer, so each 128 KiB download
+can keep a previous version live while a writer replaces it.
+
+The two sets also covered 128 conditional races with a single
+winner each, 3,968 rejected contenders, 16 interrupted uploads,
+32 intentionally oversized writes that received 507 and 48
+successful restart checks. With 32 private drives and [442 pages
+per drive](journal-alloc-shiftlong.csv), all eight 256-cycle
+trials passed. We verified 196,608 mixed requests, 256 reopens
+and 1,536 denials across these separate-drive runs.
