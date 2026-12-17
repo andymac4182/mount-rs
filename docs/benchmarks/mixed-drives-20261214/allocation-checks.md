@@ -1925,3 +1925,82 @@ six or 64 versions accepted every ordinary replacement. Eight further
 uploads intentionally larger than their packs also returned 507 and
 left the last successful bytes intact. These are integrity checks.
 They do not measure throughput.
+
+## Reclaiming pages during overlapping reads and writes
+
+To stress the free list, 32 writers replaced the same 128 KiB file
+through HTTP. Each replacement used new random data. Four clients
+continually fetched that path and checked that the response bytes
+matched the version indicated by the ETag. We limited the local
+journal pack to a header page and enough space for two, six or 64
+file versions. All drives used paired checkpoints, a 64 KiB reuse
+threshold and a 12-entry, 768 KiB block cache.
+
+We compared three builds in rotating order over three rounds. Each
+combination of build, capacity and storage chunk size saw 512 ordinary
+PUTs per round. Only the two-version case returned HTTP 507. The
+counts below are for that capacity [with readers](journal-alloc-guards-racerescanreply.csv).
+The HTTP read chunk was 64 KiB, so a download spanned two frames.
+
+| Build | 507 at 16 KiB storage chunks | 507 at 64 KiB | Total refused | Rate |
+| --- | ---: | ---: | ---: | ---: |
+| `refusal` at `972ed0df` | 351 | 14 | 365 / 3,072 | 11.88% |
+| `watchreply` pauses new writers when the pack fills | 318 | 15 | 333 / 3,072 | 10.84% |
+| `scanreply` retries block preparation after one scan | 26 | 2 | 28 / 3,072 | 0.91% |
+
+Pausing writers helped little. A reader can still be downloading
+version A while the current path points to version B. Neither set of
+pages can be reused yet. Preparing the replacement again after a scan
+gave readers a chance to release pages and cut refusals by 92.3% in
+these trials. A reader can keep the preceding version live through
+the next scan too. A two-version pack does not guarantee progress.
+
+Two controls changed the read side.
+
+* [Without concurrent readers](journal-alloc-guards-singlerescanreply.csv),
+  all three builds accepted all 27,648 ordinary replacements across
+  the three capacities.
+* [With a 128 KiB HTTP read chunk](journal-alloc-guards-wideread.csv),
+  the existing build and the retry build both accepted every ordinary
+  replacement across two rounds, 12,288 in total. A complete 128 KiB
+  file then fits in one read, the same setting used in the mixed
+  1,000-drive benchmark. This changes both the lifetime of the pinned
+  version and the timing of the reads. It also allows a larger buffer
+  per read.
+
+Across all three tests, 236,964 overlapping GETs matched complete
+versions. All 352 conditional races had a single winner and 31
+refusals. The 44 interrupted uploads and 88 uploads deliberately too
+large for the pack left the last complete version intact. We verified
+132 restarts. The clients never retried. These runs count outcomes
+under pressure and vary in length and number of reads.
+
+### Cost on 1,000 drives with room to spare
+
+Four rounds rotated each instrumented executable through all four
+positions. Each run used 36 cycles on 1,000 private drives, the usual
+4/16/128 KiB size mix and 128 KiB HTTP reads. The [16
+runs](journal-alloc-pressmove-mixed.csv) verified 1,728,000 ordinary
+requests, 16,000 reopens and 96,000 cross-drive denials. See the
+[allocation counters](journal-alloc-pressmove-mixed-counts.csv),
+[size groups](journal-alloc-pressmove-mixed-sizes.csv) and [live
+samples](journal-alloc-pressmove-mixed-live.csv).
+
+| Median | Before 412 fix | 412 fix | Pause writers | Retry after scan |
+| --- | ---: | ---: | ---: | ---: |
+| Allocation calls/request | 80.30 | 80.28 | 80.26 | 80.26 |
+| Requested bytes/request | 59,859 | 59,896 | 59,892 | 60,064 |
+| Live MiB before timing | 184.56 | 184.68 | 185.29 | 184.73 |
+| Sampled peak live MiB | 255.96 | 255.20 | 257.77 | 259.75 |
+| Live MiB after timing | 220.38 | 220.39 | 220.83 | 220.40 |
+| Sampled peak RSS MiB | 317.23 | 309.12 | 314.90 | 330.66 |
+
+The columns correspond to `nativebodybefore`, `nativewiredrain`,
+`nativeadmitwatch` and `nativereclaimtry`. Compared within rounds
+with the 412 fix alone, retrying after a scan cost a median 0.3%
+more requested bytes per operation and 0.5% more peak live memory.
+Sampled peak RSS rose 5.0%. The queue itself is only allocated on
+a capacity failure. The gain was fewer refusals at the limit.
+Timing was noisy even for a single binary. For example, the build
+with the 412 fix alone ranged from 16,023 to 42,746 requests/s.
+These runs do not establish a throughput gain.

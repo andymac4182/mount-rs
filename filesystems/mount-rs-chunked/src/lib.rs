@@ -1574,11 +1574,66 @@ impl LeaseTrust {
     }
 }
 
+// Only a drive that runs out of space needs a queue. The scan
+// worker is its sole long-lived owner. Stopping the worker drops
+// pending replies, even if it never received its first poll.
+#[derive(Default)]
+struct ScanRequests {
+    worker: futures_util::task::AtomicWaker,
+    pending:
+        std::sync::OnceLock<Box<crossbeam_queue::ArrayQueue<tokio::sync::oneshot::Sender<()>>>>,
+}
+
+impl ScanRequests {
+    fn request(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let waiting = self
+            .pending
+            .get_or_init(|| Box::new(crossbeam_queue::ArrayQueue::new(32)));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        waiting.push(tx).ok()?;
+        self.worker.wake();
+        Some(rx)
+    }
+
+    // There is one consumer per drive. Register before looking for
+    // requests to cover a writer arriving just as the worker sleeps.
+    async fn next(&self, normal: &mut tokio::sync::mpsc::Receiver<()>) -> bool {
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(message) = normal.poll_recv(cx) {
+                return Poll::Ready(message.is_some());
+            }
+            self.worker.register(cx.waker());
+            if self
+                .pending
+                .get()
+                .is_some_and(|waiting| !waiting.is_empty())
+            {
+                Poll::Ready(true)
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    // Call only under the exclusive writer and lifecycle gates.
+    // No new retry can arrive before this batch drains.
+    fn complete(&self, ok: bool) {
+        if let Some(waiting) = self.pending.get() {
+            while let Some(tx) = waiting.pop() {
+                if ok {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 enum ReuseWorker {
     #[default]
     Idle,
-    Running(tokio::task::JoinHandle<()>),
+    Running(tokio::task::JoinHandle<()>, std::sync::Weak<ScanRequests>),
     Stopped,
 }
 
@@ -2661,7 +2716,7 @@ where
         // Join the worker so it cannot prolong the volume lock on reopen.
         {
             let mut slot = self.inner.reuse_worker.lock().await;
-            if let ReuseWorker::Running(worker) = &mut *slot {
+            if let ReuseWorker::Running(worker, _) = &mut *slot {
                 // Keep the handle in the slot until joined. A cancelled
                 // shutdown leaves the next caller able to finish the join.
                 worker.abort();
@@ -2814,8 +2869,10 @@ where
             return Err(FsError::new(ErrorCode::Ebusy));
         }
         self.inner.reuse_writes.get_or_init(Default::default);
-        *worker = ReuseWorker::Running(runtime.spawn(async move {
-            while requests.recv().await.is_some() {
+        let urgent = Arc::new(ScanRequests::default());
+        let ask = Arc::downgrade(&urgent);
+        let job = runtime.spawn(async move {
+            while urgent.next(&mut requests).await {
                 let Some(inner) = weak.upgrade() else { break };
                 let fs = Self { inner };
                 // Wait for this drive's block writers to finish while
@@ -2845,10 +2902,24 @@ where
                         fs.fail_closed(with_context(error, "block-reuse", None));
                         break;
                     }
+                    urgent.complete(false);
+                    continue;
                 }
+                urgent.complete(true);
             }
-        }));
+        });
+        *worker = ReuseWorker::Running(job, ask);
         Ok(())
+    }
+
+    fn request_reuse_scan(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        let slot = self.inner.reuse_worker.try_lock()?;
+        let ReuseWorker::Running(_, ask) = &*slot else {
+            return None;
+        };
+        let pending = ask.upgrade()?;
+        drop(slot);
+        pending.request()
     }
 
     // Only a scheduling aid. The lifecycle gate below always provides
@@ -5220,6 +5291,29 @@ where
     }
 
     async fn write_file_atomic(&self, path: &str, data: &[u8]) -> Result<()> {
+        let mut once = true;
+        loop {
+            let mut scan = None;
+            let result = self
+                .try_write_file_atomic(path, data, once.then_some(&mut scan))
+                .await;
+            // The attempt dropped every guard, including preparation and
+            // lifecycle. Wait for a scan only after that boundary. On
+            // close, scan failure or cancellation the sender goes away.
+            let Some(scan) = scan else { return result };
+            if scan.await.is_err() {
+                return result;
+            }
+            once = false;
+        }
+    }
+
+    async fn try_write_file_atomic(
+        &self,
+        path: &str,
+        data: &[u8],
+        retry: Option<&mut Option<tokio::sync::oneshot::Receiver<()>>>,
+    ) -> Result<()> {
         let mut trace = RequestTrace::new("chunked", "whole_write");
         let normalized = normalize_path(path);
         let _writers = self.admit_reuse_writer().await;
@@ -5287,7 +5381,7 @@ where
         let new_layout = if data.is_empty() {
             empty_layout
         } else {
-            rewrite_layout(
+            match rewrite_layout(
                 &self.inner.blocks,
                 &empty_layout,
                 0,
@@ -5297,7 +5391,20 @@ where
                     .map_err(|_| error_with_path(ErrorCode::Efbig, "write", &normalized))?,
                 &normalized,
             )
-            .await?
+            .await
+            {
+                Ok(layout) => layout,
+                Err(error) if retry.is_some() && error.code == ErrorCode::Enospc => {
+                    // No immutable blocks have escaped to the batcher yet.
+                    // Enqueue without waiting while still admitted so the
+                    // worker can coalesce this with its pending request.
+                    if let Some(slot) = retry {
+                        *slot = self.request_reuse_scan();
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
         };
         // Full replacement blocks depend only on the input bytes and the
         // selected chunker. A known namespace CAS miss can reuse this flushed
@@ -9347,6 +9454,7 @@ mod tests {
     #[derive(Clone)]
     struct FaultBlockStore {
         inner: MemoryBlockStore,
+        fault_code: ErrorCode,
         puts_before_failure: Arc<AtomicUsize>,
         put_includes_flush_barrier: bool,
         pause_flush: Arc<AtomicBool>,
@@ -9360,6 +9468,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: MemoryBlockStore::new(),
+                fault_code: ErrorCode::Eio,
                 puts_before_failure: Arc::new(AtomicUsize::new(usize::MAX)),
                 put_includes_flush_barrier: false,
                 pause_flush: Arc::new(AtomicBool::new(false)),
@@ -10688,6 +10797,7 @@ mod tests {
 
     #[derive(Clone)]
     struct TestMetadataStore {
+        fault_code: ErrorCode,
         inner: MemoryMetadataStore,
         loaded: Option<LoadedMetadata>,
         fail_publish: Arc<AtomicBool>,
@@ -10732,7 +10842,7 @@ mod tests {
         ) -> Result<u64> {
             if self.fail_publish.load(Ordering::SeqCst) {
                 return Err(
-                    FsError::new(ErrorCode::Eio).with_message("injected metadata publish failure")
+                    FsError::new(self.fault_code).with_message("injected metadata publish failure")
                 );
             }
             self.inner
@@ -10743,7 +10853,7 @@ mod tests {
         async fn flush(&self) -> Result<()> {
             if self.fail_flush.load(Ordering::SeqCst) {
                 return Err(
-                    FsError::new(ErrorCode::Eio).with_message("injected metadata flush failure")
+                    FsError::new(self.fault_code).with_message("injected metadata flush failure")
                 );
             }
             self.inner.flush().await
@@ -10766,7 +10876,9 @@ mod tests {
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_err()
             {
-                return Err(FsError::new(ErrorCode::Eio).with_message("injected block put failure"));
+                return Err(
+                    FsError::new(self.fault_code).with_message("injected block put failure")
+                );
             }
             self.inner.put(bytes).await
         }
@@ -10795,7 +10907,7 @@ mod tests {
 
             if self.fail_flush.load(Ordering::SeqCst) {
                 return Err(
-                    FsError::new(ErrorCode::Eio).with_message("injected block flush failure")
+                    FsError::new(self.fault_code).with_message("injected block flush failure")
                 );
             }
             self.inner.flush().await
@@ -11163,6 +11275,7 @@ mod tests {
     fn exclusive_writeback_metadata_barrier_failures_fail_closed() {
         for publish_failure in [false, true] {
             let metadata = TestMetadataStore {
+                fault_code: ErrorCode::Eio,
                 inner: MemoryMetadataStore::new(),
                 loaded: None,
                 fail_publish: Arc::new(AtomicBool::new(false)),
@@ -13400,6 +13513,7 @@ mod tests {
     #[test]
     fn metadata_publish_failure_leaves_blocks_unreferenced_and_fails_closed() {
         let metadata = TestMetadataStore {
+            fault_code: ErrorCode::Eio,
             inner: MemoryMetadataStore::new(),
             loaded: None,
             fail_publish: Arc::new(AtomicBool::new(false)),
@@ -13436,6 +13550,7 @@ mod tests {
     #[test]
     fn failed_shutdown_releases_lease_when_pending_atime_cannot_publish() {
         let metadata = TestMetadataStore {
+            fault_code: ErrorCode::Eio,
             inner: MemoryMetadataStore::new(),
             loaded: None,
             fail_publish: Arc::new(AtomicBool::new(false)),
@@ -13480,6 +13595,7 @@ mod tests {
     #[test]
     fn metadata_flush_failure_reports_uncertain_commit_and_fails_closed() {
         let metadata = TestMetadataStore {
+            fault_code: ErrorCode::Eio,
             inner: MemoryMetadataStore::new(),
             loaded: None,
             fail_publish: Arc::new(AtomicBool::new(false)),
@@ -13589,6 +13705,7 @@ mod tests {
     #[test]
     fn publish_barrier_capability_skips_redundant_flush_but_syncfs_still_checks_it() {
         let metadata = TestMetadataStore {
+            fault_code: ErrorCode::Eio,
             inner: MemoryMetadataStore::new(),
             loaded: None,
             fail_publish: Arc::new(AtomicBool::new(false)),
@@ -13702,6 +13819,7 @@ mod tests {
     #[test]
     fn open_releases_exact_latest_lease_on_validation_and_initial_flush_failures() {
         let invalid = TestMetadataStore {
+            fault_code: ErrorCode::Eio,
             inner: MemoryMetadataStore::new(),
             loaded: Some(LoadedMetadata {
                 revision: 0,
@@ -13729,6 +13847,7 @@ mod tests {
         block_on(invalid.inner.release_writer(&replacement)).unwrap();
 
         let flush_failure = TestMetadataStore {
+            fault_code: ErrorCode::Eio,
             inner: MemoryMetadataStore::new(),
             loaded: None,
             fail_publish: Arc::new(AtomicBool::new(false)),
@@ -14278,7 +14397,7 @@ mod tests {
         drop(interrupted);
         assert!(matches!(
             *fs.inner.reuse_worker.try_lock().unwrap(),
-            ReuseWorker::Running(_)
+            ReuseWorker::Running(..)
         ));
         tokio::time::timeout(Duration::from_secs(2), tx.closed())
             .await
@@ -14298,6 +14417,245 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Ebusy);
         drop(lease_gate);
         finishing.await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reuse_never_retries_a_barrier_or_publication_error() {
+        for phase in ["block flush", "publish", "metadata flush"] {
+            let metadata = TestMetadataStore {
+                fault_code: ErrorCode::Enospc,
+                inner: MemoryMetadataStore::new(),
+                loaded: None,
+                fail_publish: Arc::new(AtomicBool::new(false)),
+                fail_flush: Arc::new(AtomicBool::new(false)),
+                publish_includes_flush_barrier: false,
+            };
+            let blocks = FaultBlockStore {
+                fault_code: ErrorCode::Enospc,
+                ..FaultBlockStore::new()
+            };
+            let fs = ChunkedFs::open(metadata.clone(), blocks.clone(), snapshot_options())
+                .await
+                .unwrap();
+            fs.write_file("/file", b"old").await.unwrap();
+            let before = metadata.inner.load().await.unwrap().revision;
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let scans = Arc::new(AtomicUsize::new(0));
+            let count = scans.clone();
+            fs.start_block_reuse(rx, move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+            .unwrap();
+            let failure = match phase {
+                "block flush" => &blocks.fail_flush,
+                "publish" => &metadata.fail_publish,
+                _ => &metadata.fail_flush,
+            };
+            failure.store(true, Ordering::SeqCst);
+            blocks.puts_before_failure.store(2, Ordering::SeqCst);
+            let error =
+                tokio::time::timeout(Duration::from_secs(2), fs.write_file("/file", b"new"))
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Enospc, "{phase}");
+            assert_eq!(
+                blocks.puts_before_failure.load(Ordering::SeqCst),
+                1,
+                "{phase}"
+            );
+            assert_eq!(scans.load(Ordering::SeqCst), 0, "{phase}");
+            assert_eq!(fs.failed(), phase != "block flush", "{phase}");
+            // An error from metadata flush may follow a successful
+            // publish. Even in this case there is only one new revision.
+            assert_eq!(
+                metadata.inner.load().await.unwrap().revision,
+                before + u64::from(phase == "metadata flush"),
+                "{phase}"
+            );
+            failure.store(false, Ordering::SeqCst);
+            fs.shutdown().await.unwrap();
+            assert!(tx.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_replacement_retries_unpublished_blocks_only_once_after_a_scan() {
+        for (code, make_space, ok) in [
+            (ErrorCode::Enospc, true, true),
+            (ErrorCode::Enospc, false, false),
+            (ErrorCode::Eio, true, false),
+        ] {
+            let blocks = FaultBlockStore {
+                fault_code: code,
+                ..FaultBlockStore::new()
+            };
+            let fs = ChunkedFs::open(
+                MemoryMetadataStore::new(),
+                blocks.clone(),
+                snapshot_options(),
+            )
+            .await
+            .unwrap();
+            fs.write_file("/target", b"old").await.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let scans = Arc::new(AtomicUsize::new(0));
+            let count = scans.clone();
+            let budget = blocks.puts_before_failure.clone();
+            fs.start_block_reuse(rx, move |_, _, live| {
+                // A failed second put must leave the seed as the sole root.
+                assert_eq!(live.len(), 1);
+                count.fetch_add(1, Ordering::SeqCst);
+                if make_space {
+                    budget.store(usize::MAX, Ordering::SeqCst);
+                }
+                Ok(())
+            })
+            .unwrap();
+            blocks.puts_before_failure.store(1, Ordering::SeqCst);
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                fs.write_file("/target", b"abcdefgh"),
+            )
+            .await
+            .unwrap();
+            if ok {
+                result.unwrap()
+            } else {
+                assert_eq!(result.unwrap_err().code, code)
+            }
+            assert_eq!(
+                scans.load(Ordering::SeqCst),
+                usize::from(code == ErrorCode::Enospc)
+            );
+            let expected: &[u8] = if ok { b"abcdefgh" } else { b"old" };
+            assert_eq!(
+                fs.read_file_snapshot("/target", 12)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                expected
+            );
+            fs.shutdown().await.unwrap();
+            assert!(tx.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_drive_never_strands_writers_when_the_scan_worker_stops() {
+        for shutdown in [true, false] {
+            let blocks = FaultBlockStore {
+                fault_code: ErrorCode::Enospc,
+                ..FaultBlockStore::new()
+            };
+            let fs = ChunkedFs::open(
+                MemoryMetadataStore::new(),
+                blocks.clone(),
+                snapshot_options(),
+            )
+            .await
+            .unwrap();
+            fs.write_file("/old", b"old").await.unwrap();
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let scans = Arc::new(AtomicUsize::new(0));
+            let count = scans.clone();
+            fs.start_block_reuse(rx, move |_, _, _| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err(FsError::new(ErrorCode::Estale))
+            })
+            .unwrap();
+            blocks.puts_before_failure.store(0, Ordering::SeqCst);
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+            let mut waiters = Vec::new();
+            for _ in 0..32 {
+                let mut write = Box::pin(fs.write_file("/old", b"no"));
+                assert!(write.as_mut().poll(&mut cx).is_pending());
+                waiters.push(write);
+            }
+            // Exhaustion returns the ordinary provider error immediately,
+            // without waiting for the scan to make room in the queue.
+            let mut extra = Box::pin(fs.write_file("/old", b"no"));
+            let Poll::Ready(Err(error)) = extra.as_mut().poll(&mut cx) else {
+                panic!("retry queue overflow")
+            };
+            assert_eq!(error.code, ErrorCode::Enospc);
+            if shutdown {
+                fs.shutdown().await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                for write in waiters {
+                    assert_eq!(write.await.unwrap_err().code, ErrorCode::Enospc);
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(scans.load(Ordering::SeqCst), usize::from(!shutdown));
+            if !shutdown {
+                assert_eq!(
+                    fs.read_file_snapshot("/old", 12)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .bytes,
+                    b"old"
+                );
+                fs.shutdown().await.unwrap();
+            }
+            assert!(tx.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_canceled_full_replacement_never_publishes_or_blocks_another_waiter() {
+        let blocks = FaultBlockStore {
+            fault_code: ErrorCode::Enospc,
+            ..FaultBlockStore::new()
+        };
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/old", b"old").await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let budget = blocks.puts_before_failure.clone();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let count = scans.clone();
+        fs.start_block_reuse(rx, move |_, _, live| {
+            assert_eq!(live.len(), 1);
+            budget.store(usize::MAX, Ordering::SeqCst);
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        blocks.puts_before_failure.store(0, Ordering::SeqCst);
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        let mut aborted = Box::pin(fs.write_file("/old", b"lost"));
+        let mut next = Box::pin(fs.write_file("/new", b"kept"));
+        assert!(aborted.as_mut().poll(&mut cx).is_pending());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(aborted);
+        assert!(fs.inner.lifecycle.try_write().is_some());
+        // The normal notification coalesces with both requests.
+        tx.try_send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), next)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        for (path, expected) in [("/old", b"old".as_slice()), ("/new", b"kept")] {
+            assert_eq!(
+                fs.read_file_snapshot(path, 8).await.unwrap().unwrap().bytes,
+                expected
+            );
+        }
         fs.shutdown().await.unwrap();
     }
 

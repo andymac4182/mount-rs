@@ -267,13 +267,23 @@ response during a write can leave either complete version visible.
 
 Keep room for all live blocks, temporary files, outstanding writes and
 at least one scan interval. Fragmentation can prevent a contiguous
-allocation even when the sum of the holes is larger. A request that
-hits the limit can still return HTTP 507 before the next scan.
-The driver does not replay failed writes. A host file-size limit or
-exhausted metadata budget also maps to 507. Check readiness before
-retrying. A pack limit reached before I/O leaves the owner healthy.
-An interrupted storage write can instead fail the drive closed.
-Verify the file state and available space after recovery.
+allocation even when the sum of the holes is larger. A download still
+reading the previous revision may keep two versions live even before
+a writer starts the next replacement.
+
+With reuse enabled, a buffered whole-file write that runs out of block
+space during preparation can wait for one scan and prepare the blocks
+once more. It releases its writer and lifecycle guards before waiting.
+The queue holds up to 32 requests per drive and is allocated on the
+first such failure. A full queue, an unsuccessful scan or persistent
+pressure can still produce HTTP 507. This retry does not cover streamed
+writes, block flush errors, publication or metadata flush errors.
+See the [concurrent replacement tests](benchmarks/mixed-drives-20261214/allocation-checks.md#reclaiming-pages-during-overlapping-reads-and-writes).
+
+A host file-size limit or exhausted metadata budget also maps to 507.
+Check readiness before retrying. A pack limit reached before I/O leaves
+the owner healthy. An interrupted storage write can instead fail the
+drive closed. Verify the file state and available space after recovery.
 
 A scan briefly holds up requests to that drive. Large namespaces
 cost extra scan time and RAM for live block IDs. Increase the threshold
