@@ -11,7 +11,8 @@ post-run checks and shutdown from timed throughput.
 [Further allocation checks](allocation-checks.md) compare
 the Rust counters with the macOS allocator and process RSS.
 They also cover [refilling a queue during a write batch](allocation-checks.md#bounding-a-write-batch-while-the-queue-refills)
-under 32 writers.
+under 32 writers. The [NFS connection tests](nfs-clients.md)
+measure registration, memory and cleanup with 1,000 live TCP clients.
 
 ## Paired checkpoints for small drives
 

@@ -1,11 +1,9 @@
-//! Benchmark for the per-connection reply path: one real loopback TCP
-//! connection through the server's own connection loop, with a closed loop
-//! of `depth` calls in flight.
+//! Loopback NFS benchmarks. Use the release profile and select a test.
+//! `bench_reply_writer_loopback` measures calls/s and p50 and p99
+//! reply latency on one connection. `bench_live_clients` times admission,
+//! checked RPCs and cleanup with 1,000 concurrent clients. For example,
 //!
-//! `cargo test --release -p mount-rs-nfs --test bench_reply_writer -- --ignored --nocapture`
-//!
-//! Each line reports calls per second and the p50 and p99 of the time from
-//! writing a call to parsing its reply.
+//! `./scripts/cargo-shared test --release --locked -p mount-rs-nfs --test bench_reply_writer -- --ignored --exact bench_live_clients --nocapture`
 
 use std::time::{Duration, Instant};
 
@@ -214,5 +212,119 @@ async fn bench_reply_writer_loopback() {
             .await;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Keep the whole set live and limit simultaneous connects so the
+/// operating system's listen backlog does not determine the result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "1,000 loopback clients need at least 2,048 free file descriptors"]
+async fn bench_live_clients() {
+    tokio::time::timeout(Duration::from_secs(90), live_clients())
+        .await
+        .expect("NFS clients failed to connect, complete RPC calls or close");
+}
+
+async fn live_clients() {
+    const CLIENTS: usize = 1_000;
+    const WAVE: usize = 32;
+    const ROUNDS: usize = 4;
+
+    let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+    let address = server.listen().await.unwrap();
+    let mut sockets = Vec::with_capacity(CLIENTS);
+    let start = Instant::now();
+    while sockets.len() < CLIENTS {
+        let count = WAVE.min(CLIENTS - sockets.len());
+        let connections = (0..count)
+            .map(|_| tokio::spawn(TcpStream::connect(address)))
+            .collect::<Vec<_>>();
+        for connection in connections {
+            sockets.push(Some(connection.await.unwrap().unwrap()));
+        }
+        while server.connections() != sockets.len() {
+            tokio::task::yield_now().await;
+        }
+    }
+    let open = start.elapsed();
+    let listed = server.clients().unwrap();
+    assert_eq!(listed.len(), CLIENTS);
+    for (index, client) in listed.iter().enumerate() {
+        assert_eq!(client.id(), index as u64 + 1);
+        assert!(!client.is_closed());
+    }
+    drop(listed);
+
+    let mut xid = 0_u32;
+    let service = Instant::now();
+    for _ in 0..ROUNDS {
+        for wave in sockets.chunks_mut(WAVE) {
+            let mut calls = tokio::task::JoinSet::new();
+            for (index, socket) in wave.iter_mut().enumerate() {
+                let mut stream = socket.take().unwrap();
+                xid += 1;
+                calls.spawn(async move {
+                    check_null_reply(&mut stream, xid).await;
+                    (index, stream)
+                });
+            }
+            while let Some(result) = calls.join_next().await {
+                let (index, stream) = result.unwrap();
+                wave[index] = Some(stream);
+            }
+        }
+    }
+    let service = service.elapsed();
+    assert_eq!(xid as usize, CLIENTS * ROUNDS);
+    assert_eq!(server.connections(), CLIENTS);
+    let listed = server.clients().unwrap();
+    assert_eq!(listed.len(), CLIENTS);
+    let closing = Instant::now();
+    drop(sockets);
+    while server.connections() != 0 || !server.clients().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    let close = closing.elapsed();
+    server.close().await.unwrap();
+    assert!(listed.iter().all(|client| client.is_closed()));
+    println!(
+        "clients={CLIENTS} calls={xid} open_us={} service_us={} close_us={}",
+        open.as_micros(),
+        service.as_micros(),
+        close.as_micros()
+    );
+}
+
+async fn check_null_reply(stream: &mut TcpStream, xid: u32) {
+    let call = encode_call(
+        xid,
+        MOUNT_PROGRAM,
+        MOUNT_V3,
+        MOUNTPROC3_NULL,
+        None,
+        None,
+        &[],
+    );
+    let wire = if xid.is_multiple_of(3) {
+        mount_rs_nfs::rpc::frame_fragments(&call, 7).unwrap()
+    } else {
+        frame_record(&call).unwrap()
+    };
+    stream.write_all(&wire).await.unwrap();
+    let mut assembler = RecordAssembler::default();
+    let mut buffer = [0_u8; 256];
+    loop {
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert_ne!(count, 0, "connection closed before NULL reply");
+        let records = assembler.push(&buffer[..count]).unwrap();
+        if !records.is_empty() {
+            assert_eq!(records.len(), 1);
+            assert_eq!(assembler.pending(), 0);
+            let (reply, results) = decode_reply(&records[0]).unwrap();
+            assert_eq!(reply.xid, xid);
+            assert_eq!(reply.accept_stat, Some(0));
+            results.end("NULL reply").unwrap();
+            return;
+        }
     }
 }

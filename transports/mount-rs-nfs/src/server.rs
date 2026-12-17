@@ -7,10 +7,9 @@
 //! address and the host's own NFS client privileges; this server does not claim
 //! to perform that native mount step.
 
-use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -202,11 +201,11 @@ pub struct NfsServer {
     /// it is told to stop. Aborting it instead drops the set, which aborts
     /// every connection.
     accept_task: ArcSwapOption<JoinHandle<JoinSet<()>>>,
-    /// Live connections, replaced whole on each change: the accept loop
-    /// inserts, a finishing connection removes, and readers load.
-    clients: Arc<ArcSwap<HashMap<u64, NfsConnection>>>,
+    /// The accept loop inserts and each task removes its own ID. The
+    /// registry shares unchanged branches and connection records across
+    /// snapshots, including retries when multiple disconnects race.
+    clients: Arc<ArcSwap<ClientMap>>,
     next_connection_id: Arc<AtomicU64>,
-    active_connections: Arc<AtomicUsize>,
     listen_lock: Arc<TurnLock<()>>,
     closed: AtomicBool,
 }
@@ -279,9 +278,8 @@ impl NfsServer {
             address: Arc::new(OnceLock::new()),
             shutdown: ArcSwapOption::empty(),
             accept_task: ArcSwapOption::empty(),
-            clients: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            clients: Arc::new(ArcSwap::from_pointee(ClientMap::new())),
             next_connection_id: Arc::new(AtomicU64::new(1)),
-            active_connections: Arc::new(AtomicUsize::new(0)),
             listen_lock: Arc::new(TurnLock::new(())),
             closed: AtomicBool::new(false),
         }
@@ -321,16 +319,20 @@ impl NfsServer {
 
     /// Return live accepted clients in arrival order.
     pub fn clients(&self) -> io::Result<Vec<NfsConnection>> {
-        let mut clients = self.clients.load().values().cloned().collect::<Vec<_>>();
-        clients.sort_by_key(NfsConnection::id);
-        Ok(clients)
+        // IDs increase in accept order.
+        Ok(self
+            .clients
+            .load()
+            .values()
+            .map(|connection| connection.as_ref().clone())
+            .collect())
     }
 
-    /// Return the number of accepted TCP connections whose serving task has
-    /// not finished yet. This is deliberately an active count rather than the
-    /// number of retained join handles.
+    /// Count live clients in one registry snapshot. Updating a separate
+    /// counter before or after publishing the map could expose a count
+    /// that lagged an accept or ran ahead of a disconnect.
     pub fn connections(&self) -> usize {
-        self.active_connections.load(Ordering::Acquire)
+        self.clients.load().len()
     }
 
     pub async fn listen(&self) -> io::Result<SocketAddr> {
@@ -357,7 +359,6 @@ impl NfsServer {
         let hooks = self.hooks.clone();
         let clients = self.clients.clone();
         let next_connection_id = self.next_connection_id.clone();
-        let active_connections = self.active_connections.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
@@ -376,7 +377,6 @@ impl NfsServer {
                         let session = session.clone();
                         let v4_session = v4_session.clone();
                         let hooks = hooks.clone();
-                        let active_connections = active_connections.clone();
                         let clients = clients.clone();
                         let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
                         let control = Arc::new(NfsConnectionControl::new());
@@ -388,9 +388,7 @@ impl NfsServer {
                             control: Arc::clone(&control),
                         };
                         insert_client(&clients, connection);
-                        active_connections.fetch_add(1, Ordering::AcqRel);
                         let guard = ConnectionGuard {
-                            counter: active_connections,
                             clients,
                             control: Arc::clone(&control),
                             id,
@@ -502,27 +500,29 @@ struct NfsTcpConnectionRuntime {
     control: Arc<NfsConnectionControl>,
 }
 
+type ClientMap = im::OrdMap<u64, Arc<NfsConnection>>;
+
 struct ConnectionGuard {
-    counter: Arc<AtomicUsize>,
-    clients: Arc<ArcSwap<HashMap<u64, NfsConnection>>>,
+    clients: Arc<ArcSwap<ClientMap>>,
     control: Arc<NfsConnectionControl>,
     id: u64,
 }
 
-fn insert_client(clients: &ArcSwap<HashMap<u64, NfsConnection>>, connection: NfsConnection) {
+fn insert_client(clients: &ArcSwap<ClientMap>, connection: NfsConnection) {
+    let connection = Arc::new(connection);
     clients.rcu(|current| {
-        let mut next = HashMap::clone(current);
-        next.insert(connection.id, connection.clone());
+        let mut next = ClientMap::clone(current);
+        next.insert(connection.id, Arc::clone(&connection));
         next
     });
 }
 
-fn remove_client(clients: &ArcSwap<HashMap<u64, NfsConnection>>, id: u64) {
+fn remove_client(clients: &ArcSwap<ClientMap>, id: u64) {
     clients.rcu(|current| {
         if !current.contains_key(&id) {
             return Arc::clone(current);
         }
-        let mut next = HashMap::clone(current);
+        let mut next = ClientMap::clone(current);
         next.remove(&id);
         Arc::new(next)
     });
@@ -530,7 +530,6 @@ fn remove_client(clients: &ArcSwap<HashMap<u64, NfsConnection>>, id: u64) {
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
         remove_client(&self.clients, self.id);
         self.control.finish();
     }
@@ -620,7 +619,10 @@ where
         stop.clone(),
     ));
     let mut assembler = RecordAssembler::new(record_limit);
-    let mut buffer = vec![0_u8; 64 * 1024];
+    // Most clients open with small calls. Grow after the first full
+    // read, once the assembler has consumed that buffer.
+    const MAX_READ: usize = 64 * 1024;
+    let mut buffer = vec![0_u8; 4096];
     loop {
         while let Some(result) = workers.try_join_next() {
             if let Err(error) = result {
@@ -686,6 +688,9 @@ where
                 return;
             }
         };
+        if count == buffer.len() && count < MAX_READ {
+            buffer.resize(MAX_READ, 0);
+        }
         for record in records {
             let mut trace = RequestTrace::new("nfs", "rpc");
             let rpc = if trace.is_enabled() {
@@ -840,7 +845,8 @@ where
             idle: ArcSwapOption::from_pointee(ReplySocket {
                 writer,
                 queued,
-                batch: Vec::with_capacity(REPLY_BATCH),
+                // An idle client does not need a batch of replies yet.
+                batch: Vec::new(),
             }),
             hooks,
             reported,
@@ -1188,6 +1194,13 @@ mod tests {
         let before = clients.load_full();
         remove_client(&clients, u64::MAX);
         assert!(Arc::ptr_eq(&before, &clients.load_full()));
+        // The accepted set and its count must change together, including
+        // before spawning a serving task and when its guard is dropped.
+        assert_eq!(server.connections(), expected.len());
+        remove_client(&clients, 0);
+        assert_eq!(server.connections(), expected.len() - 1);
+        assert!(!clients.load().contains_key(&0));
+        assert!(before.contains_key(&0));
     }
 
     /// Real connections opened and dropped concurrently are each listed

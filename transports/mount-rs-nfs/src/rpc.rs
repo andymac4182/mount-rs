@@ -422,7 +422,40 @@ impl RecordAssembler {
             .saturating_add(self.fragment_count.saturating_mul(4))
     }
 
+    // A marker split across reads can go through the general decoder.
+    // Only optimize the start of a record with one complete marker.
+    fn single_length(&self, chunk: &[u8]) -> Option<usize> {
+        if self.fragment_count != 0 || self.assembled != 0 {
+            return None;
+        }
+        let prefix = if self.buffer.is_empty() {
+            chunk
+        } else {
+            self.buffer.as_slice()
+        };
+        let mark = u32::from_be_bytes(prefix.get(..4)?.try_into().ok()?);
+        let length = (mark & RM_LENGTH_MASK) as usize;
+        (mark & RM_LAST_FRAGMENT != 0 && length <= self.limit).then_some(length)
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Vec<u8>>, XdrError> {
+        if let Some(length) = self.single_length(chunk) {
+            if self.buffer.is_empty() && chunk.len() == length + 4 {
+                return Ok(vec![chunk[4..].to_vec()]);
+            }
+            // A payload exactly filling one or more reads can leave
+            // four bytes for the next read and double a large buffer
+            // for that tail. Reserve its final size only when growth
+            // is necessary and at least half its size has arrived.
+            let received = self.buffer.len().saturating_add(chunk.len());
+            if length > 64 * 1024
+                && received > self.buffer.capacity()
+                && received <= length + 4
+                && received >= length.div_ceil(2)
+            {
+                self.buffer.reserve_exact(length + 4 - self.buffer.len());
+            }
+        }
         self.buffer.extend_from_slice(chunk);
         let mut records = Vec::new();
         let mut consumed = 0;
@@ -452,6 +485,25 @@ impl RecordAssembler {
             if self.buffer.len().saturating_sub(consumed) < 4 + length {
                 break;
             }
+            if mark & RM_LAST_FRAGMENT != 0 && self.fragment_count == 0 {
+                // The usual single-fragment call already has its final
+                // length. No need to allocate and join a fragment list.
+                let start = consumed + 4;
+                consumed = start + length;
+                if consumed == self.buffer.len()
+                    && length > 64 * 1024
+                    && self.buffer.capacity() <= length.saturating_mul(2)
+                {
+                    // A large final record already owns a suitable
+                    // allocation. Move it out instead of copying it.
+                    self.buffer.drain(..start);
+                    records.push(std::mem::take(&mut self.buffer));
+                    consumed = 0;
+                    break;
+                }
+                records.push(self.buffer[start..consumed].to_vec());
+                continue;
+            }
             consumed += 4;
             if length != 0 {
                 self.fragments
@@ -471,7 +523,15 @@ impl RecordAssembler {
             }
         }
         if consumed > 0 {
-            self.buffer.drain(..consumed);
+            // A large call can span many socket reads. Once consumed, do
+            // not keep a record-sized allocation for the connection's
+            // lifetime. Preserve any prefix of the following RPC.
+            const KEEP: usize = 64 * 1024;
+            if self.buffer.capacity() > KEEP && self.buffer.len() - consumed <= KEEP {
+                self.buffer = self.buffer[consumed..].to_vec();
+            } else {
+                self.buffer.drain(..consumed);
+            }
         }
         if !record_pending_fits(
             self.buffer.len(),
@@ -560,6 +620,67 @@ mod tests {
         assembler.assembled = usize::MAX;
         assembler.fragment_count = 1;
         assert_eq!(assembler.pending(), usize::MAX);
+    }
+
+    #[test]
+    fn a_length_marker_does_not_preallocate_a_large_call() {
+        let mut reader = RecordAssembler::default();
+        let header = record_mark(DEFAULT_RECORD_LIMIT).unwrap();
+        assert!(reader.push(&header).unwrap().is_empty());
+        assert!(reader.push(&[0; 4096]).unwrap().is_empty());
+        assert!(reader.buffer.capacity() <= 64 * 1024);
+        assert_eq!(reader.pending(), 4100);
+    }
+
+    #[test]
+    fn a_large_record_does_not_hold_its_buffer_for_the_next_call() {
+        let large = vec![35; 128 * 1024 + 17];
+        let frame = frame_record(&large).unwrap();
+        let tail = frame_record(b"after").unwrap();
+        for cut in 0..=tail.len() {
+            let mut reader = RecordAssembler::new(large.len() + 1024);
+            assert!(reader.push(&frame[..65536]).unwrap().is_empty());
+            let rest = [&frame[65536..], &tail[..cut]].concat();
+            let mut records = reader.push(&rest).unwrap();
+            assert!(reader.buffer.capacity() <= 64 * 1024);
+            assert_eq!(reader.pending(), if cut == tail.len() { 0 } else { cut });
+            records.extend(reader.push(&tail[cut..]).unwrap());
+            assert_eq!(records, [large.as_slice(), b"after".as_slice()]);
+            assert_eq!(reader.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn empty_fragments_and_whole_records_obey_the_same_limits() {
+        let mut initial = frame_record(b"abc").unwrap();
+        initial[0] &= 0x7f;
+        let empty = frame_record(b"").unwrap();
+        let tail = frame_record(b"def").unwrap();
+        let wire = [empty.as_slice(), &initial, &tail, &empty, &tail].concat();
+        for i in 0..=wire.len() {
+            let mut decoder = RecordAssembler::new(16);
+            let mut decoded = decoder.push(&wire[..i]).unwrap();
+            decoded.extend(decoder.push(&wire[i..]).unwrap());
+            assert_eq!(
+                decoded,
+                [
+                    b"".as_slice(),
+                    b"abcdef".as_slice(),
+                    b"".as_slice(),
+                    b"def".as_slice()
+                ]
+            );
+            assert_eq!(decoder.pending(), 0);
+        }
+        assert!(RecordAssembler::new(2).push(&tail).is_err());
+        let mut maxed = RecordAssembler::new(4096);
+        let many = vec![0; 4 * maxed.max_fragments];
+        assert!(maxed.push(&many).unwrap().is_empty());
+        assert!(maxed.push(&tail).is_err());
+        assert_eq!(
+            RecordAssembler::new(0).push(&empty).unwrap(),
+            [Vec::<u8>::new()]
+        );
     }
 
     #[test]
