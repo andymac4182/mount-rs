@@ -2419,7 +2419,16 @@ async fn handle_file(
             .await
         }
         (Method::PUT, Some(publication)) => {
-            handle_file_write(&parts.headers, body, drive, path, config, publication).await
+            handle_file_write(
+                &parts.headers,
+                &parts.extensions,
+                body,
+                drive,
+                path,
+                config,
+                publication,
+            )
+            .await
         }
         (Method::DELETE, Some(publication)) => {
             handle_file_delete(&parts.headers, drive, path, config, publication).await
@@ -2658,6 +2667,7 @@ fn file_response(status: StatusCode, length: u64, etag: &str) -> hyper::http::re
 /// published or not, as the driver got to it.
 async fn handle_file_write(
     headers: &hyper::HeaderMap,
+    extensions: &hyper::http::Extensions,
     body: HttpBody,
     drive: &DriveConfig,
     path: String,
@@ -2666,10 +2676,19 @@ async fn handle_file_write(
 ) -> Result<Response<HttpBody>, RequestError> {
     let mut trace = RequestTrace::new("http", "file_write");
     let preconditions = Preconditions::new(headers, drive, &path);
-    // Refuse before receiving a body that could not be published. The
-    // preconditions are checked again, under the path's write lock, just
-    // before publishing.
-    preconditions.check(drive.driver.as_ref(), config).await?;
+    // Decide before reserving memory or staging any bytes. Check again
+    // under the path lock just before publication.
+    if let Err(error) = preconditions.check(drive.driver.as_ref(), config).await {
+        drop(preconditions);
+        // Only the HTTP/1 socket service installs ConnectionKill. A
+        // send-first client can lose the 412 to a TCP reset if we close
+        // with unread bytes. Never solicit a body with 100 Continue or
+        // poll an in-process caller's body after a failed condition.
+        if extensions.get::<ConnectionKill>().is_some() && !headers.contains_key(header::EXPECT) {
+            Box::pin(discard_body(body, &config.control)).await;
+        }
+        return Err(error);
+    }
     let declared = declared_length(headers);
     let (source, permit) =
         if declared.is_some_and(|length| length > config.max_request_bytes as u64) {
@@ -5797,6 +5816,56 @@ mod tests {
         let debug = format!("{drive:?}");
         assert!(debug.contains("<redacted>"));
         assert!(!debug.contains("test-secret-value"));
+    }
+
+    #[tokio::test]
+    async fn failed_put_condition_reaches_http1_clients_with_and_without_expect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut registry = DriveRegistry::new();
+        let drive = Arc::new(MemoryFs::empty());
+        registry
+            .register(DriveConfig::new("files", drive.clone(), "test-secret-value").unwrap())
+            .unwrap();
+        let server = HttpServer::start(registry, HttpServerOptions::default())
+            .await
+            .unwrap();
+        // A missing file fails If-Match before taking the upload permit.
+        // A client may wait for 100 Continue or send its entire body first.
+        const SIZE: usize = 8 << 20;
+        for expect in [true, false] {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+                .await
+                .unwrap();
+            let expectation = if expect {
+                "Expect: 100-continue\r\n"
+            } else {
+                ""
+            };
+            let head = format!(
+                "PUT /v1/drives/files/fs/missing HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer test-secret-value\r\nIf-Match: *\r\nContent-Length: {SIZE}\r\n{expectation}Connection: close\r\n\r\n"
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            if !expect {
+                let part = vec![0_u8; 64 << 10];
+                for _ in 0..SIZE / part.len() {
+                    sock.write_all(&part)
+                        .await
+                        .expect("client should finish sending before reading the 412");
+                }
+            }
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(2), sock.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with("HTTP/1.1 412"), "{response}");
+            assert!(response.contains("EPRECONDITION"), "{response}");
+            assert_eq!(
+                drive.stat("/missing").await.unwrap_err().code,
+                ErrorCode::Enoent
+            );
+        }
+        server.close().await.unwrap();
     }
 
     #[tokio::test]

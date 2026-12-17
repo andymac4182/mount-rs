@@ -334,9 +334,14 @@ Treat tags as opaque. Directories have no tag.
 | `If-Match: <tags>` | `412` unless one matches strongly | `412` unless one matches strongly: a write or delete based on what you read |
 | `If-Match: *` | `412` unless the file exists | `412` unless the path exists |
 
-`If-Match` is evaluated before `If-None-Match`. A `412` changes nothing. A
-`PUT` with a precondition is refused before its body is received when the
-precondition already fails, and checked again just before publishing.
+`If-Match` is evaluated before `If-None-Match`. A `412` changes nothing.
+The server checks a conditional `PUT` before reserving upload memory or
+staging data, then checks again just before publishing. If the first
+check fails, an HTTP/1.1 client using `Expect: 100-continue` gets the
+refusal without being asked to send the body. With no `Expect` header
+the HTTP/1 listener reads and discards up to 64 MiB or 5 seconds of the
+refused upload so clients that finish sending before reading the reply
+can receive it. Beyond those limits the connection can still close early.
 Checking and publishing are one step with respect to every other `PUT` and
 `DELETE` of the path through the HTTP API, so of several writes made with
 `If-Match` and the same tag exactly one succeeds. Writers that reach the

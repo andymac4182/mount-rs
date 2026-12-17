@@ -1892,3 +1892,36 @@ previous buffer still had capacity for 65,536 bytes before
 the change and zero after. We keep validating the final
 length and checking for late errors even if the declared
 body ends on an exact buffer boundary.
+
+## Delivering the refusal to a conditional writer
+
+Two validation runs stopped while Python's HTTP/1.1 client was sending
+a conditional 128 KiB PUT. One ran the earlier queue changes and one
+also paused writers when the pack ran out of pages. In each, a client
+got a TCP reset before it could read the response. Neither run
+contributed to the results below. A separate regression test on
+`0913e183` reproduced a broken pipe with a single 8 MiB PUT. Its
+`If-Match: *` condition could never succeed on the missing file.
+
+The server can decide to reject a write before allocating an upload
+buffer. Closing the socket while the peer is still sending risks
+losing that decision. For HTTP/1 clients without `Expect`, the server
+now uses the same limited discard as for an oversized upload. The test
+checks that sending the entire body first works and that a client
+waiting for `100 Continue` gets a final 412 without sending the body.
+Both leave the file absent.
+
+In [two rounds with the fix](journal-alloc-guards-wireclose.csv),
+32 writers competed for the same path in 32 conditional races. Each
+race had exactly one winner. The other 992 requests all received 412.
+The clients made no retries. We checked four interrupted uploads and
+verified the final contents after each of 12 restarts.
+
+The same runs checked 31,248 concurrent GETs against the returned tags
+and body digests of the original or a successful replacement. Of 6,144
+unconditional PUTs, 5,971 succeeded. All 173 refusals were HTTP 507
+when the block pack held only two file versions. Drives with room for
+six or 64 versions accepted every ordinary replacement. Eight further
+uploads intentionally larger than their packs also returned 507 and
+left the last successful bytes intact. These are integrity checks.
+They do not measure throughput.
