@@ -30,38 +30,42 @@ struct Waiter {
     waker: AtomicWaker,
 }
 
-// SegQueue pads its head and tail separately. A drive can have hundreds
-// of gates and most never see a waiter. Publish a queue on first use and
-// keep it until the gate is dropped. A thread racing the first push can
-// install its own queue without waiting for another thread to allocate.
-pub(crate) struct Waiters<T> {
-    ptr: AtomicPtr<SegQueue<T>>,
-    // Preserve ownership and the Send/Sync bounds of the queue.
-    _queue: std::marker::PhantomData<Box<SegQueue<T>>>,
+// A drive can have hundreds of gates and most never see a waiter.
+// Publish storage on first use and keep it until the gate is dropped.
+// Racing publishers need not wait for another thread to allocate.
+pub(crate) struct OnDemand<T> {
+    ptr: AtomicPtr<T>,
+    // A shared reference can initialize on one thread and leave
+    // destruction to another. As with Arc, sharing requires both
+    // Send and Sync. The pointer itself owns a single Box.
+    _value: std::marker::PhantomData<Arc<T>>,
 }
 
-impl<T> Default for Waiters<T> {
+impl<T> Default for OnDemand<T> {
     fn default() -> Self {
         Self {
             ptr: AtomicPtr::default(),
-            _queue: std::marker::PhantomData,
+            _value: std::marker::PhantomData,
         }
     }
 }
 
-impl<T> Waiters<T> {
-    fn get(&self) -> Option<&SegQueue<T>> {
-        // The first push and the check after releasing held must use
-        // the same ordering as the gate, even when no queue exists yet.
+impl<T> OnDemand<T> {
+    pub(crate) fn get(&self) -> Option<&T> {
+        // Keep the first publication and the check after a gate
+        // reopens in the same order as the gate's state changes.
         let ptr = self.ptr.load(Ordering::SeqCst);
         // SAFETY: once non-null, this pointer names a fully initialized
-        // queue. It never changes or gets freed while borrowed.
+        // value. It never changes or gets freed while borrowed.
         unsafe { ptr.as_ref() }
     }
 
     #[cold]
-    fn initialize(&self) -> &SegQueue<T> {
-        let fresh = Box::into_raw(Box::<SegQueue<T>>::default());
+    fn initialize(&self) -> &T
+    where
+        T: Default,
+    {
+        let fresh = Box::into_raw(Box::<T>::default());
         let ptr = match self.ptr.compare_exchange(
             std::ptr::null_mut(),
             fresh,
@@ -80,6 +84,17 @@ impl<T> Waiters<T> {
         unsafe { &*ptr }
     }
 
+    pub(crate) fn get_or_init(&self) -> &T
+    where
+        T: Default,
+    {
+        self.get().unwrap_or_else(|| self.initialize())
+    }
+}
+
+pub(crate) type Waiters<T> = OnDemand<SegQueue<T>>;
+
+impl<T> OnDemand<SegQueue<T>> {
     pub(crate) fn pop(&self) -> Option<T> {
         self.get().and_then(SegQueue::pop)
     }
@@ -89,11 +104,11 @@ impl<T> Waiters<T> {
     }
 
     pub(crate) fn push(&self, waiter: T) {
-        self.get().unwrap_or_else(|| self.initialize()).push(waiter);
+        self.get_or_init().push(waiter);
     }
 }
 
-impl<T> Drop for Waiters<T> {
+impl<T> Drop for OnDemand<T> {
     fn drop(&mut self) {
         let ptr = *self.ptr.get_mut();
         if !ptr.is_null() {
@@ -205,8 +220,12 @@ impl<'a> Future for TurnWait<'a> {
                         Ordering::SeqCst,
                     );
                     debug_assert!(withdrawn.is_ok());
+                    // The canceled queue entry can outlive this future.
+                    let old_waker = waiter.waker.take();
                     self.done = true;
-                    return Poll::Ready(Turn(gate));
+                    let turn = Turn(gate);
+                    drop(old_waker);
+                    return Poll::Ready(turn);
                 }
                 waiter
             }
@@ -226,14 +245,17 @@ impl Drop for TurnWait<'_> {
         if self.done {
             return;
         }
-        if let Some(waiter) = &self.waiter
-            && waiter
-                .state
-                .compare_exchange(WAITING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
+        let Some(waiter) = &self.waiter else { return };
+        if waiter
+            .state
+            .compare_exchange(WAITING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
         {
             // Handed the gate and never took it: pass it on.
             self.gate.release();
+        } else {
+            // The holder may stay busy long after this task is gone.
+            drop(waiter.waker.take());
         }
     }
 }
@@ -455,6 +477,25 @@ mod tests {
 
     fn wakes() -> Arc<Count> {
         Arc::new(Count(AtomicUsize::new(0)))
+    }
+
+    #[test]
+    fn withdrawing_a_blocked_turn_releases_its_waker_before_unlock() {
+        let gate = TurnGate::new();
+        let owner = gate.try_lock().unwrap();
+        let flag = wakes();
+        let mut next = gate.lock();
+        assert!(poll(&mut next, &flag).is_pending());
+        assert_eq!(Arc::strong_count(&flag), 2);
+        drop(next);
+        assert_eq!(
+            Arc::strong_count(&flag),
+            1,
+            "canceled turn retained its task"
+        );
+        drop(owner);
+        assert_eq!(flag.0.load(Ordering::SeqCst), 0);
+        assert!(gate.try_lock().is_some());
     }
 
     #[test]

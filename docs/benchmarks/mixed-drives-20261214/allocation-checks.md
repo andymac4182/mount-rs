@@ -1015,3 +1015,337 @@ in six rounds. The size of the gaps between identical binaries
 makes it hard to isolate a cause. The smaller idle queues saved
 memory after disconnect. This test gives no evidence of faster
 writes with competing traffic.
+
+## Canceling queued writes and waiting readers
+
+The earlier reader gate added a waker to its queue every time
+a blocked future was polled. Canceling a read or a pending turn
+could keep the task alive until the owner left. A separate
+race affected the metadata queue. The retiring runner gave
+up its role before it collected requests to cancel. If the
+next runner had already claimed the queue, the old runner
+could cancel its request.
+
+We paused a writer and polled 512 blocked readers, one per
+gate. Each reader was polled 512 times before the gates reopened.
+A counting allocator recorded the requested bytes, including
+the new size on a reallocation. A shared test waker counted
+outstanding references and wake calls. Each comparison used
+12 alternating pairs of release executables. This small test
+isolates the gate from storage, HTTP and the executor.
+
+| Work per run | Previous | One registration per future | Reusable slots |
+| --- | ---: | ---: | ---: |
+| Reader future, bytes | 8 | 16 | 24 |
+| First 512 blocked polls, heap bytes | 516,096 | 413,696 | 0 |
+| 261,632 subsequent polls, heap bytes | 6,160,384 | 0 | 0 |
+| Waker references after those polls | 262,144 | 512 | 512 |
+| Wake calls on reopening | 262,144 | 512 | 512 |
+| Waker references after 8,192 canceled reads | 8,192 | 0 | 0 |
+| Waker references after 8,192 canceled turns | 8,192 | 0 | 0 |
+| 4,096 groups of 32 waiting readers, allocations | 4,607 | 135,168 | 512 |
+| Same groups, heap bytes | 3,464,464 | 8,355,840 | 380,928 |
+
+The [per-future candidate](journal-alloc-readerpins.csv) used
+a weak reference in the queue. It avoided repeated registration
+but cost more for a first-time wait. The [slot candidate](journal-alloc-slotsmeter.csv)
+keeps one waker in the gate. A second simultaneous reader
+allocates room for 31 more wakers. The extra space stays with
+that gate. Additional readers use the weak-reference queue.
+Canceling a turn still leaves an entry in the queue until the
+owner releases it, but the entry no longer holds the task.
+
+There is a CPU cost. In the slot comparison, a group of 32
+took a median 52.3 ns per admission before and 72.0 ns after.
+One blocked reader took 67.2 and 111.5 ns. Reopening all 512
+gates after repeated polls took 5,602 ns per gate before and
+29 ns after. The allocator counters are active for these times.
+One release with no remaining waiters was shorter than a clock
+tick. The table files preserve that zero.
+
+The [parked thread tests](journal-alloc-reader-parking.csv) ran
+with 16, 32 and 64 threads, one and 32 counter stripes and
+two possible wakers per thread. Each test began with a writer
+holding the gate until every participant had blocked. The slot
+version completed 2,289,790 reads, 298,732 writes and 32,918
+cancellations. All threads finished without a timeout, overlapping
+exclusive access or a retained waker after the drain.
+
+The metadata queue test filled half the pending slots and
+raced cancellation against a new runner claiming the queue.
+The old code failed in 32 of 32 test processes. Limiting just
+the ordinary batch size also failed in 32 of 32. Holding the
+role and reservations through collection passed 128 runs of
+32 attempts each. The new runner kept its request, all old
+requests received EIO and the reservation count returned to zero.
+
+### Tracing each PUT through the server
+
+We compared the previous release (`b02a4b06`, `waithttp`) with
+the bounded mutation queue and reusable reader slots
+(`waitqhttp`). The [88 runs](journal-alloc-queue-writers-putphases.csv)
+covered 344,064 PUTs, 120,635 overlapping verified GETs and 944
+files checked again on restart. The timing builds recorded one
+complete server trace for every timed PUT. No PUT needed a replay.
+Of the 169,103 recorded page scans, seven ended after the timer
+stopped. We excluded them from the scan duration statistics and
+counted them separately.
+
+Each case had four alternating pairs. These are medians of
+per-run means in milliseconds for the new version. Each
+connection waited for its own previous response. All requests
+used 128 KiB PUTs except the last row, which used 4 KiB.
+In the separate-file cases each writer had a different file
+on the same drive. The shared-file cases used 32 writers,
+with either zero or four concurrent readers.
+
+| Chunks and workload | Client | Handler | Receive | Path lock | Page reuse | Blocks | Publish | ETag |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 1 writer | 0.394 | 0.282 | 0.047 | 0.000 | 0.000 | 0.171 | 0.055 | 0.005 |
+| 16 KiB, 8 files | 1.657 | 1.347 | 0.200 | 0.000 | 0.242 | 0.723 | 0.168 | 0.006 |
+| 16 KiB, 32 files | 5.763 | 4.822 | 0.523 | 0.000 | 1.597 | 2.364 | 0.316 | 0.007 |
+| 16 KiB, shared | 7.893 | 7.817 | 0.044 | 7.532 | 0.000 | 0.175 | 0.057 | 0.006 |
+| 16 KiB, shared + reads | 12.694 | 12.271 | 0.319 | 11.562 | 0.056 | 0.230 | 0.088 | 0.008 |
+| 64 KiB, 1 writer | 0.386 | 0.266 | 0.048 | 0.000 | 0.000 | 0.158 | 0.055 | 0.002 |
+| 64 KiB, 8 files | 1.205 | 0.938 | 0.165 | 0.000 | 0.185 | 0.420 | 0.148 | 0.003 |
+| 64 KiB, 32 files | 3.548 | 2.743 | 0.450 | 0.000 | 0.811 | 1.230 | 0.241 | 0.004 |
+| 64 KiB, shared | 7.487 | 7.410 | 0.047 | 7.134 | 0.000 | 0.169 | 0.053 | 0.004 |
+| 64 KiB, shared + reads | 8.960 | 8.473 | 0.368 | 7.830 | 0.004 | 0.180 | 0.077 | 0.005 |
+| 64 KiB, 32 files, 4 KiB PUT | 3.118 | 1.570 | 1.147 | 0.000 | 0.034 | 0.147 | 0.194 | 0.003 |
+
+Client time includes work outside the handler. Receive covers
+handler entry through body receipt, including budget admission.
+Path lock includes the precondition check. Page reuse covers
+waiting for admission as a block writer. Blocks includes writing
+immutable chunks and waiting for the provider to confirm them.
+Publish spans submission to the metadata queue through the
+result. The ETag column includes looking up the published file
+and releasing the lock. Values below half a microsecond round
+to zero. The [phase totals](journal-alloc-queue-writers-putphases-phases.csv)
+also include the smaller steps omitted from this table.
+
+Three observations help explain the jump with 32 writers.
+
+- **One path.** With 64 KiB chunks, the path lock accounted for
+  96.3% of handler time without readers and 92.5% with readers.
+  The ETag lookup itself took about 4 to 5 µs. Waiting for
+  earlier writers to store blocks and publish dominated the delay.
+- **Separate paths.** For each run we picked the slowest 1% of
+  complete PUT handlers, rounding the count up. Waiting for
+  page reuse consumed 60.0% of that time with 16 KiB chunks
+  and 45.1% with 64 KiB chunks. A 64 KiB scan spent 1.50 ms
+  waiting for writers already admitted and 0.029 ms collecting
+  live blocks and updating the free list. Roughly 16 PUTs shared
+  each scan. Scans and PUTs overlap, so these times cannot be added.
+- **Small requests.** For the 4 KiB PUTs, 90.6% of the time
+  in the slowest handlers preceded the path lock. This timing
+  alone cannot separate waiting for bytes from task scheduling.
+
+The old and new builds showed similar delays. With 32 separate
+files and 64 KiB chunks, page admission averaged 0.791 and
+0.811 ms respectively. With one shared file the path wait
+averaged 7.144 and 7.134 ms. The new cancellation behavior
+did little to change either delay. See also the
+[worker counters](journal-alloc-queue-writers-putphases-events.csv)
+from these same runs.
+
+### What readers observed during replacement
+
+The [shared-file checks](journal-alloc-guards-guardqueue.csv)
+compared `allcut` with `safeslots` outside the timing runs.
+Each of 32 writers sent 16 random 128 KiB bodies to the same
+path. Four readers overlapped the writes. We mapped the ETag
+on every 200 PUT to the SHA-256 digest of the uploaded bytes,
+including an initial warmup. Each of 72,037 racing GETs returned
+a matching tag and complete body. We then checked the final
+body and tag again in a new process on each of 24 drives.
+
+| Pack capacity excluding header | Chunk KiB | Previous HTTP 507 | New HTTP 507 |
+| --- | ---: | ---: | ---: |
+| 256 KiB | 16 | 193 / 1,024 | 217 / 1,024 |
+| 256 KiB | 64 | 14 / 1,024 | 9 / 1,024 |
+| 768 KiB | 16 or 64 | 0 / 2,048 | 0 / 2,048 |
+| 8 MiB | 16 or 64 | 0 / 2,048 | 0 / 2,048 |
+
+With space for only two full versions, the current one already
+occupied half the pack. Another PUT could reach capacity before
+a scan freed the previous version. These failures account for
+433 of the 12,288 ordinary PUTs. We also sent 16 requests that
+could never fit. All returned 507 and left the visible bytes
+and ETag unchanged.
+
+On the 8 MiB drives we left a separate request half sent.
+We used 32 simultaneous writers to replace a matching ETag
+or create a missing path, alternating the two cases. Each
+of 64 groups had exactly one success and 31 responses with
+status 412. Closing the eight partial uploads left the final
+successful version intact. A conditional delete with that
+version's tag succeeded after each restart.
+
+### Allocation costs of the queue changes on separate drives
+
+The [four-way comparison](journal-alloc-slotpath-mixed.csv)
+used 36 PUT, GET and DELETE cycles on eight rotating paths
+per drive. We changed the order of the four builds in each
+round. The server counters covered 1,728,000 mixed requests
+in 16 runs. Setup and verification were outside that interval.
+We also checked 96,000 cross-drive denials and reopened 16,000
+drives.
+
+| Change | Build | Calls/op | Requested B/op | Peak live MiB | Final live MiB | Peak RSS MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | `nativevalidator` | 80.34 | 59,901 | 256.84 | 220.32 | 324.63 |
+| Mutation queue only | `nativejustheld` | 80.33 | 59,915 | 264.23 | 220.44 | 317.48 |
+| Reader slots and turn cancellation only | `nativejustslot` | 80.35 | 59,951 | 256.77 | 220.33 | 314.02 |
+| Both | `nativeholdshelf` | 80.33 | 59,857 | 257.53 | 220.51 | 323.16 |
+
+The two changes together did little to reduce ordinary per-request
+allocation. The benefit of reusable slots was concentrated in the
+blocked-reader tests. The combined build gained 1.7% in the median
+pair on throughput and reduced p99 by 6.0% in these instrumented
+runs. Both improved in three of four pairs. The sampled resident
+peak rose 0.4% within pairs. See [allocation calls](journal-alloc-slotpath-mixed-counts.csv),
+[size classes](journal-alloc-slotpath-mixed-sizes.csv) and
+[server samples](journal-alloc-slotpath-mixed-live.csv).
+
+### Which allocation sizes dominate a PUT?
+
+We repeated the [allocation measurements on one drive](journal-alloc-writer-meter-safeslots.csv)
+without concurrent GETs. The 80 server runs covered 106,496
+PUTs. We verified 1,320 files after restarting the server.
+The two builds are `nativevalidator` and `nativeholdshelf`.
+The table shows the median before and after the queue changes.
+Each PUT sent 128 KiB unless specified. Each writer had its own
+file except in the two shared cases.
+
+| Writers | Chunk KiB | Pairs | Calls/PUT | Requested B/PUT | Peak live MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 4 | 315.01 → 315.01 | 692,769 → 693,367 | 0.85 → 0.75 |
+| 32 | 16 | 6 | 277.36 → 277.04 | 702,457 → 699,511 | 15.73 → 14.19 |
+| 32 shared | 16 | 6 | 311.81 → 311.70 | 716,481 → 718,756 | 14.38 → 15.42 |
+| 1 | 64 | 4 | 165.03 → 164.97 | 669,151 → 670,699 | 1.34 → 1.47 |
+| 32 | 64 | 6 | 143.80 → 143.85 | 704,548 → 709,119 | 16.55 → 15.38 |
+| 32 shared | 64 | 6 | 162.68 → 162.77 | 693,079 → 690,062 | 14.99 → 14.99 |
+| 32, 4 KiB PUT | 64 | 4 | 122.42 → 122.39 | 47,537 → 47,477 | 1.38 → 1.40 |
+| 32, 2 MiB reuse | 4 | 4 | 775.51 → 776.12 | 833,302 → 832,936 | 17.93 → 15.55 |
+
+With 32 files and 64 KiB chunks the new build requested
+687,172 B per PUT in allocations of 4 KiB or more, about
+97% of all requested bytes. The [exact size counts](journal-alloc-writer-buckets-safeslots.csv)
+show 4.04 requests for 64 KiB, 2.48 for 128 KiB and 0.33
+for 256 KiB per PUT. With 16 KiB chunks we measured 16.10
+requests for exactly 16 KiB. Even the 4 KiB PUTs averaged
+three 4 KiB and nearly two 8 KiB allocations.
+
+These measurements count the entire new size on a successful
+reallocation. They include buffers the server has already
+freed. Peak live memory is the largest sampled balance across
+the whole server, including the cache. Size alone cannot tell
+which part of the server allocated a buffer.
+
+### Release timing with the new queues
+
+We compared `allcut` with `safeslots` without the profiler. The
+[uncached](journal-alloc-writers-safeslots.csv), [cached](journal-alloc-writers-cachesafeslots.csv)
+and [repeated shared-file](journal-alloc-writers-lengthsafeslots.csv)
+runs completed 430,080 PUTs and 257,432 verified GETs. All 4,368
+files checked after restart matched. The table covers 32 writers
+sending 128 KiB PUTs to 32 separate files or one file with four
+readers. The page reuse threshold was 64 KiB unless specified.
+The percent changes compare each pair before taking the median.
+
+| Cache | Chunk KiB | Files | PUTs/run | Pairs | PUT/s before → after | Rate change | p99 ms before → after | p99 change |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Off | 16 | 32 | 2,048 | 8 | 5,165 → 4,923 | −4.01% | 11.67 → 12.66 | +10.09% |
+| Off | 16 | 32, 2 MiB reuse | 2,048 | 8 | 7,223 → 7,172 | +1.80% | 8.39 → 8.82 | −4.38% |
+| Off | 64 | 32 | 2,048 | 8 | 8,367 → 8,285 | −0.95% | 7.03 → 6.89 | +7.46% |
+| Off | 64 | 32, 2 MiB reuse | 2,048 | 8 | 9,415 → 9,442 | −0.32% | 6.66 → 6.52 | −4.13% |
+| On | 16 | 32 | 2,048 | 8 | 5,365 → 5,381 | −0.62% | 11.32 → 11.09 | +0.85% |
+| On | 64 | 32 | 2,048 | 8 | 8,386 → 8,568 | +1.91% | 8.46 → 6.69 | −3.05% |
+| On | 16 | 1 | 1,024 | 8 | 2,506 → 2,506 | −0.96% | 13.81 → 14.21 | +0.70% |
+| On | 64 | 1 | 1,024 | 8 | 3,543 → 3,551 | +0.16% | 10.12 → 10.18 | +0.80% |
+| Off | 64 | 1 | 1,024 | 6 | 2,980 → 2,943 | −1.25% | 19.20 → 17.76 | −1.08% |
+| Off, repeat | 64 | 1 | 1,024 | 12 | 3,165 → 3,153 | +0.11% | 11.50 → 11.59 | −0.28% |
+| Off, repeat | 64 | 1 | 4,096 | 8 | 3,034 → 3,024 | −1.42% | 14.75 → 16.43 | +9.57% |
+
+The change kept canceled work bounded. It did little for PUT
+throughput and had mixed effects on the slowest requests.
+With 16 KiB chunks and the cache off, separate files were
+slower in six of eight pairs, and p99 rose in seven. In the
+longer shared-file test GET throughput also fell 2.22% and
+GET p99 rose 4.55% within pairs. With caching and 64 KiB
+chunks, separate files were faster in five pairs, with lower
+p99 in four. The difference between 64 KiB and 2 MiB reuse
+was larger than most changes to the queues in this test.
+
+### Mixed HTTP traffic and cancellation
+
+For the [36-cycle check](journal-alloc-safeslots-mixed.csv)
+we used the uninstrumented release builds with 1,000 private
+drives. The six pairs completed 1,296,000 requests. We verified
+12,000 reopens and 72,000 cross-drive denials. In each row,
+the change is the median of the six paired changes. See also
+the [client and process measurements](journal-alloc-safeslots-clients.csv).
+
+| Metric | Before | New queues | Paired change |
+| --- | ---: | ---: | ---: |
+| Operations/s | 27,663 | 17,557 | −34.43% |
+| First 2 s, operations/s | 26,220 | 22,113 | −14.57% |
+| Including setup, operations/s | 22,432 | 15,952 | −27.35% |
+| p99, ms | 330.09 | 332.10 | +11.19% |
+| PUT p99, ms | 415.29 | 467.83 | +5.23% |
+| GET p99, ms | 9.14 | 11.49 | +41.48% |
+| DELETE p99, ms | 278.31 | 298.46 | +18.76% |
+| Peak RSS, MiB | 408.53 | 359.47 | −13.02% |
+
+Throughput fell in four pairs. Across the 12 runs, the fastest
+completed over twice as many requests per second as the slowest.
+All drives in a run used the same executable and saw the same
+sequence of file sizes as in the other runs. We kept the slow
+runs and repeated the comparison with duplicate executables.
+
+The [216-cycle comparison](journal-alloc-slotpath-long.csv) used
+four rounds with two copies each of A (`allcut`) and B
+(`safeslots`). We alternated ABBA and BAAB. We verified that
+copies had identical SHA-256 digests. The two build columns are
+medians across eight measurements each. The paired changes
+compare the two means in each round, then take the median across
+rounds. The last column gives the median absolute difference
+between a copy and its original as a percentage of the original.
+
+| Measure | A | B | Paired change | Improved | Same build gap, A / B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed operations/s | 37,362 | 40,175 | +13.41% | 4/4 | 7.39% / 3.34% |
+| First 12 s, operations/s | 37,903 | 40,447 | +18.73% | 3/4 | 13.45% / 3.20% |
+| p99, ms | 77.09 | 70.52 | −20.12% | 3/4 | 17.78% / 13.45% |
+| PUT p99, ms | 89.79 | 80.40 | −7.77% | 4/4 | 31.91% / 17.26% |
+| GET p99, ms | 17.07 | 17.82 | −3.01% | 2/4 | 20.66% / 15.91% |
+| DELETE p99, ms | 77.20 | 68.12 | −22.03% | 4/4 | 17.80% / 12.03% |
+| Peak resident MiB | 342.05 | 346.02 | −1.18% | 2/4 | 8.12% / 8.88% |
+
+[Client checks](journal-alloc-slotpath-clients.csv) covered
+10,368,000 requests, 16,000 reopens and 96,000 expected denials.
+The least active client completed at least 297 requests in the
+first 12 seconds on A and 426 on B. The full rate improved
+in all four rounds, by 0.51% to 35.06%. Total requests divided
+by total seconds gave 33,858 and 39,461 operations/s.
+
+One attempt at the third run of round two failed during setup.
+Setup failed for 977 clients. The first failure reported no
+available local socket address (macOS error 49). No timed
+requests were counted for that attempt.
+We increased the minimum spacing between server starts from
+21 to 40 seconds and reran the same slot with new storage.
+The 16 measured runs include every successful attempt.
+
+Before shipping we tightened the thread-safety bounds of the
+generic storage for the waiters. A shared reference can construct
+a value that another thread will later destroy. Its marker now
+requires the value to support both `Send` and `Sync` for sharing.
+The release timings above predate this type-only change. The
+[final build](journal-alloc-guards-guardfinal.csv) passed another
+72,961 overlapping GET checks, 32 conditional races, four interrupted
+uploads and 12 restarts. Of 6,144 ordinary PUTs, 239 returned
+507, all on drives limited to two full versions. Eight additional
+requests too large for the pack failed without changing its
+visible file.

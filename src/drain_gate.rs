@@ -18,16 +18,16 @@
 //! Exclusive entry is first-come-first-served and takes priority: once a
 //! transition is queued, new shared entries wait until every queued
 //! transition has finished. Both futures are cancellation-safe.
-use crate::turn_gate::{TurnGate, TurnWait, Waiters};
+use crate::turn_gate::{OnDemand, TurnGate, TurnWait, Waiters};
 use atomic_waker::AtomicWaker;
 use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Weak,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
 /// Every shared entry and exit writes this counter. Keeping it on cache lines
@@ -55,7 +55,7 @@ pub struct DrainGate<const N: usize = 1> {
     /// The transition that has its turn, waiting for shared holders to leave.
     drain: AtomicWaker,
     /// Shared entries waiting for the transitions to finish.
-    shared: Waiters<Waker>,
+    shared: Readers,
 }
 
 /// Shared admission; released on drop.
@@ -77,7 +77,7 @@ impl<const N: usize> Default for DrainGate<N> {
             draining: AtomicUsize::new(0),
             turn: TurnGate::new(),
             drain: AtomicWaker::new(),
-            shared: Waiters::default(),
+            shared: Readers::default(),
         }
     }
 }
@@ -116,7 +116,10 @@ impl<const N: usize> DrainGate<N> {
     /// Enter shared. Resolves immediately unless a transition is in progress.
     #[inline]
     pub fn read(&self) -> DrainRead<'_, N> {
-        DrainRead(self)
+        DrainRead {
+            gate: self,
+            waiter: None,
+        }
     }
 
     /// Enter shared only if that needs no waiting.
@@ -207,12 +210,10 @@ impl<const N: usize> DrainGate<N> {
     /// shared entry.
     fn settle(&self) {
         if self.draining.fetch_sub(1, Ordering::SeqCst) == 1 {
-            // A shared entry queues its waker and then looks at `draining`
-            // again; this side lowers `draining` and then empties the queue.
-            // One of the two sees the other.
-            while let Some(waker) = self.shared.pop() {
-                waker.wake();
-            }
+            // Readers register before rechecking draining. A reader
+            // missed by this wake must see the reopening or a new
+            // transition, which is responsible for the next wake.
+            self.shared.wake(&self.draining);
         }
     }
 
@@ -225,34 +226,159 @@ impl<const N: usize> DrainGate<N> {
     }
 }
 
-pub struct DrainRead<'a, const N: usize = 1>(&'a DrainGate<N>);
+// Reuse a slot until its future completes or is canceled. The first
+// fits beside the gate counters. Allocate the rest only when multiple
+// readers actually wait, and queue any overflow separately so a burst
+// never leaves a permanently enlarged table to scan on every release.
+#[derive(Default)]
+struct Readers {
+    claimed: AtomicU32,
+    pending: AtomicU32,
+    first: AtomicWaker,
+    more: OnDemand<[AtomicWaker; 31]>,
+    overflow: Waiters<Weak<SharedWaiter>>,
+}
+
+enum Registration {
+    Slot(u32),
+    Overflow(Arc<SharedWaiter>),
+}
+
+struct SharedWaiter {
+    queued: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl Readers {
+    fn claim(&self) -> Registration {
+        let mut claimed = self.claimed.load(Ordering::Relaxed);
+        while claimed != u32::MAX {
+            let bit = 1 << claimed.trailing_ones();
+            match self.claimed.compare_exchange_weak(
+                claimed,
+                claimed | bit,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Registration::Slot(bit),
+                Err(actual) => claimed = actual,
+            }
+        }
+        Registration::Overflow(Arc::new(SharedWaiter {
+            queued: AtomicBool::new(false),
+            waker: AtomicWaker::new(),
+        }))
+    }
+
+    fn waker(&self, bit: u32) -> &AtomicWaker {
+        if bit == 1 {
+            &self.first
+        } else {
+            &self.more.get_or_init()[bit.trailing_zeros() as usize - 1]
+        }
+    }
+
+    fn register(&self, registration: &Registration, context: &Context<'_>) {
+        match registration {
+            Registration::Slot(bit) => {
+                self.waker(*bit).register(context.waker());
+                self.pending.fetch_or(*bit, Ordering::SeqCst);
+            }
+            Registration::Overflow(waiter) => {
+                waiter.waker.register(context.waker());
+                if !waiter.queued.swap(true, Ordering::SeqCst) {
+                    self.overflow.push(Arc::downgrade(waiter));
+                }
+            }
+        }
+    }
+
+    fn release(&self, bit: u32) {
+        self.pending.fetch_and(!bit, Ordering::SeqCst);
+        let old = self.waker(bit).take();
+        // A new owner may register only after we have stopped touching
+        // the slot. A wake already in progress may be spurious.
+        self.claimed.fetch_and(!bit, Ordering::Release);
+        drop(old);
+    }
+
+    fn wake(&self, draining: &AtomicUsize) {
+        // Finish this snapshot even if another transition starts. Every
+        // re-registration sets a new bit for the next reopening.
+        let mut bits = if self.pending.load(Ordering::SeqCst) == 0 {
+            0
+        } else {
+            self.pending.swap(0, Ordering::SeqCst)
+        };
+        while bits != 0 {
+            let bit = 1 << bits.trailing_zeros();
+            bits &= !bit;
+            self.waker(bit).wake();
+        }
+        while draining.load(Ordering::SeqCst) == 0 {
+            let Some(entry) = self.overflow.pop() else {
+                break;
+            };
+            if let Some(waiter) = entry.upgrade() {
+                waiter.queued.store(false, Ordering::SeqCst);
+                waiter.waker.wake();
+            }
+        }
+    }
+}
+
+pub struct DrainRead<'a, const N: usize = 1> {
+    gate: &'a DrainGate<N>,
+    waiter: Option<Registration>,
+}
+
+impl<const N: usize> DrainRead<'_, N> {
+    fn withdraw(&mut self) {
+        if let Some(Registration::Slot(bit)) = self.waiter.take() {
+            self.gate.shared.release(bit);
+        }
+    }
+}
+
+impl<const N: usize> Drop for DrainRead<'_, N> {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
 
 impl<'a, const N: usize> Future for DrainRead<'a, N> {
     type Output = DrainShared<'a, N>;
 
     #[inline]
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let gate = self.0;
-        if let Some(stripe) = gate.try_shared() {
-            return Poll::Ready(DrainShared(gate, stripe));
+        let this = self.get_mut();
+        let gate = this.gate;
+        let result = if let Some(stripe) = gate.try_shared() {
+            Poll::Ready(DrainShared(gate, stripe))
+        } else {
+            gate.poll_shared_slow(context, &mut this.waiter)
+        };
+        if result.is_ready() {
+            this.withdraw();
         }
-        gate.poll_shared_slow(context)
+        result
     }
 }
 
 impl<const N: usize> DrainGate<N> {
     #[cold]
-    fn poll_shared_slow<'a>(&'a self, context: &mut Context<'_>) -> Poll<DrainShared<'a, N>> {
+    fn poll_shared_slow<'a>(
+        &'a self,
+        context: &mut Context<'_>,
+        slot: &mut Option<Registration>,
+    ) -> Poll<DrainShared<'a, N>> {
+        let registration = slot.get_or_insert_with(|| self.shared.claim());
         loop {
-            self.shared.push(context.waker().clone());
-            // The transitions may have finished before the push, in which
-            // case nobody is left to wake this task: look again.
+            self.shared.register(registration, context);
             if self.draining.load(Ordering::SeqCst) != 0 {
                 return Poll::Pending;
             }
             if let Some(stripe) = self.try_shared() {
-                // The queued waker stays behind; the next re-opening wakes it
-                // once for nothing.
                 return Poll::Ready(DrainShared(self, stripe));
             }
         }
@@ -358,7 +484,7 @@ impl<const N: usize> Drop for OwnedDrainExclusive<N> {
 mod tests {
     use super::*;
     use std::sync::{Mutex, atomic::AtomicBool};
-    use std::task::Wake;
+    use std::task::{Wake, Waker};
 
     struct Flag(AtomicBool);
     impl Wake for Flag {
@@ -410,6 +536,177 @@ mod tests {
             assert_eq!(reader.join().unwrap(), 0);
         });
         assert!(gates.iter().all(|g| g.try_write().is_some()));
+    }
+
+    #[test]
+    fn repolling_a_blocked_reader_keeps_only_its_current_waker() {
+        let gate = DrainGate::new();
+        let writer = gate.try_write().unwrap();
+        let first = Arc::new(Flag(AtomicBool::new(false)));
+        let second = Arc::new(Flag(AtomicBool::new(false)));
+        let mut reader = gate.read();
+        let watch = |reader: &mut DrainRead<'_>, flag: &Arc<Flag>| {
+            let w = Waker::from(Arc::clone(flag));
+            assert!(
+                Pin::new(reader)
+                    .poll(&mut Context::from_waker(&w))
+                    .is_pending()
+            );
+        };
+        for _ in 0..4096 {
+            watch(&mut reader, &first);
+        }
+        assert_eq!(
+            Arc::strong_count(&first),
+            2,
+            "each poll retained another waker"
+        );
+        watch(&mut reader, &second);
+        assert_eq!(Arc::strong_count(&first), 1);
+        drop(writer);
+        assert!(!first.0.load(Ordering::SeqCst));
+        assert!(second.0.swap(false, Ordering::SeqCst));
+
+        // The task was woken but a new transition started before it ran.
+        // It still needs one notification at the next reopening.
+        let later = gate.try_write().unwrap();
+        watch(&mut reader, &second);
+        drop(later);
+        assert!(second.0.load(Ordering::SeqCst));
+        drop(ready(&mut reader));
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+
+    #[test]
+    fn canceling_a_blocked_reader_releases_its_waker_before_the_transition_ends() {
+        let gate = DrainGate::new();
+        let held = gate.try_write().unwrap();
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        {
+            let w = Waker::from(Arc::clone(&flag));
+            let mut read = gate.read();
+            assert!(
+                Pin::new(&mut read)
+                    .poll(&mut Context::from_waker(&w))
+                    .is_pending()
+            );
+        }
+        assert_eq!(
+            Arc::strong_count(&flag),
+            1,
+            "canceled reader retained its task"
+        );
+        drop(held);
+        assert!(!flag.0.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn reopening_readers_leaves_the_next_transitions_queue_alone() {
+        use std::{sync::mpsc, time::Duration};
+        let gate = DrainGate::new();
+        let first = gate.try_write().unwrap();
+        let mut reader = gate.read();
+        struct Pause(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+        impl Wake for Pause {
+            fn wake(self: Arc<Self>) {
+                self.0.send(()).unwrap();
+                self.1
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        }
+        let (started, to_start) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
+        let pause = Waker::from(Arc::new(Pause(started, Mutex::new(finished))));
+        assert!(
+            Pin::new(&mut reader)
+                .poll(&mut Context::from_waker(&pause))
+                .is_pending()
+        );
+        std::thread::scope(|scope| {
+            let releasing = scope.spawn(move || drop(first));
+            to_start.recv_timeout(Duration::from_secs(5)).unwrap();
+            let next = gate.try_write().unwrap();
+            let mut new_reader = gate.read();
+            let flag = Arc::new(Flag(AtomicBool::new(false)));
+            let w = Waker::from(Arc::clone(&flag));
+            let mut cx = Context::from_waker(&w);
+            assert!(Pin::new(&mut new_reader).poll(&mut cx).is_pending());
+            finish.send(()).unwrap();
+            releasing.join().unwrap();
+            assert!(
+                !flag.0.load(Ordering::SeqCst),
+                "a previous transition drained the next reader"
+            );
+            drop(next);
+            assert!(flag.0.load(Ordering::SeqCst));
+            drop(ready(&mut new_reader));
+        });
+        drop(ready(&mut reader));
+    }
+
+    #[test]
+    fn blocked_readers_reuse_slots_and_cancel_overflow_without_losing_wakes() {
+        let gate = DrainGate::new();
+        let owner = gate.try_write().unwrap();
+        let retired = Arc::new(Flag(AtomicBool::new(false)));
+        let poll_with = |reader: &mut DrainRead<'_>, flag: &Arc<Flag>| {
+            let w = Waker::from(Arc::clone(flag));
+            assert!(
+                Pin::new(reader)
+                    .poll(&mut Context::from_waker(&w))
+                    .is_pending()
+            );
+        };
+        // Each cancellation hands the inline slot back immediately.
+        for _ in 0..128 {
+            poll_with(&mut gate.read(), &retired);
+        }
+        assert!(gate.shared.more.get().is_none());
+        assert_eq!(gate.shared.claimed.load(Ordering::Acquire), 0);
+        let mut waiting = Vec::new();
+        for _ in 0..96 {
+            let mut reader = gate.read();
+            for _ in 0..16 {
+                poll_with(&mut reader, &retired);
+            }
+            waiting.push(reader);
+        }
+        assert_eq!(gate.shared.claimed.load(Ordering::Acquire), u32::MAX);
+        assert_eq!(Arc::strong_count(&retired), 97);
+        let mut current = Vec::new();
+        for (i, mut reader) in waiting.into_iter().enumerate() {
+            if i % 2 == 0 {
+                continue;
+            }
+            let flag = Arc::new(Flag(AtomicBool::new(false)));
+            poll_with(&mut reader, &flag);
+            current.push((reader, flag));
+        }
+        assert_eq!(Arc::strong_count(&retired), 1);
+        for _ in 0..40 {
+            let mut reader = gate.read();
+            let flag = Arc::new(Flag(AtomicBool::new(false)));
+            poll_with(&mut reader, &flag);
+            current.push((reader, flag));
+        }
+        drop(owner);
+        assert!(!retired.0.load(Ordering::SeqCst));
+        let second = gate.try_write().unwrap();
+        for (reader, flag) in &mut current {
+            assert!(flag.0.swap(false, Ordering::SeqCst));
+            poll_with(reader, flag);
+        }
+        drop(second);
+        for (reader, flag) in &mut current {
+            assert!(flag.0.swap(false, Ordering::SeqCst));
+            drop(ready(reader));
+        }
+        assert_eq!(gate.shared.claimed.load(Ordering::Acquire), 0);
+        assert_eq!(gate.shared.pending.load(Ordering::SeqCst), 0);
+        assert!(gate.try_write().is_some());
     }
 
     #[test]

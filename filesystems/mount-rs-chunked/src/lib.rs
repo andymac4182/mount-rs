@@ -1289,13 +1289,18 @@ impl MutationQueue {
             .is_ok()
     }
 
-    fn drain(&self) -> Vec<MutationRequest> {
-        let mut requests = Vec::new();
-        while let Some(request) = self.pending.pop() {
+    fn drain(&self) -> impl Iterator<Item = MutationRequest> + '_ {
+        // Returning a slot lets a producer refill it immediately. Bound
+        // this batch by what was queued at the start of the drain so
+        // producers cannot keep growing its allocation or defer the
+        // first request's publication indefinitely.
+        let count = self.pending.len().min(MAX_PENDING_MUTATIONS);
+        std::iter::from_fn(move || {
+            let request = self.pending.pop()?;
             self.len.fetch_sub(1, Ordering::AcqRel);
-            requests.push(request);
-        }
-        requests
+            Some(request)
+        })
+        .take(count)
     }
 
     /// Releases the runner role. Returns true when a request arrived in the
@@ -1445,10 +1450,29 @@ impl<M: MetadataStore, B: BlockStore> Drop for MutationHandoff<M, B> {
 
 impl MutationQueue {
     fn cancel_runner(&self) {
-        // Release before draining: a producer that pushes after the drain
-        // then finds the role free instead of stranding its request.
-        self.running.store(false, Ordering::SeqCst);
-        let pending = self.drain();
+        // Only the current runner may take requests. Releasing first
+        // would let us steal the next runner's own request or let it
+        // publish a request we intended to cancel.
+        //
+        // Retain the reservations until we have given up the role.
+        // Even if producers keep arriving, at most MAX_PENDING_MUTATIONS
+        // requests can join this cancellation. Recheck the queue when
+        // releasing, just as on a normal exit, to avoid stranding a
+        // producer racing the last pop.
+        let mut pending = Vec::with_capacity(self.pending.len().min(MAX_PENDING_MUTATIONS));
+        loop {
+            while let Some(request) = self.pending.pop() {
+                pending.push(request);
+            }
+            if !self.release() {
+                break;
+            }
+        }
+        // Return capacity and release the role before waking any caller.
+        if pending.is_empty() {
+            return;
+        }
+        self.len.fetch_sub(pending.len(), Ordering::AcqRel);
         let error = FsError::new(ErrorCode::Eio).with_message("mutation batch runner canceled");
         for request in pending {
             mutation_reply(request, Err(error.clone()));
@@ -4459,7 +4483,11 @@ where
                 }
             }
 
-            let requests = self.inner.mutations.drain();
+            let batch = self.inner.mutations.drain();
+            // Most drives have a single client. Reserve just that one
+            // slot, or the current batch's upper bound under contention.
+            let mut requests = Vec::with_capacity(batch.size_hint().1.unwrap_or(0));
+            requests.extend(batch);
             if requests.is_empty() {
                 if self.inner.mutations.release() {
                     continue;
@@ -12423,6 +12451,190 @@ mod tests {
     }
 
     #[test]
+    fn refilling_the_queue_cannot_extend_a_publication_indefinitely() {
+        for n in [MAX_PENDING_MUTATIONS, 1] {
+            let queue = MutationQueue::new();
+            let request = |i: usize| MutationRequest::Unlink {
+                path: i.to_string(),
+                reply: tokio::sync::oneshot::channel().0,
+                committed: Arc::new(AtomicBool::new(false)),
+            };
+            for i in 0..n {
+                assert_eq!(queue.push(request(i)).ok(), Some(i == 0));
+            }
+            if n == MAX_PENDING_MUTATIONS {
+                assert!(queue.push(request(n)).is_err());
+            }
+
+            // Let a producer use each newly available slot before the
+            // next pop. Only the original requests belong to this batch.
+            let mut batch = queue.drain();
+            for i in 0..n {
+                let Some(MutationRequest::Unlink { path, .. }) = batch.next() else {
+                    panic!("missing request")
+                };
+                assert_eq!(path, i.to_string());
+                assert_eq!(queue.push(request(n + i)).ok(), Some(false));
+            }
+            assert!(batch.next().is_none(), "a refill joined the current batch");
+            assert_eq!(queue.len.load(Ordering::Acquire), n);
+            assert!(queue.release());
+            for (i, r) in queue.drain().enumerate() {
+                let MutationRequest::Unlink { path, .. } = r else {
+                    panic!("unexpected request")
+                };
+                assert_eq!(path, (n + i).to_string());
+            }
+            assert_eq!(queue.len.load(Ordering::Acquire), 0);
+            assert!(!queue.release());
+            assert!(queue.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_leader_keeps_its_receipt_while_serving_a_second_batch() {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        for canceled in [true, false] {
+            let metadata = YieldingPublishMetadata {
+                inner: MemoryMetadataStore::new(),
+                publishing: Arc::new(AtomicBool::new(false)),
+            };
+            let fs = block_on(ChunkedFs::open(
+                metadata.clone(),
+                MemoryBlockStore::new(),
+                options("leader-receipt"),
+            ))
+            .unwrap();
+            block_on(fs.write_file("/first", b"a")).unwrap();
+            block_on(fs.write_file("/next", b"b")).unwrap();
+            let before = block_on(metadata.load()).unwrap().revision;
+            let mut cx = Context::from_waker(Waker::noop());
+            metadata.publishing.store(false, Ordering::SeqCst);
+            let mut first = Box::pin(fs.unlink("/first"));
+            for _ in 0..=MUTATION_BATCH_MAX_YIELD_ROUNDS {
+                assert!(first.as_mut().poll(&mut cx).is_pending());
+                if metadata.publishing.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            assert!(metadata.publishing.load(Ordering::SeqCst));
+
+            // Arrive too late to share the first publication. There is
+            // no runtime, so the first caller cannot hand this work off.
+            let mut next = Box::pin(fs.unlink("/next"));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(block_on(metadata.load()).unwrap().revision, before + 1);
+            assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 1);
+
+            if canceled {
+                drop(first);
+                assert_eq!(block_on(next).unwrap_err().code, ErrorCode::Eio);
+                assert_eq!(block_on(fs.stat("/")).unwrap_err().code, ErrorCode::Eio);
+            } else {
+                block_on(first).unwrap();
+                block_on(next).unwrap();
+                block_on(fs.stat("/")).unwrap();
+            }
+            let after = block_on(metadata.load()).unwrap();
+            assert_eq!(after.revision, before + if canceled { 1 } else { 2 });
+            let ns = after.namespace.unwrap();
+            assert_eq!(
+                resolve(&ns, "/first", false, "lstat").unwrap_err().code,
+                ErrorCode::Enoent
+            );
+            assert_eq!(resolve(&ns, "/next", false, "lstat").is_ok(), canceled);
+            assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 0);
+            assert!(!fs.inner.mutations.running.load(Ordering::SeqCst));
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unobserved_unlink_fails_closed_only_when_it_committed() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Stop {
+            Queued,
+            Publishing,
+            Sent,
+            Observed,
+            Missing,
+        }
+        use Stop::*;
+        for stop in [Queued, Publishing, Sent, Observed, Missing] {
+            let metadata = YieldingPublishMetadata {
+                inner: MemoryMetadataStore::new(),
+                publishing: Arc::new(AtomicBool::new(false)),
+            };
+            let fs = block_on(ChunkedFs::open(
+                metadata.clone(),
+                MemoryBlockStore::new(),
+                options("receipts"),
+            ))
+            .unwrap();
+            block_on(fs.write_file("/first", b"a")).unwrap();
+            block_on(fs.write_file("/second", b"b")).unwrap();
+            let before = block_on(metadata.load()).unwrap();
+            let mut cx = Context::from_waker(Waker::noop());
+            metadata.publishing.store(false, Ordering::SeqCst);
+            let mut first = Box::pin(fs.unlink("/first"));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let path = if stop == Missing {
+                "/absent"
+            } else {
+                "/second"
+            };
+            let mut second = Box::pin(fs.unlink(path));
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 2);
+
+            if stop == Publishing {
+                for _ in 0..=MUTATION_BATCH_MAX_YIELD_ROUNDS {
+                    assert!(first.as_mut().poll(&mut cx).is_pending());
+                    if metadata.publishing.load(Ordering::SeqCst) {
+                        break;
+                    }
+                }
+                assert!(metadata.publishing.load(Ordering::SeqCst));
+            }
+            match stop {
+                Queued | Publishing => {
+                    drop(second);
+                    block_on(first).unwrap();
+                }
+                Sent | Missing => {
+                    block_on(first).unwrap();
+                    drop(second);
+                }
+                Observed => {
+                    block_on(first).unwrap();
+                    block_on(second).unwrap();
+                }
+            }
+
+            let persisted = block_on(metadata.load()).unwrap();
+            assert_eq!(persisted.revision, before.revision + 1);
+            let ns = persisted.namespace.unwrap();
+            assert_eq!(
+                resolve(&ns, "/first", false, "lstat").unwrap_err().code,
+                ErrorCode::Enoent
+            );
+            assert_eq!(
+                resolve(&ns, "/second", false, "lstat").is_ok(),
+                matches!(stop, Queued | Missing),
+                "{stop:?}"
+            );
+            let status = block_on(fs.stat("/"));
+            if matches!(stop, Publishing | Sent) {
+                assert_eq!(status.unwrap_err().code, ErrorCode::Eio, "{stop:?}");
+            } else {
+                status.unwrap();
+            }
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
     fn a_detached_runner_dropped_before_its_first_poll_releases_the_queue() {
         let metadata = MemoryMetadataStore::new();
         let fs = block_on(ChunkedFs::open(
@@ -12466,6 +12678,73 @@ mod tests {
         block_on(fs.unlink("/file")).unwrap();
         assert_eq!(block_on(metadata.load()).unwrap().revision, revision + 1);
         block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn canceling_a_runner_does_not_drain_its_successors_requests() {
+        let request = |path: &str| {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            let operation = MutationRequest::Unlink {
+                path: path.into(),
+                reply,
+                committed: Arc::new(AtomicBool::new(false)),
+            };
+            (operation, response)
+        };
+
+        for round in 0..32 {
+            let queue = MutationQueue::new();
+            // Leave room for the next leader even if the old runner
+            // still holds the reservations for the canceled requests.
+            let mut waiting = Vec::new();
+            for i in 0..MAX_PENDING_MUTATIONS / 2 {
+                let (operation, response) = request("old");
+                assert_eq!(queue.push(operation).ok(), Some(i == 0));
+                waiting.push(response);
+            }
+            let (next, mut reply) = request("next");
+            let start = std::sync::Barrier::new(2);
+            let mut fresh = Vec::new();
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    start.wait();
+                    queue.cancel_runner();
+                });
+                start.wait();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                // Win the role before publishing. A producer racing
+                // the final recheck can legitimately join the old
+                // batch until the successor has claimed the queue.
+                while !queue.claim() {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "cancellation left the role claimed"
+                    );
+                    std::hint::spin_loop();
+                }
+                assert_eq!(queue.push(next).ok(), Some(false));
+                // A successor can drain immediately, or wait for other
+                // clients before taking the first batch.
+                if round % 2 == 0 {
+                    worker.join().unwrap();
+                }
+                fresh.extend(queue.drain());
+            });
+            assert!(
+                matches!(fresh.as_slice(), [MutationRequest::Unlink { path, .. }] if path == "next"),
+                "successor lost its own request or received a canceled one"
+            );
+            assert!(matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            for mut response in waiting {
+                assert!(matches!(response.try_recv(),Ok(Err(error)) if error.code==ErrorCode::Eio));
+            }
+            assert!(queue.running.load(Ordering::SeqCst));
+            assert_eq!(queue.len.load(Ordering::Acquire), 0);
+            assert!(!queue.release());
+        }
     }
 
     #[test]
