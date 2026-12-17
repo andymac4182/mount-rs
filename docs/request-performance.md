@@ -107,6 +107,13 @@ for block commits. The [concurrent read tests](#reading-a-file-while-32-writers-
 also caught and verified fixes for mixed file contents and
 mismatched response headers.
 
+With the later [worker timings](benchmarks/mixed-drives-20261214/allocation-checks.md#where-the-32-writers-wait),
+32 writers on separate files shared metadata syncs. Writers
+on one file waited for that path's lock through the ETag lookup.
+With [1,000 private drives](benchmarks/mixed-drives-20261214/allocation-checks.md#queue-delays-on-1000-drives),
+the delay between dispatch and an available metadata worker
+was far longer than the time spent doing the job itself.
+
 For local SQLite storage see the
 [1,000-drive setup](serve-http-runbook.md#one-thousand-clients-with-separate-drives),
 [storage after deletes](#storage-after-deletes) and

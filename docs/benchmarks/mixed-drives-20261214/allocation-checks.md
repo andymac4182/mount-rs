@@ -849,3 +849,169 @@ clients disconnected, measured separately above.
 Both versions already contain the journal optimizations. For
 the comparison with the original SQLite server defaults, see
 [the earlier baseline runs](README.md#rechecking-the-smaller-cache-against-the-original).
+
+## Where the 32 writers wait
+
+We instrumented the previous journal server (`73ef6a95`,
+`waitprior`) and the version with smaller idle queues
+(`b02a4b06`, `waitcurrent`). Both used the 768 KiB cache,
+paired checkpoints and page reuse after 64 KiB. A separate
+client process issued one request at a time on each persistent
+connection. The timer started after warmup and ended at the last
+PUT reply. Each pair alternated which server ran first. These
+builds count time and calls, so use the uninstrumented comparisons
+for release throughput.
+
+The [HTTP trials](journal-alloc-queue-writers-cut.csv) covered
+344,064 PUTs, 190,801 overlapping GETs and 1,064 files verified
+on reopen in 84 runs. The [worker timings](journal-alloc-queue-writers-cut-events.csv)
+start at dispatch. They exclude waiting for an upload, a path
+lock, a permit or a place in a drive's next batch. Service time
+includes sync. Metadata sync counts include both the temporary
+file and directory syncs on a checkpoint. The metadata write
+counter covers ordinary appends and slot updates. Do not treat
+the difference as missed writes.
+
+The table shows medians over four runs per row on `waitcurrent`
+with 128 KiB payloads. Rows with four readers used six runs
+and one shared file. Other rows used one file per writer.
+Mean latency uses the sum of all PUT durations divided by
+the number of PUTs. Each worker delay is the mean across
+dispatched jobs in a run, in microseconds.
+
+| Chunk KiB | Writers | Readers | PUT/s | Mean ms | p99 ms | p99.9 ms | Block wait µs | Metadata wait µs | PUTs per metadata sync |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | 0 | 2,454 | 0.407 | 0.485 | 0.613 | 2.6 | 2.7 | 1.00 |
+| 16 | 8 | 0 | 4,182 | 1.899 | 4.665 | 8.525 | 7.3 | 5.8 | 2.63 |
+| 16 | 32 | 0 | 4,680 | 6.829 | 19.265 | 27.157 | 9.5 | 10.7 | 7.11 |
+| 16 | 32 | 4 | 2,270 | 14.041 | 21.190 | 26.573 | 7.6 | 8.7 | 1.00 |
+| 64 | 1 | 0 | 2,405 | 0.415 | 0.580 | 0.720 | 3.5 | 3.8 | 1.00 |
+| 64 | 8 | 0 | 4,725 | 1.703 | 6.450 | 16.300 | 8.7 | 8.3 | 2.27 |
+| 64 | 32 | 0 | 8,153 | 3.863 | 8.125 | 10.286 | 9.7 | 15.1 | 6.30 |
+| 64 | 32 | 4 | 3,124 | 10.190 | 15.065 | 17.191 | 8.4 | 7.5 | 1.00 |
+
+With 16 KiB chunks, the move from 8 to 32 writers put about
+four times as many requests in flight while increasing throughput
+by only 12%. Mean time per block sync rose from 183 to 561 µs.
+At 32 writers, moving to 64 KiB chunks reduced the blocks per
+PUT from eight to two. Mean time per block sync fell to 328 µs.
+The 64 KiB case used about 31.58 of the 32 connections on average,
+calculated from summed PUT duration divided by elapsed time.
+
+In the 32-file case with 64 KiB chunks, p99 fell in all four
+pairs from a median 12.65 ms on `waitprior` to 8.125 ms on
+`waitcurrent`. The shared-file case went the other way, from
+14.265 to 15.065 ms. With one file, the HTTP server serializes
+publication and the lookup of the resulting ETag under that
+path's lock. Reading the tag before the next writer enters keeps
+the response tied to the right write. There was one metadata
+sync per PUT, even with 32 writers.
+
+Across both builds, including the additional 4 KiB payload tests,
+170 PUTs took at least 50 ms in eight runs. Two of those runs
+also recorded a sync of at least 50 ms and three recorded a
+write of that duration. No block or metadata dispatch wait
+reached 10 ms and no PUT reached 100 ms. The worker counters alone cannot
+attribute those delays to individual requests.
+
+### Queue delays on 1,000 drives
+
+The same worker clocks measured an independent workload using
+one ordinary client per drive. We then added 32 writers to the
+first drive. Each one wrote 216 random 128 KiB bodies to its
+own path. Both tests used 216 ordinary mixed cycles and a
+64 KiB chunk size. Each used four pairs of servers. These
+measurements cover two journal releases. The original SQLite
+baseline was measured separately.
+
+| Extra writers | Build | Mixed operations/s | Mixed p99 ms | Block wait / service ms | Metadata wait / service ms | Peak RSS MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | Previous | 33,581 | 246.60 | 9.18 / 0.22 | 32.84 / 0.17 | 447.21 |
+| 0 | Current | 32,611 | 221.71 | 5.15 / 0.21 | 36.04 / 0.18 | 369.75 |
+| 32 | Previous | 26,744 | 338.28 | 11.42 / 0.32 | 42.17 / 0.22 | 494.57 |
+| 32 | Current | 25,897 | 343.07 | 12.30 / 0.34 | 45.78 / 0.23 | 438.20 |
+
+Wait and service show medians of the per-job means. Only jobs
+that needed a worker enter those averages. A file read served
+from memory can finish without a job. The four block workers and
+four metadata workers on this Mac have many independent drives
+to serve. Each pool can dispatch an additional worker for a batch
+under heavy load. In the standard run, the longest block and
+metadata syncs across the two builds reached 651 and 644 ms.
+The host samples recorded no swap-out in either test.
+
+Without the extra writers, the paired median changes were +2.69%
+for throughput and −9.56% for p99. DELETE p99 rose 36.52%
+and was worse in three pairs. Peak RSS fell in every pair.
+With extra writers, ordinary throughput fell 8.85% within
+pairs. In the first two seconds it fell in all four pairs,
+by 37.97% at the median. The ordinary run uses a longer
+12-second window. Those window rates should only be compared
+within the same workload.
+
+The extra writers ran for 3.28 to 10.71 seconds on the previous
+server and 4.02 to 5.49 seconds on the current one. Their median
+rates were 1,552 and 1,610 PUT/s while active. Their p99s were
+175.68 and 165.22 ms. Do not add those rates to the mixed rates
+in the table. The ordinary clients finished later.
+
+The [client checks](journal-alloc-cutclock-clients.csv) covered
+10,368,000 ordinary requests, 55,296 extra PUTs, 16,000 reopens,
+256 extra files verified after restart and 96,000 expected
+cross-drive denials. On the current build, even the least
+active ordinary client made 242 requests in the first 12 seconds
+alone and 25 in the two-second window with extra writers.
+
+| Workload | Runs | Request intervals | Worker events by second | Host samples |
+| --- | --- | --- | --- | --- |
+| Ordinary | [Runs](journal-alloc-cutclock-long.csv) | [Requests](journal-alloc-cutclock-long-seconds.csv) | [Workers](journal-alloc-cutclock-long-journal.csv) | [Host](journal-alloc-cutclock-long-host.csv) |
+| Extra writers | [Runs](journal-alloc-cutclock-busy.csv) | [Requests](journal-alloc-cutclock-busy-seconds.csv) | [Workers](journal-alloc-cutclock-busy-journal.csv) | [Host](journal-alloc-cutclock-busy-host.csv) |
+
+### Repeating the extra-writer test without instrumentation
+
+The [release runs](journal-alloc-hotalias-busy.csv) used the same
+builds as the [earlier comparison with identical executables](#repeating-the-long-run-with-identical-executables).
+Each of eight rounds ran two copies of the previous release
+(A) and two copies of the version with smaller idle queues
+(B). We alternated ABBA and BAAB. Both copies have the same
+SHA-256 within each build. Columns A and B are medians over
+16 runs per build. For the paired change we compare
+the two medians within each round, then take the median
+percentage change. The last column gives the typical absolute
+change between copies of the same build. The first two seconds
+include all 1,000 mixed clients and overlap with the extra PUTs.
+
+| Measure | A | B | Paired change | Improved | Same build gap, A / B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed operations/s | 29,623 | 26,729 | −3.84% | 4/8 | 28.07% / 10.94% |
+| First 2 s, operations/s | 23,876 | 19,716 | −10.41% | 2/8 | 23.95% / 23.00% |
+| p99, ms | 305.53 | 307.88 | +2.26% | 4/8 | 18.65% / 31.25% |
+| PUT p99, ms | 379.70 | 407.63 | −8.61% | 4/8 | 16.43% / 28.88% |
+| GET p99, ms | 12.86 | 12.63 | −5.78% | 5/8 | 10.26% / 14.20% |
+| DELETE p99, ms | 248.48 | 278.60 | +4.35% | 4/8 | 33.66% / 19.09% |
+| Extra PUT/s | 1,785 | 1,643 | −12.69% | 2/8 | 17.43% / 6.33% |
+| Extra PUT p99, ms | 103.58 | 125.32 | +25.76% | 2/8 | 39.50% / 34.25% |
+| Mixed client on the busy drive, s | 12.37 | 14.03 | +3.91% | 3/8 | 16.24% / 9.75% |
+| Peak resident MiB | 478.84 | 438.38 | −1.02% | 4/8 | 21.24% / 18.18% |
+
+Across the full set of runs the mixed rates were
+27,620 and 26,989 operations/s, dividing total operations
+by total time. The 32 extra writers ran for
+2.97 to 5.54 seconds on A and
+2.64 to 5.06 seconds on B. Their rates by the same
+calculation were 1,759 and 1,697 PUT/s over those shorter
+intervals. The mixed client on the busy drive issued the same
+648 operations as each of the other 999 clients.
+
+[Client and restart checks](journal-alloc-hotalias-clients.csv)
+covered 20,736,000 mixed requests, 221,184 extra PUTs,
+32,000 reopens, 1,024 extra files and 192,000 expected
+cross-drive denials. Every mixed client completed at least
+30 operations on A and 28 on B within two seconds.
+
+B won four rounds on total throughput but only two during
+the first two seconds. The extra writers also had higher p99
+in six rounds. The size of the gaps between identical binaries
+makes it hard to isolate a cause. The smaller idle queues saved
+memory after disconnect. This test gives no evidence of faster
+writes with competing traffic.
