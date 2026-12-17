@@ -213,10 +213,16 @@ impl NodeMap {
     }
 
     pub fn remove(&mut self, key: &InodeId) -> Option<NodeMetadata> {
+        self.remove_snapshot(key).map(|old| unshare(old.0))
+    }
+
+    /// Remove the entry without cloning shared metadata or its block ids.
+    /// Snapshots and prior versions of the map keep their original view.
+    pub fn remove_snapshot(&mut self, key: &InodeId) -> Option<NodeSnapshot> {
         self.entry(*key)?;
         let removed = remove_below(Arc::make_mut(&mut self.root), *key, self.levels)?;
         self.len -= 1;
-        Some(unshare(removed))
+        Some(NodeSnapshot(removed))
     }
 
     /// Calls `visit(inode, before, after)` for every inode that may differ
@@ -536,6 +542,26 @@ mod tests {
             },
             data: NodeData::Special,
         }
+    }
+
+    #[test]
+    fn removing_a_shared_leaf_does_not_copy_it() {
+        let mut map = NodeMap::new();
+        let mut keys = keys();
+        keys.sort_unstable();
+        keys.dedup();
+        for &key in &keys {
+            map.insert(key, node(key));
+        }
+        let before = map.clone();
+        for &key in &keys {
+            let old = map.remove_snapshot(&key).unwrap();
+            assert!(std::ptr::eq(&*old, &before[&key]));
+            assert!(map.remove_snapshot(&key).is_none());
+            assert!(!map.contains_key(&key));
+        }
+        assert!(map.is_empty());
+        assert_eq!(before.len(), keys.len());
     }
 
     /// Keys spread over every tree height, including the largest.

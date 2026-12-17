@@ -414,7 +414,7 @@ struct StateCell {
     /// Versions in use between download frames. Registration holds a
     /// lifecycle read permit. Reconciliation takes the exclusive permit
     /// before enumerating these and the published namespace together.
-    downloads: mount_rs_core::park_cell::ParkCell<HashMap<u64, Arc<DownloadVersion>>>,
+    downloads: mount_rs_core::park_cell::ParkCell<HashMap<u64, Arc<HandleVersion>>>,
     /// Read access times awaiting publication, recorded without the mutex.
     atimes: PendingAtimes,
     /// True when `RuntimeState::pending_atime` holds entries the table
@@ -588,7 +588,7 @@ impl PendingAtimes {
     /// Drops every entry `covered` says a publication now carries. Caller
     /// holds the state mutex, which makes this the only sweep running. A
     /// time raised after `covered` saw it stays for a later sweep.
-    fn sweep_locked(&self, covered: impl Fn(InodeId, i64) -> bool) {
+    fn sweep_locked(&self, mut covered: impl FnMut(InodeId, i64) -> bool) {
         if !self.occupied.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -945,6 +945,33 @@ impl StateGuard<'_> {
             .saturating_add(self.cell.fast_refs.count(inode))
     }
 
+    fn read_layout(&self, inode: InodeId, path: &str) -> Result<(ReadLayoutSnapshot, bool, u64)> {
+        let (node, orphan) = if let Some(node) = self.namespace.nodes.get(&inode) {
+            (node, None)
+        } else {
+            let node = self
+                .orphans
+                .get(&inode)
+                .ok_or_else(|| error_with_path(ErrorCode::Estale, "read", path))?;
+            (&*node.leaf, Some(&node.leaf))
+        };
+        let layout = match &node.data {
+            NodeData::File(_) => match orphan {
+                Some(content) => ReadLayoutSnapshot::Pinned(content.clone()),
+                None => ReadLayoutSnapshot::SharedNamespace {
+                    namespace: NamespaceRef::Counted(Arc::clone(&self.namespace)),
+                    inode,
+                },
+            },
+            NodeData::Directory { .. } => {
+                return Err(error_with_path(ErrorCode::Eisdir, "read", path));
+            }
+            NodeData::Special => return Err(error_with_path(ErrorCode::Enxio, "read", path)),
+            NodeData::Symlink { .. } => return Err(error_with_path(ErrorCode::Eio, "read", path)),
+        };
+        Ok((layout, orphan.is_some(), node.stats.size))
+    }
+
     fn pending_atime_for(&self, inode: InodeId) -> Option<i64> {
         self.cell
             .atimes
@@ -971,16 +998,25 @@ impl StateGuard<'_> {
     /// recorders do not wait for publications, so a blanket clear would lose
     /// them.
     fn settle_published_atimes(&mut self) {
-        let namespace = Arc::clone(&self.guard.namespace);
-        let covered = |inode: InodeId, atime_ms: i64| {
-            namespace
-                .nodes
-                .get(&inode)
-                .is_none_or(|node| node.stats.atime_ms >= atime_ms)
+        let RuntimeState {
+            namespace,
+            pending_atime,
+            orphans,
+            ..
+        } = &mut *self.guard;
+        let mut covered = |inode: InodeId, atime_ms: i64| {
+            if let Some(node) = namespace.nodes.get(&inode) {
+                return node.stats.atime_ms >= atime_ms;
+            }
+            // An open handle may be all that remains of the inode.
+            // Move its access time before clearing the slot, including
+            // any read that raced the publication.
+            if let Some(node) = orphans.get_mut(&inode) {
+                node.atime_ms = node.atime_ms.max(atime_ms);
+            }
+            true
         };
-        self.guard
-            .pending_atime
-            .retain(|inode, atime_ms| !covered(*inode, *atime_ms));
+        pending_atime.retain(|inode, atime_ms| !covered(*inode, *atime_ms));
         self.cell.atimes.sweep_locked(covered);
     }
 
@@ -1061,12 +1097,69 @@ fn retained_filter(state: &RuntimeState) -> u64 {
     state.orphans.filter
 }
 
+/// A download or an unlinked handle keeps a particular version of
+/// the file. Removing its last name or recording an access changes
+/// only these attributes. A subsequent write installs a new version.
+#[derive(Clone)]
+struct HandleVersion {
+    leaf: NodeSnapshot,
+    atime_ms: i64,
+    ctime_ms: i64,
+    nlink: u64,
+}
+
+impl From<NodeSnapshot> for HandleVersion {
+    fn from(node: NodeSnapshot) -> Self {
+        Self {
+            atime_ms: node.stats.atime_ms,
+            ctime_ms: node.stats.ctime_ms,
+            nlink: node.stats.nlink,
+            leaf: node,
+        }
+    }
+}
+
+impl From<NodeMetadata> for HandleVersion {
+    fn from(node: NodeMetadata) -> Self {
+        Self::from(NodeSnapshot::from(node))
+    }
+}
+
+impl HandleVersion {
+    fn stats(&self) -> Stats {
+        let mut stats = self.leaf.stats.clone();
+        stats.atime_ms = self.atime_ms;
+        stats.ctime_ms = self.ctime_ms;
+        stats.nlink = self.nlink;
+        stats
+    }
+
+    fn metadata(&self) -> NodeMetadata {
+        NodeMetadata {
+            stats: self.stats(),
+            data: self.leaf.data.clone(),
+        }
+    }
+
+    fn replace(&mut self, layout: FileLayout, size: u64, concurrent: bool) -> Result<()> {
+        let mut stats = self.stats();
+        set_file_size(&mut stats, size);
+        touch_modified(&mut stats, concurrent)?;
+        *self = NodeMetadata {
+            stats,
+            data: NodeData::File(layout),
+        }
+        .into();
+        Ok(())
+    }
+}
+
 /// The retained inodes, with their `retained_bit` filter kept alongside so
 /// that taking and releasing the state lock does not fold over every one of
 /// them. Reads go through `Deref`; the only ways to change which inodes are
 /// present are the methods here, each of which updates the filter.
 struct Orphans {
-    nodes: HashMap<InodeId, NodeMetadata>,
+    nodes: HashMap<InodeId, HandleVersion>,
     /// How many retained inodes map to each filter bit.
     sharing: [u32; 64],
     /// The bits whose count is not zero: `retained_bit` of every key.
@@ -1084,7 +1177,7 @@ impl Default for Orphans {
 }
 
 impl std::ops::Deref for Orphans {
-    type Target = HashMap<InodeId, NodeMetadata>;
+    type Target = HashMap<InodeId, HandleVersion>;
     fn deref(&self) -> &Self::Target {
         &self.nodes
     }
@@ -1097,22 +1190,21 @@ impl Orphans {
         self.filter |= bit;
     }
 
-    fn insert(&mut self, inode: InodeId, node: NodeMetadata) -> Option<NodeMetadata> {
-        let replaced = self.nodes.insert(inode, node);
+    fn insert(&mut self, inode: InodeId, node: impl Into<HandleVersion>) {
+        let replaced = self.nodes.insert(inode, node.into());
         if replaced.is_none() {
             self.added(inode);
         }
-        replaced
     }
 
     fn insert_if_absent(&mut self, inode: InodeId, node: NodeMetadata) {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.nodes.entry(inode) {
-            entry.insert(node);
+            entry.insert(node.into());
             self.added(inode);
         }
     }
 
-    fn remove(&mut self, inode: &InodeId) -> Option<NodeMetadata> {
+    fn remove(&mut self, inode: &InodeId) -> Option<HandleVersion> {
         let removed = self.nodes.remove(inode)?;
         let bit = retained_bit(*inode);
         let sharing = &mut self.sharing[bit.trailing_zeros() as usize];
@@ -1128,7 +1220,7 @@ impl Orphans {
     }
 
     /// The node only: the key, and so the filter, cannot change through it.
-    fn get_mut(&mut self, inode: &InodeId) -> Option<&mut NodeMetadata> {
+    fn get_mut(&mut self, inode: &InodeId) -> Option<&mut HandleVersion> {
         self.nodes.get_mut(inode)
     }
 }
@@ -1155,6 +1247,62 @@ fn settles_handle_fate(current: &Namespace, next: &Namespace) -> bool {
                 (None, _) => true,
             }
     })
+}
+
+struct SnapshotAtimes(Vec<(InodeId, i64)>);
+
+impl SnapshotAtimes {
+    fn apply(self, namespace: &mut Namespace) {
+        for (inode, atime_ms) in self.0 {
+            if let Some(node) = namespace.nodes.get_mut(&inode) {
+                node.stats.atime_ms = node.stats.atime_ms.max(atime_ms);
+            }
+        }
+    }
+}
+
+// Exclusive edits know exactly which leaves they removed. A handle can
+// open or close while metadata is being published. Decide under the same
+// lock as the namespace swap, using the version at the unlink, which
+// may include earlier writes in this batch.
+#[derive(Default)]
+struct RemovedNodes {
+    // The common case is a single DELETE. Only a batch needs a list.
+    first: Option<NodeSnapshot>,
+    more: Vec<NodeSnapshot>,
+}
+
+static NO_REMOVALS: RemovedNodes = RemovedNodes {
+    first: None,
+    more: Vec::new(),
+};
+
+impl RemovedNodes {
+    fn push(&mut self, node: NodeSnapshot) {
+        if self.first.is_none() {
+            self.first = Some(node);
+        } else {
+            self.more.push(node);
+        }
+    }
+
+    fn retain_open(&self, state: &mut StateGuard<'_>, next: &Namespace) {
+        if self.first.is_none() {
+            retain_open_detached(state, next);
+            return;
+        }
+        state.begin_handle_transition();
+        for leaf in self.first.iter().chain(&self.more) {
+            let inode = leaf.stats.ino;
+            debug_assert!(!next.nodes.contains_key(&inode));
+            if state.has_open(inode) {
+                let mut version = HandleVersion::from(leaf.clone());
+                version.nlink = 0;
+                version.ctime_ms = now_ms();
+                state.orphans.insert(inode, version);
+            }
+        }
+    }
 }
 
 fn retain_open_detached(state: &mut StateGuard<'_>, next: &Namespace) {
@@ -2266,7 +2414,7 @@ where
                     break;
                 }
                 match self
-                    .publish_namespace_durable(revision, namespace, false)
+                    .publish_namespace_durable(revision, namespace, false, &NO_REMOVALS)
                     .await
                 {
                     Ok(_) => break,
@@ -2690,7 +2838,7 @@ where
 
         if needs_initial_publish
             && let Err(error) = filesystem
-                .publish_namespace_durable(loaded.revision, namespace, false)
+                .publish_namespace_durable(loaded.revision, namespace, false, &NO_REMOVALS)
                 .await
         {
             // publish_namespace may have renewed the lease before the
@@ -3077,7 +3225,7 @@ where
         {
             let state = self.lock_state()?;
             for node in state.orphans.values() {
-                collect_block_roots_from_node(node, &mut live);
+                collect_block_roots_from_node(&node.leaf, &mut live);
             }
         }
         self.inner.streamed.collect_roots(&mut live);
@@ -3092,7 +3240,7 @@ where
             .cloned()
             .collect();
         for version in downloads {
-            collect_block_roots_from_node(&version.node, &mut live);
+            collect_block_roots_from_node(&version.leaf, &mut live);
         }
         Ok((revision, live))
     }
@@ -3125,6 +3273,12 @@ where
     }
 
     fn snapshot(&self) -> Result<(Namespace, u64)> {
+        let (mut namespace, revision, atimes) = self.batch_snapshot()?;
+        atimes.apply(&mut namespace);
+        Ok((namespace, revision))
+    }
+
+    fn batch_snapshot(&self) -> Result<(Namespace, u64, SnapshotAtimes)> {
         // Capture the small overlays under the state lock, then copy the
         // namespace outside it: the copy is proportional to the volume and
         // lock-free readers share this mutex.
@@ -3162,12 +3316,7 @@ where
                 namespace.nodes.insert(inode, (*node).clone());
             }
         }
-        for (inode, atime_ms) in atimes {
-            if let Some(node) = namespace.nodes.get_mut(&inode) {
-                node.stats.atime_ms = node.stats.atime_ms.max(atime_ms);
-            }
-        }
-        Ok((namespace, revision))
+        Ok((namespace, revision, SnapshotAtimes(atimes)))
     }
 
     fn node_snapshot(
@@ -3185,8 +3334,7 @@ where
         state
             .orphans
             .get(&inode)
-            .cloned()
-            .map(|node| (node, true))
+            .map(|node| (node.metadata(), true))
             .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, path))
     }
 
@@ -3723,7 +3871,7 @@ where
             let (mut node, expected) = {
                 let state = self.lock_state()?;
                 if let Some(node) = state.orphans.get(&inode) {
-                    (node.clone(), None)
+                    (node.metadata(), None)
                 } else {
                     let node = state
                         .selected_inodes
@@ -4103,7 +4251,7 @@ where
             .namespace
             .nodes
             .get(&inode)
-            .or_else(|| state.orphans.get(&inode))
+            .or_else(|| state.orphans.get(&inode).map(|held| &*held.leaf))
             .map(layout_tag)
             .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, path))
     }
@@ -4303,6 +4451,17 @@ where
         namespace: Namespace,
         blocks_flushed: bool,
     ) -> Result<u64> {
+        self.publish_with_removals(expected_revision, namespace, blocks_flushed, &NO_REMOVALS)
+            .await
+    }
+
+    async fn publish_with_removals(
+        &self,
+        expected_revision: u64,
+        namespace: Namespace,
+        blocks_flushed: bool,
+        removed: &RemovedNodes,
+    ) -> Result<u64> {
         if !self.inner.options.writeback {
             // Handle creation and other namespace changes also reach this
             // path without a preceding mutation batch. Avoid queuing behind
@@ -4310,7 +4469,7 @@ where
             // to publish. A writeback drain calls the durable path directly.
             let blocks_flushed = blocks_flushed || self.inner.blocks.put_includes_flush_barrier();
             return self
-                .publish_namespace_durable(expected_revision, namespace, blocks_flushed)
+                .publish_namespace_durable(expected_revision, namespace, blocks_flushed, removed)
                 .await;
         }
         let mut state = self.lock_state()?;
@@ -4326,7 +4485,7 @@ where
         let generation = state.revision.checked_add(1).ok_or_else(|| {
             FsError::new(ErrorCode::Eio).with_message("local namespace generation overflow")
         })?;
-        retain_open_detached(&mut state, &namespace);
+        removed.retain_open(&mut state, &namespace);
         state.namespace = Arc::new(namespace);
         state.revision = generation;
         state.pending_namespace = true;
@@ -4351,7 +4510,7 @@ where
         // Immutable block flushing does not publish references or require
         // writer authority. The durable path forces a provider lease check
         // after flushing, immediately before its fenced metadata publication.
-        self.publish_namespace_durable(persisted, namespace, false)
+        self.publish_namespace_durable(persisted, namespace, false, &NO_REMOVALS)
             .await
             .map_err(|error| self.fail_closed(error))?;
         let mut state = self.lock_state()?;
@@ -4366,6 +4525,7 @@ where
         expected_revision: u64,
         namespace: Namespace,
         blocks_flushed: bool,
+        removed: &RemovedNodes,
     ) -> Result<u64> {
         if self.inner.options.inode_updates {
             return self
@@ -4580,7 +4740,7 @@ where
         let mut state = self.lock_state()?;
         // Opens do not take the operation gate, so one may have landed
         // between this mutation's preparation and now: keep what it holds.
-        retain_open_detached(&mut state, &next);
+        removed.retain_open(&mut state, &next);
         let previous = std::mem::replace(&mut state.namespace, next);
         if !self.inner.options.writeback {
             state.revision = revision;
@@ -4776,8 +4936,8 @@ where
             let prepared = self
                 .ensure_operation_lease()
                 .await
-                .and_then(|_| self.snapshot());
-            let (mut namespace, revision) = match prepared {
+                .and_then(|_| self.batch_snapshot());
+            let (mut namespace, revision, atimes) = match prepared {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     for request in requests {
@@ -4788,6 +4948,7 @@ where
             };
             let mut changed = false;
             let mut responses = Vec::with_capacity(requests.len());
+            let mut removed = RemovedNodes::default();
 
             let shared_batch = requests.len() > 1;
             for request in &mut requests {
@@ -4809,7 +4970,7 @@ where
                         // requests. A lone failure discards the snapshot.
                         let mut copy = shared_batch.then(|| namespace.clone());
                         let candidate = copy.as_mut().unwrap_or(&mut namespace);
-                        apply_unlink_mutation(self, candidate, path).map(|()| {
+                        apply_unlink_mutation(self, candidate, path, &mut removed).map(|()| {
                             if let Some(next) = copy {
                                 namespace = next;
                             }
@@ -4823,7 +4984,15 @@ where
 
             trace.stage("applied", format_args!("requests={}", requests.len()));
             if changed {
-                match self.publish_namespace(revision, namespace, true).await {
+                // Replacements and unlinks neither test nor set access
+                // times. Merge them now so we never copy an old block
+                // list just to change a timestamp on a discarded leaf.
+                // Open unlinked files get their times at the swap.
+                atimes.apply(&mut namespace);
+                match self
+                    .publish_with_removals(revision, namespace, true, &removed)
+                    .await
+                {
                     Ok(_) => {}
                     Err(error)
                         if self.inner.options.concurrent_writes
@@ -4870,6 +5039,14 @@ where
     where
         F: FnMut(&mut Namespace) -> Result<R>,
     {
+        self.mutate_with_removals(|namespace, _| operation(namespace))
+            .await
+    }
+
+    async fn mutate_with_removals<F, R>(&self, mut operation: F) -> Result<R>
+    where
+        F: FnMut(&mut Namespace, &mut RemovedNodes) -> Result<R>,
+    {
         let mut trace = RequestTrace::new("chunked", "mutate");
         trace.stage("gate_wait", format_args!(""));
         let gate_profile = Span::new(Event::GateWait);
@@ -4895,12 +5072,16 @@ where
             );
             loaded?;
             let (mut namespace, revision) = self.snapshot()?;
-            let result = operation(&mut namespace)?;
+            let mut removed = RemovedNodes::default();
+            let result = operation(&mut namespace, &mut removed)?;
             trace.stage(
                 "publish_start",
                 format_args!("attempt={attempt} expected_revision={revision}"),
             );
-            match self.publish_namespace(revision, namespace, false).await {
+            match self
+                .publish_with_removals(revision, namespace, false, &removed)
+                .await
+            {
                 Ok(next_revision) => {
                     trace.finish(format_args!("attempt={attempt} revision={next_revision}"));
                     return Ok(result);
@@ -4964,14 +5145,14 @@ where
             } else if self.inner.options.inode_updates {
                 let state = self.lock_state()?;
                 if let Some(node) = state.orphans.get(&inode) {
-                    let NodeData::File(layout) = &node.data else {
+                    let NodeData::File(_) = &node.leaf.data else {
                         return Err(error_with_path(ErrorCode::Eisdir, "read", path));
                     };
                     (
-                        ReadLayoutSnapshot::Owned(layout.clone()),
+                        ReadLayoutSnapshot::Pinned(node.leaf.clone()),
                         None,
                         true,
-                        node.stats.size,
+                        node.leaf.stats.size,
                     )
                 } else {
                     let node = state
@@ -5005,40 +5186,8 @@ where
                 if state.closed {
                     return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
                 }
-                let (node, orphan) = if let Some(node) = state.namespace.nodes.get(&inode) {
-                    (node, false)
-                } else {
-                    (
-                        state
-                            .orphans
-                            .get(&inode)
-                            .ok_or_else(|| error_with_path(ErrorCode::Estale, "read", path))?,
-                        true,
-                    )
-                };
-                let layout = match &node.data {
-                    NodeData::File(layout) => {
-                        if orphan {
-                            let _profile = Span::new(Event::Snapshot).units(1);
-                            ReadLayoutSnapshot::Owned(layout.clone())
-                        } else {
-                            ReadLayoutSnapshot::SharedNamespace {
-                                namespace: NamespaceRef::Counted(Arc::clone(&state.namespace)),
-                                inode,
-                            }
-                        }
-                    }
-                    NodeData::Directory { .. } => {
-                        return Err(error_with_path(ErrorCode::Eisdir, "read", path));
-                    }
-                    NodeData::Special => {
-                        return Err(error_with_path(ErrorCode::Enxio, "read", path));
-                    }
-                    NodeData::Symlink { .. } => {
-                        return Err(error_with_path(ErrorCode::Eio, "read", path));
-                    }
-                };
-                (layout, None, orphan, node.stats.size)
+                let (layout, orphan, size) = state.read_layout(inode, path)?;
+                (layout, None, orphan, size)
             } else {
                 let (namespace, _) = self.snapshot()?;
                 let (node, orphan) = self.node_snapshot(&namespace, inode, "read", path)?;
@@ -5101,7 +5250,7 @@ where
         if orphan {
             let mut state = self.lock_state()?;
             if let Some(node) = state.orphans.get_mut(&inode) {
-                node.stats.atime_ms = now_ms();
+                node.atime_ms = now_ms();
             }
             return Ok(count);
         }
@@ -5118,9 +5267,9 @@ where
                 .and_modify(|pending| *pending = (*pending).max(atime_ms))
                 .or_insert(atime_ms);
         } else if let Some(node) = self.lock_state()?.orphans.get_mut(&inode)
-            && original.is_some_and(|original| write_base_unchanged(node, original))
+            && original.is_some_and(|original| write_base_unchanged(&node.leaf, original))
         {
-            node.stats.atime_ms = now_ms();
+            node.atime_ms = now_ms();
         }
         Ok(count)
     }
@@ -5173,34 +5322,7 @@ where
             if state.closed {
                 return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
             }
-            let (node, orphan) = if let Some(node) = state.namespace.nodes.get(&inode) {
-                (node, false)
-            } else {
-                (
-                    state
-                        .orphans
-                        .get(&inode)
-                        .ok_or_else(|| error_with_path(ErrorCode::Estale, "read", path))?,
-                    true,
-                )
-            };
-            let layout = match &node.data {
-                NodeData::File(layout) if orphan => ReadLayoutSnapshot::Owned(layout.clone()),
-                NodeData::File(_) => ReadLayoutSnapshot::SharedNamespace {
-                    namespace: NamespaceRef::Counted(Arc::clone(&state.namespace)),
-                    inode,
-                },
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, "read", path));
-                }
-                NodeData::Special => {
-                    return Err(error_with_path(ErrorCode::Enxio, "read", path));
-                }
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, "read", path));
-                }
-            };
-            (layout, orphan, node.stats.size)
+            state.read_layout(inode, path)?
         };
         let count = if position >= size {
             0
@@ -5252,26 +5374,21 @@ where
         if state.closed {
             return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
         }
-        if orphan {
-            if let Some(node) = state.orphans.get_mut(&inode) {
-                node.stats.atime_ms = now_ms();
-            }
-            return Ok(count);
-        }
         let Some(original) = original else {
             return Ok(count);
         };
-        if state
-            .namespace
-            .nodes
-            .get(&inode)
-            .is_some_and(|node| write_base_unchanged(node, original))
+        if !orphan
+            && state
+                .namespace
+                .nodes
+                .get(&inode)
+                .is_some_and(|node| write_base_unchanged(node, original))
         {
             state.record_atime(inode, now_ms());
         } else if let Some(node) = state.orphans.get_mut(&inode)
-            && write_base_unchanged(node, original)
+            && write_base_unchanged(&node.leaf, original)
         {
-            node.stats.atime_ms = now_ms();
+            node.atime_ms = now_ms();
         }
         Ok(count)
     }
@@ -5339,10 +5456,12 @@ where
             if orphan {
                 let mut state = self.lock_state()?;
                 match state.orphans.get_mut(&inode) {
-                    Some(target) if write_base_unchanged(target, &original) => {
-                        target.data = NodeData::File(new_layout);
-                        set_file_size(&mut target.stats, new_size);
-                        touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
+                    Some(target) if write_base_unchanged(&target.leaf, &original) => {
+                        target.replace(
+                            new_layout,
+                            new_size,
+                            self.inner.options.concurrent_writes,
+                        )?;
                         Some((buffer.len(), end))
                     }
                     _ => None,
@@ -5441,9 +5560,7 @@ where
                     .orphans
                     .get_mut(&inode)
                     .ok_or_else(|| error_with_path(ErrorCode::Estale, "write", path))?;
-                target.data = NodeData::File(new_layout);
-                set_file_size(&mut target.stats, new_size);
-                touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
+                target.replace(new_layout, new_size, self.inner.options.concurrent_writes)?;
                 return Ok((buffer.len(), end));
             }
             let target = namespace
@@ -5808,9 +5925,7 @@ where
                     .orphans
                     .get_mut(&inode)
                     .ok_or_else(|| error_with_path(ErrorCode::Estale, "ftruncate", path))?;
-                target.data = NodeData::File(layout);
-                set_file_size(&mut target.stats, length);
-                touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
+                target.replace(layout, length, self.inner.options.concurrent_writes)?;
                 return Ok(());
             }
             let target = namespace
@@ -6019,8 +6134,8 @@ where
             .namespace
             .nodes
             .get(&inode)
-            .or_else(|| state.orphans.get(&inode))
             .map(|node| node.stats.clone())
+            .or_else(|| state.orphans.get(&inode).map(HandleVersion::stats))
             .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, path))?;
         if let Some(atime_ms) = state.pending_atime_for(inode) {
             stats.atime_ms = stats.atime_ms.max(atime_ms);
@@ -6028,55 +6143,53 @@ where
         Ok(stats)
     }
 
-    /// Remove a detached inode from the next published namespace. Existing
-    /// handles retain a private runtime copy until their last close, matching
-    /// POSIX unlink/rmdir lifetime without publishing an unreachable
-    /// directory or a stale nlink graph.
-    fn reap_detached(&self, namespace: &mut Namespace, inode: InodeId) -> Result<()> {
-        if self.inner.options.delegated {
-            if self.lock_state()?.has_open(inode)
-                && namespace
-                    .nodes
-                    .get(&inode)
-                    .is_some_and(|node| matches!(node.data, NodeData::Directory { .. }))
-            {
+    /// Remove this name. Exclusive edits hold on to the last link's
+    /// immutable leaf until publication, without copying its extents.
+    fn remove_entry(
+        &self,
+        namespace: &mut Namespace,
+        entry: &Entry,
+        syscall: &str,
+        removed: &mut RemovedNodes,
+    ) -> Result<()> {
+        let target = entry
+            .node
+            .and_then(|id| namespace.nodes.get(&id))
+            .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, &entry.path))?;
+        let directory = matches!(target.data, NodeData::Directory { .. });
+        let last = directory || target.stats.nlink == 1;
+        let retire = last && self.lock_free_reads();
+        let inode = detach_entry(
+            namespace,
+            entry.parent,
+            &entry.name,
+            !retire,
+            syscall,
+            &entry.path,
+            self.inner.options.concurrent_writes,
+        )?;
+        // All owners must leave the inode reachable through its other names.
+        if !last {
+            return Ok(());
+        }
+        if retire {
+            let leaf = namespace
+                .nodes
+                .remove_snapshot(&inode)
+                .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, &entry.path))?;
+            removed.push(leaf);
+        } else if self.inner.options.delegated {
+            if !self.lock_state()?.has_open(inode) {
+                namespace.nodes.remove(&inode);
+            } else if directory {
                 return Err(FsError::new(ErrorCode::Enotsup)
                     .with_message("open directory removal requires handle retirement"));
             }
-            if !self.lock_state()?.has_open(inode) {
-                namespace.nodes.remove(&inode);
-            }
-            return Ok(());
-        }
-        if self.inner.options.concurrent_writes {
-            if namespace
-                .nodes
-                .get(&inode)
-                .is_some_and(|node| !matches!(node.data, NodeData::Directory { .. }))
-            {
-                // A nlink=0 tombstone retains inode identity for handles in
-                // any process. Replaying a CAS conflict has no local side
-                // effect, and no writer may reclaim its blocks yet.
-                return Ok(());
-            }
+        } else if directory {
             namespace.nodes.remove(&inode);
-            return Ok(());
         }
-        let should_reap = namespace.nodes.get(&inode).is_some_and(|node| {
-            matches!(node.data, NodeData::Directory { .. }) || node.stats.nlink == 0
-        });
-        if !should_reap {
-            return Ok(());
-        }
-        // One critical section: a lock-free close between the check and the
-        // insert would otherwise leave an orphan nobody is left to release.
-        let mut state = self.lock_state()?;
-        state.begin_handle_transition();
-        if let Some(node) = namespace.nodes.remove(&inode)
-            && state.has_open(inode)
-        {
-            state.orphans.insert(inode, node);
-        }
+        // Concurrent writers leave a zero-link file in the namespace for
+        // handles in other processes. CAS replay has no local side effects.
         Ok(())
     }
 
@@ -6505,20 +6618,6 @@ where
     gate: mount_rs_core::drain_gate::DrainGate,
 }
 
-struct DownloadVersion {
-    node: NodeSnapshot,
-    // The pending timestamp overlay can change with a replacement.
-    atime_ms: i64,
-}
-
-impl DownloadVersion {
-    fn stats(&self) -> Stats {
-        let mut stats = self.node.stats.clone();
-        stats.atime_ms = self.atime_ms;
-        stats
-    }
-}
-
 /// Cursor and lifecycle of one open handle. Writers of either field hold the
 /// handle gate exclusively; positional reads only load `closed`.
 struct HandleState {
@@ -6526,7 +6625,7 @@ struct HandleState {
     // the caller retains this handle. Frames can look it up without
     // locking the registry. A released version must never fall back to
     // the current inode.
-    version: std::sync::OnceLock<std::sync::Weak<DownloadVersion>>,
+    version: std::sync::OnceLock<std::sync::Weak<HandleVersion>>,
     position: std::sync::atomic::AtomicU64,
     closed: AtomicBool,
     /// Whether this handle's open reference is counted in `FastRefs` rather
@@ -6548,7 +6647,7 @@ impl HandleState {
         }
     }
 
-    fn download(&self) -> Result<Option<Arc<DownloadVersion>>> {
+    fn download(&self) -> Result<Option<Arc<HandleVersion>>> {
         self.version
             .get()
             .map(|weak| weak.upgrade().ok_or_else(|| FsError::new(ErrorCode::Ebadf)))
@@ -6651,14 +6750,14 @@ where
             fs.check_download_runtime()?;
             return Ok(Some(version.stats()));
         }
-        let version = if fs.lock_free_reads()
+        let mut version = if fs.lock_free_reads()
             && let Some(node) = fs
                 .inner
                 .state
                 .published()
                 .and_then(|view| view.nodes.snapshot_node(&self.inode))
         {
-            node
+            HandleVersion::from(node)
         } else {
             let state = fs.lock_state()?;
             if let Some(error) = &state.failure {
@@ -6668,27 +6767,26 @@ where
                 return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
             }
             if let Some(node) = state.orphans.get(&self.inode) {
-                node.clone().into()
+                node.clone()
             } else if let Some(node) = state.selected_inodes.get(&self.inode) {
-                (**node).clone().into()
+                HandleVersion::from((**node).clone())
             } else {
                 state
                     .namespace
                     .nodes
                     .snapshot_node(&self.inode)
                     .ok_or_else(|| error_with_path(ErrorCode::Estale, "fstat", &self.path))?
+                    .into()
             }
         };
-        if !matches!(version.data, NodeData::File(_)) {
+        if !matches!(version.leaf.data, NodeData::File(_)) {
             return Ok(None);
         }
-        let mut stats = version.stats.clone();
+        let mut stats = version.stats();
         fs.overlay_atime(self.inode, &mut stats)?;
         self.state.version.get_or_init(|| {
-            let version = Arc::new(DownloadVersion {
-                node: version,
-                atime_ms: stats.atime_ms,
-            });
+            version.atime_ms = stats.atime_ms;
+            let version = Arc::new(version);
             let weak = Arc::downgrade(&version);
             fs.inner
                 .state
@@ -6711,7 +6809,7 @@ where
                     &self.path,
                     buffer,
                     from,
-                    self.state.download()?.as_ref().map(|version| &version.node),
+                    self.state.download()?.as_ref().map(|version| &version.leaf),
                 )
                 .await;
         }
@@ -6725,7 +6823,7 @@ where
                 &self.path,
                 buffer,
                 from,
-                self.state.download()?.as_ref().map(|version| &version.node),
+                self.state.download()?.as_ref().map(|version| &version.leaf),
             )
             .await?;
         if position.is_none() {
@@ -6795,7 +6893,7 @@ where
         };
         if let Some(version) = self.state.download()? {
             self.filesystem.check_download_runtime()?;
-            return Ok(layout_tag(&version.node));
+            return Ok(layout_tag(&version.leaf));
         }
         self.filesystem
             .inode_content_tag(self.inode, "fstat", &self.path)
@@ -7577,9 +7675,9 @@ where
             } => {
                 let path = guarded_child_path(&parent, &name, "unlink")?;
                 let runtime = self.clone();
-                self.mutate(|namespace| {
+                self.mutate_with_removals(|namespace, removed| {
                     guarded_child_entry(namespace, &parent, &name, entry, "unlink")?;
-                    apply_unlink_mutation(&runtime, namespace, &path)
+                    apply_unlink_mutation(&runtime, namespace, &path, removed)
                 })
                 .await?;
                 Ok(GuardedMutationResult::Applied)
@@ -7591,9 +7689,9 @@ where
             } => {
                 let path = guarded_child_path(&parent, &name, "rmdir")?;
                 let runtime = self.clone();
-                self.mutate(|namespace| {
+                self.mutate_with_removals(|namespace, removed| {
                     guarded_child_entry(namespace, &parent, &name, entry, "rmdir")?;
-                    apply_rmdir_mutation(&runtime, namespace, &path)
+                    apply_rmdir_mutation(&runtime, namespace, &path, removed)
                 })
                 .await?;
                 Ok(GuardedMutationResult::Applied)
@@ -7609,10 +7707,10 @@ where
                 let old_path = guarded_child_path(&from_parent, &from_name, "rename")?;
                 let new_path = guarded_child_path(&to_parent, &to_name, "rename")?;
                 let runtime = self.clone();
-                self.mutate(|namespace| {
+                self.mutate_with_removals(|namespace, removed| {
                     guarded_child_entry(namespace, &from_parent, &from_name, source, "rename")?;
                     guarded_child_entry(namespace, &to_parent, &to_name, destination, "rename")?;
-                    apply_rename_mutation(&runtime, namespace, &old_path, &new_path)
+                    apply_rename_mutation(&runtime, namespace, &old_path, &new_path, removed)
                 })
                 .await?;
                 Ok(GuardedMutationResult::Applied)
@@ -7932,8 +8030,10 @@ where
     async fn rmdir(&self, path: &str) -> Result<()> {
         let normalized = normalize_path(path);
         let runtime = self.clone();
-        self.mutate(|namespace| apply_rmdir_mutation(&runtime, namespace, &normalized))
-            .await
+        self.mutate_with_removals(|namespace, removed| {
+            apply_rmdir_mutation(&runtime, namespace, &normalized, removed)
+        })
+        .await
     }
 
     async fn unlink(&self, path: &str) -> Result<()> {
@@ -7947,8 +8047,14 @@ where
         let old_normalized = normalize_path(old_path);
         let new_normalized = normalize_path(new_path);
         let runtime = self.clone();
-        self.mutate(|namespace| {
-            apply_rename_mutation(&runtime, namespace, &old_normalized, &new_normalized)
+        self.mutate_with_removals(|namespace, removed| {
+            apply_rename_mutation(
+                &runtime,
+                namespace,
+                &old_normalized,
+                &new_normalized,
+                removed,
+            )
         })
         .await
     }
@@ -8096,6 +8202,7 @@ fn apply_rmdir_mutation<M, B>(
     runtime: &ChunkedFs<M, B>,
     namespace: &mut Namespace,
     path: &str,
+    removed: &mut RemovedNodes,
 ) -> Result<()>
 where
     M: MetadataStore + 'static,
@@ -8122,16 +8229,7 @@ where
     {
         return Err(error_with_path(ErrorCode::Enotempty, "rmdir", &entry.path));
     }
-    detach_entry(
-        namespace,
-        entry.parent,
-        &entry.name,
-        true,
-        "rmdir",
-        &entry.path,
-        runtime.inner.options.concurrent_writes,
-    )?;
-    runtime.reap_detached(namespace, inode)
+    runtime.remove_entry(namespace, &entry, "rmdir", removed)
 }
 
 fn apply_rename_mutation<M, B>(
@@ -8139,6 +8237,7 @@ fn apply_rename_mutation<M, B>(
     namespace: &mut Namespace,
     old_path: &str,
     new_path: &str,
+    removed: &mut RemovedNodes,
 ) -> Result<()>
 where
     M: MetadataStore + 'static,
@@ -8204,16 +8303,7 @@ where
                     .with_dest(new_normalized.clone()),
             );
         }
-        detach_entry(
-            namespace,
-            to.parent,
-            &to.name,
-            true,
-            "rename",
-            &to.path,
-            runtime.inner.options.concurrent_writes,
-        )?;
-        runtime.reap_detached(namespace, destination)?;
+        runtime.remove_entry(namespace, &to, "rename", removed)?;
     }
     detach_entry(
         namespace,
@@ -8568,6 +8658,7 @@ fn apply_unlink_mutation<M, B>(
     runtime: &ChunkedFs<M, B>,
     namespace: &mut Namespace,
     path: &str,
+    removed: &mut RemovedNodes,
 ) -> Result<()>
 where
     M: MetadataStore + 'static,
@@ -8584,16 +8675,7 @@ where
     if matches!(node.data, NodeData::Directory { .. }) {
         return Err(error_with_path(ErrorCode::Eisdir, "unlink", &entry.path));
     }
-    detach_entry(
-        namespace,
-        entry.parent,
-        &entry.name,
-        true,
-        "unlink",
-        &entry.path,
-        runtime.inner.options.concurrent_writes,
-    )?;
-    runtime.reap_detached(namespace, inode)
+    runtime.remove_entry(namespace, &entry, "unlink", removed)
 }
 
 fn validate_checkout_path(path: &str) -> Result<()> {
@@ -11121,7 +11203,8 @@ mod tests {
             data_length: original.stats.size,
         };
 
-        apply_unlink_mutation(&fs, &mut candidate, "/victim").expect("earlier batch unlink");
+        apply_unlink_mutation(&fs, &mut candidate, "/victim", &mut RemovedNodes::default())
+            .expect("earlier batch unlink");
         assert!(
             candidate.nodes.contains_key(&inode),
             "concurrent tombstone remains"
@@ -13048,6 +13131,192 @@ mod tests {
     }
 
     #[test]
+    fn an_open_during_unlink_publication_gets_the_final_link_count() {
+        check_open_during_unlink(false);
+    }
+
+    #[test]
+    fn an_open_during_unlink_publication_keeps_the_replacement_in_the_same_batch() {
+        check_open_during_unlink(true);
+    }
+
+    fn check_open_during_unlink(replace: bool) {
+        let metadata = YieldingPublishMetadata {
+            inner: MemoryMetadataStore::new(),
+            publishing: Arc::new(AtomicBool::new(false)),
+        };
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            MemoryBlockStore::new(),
+            options("open-unlink").with_atime_policy(AtimePolicy::NoAtime),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/item", b"old")).unwrap();
+        let before = block_on(metadata.load()).unwrap().revision;
+        metadata.publishing.store(false, Ordering::SeqCst);
+
+        // Poll without a background runner so the open is between the
+        // batch removing the leaf and publication installing its result.
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut write = Box::pin(fs.write_file("/item", b"new data"));
+        let mut unlink = Box::pin(fs.unlink("/item"));
+        if replace {
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+        }
+        assert!(unlink.as_mut().poll(&mut cx).is_pending());
+        for _ in 0..=MUTATION_BATCH_MAX_YIELD_ROUNDS {
+            if replace {
+                assert!(write.as_mut().poll(&mut cx).is_pending());
+            } else {
+                assert!(unlink.as_mut().poll(&mut cx).is_pending());
+            }
+            if metadata.publishing.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        assert!(metadata.publishing.load(Ordering::SeqCst));
+        let mut open = Box::pin(fs.open("/item", "r", 0));
+        let Poll::Ready(Ok(handle)) = open.as_mut().poll(&mut cx) else {
+            panic!("open should see the committed file");
+        };
+        if replace {
+            block_on(write).unwrap();
+        }
+        block_on(unlink).unwrap();
+        assert_eq!(block_on(metadata.load()).unwrap().revision, before + 1);
+        let mut buf = [0; 8];
+        let n = block_on(handle.read(&mut buf, Some(0))).unwrap();
+        let expected: &[u8] = if replace { b"new data" } else { b"old" };
+        assert_eq!(&buf[..n], expected);
+        assert_eq!(block_on(handle.stat()).unwrap().nlink, 0);
+        block_on(handle.close()).unwrap();
+        assert!(fs.lock_state().unwrap().orphans.is_empty());
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn only_still_open_inodes_become_orphans_when_a_batch_commits() {
+        let meta = YieldingPublishMetadata {
+            inner: MemoryMetadataStore::new(),
+            publishing: Arc::new(AtomicBool::new(false)),
+        };
+        let fs = block_on(ChunkedFs::open(
+            meta.clone(),
+            MemoryBlockStore::new(),
+            options("close-unlink"),
+        ))
+        .unwrap();
+        for path in ["/first", "/second", "/closing"] {
+            block_on(fs.write_file(path, path.as_bytes())).unwrap();
+        }
+        let first = block_on(fs.open("/first", "r", 0)).unwrap();
+        let second = block_on(fs.open("/second", "r", 0)).unwrap();
+        let closing = block_on(fs.open("/closing", "r", 0)).unwrap();
+        let mut unlinks = ["/first", "/second", "/closing"].map(|p| Box::pin(fs.unlink(p)));
+        let mut cx = Context::from_waker(Waker::noop());
+        meta.publishing.store(false, Ordering::SeqCst);
+        for u in &mut unlinks {
+            assert!(u.as_mut().poll(&mut cx).is_pending());
+        }
+        for _ in 0..=MUTATION_BATCH_MAX_YIELD_ROUNDS {
+            assert!(unlinks[0].as_mut().poll(&mut cx).is_pending());
+            if meta.publishing.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        assert!(meta.publishing.load(Ordering::SeqCst));
+        assert!(fs.lock_state().unwrap().orphans.is_empty());
+        let mut close = Box::pin(closing.close());
+        assert!(matches!(close.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+        for u in unlinks {
+            block_on(u).unwrap();
+        }
+        assert_eq!(fs.lock_state().unwrap().orphans.len(), 2);
+        for handle in [first, second] {
+            assert_eq!(block_on(handle.stat()).unwrap().nlink, 0);
+            block_on(handle.close()).unwrap();
+        }
+        assert!(fs.lock_state().unwrap().orphans.is_empty());
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn writeback_preserves_hard_links_and_handles_to_replaced_destinations() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("retire-destination").with_ownership_mode(OwnershipMode::Exclusive),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"first")).unwrap();
+        let handle = block_on(fs.open("/file", "r", 0)).unwrap();
+        block_on(fs.link("/file", "/other")).unwrap();
+        let before = fs.snapshot().unwrap().0;
+        let inode = block_on(handle.stat()).unwrap().ino;
+        block_on(fs.unlink("/file")).unwrap();
+        assert_eq!(block_on(handle.stat()).unwrap().nlink, 1);
+        assert!(fs.lock_state().unwrap().orphans.is_empty());
+        block_on(fs.write_file("/other", b"last")).unwrap();
+        block_on(fs.write_file("/new", b"replacement")).unwrap();
+        block_on(fs.rename("/new", "/other")).unwrap();
+        block_on(fs.syncfs()).unwrap();
+        assert_eq!(block_on(handle.stat()).unwrap().nlink, 0);
+        assert_eq!(before.nodes[&inode].stats.nlink, 2);
+        let mut buf = [0; 4];
+        assert_eq!(block_on(handle.read(&mut buf, Some(0))).unwrap(), 4);
+        assert_eq!(&buf, b"last");
+        assert_eq!(block_on(fs.read_file("/other")).unwrap(), b"replacement");
+        block_on(handle.close()).unwrap();
+        assert!(fs.lock_state().unwrap().orphans.is_empty());
+        fs.snapshot().unwrap().0.validate().unwrap();
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn an_unlinked_handle_keeps_access_times_raised_during_publication() {
+        let metadata = YieldingPublishMetadata {
+            inner: MemoryMetadataStore::new(),
+            publishing: Arc::new(AtomicBool::new(false)),
+        };
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            MemoryBlockStore::new(),
+            options("unlink-atime"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/item", b"data")).unwrap();
+        block_on(fs.write_file("/other", b"other")).unwrap();
+        let handle = block_on(fs.open("/item", "r", 0)).unwrap();
+        let stats = block_on(handle.stat()).unwrap();
+        let other = block_on(fs.stat("/other")).unwrap();
+        let raised = stats.atime_ms.max(other.atime_ms) + 10000;
+        assert!(fs.inner.state.atimes.record(stats.ino, raised));
+        assert!(fs.inner.state.atimes.record(other.ino, raised));
+        metadata.publishing.store(false, Ordering::SeqCst);
+        let mut unlink = Box::pin(fs.unlink("/item"));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..=MUTATION_BATCH_MAX_YIELD_ROUNDS {
+            assert!(unlink.as_mut().poll(&mut cx).is_pending());
+            if metadata.publishing.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        assert!(metadata.publishing.load(Ordering::SeqCst));
+        assert!(fs.inner.state.atimes.record(stats.ino, raised + 1));
+        block_on(unlink).unwrap();
+        assert_eq!(block_on(handle.stat()).unwrap().atime_ms, raised + 1);
+        assert_eq!(
+            block_on(metadata.load()).unwrap().namespace.unwrap().nodes[&other.ino]
+                .stats
+                .atime_ms,
+            raised
+        );
+        assert!(!fs.lock_state().unwrap().has_pending_atime());
+        block_on(handle.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
     fn a_leader_keeps_its_receipt_while_serving_a_second_batch() {
         assert!(tokio::runtime::Handle::try_current().is_err());
         for canceled in [true, false] {
@@ -14363,6 +14632,80 @@ mod tests {
     }
 
     #[test]
+    fn removed_directory_survives_only_for_its_open_handles() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("open-directory"),
+        ))
+        .unwrap();
+        block_on(fs.mkdir("/dir", MkdirOptions::default())).unwrap();
+        let handle = block_on(fs.open("/dir", "r", 0)).unwrap();
+        let original = block_on(handle.stat()).unwrap();
+        assert_eq!(original.nlink, 2);
+        block_on(fs.rmdir("/dir")).unwrap();
+        block_on(fs.mkdir("/dir", MkdirOptions::default())).unwrap();
+        let detached = block_on(handle.stat()).unwrap();
+        assert_eq!(detached.ino, original.ino);
+        assert_eq!(detached.nlink, 0);
+        assert_ne!(block_on(fs.stat("/dir")).unwrap().ino, original.ino);
+        block_on(handle.close()).unwrap();
+        assert!(fs.lock_state().unwrap().orphans.is_empty());
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn unlinked_handles_share_the_layout_but_keep_their_own_versions() {
+        for policy in [AtimePolicy::NoAtime, AtimePolicy::Strict] {
+            let fs = block_on(ChunkedFs::open(
+                MemoryMetadataStore::new(),
+                MemoryBlockStore::new(),
+                options("pin-after-unlink").with_atime_policy(policy),
+            ))
+            .unwrap();
+            block_on(fs.write_file("/file", b"original")).unwrap();
+            let live = block_on(fs.open("/file", "r+", 0)).unwrap();
+            let pinned = block_on(fs.open("/file", "r", 0)).unwrap();
+            let inode = block_on(live.stat()).unwrap().ino;
+            let previous = fs.read_view().unwrap().nodes.snapshot_node(&inode).unwrap();
+            let mut bytes = [0; 8];
+            assert_eq!(block_on(live.read(&mut bytes, Some(0))).unwrap(), 8);
+            block_on(fs.unlink("/file")).unwrap();
+            let stats = block_on(pinned.pin_read_version()).unwrap().unwrap();
+            assert_eq!(stats.nlink, 0);
+            assert_eq!(stats.size, 8);
+            {
+                let state = fs.lock_state().unwrap();
+                assert!(std::ptr::eq(&*previous, &*state.orphans[&inode].leaf));
+                let (layout, orphan, _) = state.read_layout(inode, "/file").unwrap();
+                assert!(orphan);
+                let ReadLayoutSnapshot::Pinned(version) = layout else {
+                    panic!("expected a shared version");
+                };
+                assert!(std::ptr::eq(&*previous, &*version));
+            }
+            assert_eq!(previous.stats.nlink, 1);
+            let tag = block_on(pinned.content_tag()).unwrap().unwrap();
+            block_on(fs.write_file("/file", b"unrelated")).unwrap();
+            assert_eq!(block_on(live.write(b"new!", Some(0))).unwrap(), 4);
+            block_on(live.truncate(4)).unwrap();
+            assert_eq!(block_on(live.stat()).unwrap().nlink, 0);
+            assert_eq!(block_on(live.read(&mut bytes, Some(0))).unwrap(), 4);
+            assert_eq!(&bytes[..4], b"new!");
+            assert_ne!(block_on(live.content_tag()).unwrap().unwrap(), tag);
+            block_on(live.close()).unwrap();
+            assert_eq!(block_on(pinned.stat()).unwrap(), stats);
+            assert_eq!(block_on(pinned.read(&mut bytes, None)).unwrap(), 8);
+            assert_eq!(&bytes, b"original");
+            assert_eq!(block_on(pinned.content_tag()).unwrap().unwrap(), tag);
+            block_on(pinned.close()).unwrap();
+            assert!(fs.lock_state().unwrap().orphans.is_empty());
+            assert_eq!(block_on(fs.read_file("/file")).unwrap(), b"unrelated");
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
     fn a_download_does_not_bypass_fencing() {
         let clock = Arc::new(ManualClock::new(0));
         let metadata = MemoryMetadataStore::with_clock(clock.clone());
@@ -15661,6 +16004,45 @@ mod delegated_generation_tests {
     use mount_rs_sqlite::{SqliteBlockStore, SqliteMetadataStore};
 
     #[test]
+    fn delegated_unlink_and_rename_leave_other_names_readable() {
+        block_on(async {
+            let path = std::env::temp_dir().join(format!(
+                "mount-rs-grant-named-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let fs = ChunkedFs::open(
+                SqliteMetadataStore::open(path.join("metadata.db")).unwrap(),
+                SqliteBlockStore::open(path.join("blocks.db")).unwrap(),
+                ChunkedOptions::fixed("named", 4096)
+                    .unwrap()
+                    .with_checkout_path("/"),
+            )
+            .await
+            .unwrap();
+            fs.write_file("/kept", b"original").await.unwrap();
+            let inode = fs.stat("/kept").await.unwrap().ino;
+            fs.link("/kept", "/drop").await.unwrap();
+            fs.unlink("/drop").await.unwrap();
+            assert_eq!(fs.read_file("/kept").await.unwrap(), b"original");
+            fs.link("/kept", "/replace").await.unwrap();
+            fs.write_file("/new", b"new bytes").await.unwrap();
+            fs.rename("/new", "/replace").await.unwrap();
+            let kept = fs.stat("/kept").await.unwrap();
+            assert_eq!(kept.ino, inode);
+            assert_eq!(kept.nlink, 1);
+            assert_eq!(fs.read_file("/kept").await.unwrap(), b"original");
+            assert_eq!(fs.read_file("/replace").await.unwrap(), b"new bytes");
+            fs.unlink("/kept").await.unwrap();
+            fs.checkin_scope().await.unwrap();
+            fs.shutdown().await.unwrap();
+            drop(fs);
+            std::fs::remove_dir_all(path).unwrap();
+        });
+    }
+
+    #[test]
     fn generation_overflow_never_claims_or_releases_authority() {
         block_on(async {
             let path = std::env::temp_dir().join(format!(
@@ -15768,7 +16150,7 @@ mod delegated_generation_tests {
             b.write_file("/b/new", b"disjoint").await.unwrap();
             a.refresh_concurrent_namespace().await.unwrap();
             assert_eq!(
-                a.publish_namespace_durable(revision, candidate, false)
+                a.publish_namespace_durable(revision, candidate, false, &NO_REMOVALS)
                     .await
                     .unwrap_err()
                     .code,
@@ -15781,7 +16163,7 @@ mod delegated_generation_tests {
             b.unlink("/b/new").await.unwrap();
             // Authority now contains B's orphan but A has not loaded that namespace.
             assert_eq!(
-                a.publish_namespace_durable(revision, candidate, false)
+                a.publish_namespace_durable(revision, candidate, false, &NO_REMOVALS)
                     .await
                     .unwrap_err()
                     .code,

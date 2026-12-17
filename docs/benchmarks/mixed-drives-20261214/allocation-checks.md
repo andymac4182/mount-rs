@@ -2908,3 +2908,236 @@ latency in seven pairs. With readers at 64 KiB, paired PUT p99
 improved 11.82% while GET throughput fell 1.22%. Separate files
 at 16 KiB had a small throughput loss. The results support fewer
 allocation calls, with no consistent change in replacement latency.
+
+## Opening a file while a deletion commits
+
+In a deterministic test on `eec436e2`, we paused metadata publication
+after an unlink had decided which open handles to keep. A new open
+succeeded against the still-visible file. After the delete returned,
+that handle reported a link count of one. When the batch also replaced
+the file just before deleting it, a read on that handle returned the
+old three bytes instead of the eight bytes that the writer committed.
+
+An exclusive mount now keeps each removed inode's final immutable
+version until it installs the namespace. Under the same lock as the
+swap it checks for open handles. A file opened in the gap gets the
+last version with zero links. A handle that closed in the gap leaves
+no retained copy. The change covers guarded unlinks, rename over
+another file and writeback. Delegated and concurrent mounts keep
+their existing rules for shared state and tombstones.
+
+### Measuring the cost of removing a name
+
+In a [local filesystem comparison](journal-alloc-deletes.csv) we used
+in-memory metadata and blocks, one test thread and a system allocator
+counter. No network request or durable flush is included. Each file
+was read before unlink. The counter covers one warmed operation.
+We disabled it for seven timed batches and used their median, then
+took the median across twelve processes per build. Three builds
+occupied each position four times. The table compares `cohorttrim`,
+`latevec` (keep removed leaves in a vector) and `latefirst` (keep
+the first leaf inline). Wins compare the third build to the first.
+Times varied substantially between processes.
+
+| Atime | Operation | KiB / blocks | Calls per operation | Requested bytes | Median µs | Faster rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| NoAtime | Unlink, closed | 4 / 1 | 33 → 28 → 27 | 4,944 → 4,319 → 4,271 | 11.65 → 16.84 → 3.89 | 9/12 |
+| NoAtime | Unlink, closed | 8,192 / 2,048 | 2,080 → 28 → 27 | 277,195 → 4,319 → 4,271 | 199.67 → 66.38 → 52.02 | 9/12 |
+| NoAtime | Unlink, open | 4 / 1 | 41 → 34 → 33 | 7,045 → 5,620 → 5,572 | 9.20 → 17.32 → 3.99 | 8/12 |
+| NoAtime | Unlink, open | 8,192 / 2,048 | 4,135 → 2,081 → 2,080 | 551,547 → 277,871 → 277,823 | 224.09 → 151.31 → 129.47 | 9/12 |
+| Strict | Unlink, closed | 4 / 1 | 34 → 35 → 34 | 5,008 → 5,112 → 5,064 | 33.28 → 45.35 → 24.81 | 9/12 |
+| Strict | Unlink, closed | 8,192 / 2,048 | 2,081 → 2,082 → 2,081 | 277,259 → 277,363 → 277,315 | 171.80 → 193.03 → 181.43 | 4/12 |
+| Strict | Unlink, open | 4 / 1 | 42 → 41 → 40 | 7,109 → 6,413 → 6,365 | 31.01 → 47.84 → 24.86 | 10/12 |
+| Strict | Unlink, open | 8,192 / 2,048 | 4,136 → 4,135 → 4,134 | 551,611 → 550,915 → 550,867 | 218.98 → 234.74 → 233.36 | 4/12 |
+
+Keeping the first leaf inline saved one additional call. On a closed
+file with 2,048 blocks, disabling atime updates exposed a reduction
+from 2,080 calls to 27. Strict access times still cost 2,081 calls.
+The snapshot applied the prior read's timestamp before removing the
+file, copying all the block IDs for an inode about to disappear.
+
+### Merging the pending access times after the batch
+
+An additional regression test raised the last access time on an
+open file after the delete had prepared its changes. The first fix
+returned the previous time. The server now merges access times into
+the surviving files after applying the replacements and unlinks.
+At publication it transfers any pending access time for a removed
+inode to its open handles before freeing the slot. The ordinary
+snapshot path still applies the times up front.
+
+We repeated [the comparison](journal-alloc-deltime.csv) with
+`cohorttrim`, `lastlist` and `lasttimes`. The second and third
+builds include the timestamp change with a vector and with inline
+storage for the first leaf respectively. Counts for replacement are
+after a read. Timing for replacement uses repeated writes without
+an intervening read. All delete measurements follow a read.
+
+| Atime | Operation | KiB / blocks | Calls per operation | Requested bytes | Median µs | Faster rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Strict | Unlink, closed | 4 / 1 | 34 → 29 → 28 | 5,008 → 4,407 → 4,359 | 24.11 → 23.57 → 23.37 | 11/12 |
+| Strict | Unlink, closed | 8,192 / 2,048 | 2,081 → 29 → 28 | 277,259 → 4,407 → 4,359 | 158.21 → 62.42 → 65.02 | 12/12 |
+| Strict | Unlink, open | 4 / 1 | 42 → 35 → 34 | 7,109 → 5,708 → 5,660 | 24.38 → 23.86 → 23.69 | 11/12 |
+| Strict | Unlink, open | 8,192 / 2,048 | 4,136 → 2,082 → 2,081 | 551,611 → 277,959 → 277,911 | 194.79 → 143.32 → 140.44 | 12/12 |
+| Strict | Replace | 4 / 1 | 58 → 52 → 52 | 7,733 → 7,100 → 7,084 | 12.18 → 12.29 → 12.10 | 8/12 |
+| Strict | Replace | 8,192 / 2,048 | 16,440 → 14,387 → 14,387 | 1,350,613 → 1,077,729 → 1,077,713 | 17,598.17 → 17,506.89 → 17,448.20 | 9/12 |
+
+With strict access times, removing the last link to a closed
+8 MiB file went from 277,259 to 4,359 requested bytes. All twelve
+rounds were faster. The median time fell by 59%. When the file
+was open, keeping its layout still required copying all 2,048
+block IDs. Replacing it after a read saved 2,053 calls, with
+little change in the time to replace it again.
+
+### Keeping an open version without duplicating its blocks
+
+A live handle and a second handle used for a download stayed open
+across the unlink. The second handle pinned a version *after* the
+unlink. We checked 4 KiB reads at varying offsets, then truncated
+through the live handle and verified that the download still returned
+the original bytes. The last close released the retained inode.
+
+The [12 rounds](journal-alloc-livehandles.csv) compare `cohorttrim`,
+`lasttimes` and `keepedits`. The last build shares the immutable
+leaf between handles and keeps the changed link count and timestamps
+separately. A write installs a new version. Each process counted one
+call of each operation. Each read timing is the median of seven groups
+of 16 to 512 checked reads with allocation tracking disabled. The table
+shows medians across rounds and counts wins against the first build.
+The two unlink and pin counts have no separate timings. The 4 KiB
+and 8 MiB cases have one and 2,048 blocks respectively.
+
+| Atime | Operation | File KiB | Calls per operation | Requested bytes | Median µs | Faster rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Strict | Unlink | 4 | 42 → 34 → 29 | 7,116 → 5,667 → 4,538 | — | — |
+| Strict | Read | 4 | 9 → 9 → 4 | 2,121 → 2,121 → 1,600 | 0.85 → 0.85 → 0.76 | 12/12 |
+| Strict | Pin version | 4 | 18 → 18 → 12 | 2,337 → 2,337 → 1,624 | — | — |
+| Strict | Read pinned version | 4 | 4 → 4 → 4 | 1,600 → 1,600 → 1,600 | 0.73 → 0.72 → 0.72 | 10/12 |
+| Strict | Unlink | 8,192 | 4,136 → 2,081 → 29 | 551,618 → 277,918 → 4,538 | — | — |
+| Strict | Read | 8,192 | 2,056 → 2,056 → 4 | 274,372 → 274,372 → 1,600 | 52.59 → 52.61 → 1.14 | 12/12 |
+| Strict | Pin version | 8,192 | 2,065 → 2,065 → 12 | 274,588 → 274,588 → 1,624 | — | — |
+| Strict | Read pinned version | 8,192 | 4 → 4 → 4 | 1,600 → 1,600 → 1,600 | 10.95 → 10.93 → 0.84 | 12/12 |
+
+At 8 MiB the live read went from 274,372 requested bytes to 1,600.
+The count for reading an already pinned version was unchanged.
+These are local memory-store operations. The server comparison
+below includes the costs of storage and HTTP.
+
+### Keeping other names on a delegated drive
+
+We reproduced a separate failure on `eec436e2` using a file-backed
+SQLite drive checked out at its root. With two hard links to a file
+and no open handles, removing one link proposed a namespace without
+the inode. The remaining name was invalid. Validation refused the
+operation with `EACCES` and kept the old namespace intact.
+
+All three ownership modes now stop after updating the parent and
+the link count when another name survives. A test removes one link,
+then renames a different file over a second link. It checks the
+inode, link count and contents through the remaining name, plus the
+new contents at the replaced path. The rules for keeping shared
+zero-link files still apply on the last unlink.
+
+### Allocation counts across 1,000 drives
+
+[Six rounds](journal-alloc-swapcost-mixed.csv) put each server in
+each position twice. All used the same 36-cycle HTTP mix and
+per-drive cache. We verified 1,944,000 requests, 18,000 reopens and
+108,000 expected denials. The [Rust counters](journal-alloc-swapcost-mixed-counts.csv)
+recorded 134,958,136 allocation calls. The
+[size breakdown](journal-alloc-swapcost-mixed-sizes.csv) measures
+requests to the allocator. The [live samples](journal-alloc-swapcost-mixed-live.csv)
+track memory still allocated. RSS was sampled independently.
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativecohorttrim`, before | 70.78 | 48,302 | 246.79 | 304.21 | 32,987 | 97.73 |
+| `nativelasttimes`, retain at publication | 68.74 | 48,062 | 246.19 | 307.87 | 30,622 | 91.17 |
+| `nativenamedlinks`, also share open versions | 68.75 | 48,035 | 246.56 | 306.25 | 34,062 | 92.97 |
+
+Compared with `eec436e2`, the last build saved 1,321,252 calls
+across its 648,000 requests. Median paired savings were 2.87%
+in calls and 0.53% in requested bytes. Both improved in all six
+pairs. Peak RSS was higher in four pairs and rose 2.49% at the
+median of paired changes. The open-file microbenchmarks above
+exercise a different case from deleting small files after their
+reads finish.
+
+We paused between trials to free temporary build space after
+trials 7 and 16. No partial trial was counted or repeated. Each
+resume verified the binary hashes, commands and previous results.
+Timings with the counters enabled include
+measurement overhead.
+
+### Release timing on the same drives
+
+[Eight pairs](journal-alloc-swapcheck-mixed.csv) without allocation
+counters alternated the order, four starts per binary. We verified
+1,728,000 operations, 16,000 reopens and 96,000 expected denials. The
+[client distribution](journal-alloc-swapcheck-clients.csv) includes
+the first two seconds while all clients were active. Values below
+are medians of runs on each build.
+
+| Variant | First two seconds | Including setup | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cohorttrim`, before | 29,764 | 24,575 | 302.65 | 30,296 | 82.17 |
+| `namedlinks`, after | 34,118 | 28,683 | 308.02 | 35,695 | 80.97 |
+
+The median of the eight paired changes was +18.09% in requests/s
+(six wins), +18.06% in the first two seconds (five) and +14.38%
+including setup (six). Overall p99 fell in six pairs, with a median
+change of −9.39%. Median DELETE p99 went from 81.34 to 66.64 ms.
+Peak RSS rose in six pairs, with a median change of +2.01%.
+
+Treat the magnitude cautiously. The first two runs on the prior
+build were unusually slow at 21,695 and 15,913 requests/s against
+34,754 and 36,939. Paired throughput changes ranged from −13.54%
+to +132.13%. We retained all runs and included machine-wide load,
+disk and memory activity [during each run](journal-alloc-swapcheck-mixed-host.csv)
+and [before the last 15](journal-alloc-swapcheck-mixed-pre.csv).
+Those samples cover unrelated processes too. This comparison is
+against `eec436e2`. The original server comparison uses separate
+runs.
+
+### Replacing the same file with 32 writers
+
+Both builds accepted all 12,288 replacements
+[without readers](journal-alloc-guards-heldalone.csv). With
+[four readers](journal-alloc-guards-heldread.csv), `eec436e2`
+completed 6,143 of 6,144 writes. It returned one 507 at 16 KiB
+chunks with space for just two versions. The new build completed
+all 6,144. That single difference does not establish a change in
+out-of-space behavior. We verified 145,128 overlapping GETs.
+Across both sets, 128 conditional races with the same validator
+had one winner each and 31 refusals. Checks also covered 16
+interrupted uploads, 32 deliberate out-of-space responses and
+48 reopens.
+
+[Forty release runs](journal-alloc-writers-livenamedlinks.csv)
+used the same 128 KiB replacements and four readers where marked.
+The first four pairs for one file at 16 KiB showed a 5.98%
+drop in PUT throughput and a 24.36% rise in p99 within pairs.
+We kept those results and ran [104 more trials](journal-alloc-writers-retained.csv)
+with both binaries, including separate files at 16 KiB. The table
+pools the two sets.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 12 | 3,710 → 3,432 | −5.30% | 3 | 19.44 → 20.40 | +15.25% |
+| 16 KiB, one with readers | 12 | 1,977 → 1,922 | −0.82% | 4 | 31.23 → 35.75 | +3.19% |
+| 16 KiB, separate | 8 | 6,665 → 6,281 | +3.02% | 5 | 16.83 → 15.98 | −28.35% |
+| 64 KiB, one | 16 | 4,240 → 4,433 | +1.16% | 11 | 16.45 → 14.98 | −20.48% |
+| 64 KiB, one with readers | 12 | 3,393 → 3,386 | −1.22% | 5 | 19.23 → 19.52 | −2.01% |
+| 64 KiB, separate | 12 | 9,000 → 9,284 | +3.37% | 9 | 9.95 → 6.75 | −31.83% |
+
+The 144 runs checked 589,824 PUTs and 381,619 overlapping
+GETs. All 1,384 files checked after restart matched. At 16 KiB
+on one file, PUT throughput was lower in nine of twelve pairs.
+The median paired p99 increase was 15.25%. At 64 KiB, the same
+test put the new build ahead on throughput in eleven of sixteen
+pairs. With readers, GET throughput fell by 0.47% and 1.91% at
+16 and 64 KiB respectively. For separate files at 16 KiB, the
+median of paired rate changes was positive even though the
+median of the raw rates fell. We keep the change for correct
+handle contents and lower allocation costs. Shared-file PUT
+performance still depends on chunk size and contention.
