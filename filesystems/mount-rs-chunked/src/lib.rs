@@ -2934,10 +2934,12 @@ where
 
     // Requires both the lifecycle write guard and the operation gate.
     fn block_roots(&self) -> Result<(u64, BTreeSet<mount_rs_core::storage::BlockId>)> {
-        let (namespace, revision) = self.snapshot()?;
-        // The namespace is a private copy: scan it without the state lock,
-        // which is only needed for the retained inodes. The lifecycle and
-        // operation gates held above keep both from changing in between.
+        // Access times cannot affect reachability. Pin the namespace
+        // and exact revision together without copying the namespace or
+        // applying pending times. Selected inode updates still matter.
+        // The lifecycle and operation gates keep the view stable while
+        // we scan it outside the state lock.
+        let (namespace, revision) = self.locked_read_view()?;
         let mut live = BTreeSet::new();
         collect_block_roots(&namespace, &mut live);
         {
@@ -3827,6 +3829,12 @@ where
         {
             return Ok((namespace, self.inner.state.revision.load(Ordering::Acquire)));
         }
+        self.locked_read_view()
+    }
+
+    // Unlike the optimistic read above, acquire the revision and view
+    // under one state lock. A recycling pass must validate this pair.
+    fn locked_read_view(&self) -> Result<(Arc<Namespace>, u64)> {
         let state = self.lock_state()?;
         if let Some(error) = &state.failure {
             return Err(error.clone());
@@ -13483,6 +13491,50 @@ mod tests {
         reclaim(&fs);
         assert_eq!(read_whole(&fs, "/new"), b"XXXXAAAABBBBCCCCD");
         assert_eq!(blocks.stored(), 5);
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn page_scans_share_the_namespace_but_include_selected_inode_changes() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("scan-overlay"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"old")).unwrap();
+        let old = fs.read_view().unwrap();
+        let stats = block_on(fs.stat("/file")).unwrap();
+        block_on(fs.write_file("/file", b"new")).unwrap();
+        assert_eq!(block_on(fs.stat("/file")).unwrap().ino, stats.ino);
+        {
+            let _lifecycle = block_on(fs.inner.lifecycle.write());
+            let _gate = block_on(fs.inner.gate.lock());
+            let later = stats.atime_ms + 123_456;
+            assert!(fs.inner.state.atimes.record(stats.ino, later));
+            let (shared, revision) = fs.locked_read_view().unwrap();
+            {
+                let state = fs.lock_state().unwrap();
+                assert!(Arc::ptr_eq(&state.namespace, &shared));
+                assert_eq!(state.revision, revision);
+            }
+            let mut current = BTreeSet::new();
+            collect_block_roots(&shared, &mut current);
+            assert_eq!(fs.block_roots().unwrap(), (revision, current.clone()));
+            let mut selected = BTreeSet::new();
+            collect_block_roots(&old, &mut selected);
+            assert_eq!(selected.len(), 1);
+            assert_ne!(current, selected);
+            let overlay = Arc::new(old.nodes.get(&stats.ino).unwrap().clone());
+            fs.lock_state()
+                .unwrap()
+                .selected_inodes
+                .insert(stats.ino, overlay);
+            assert_eq!(fs.block_roots().unwrap(), (revision, selected));
+            fs.lock_state().unwrap().selected_inodes.clear();
+            assert_eq!(fs.inner.state.atimes.get(stats.ino), Some(later));
+        }
+        assert_eq!(read_whole(&fs, "/file"), b"new");
         block_on(fs.shutdown()).unwrap();
     }
 

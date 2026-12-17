@@ -19,17 +19,35 @@ use std::sync::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 const MAGIC: &[u8; 8] = b"MRPACK01";
+const ID_LEN: usize = 1 + 32 + 16 + 8 + 64;
 
 // The ID has a fixed-width, lower-case SHA-256 suffix. Comparing the
 // encoded digest on a read needs no heap allocation.
 fn digest_hex(digest: &sha2::digest::Output<Sha256>) -> [u8; 64] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = [0; 64];
-    for (pair, &byte) in out.chunks_exact_mut(2).zip(digest.iter()) {
+    encode_hex(&mut out, digest);
+    out
+}
+
+fn encode_hex(out: &mut [u8], bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    debug_assert_eq!(out.len(), bytes.len() * 2);
+    for (pair, &byte) in out.chunks_exact_mut(2).zip(bytes) {
         pair[0] = HEX[usize::from(byte >> 4)];
         pair[1] = HEX[usize::from(byte & 15)];
     }
-    out
+}
+
+// The ID sorts by volume, offset, length and digest. Encode fixed-width
+// integers in big-endian order to keep the on-disk format unchanged.
+fn block_id(volume: Volume, at: u64, len: u32, digest: &sha2::digest::Output<Sha256>) -> BlockId {
+    let mut id = vec![0; ID_LEN];
+    id[0] = b'j';
+    encode_hex(&mut id[1..33], &volume);
+    encode_hex(&mut id[33..49], &at.to_be_bytes());
+    encode_hex(&mut id[49..57], &len.to_be_bytes());
+    encode_hex(&mut id[57..], digest);
+    BlockId(String::from_utf8(id).expect("ASCII hexadecimal digits"))
 }
 
 pub(crate) struct Pack {
@@ -119,7 +137,7 @@ impl Pack {
     // Fixed width and lower case so an extent has exactly one cache key.
     fn address(&self, id: &BlockId) -> Result<Address> {
         let s = &id.0;
-        if s.len() != 121
+        if s.len() != ID_LEN
             || !s.starts_with('j')
             || !s.as_bytes()[1..]
                 .iter()
@@ -240,14 +258,10 @@ impl Pack {
         }
         let data = if bytes.is_empty() { &[0][..] } else { bytes };
         self.file.write_all_at(data, at).map_err(disk::io)?;
-        let volume = u128::from_be_bytes(self.volume);
+        const { assert!(MAX_BLOCK_BYTES <= u32::MAX as usize) };
         let digest = digest.unwrap_or_else(|| Sha256::digest(bytes));
         *end = next.max(*end);
-        let hex = digest_hex(&digest);
-        let suffix = std::str::from_utf8(&hex).expect("ASCII hexadecimal digits");
-        Ok(Some(BlockId(format!(
-            "j{volume:032x}{at:016x}{len:08x}{suffix}"
-        ))))
+        Ok(Some(block_id(self.volume, at, len as u32, &digest)))
     }
 
     // A new offline pack has one private writer and a single barrier
@@ -476,6 +490,35 @@ impl BlockStore for JournalBlocks {
 
     async fn delete(&self, _: &BlockId) -> Result<()> {
         Err(FsError::enotsup("delete from journal block file"))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn journal_block_ids_keep_the_original_width_and_lexical_order() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, store) = crate::open(root.path().join("v"), None).await.unwrap();
+    let pack = &store.0.pack;
+    let volume = u128::from_be_bytes(pack.volume);
+    let mut offset = PAGE;
+    let mut previous = None;
+    for len in [0usize, 1, 17, 4096, 4097, 65_535, 262_144] {
+        let data: Vec<_> = (0..len).map(|n| n as u8).collect();
+        let id = store.put(&data).await.unwrap();
+        use std::fmt::Write;
+        let mut suffix = String::new();
+        for byte in Sha256::digest(&data) {
+            write!(suffix, "{byte:02x}").unwrap();
+        }
+        assert_eq!(
+            id.0,
+            format!("j{volume:032x}{offset:016x}{len:08x}{suffix}")
+        );
+        assert_eq!(id.0.len(), 121);
+        assert!(previous.as_ref().is_none_or(|p| p < &id));
+        assert_eq!(store.get(&id).await.unwrap(), data);
+        previous = Some(id);
+        offset += (len.max(1) as u64).next_multiple_of(PAGE);
     }
 }
 

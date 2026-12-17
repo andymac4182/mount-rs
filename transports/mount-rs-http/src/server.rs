@@ -4655,14 +4655,19 @@ fn stream_file(
         let mut position = start;
         // Small ranges should not reserve an entire streaming chunk. Keep the
         // configured bound for large responses and avoid allocating for EOF.
-        let buffer_size = length.min(chunk_size.max(1) as u64) as usize;
-        let mut buffer = vec![0_u8; buffer_size];
+        let buffer_size = chunk_size.max(1) as u64;
+        let mut buffer = Vec::new();
         let mut failure: Option<BoxError> = None;
         let mut last = None;
         while position < end {
-            let wanted = (end - position).min(buffer.len() as u64) as usize;
             if sender.is_closed() || control.closing.load(Ordering::Acquire) != 0 {
                 break;
+            }
+            let wanted = (end - position).min(buffer_size) as usize;
+            // Allocate after the previous send. A short tail should
+            // retain only its own bytes while we wait for close.
+            if buffer.is_empty() || (buffer.len() >= 16 * 1024 && wanted < buffer.len() / 4) {
+                buffer = vec![0_u8; wanted];
             }
             let notified = control.shutdown.notified();
             tokio::pin!(notified);
@@ -4705,9 +4710,17 @@ fn stream_file(
                         last = Some(Bytes::from(std::mem::take(&mut buffer)));
                         break;
                     }
+                    // Pass a full allocation to the socket. A short
+                    // driver read must not keep a mostly empty chunk
+                    // alive in every queue slot.
+                    let frame = if count == buffer.len() {
+                        Bytes::from(std::mem::take(&mut buffer))
+                    } else {
+                        Bytes::copy_from_slice(&buffer[..count])
+                    };
                     if !send_response_frame(
                         &sender,
-                        Ok(Bytes::copy_from_slice(&buffer[..count])),
+                        Ok(frame),
                         &control,
                         progress_timeout,
                         kill.as_ref(),
@@ -5552,16 +5565,27 @@ mod tests {
 
     struct PendingCloseHandle {
         release: Arc<Notify>,
+        read_limit: usize,
+        reads: std::sync::Mutex<Vec<(usize, usize)>>,
     }
 
     #[async_trait::async_trait]
     impl FileHandle for PendingCloseHandle {
         async fn read(
             &self,
-            _buffer: &mut [u8],
-            _position: Option<u64>,
+            buffer: &mut [u8],
+            position: Option<u64>,
         ) -> mount_rs_core::Result<usize> {
-            Ok(0)
+            let pos = position.unwrap_or(0) as usize;
+            self.reads
+                .lock()
+                .unwrap()
+                .push((buffer.as_ptr() as usize, buffer.len()));
+            let n = buffer.len().min(self.read_limit);
+            for (i, b) in buffer.iter_mut().take(n).enumerate() {
+                *b = (pos + i) as u8;
+            }
+            Ok(n)
         }
 
         async fn write(
@@ -5965,6 +5989,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_download_frames_move_the_read_buffer_and_size_the_tail_to_fit() {
+        const CHUNK: usize = 65536;
+        let start = 37;
+        for (limit, len) in [
+            (CHUNK, CHUNK + 1),
+            (CHUNK, 2 * CHUNK),
+            (CHUNK, 3 * CHUNK + 113),
+            (37, 173),
+            (1024, CHUNK + 2),
+        ] {
+            let control = RuntimeControl {
+                background_tasks: Arc::new(AtomicUsize::new(0)),
+                drained: Arc::new(Notify::new()),
+                shutdown: Arc::new(Notify::new()),
+                closing: Arc::new(AtomicUsize::new(0)),
+            };
+            let file = Arc::new(PendingCloseHandle {
+                release: Arc::new(Notify::new()),
+                read_limit: limit,
+                reads: Default::default(),
+            });
+            let guard = FileCloseGuard::new(file.clone(), &control);
+            let mut body = stream_file(
+                guard,
+                start as u64,
+                len as u64,
+                CHUNK,
+                Duration::from_secs(5),
+                None,
+                control,
+            );
+            let mut offset = 0;
+            let mut index = 0;
+            while offset < len {
+                let n = (len - offset).min(limit);
+                if offset + n == len {
+                    // Bytes that complete Content-Length may be sent
+                    // only once close succeeds.
+                    let mut last = Box::pin(body.frame());
+                    assert!(
+                        std::future::poll_fn(|cx| Poll::Ready(last.as_mut().poll(cx).is_pending()))
+                            .await
+                    );
+                    drop(last);
+                    file.release.notify_one();
+                }
+                let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                assert_eq!(frame.len(), n);
+                assert!(
+                    frame
+                        .iter()
+                        .enumerate()
+                        .all(|(i, b)| *b == (start + offset + i) as u8)
+                );
+                let reads = file.reads.lock().unwrap();
+                if limit == CHUNK {
+                    assert_eq!(frame.as_ptr() as usize, reads[index].0);
+                    // With full reads every frame owns exactly its
+                    // data, including the final one-byte range.
+                    assert_eq!(frame.try_into_mut().unwrap().capacity(), n);
+                } else if limit == 1024 && offset + n == len {
+                    assert!(frame.try_into_mut().unwrap().capacity() < 16384);
+                }
+                assert_eq!(reads[index].1, (len - offset).min(CHUNK));
+                index += 1;
+                offset += n;
+            }
+            assert!(body.frame().await.is_none());
+            assert_eq!(file.reads.lock().unwrap().len(), index);
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_handle_cleanup_is_reserved_before_spawn() {
         let background_tasks = Arc::new(AtomicUsize::new(0));
         let drained = Arc::new(Notify::new());
@@ -5978,6 +6075,8 @@ mod tests {
         let guard = FileCloseGuard::new(
             Arc::new(PendingCloseHandle {
                 release: Arc::clone(&release),
+                read_limit: 0,
+                reads: Default::default(),
             }),
             &control,
         );

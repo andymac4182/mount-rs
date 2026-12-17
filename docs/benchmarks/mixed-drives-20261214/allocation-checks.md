@@ -2004,3 +2004,152 @@ a capacity failure. The gain was fewer refusals at the limit.
 Timing was noisy even for a single binary. For example, the build
 with the 412 fix alone ranged from 16,023 to 42,746 requests/s.
 These runs do not establish a throughput gain.
+
+## Download buffers at a frame boundary
+
+A GET previously copied each full intermediate frame into a new
+allocation, then kept the original read buffer for the last frame.
+With a 64 KiB chunk and a 113-byte tail, that last frame held 64 KiB
+until close and delivery.
+
+The new path hands a full buffer to HTTP and sizes the next read after
+sending. A driver can still return less than requested. In that case
+we copy just the returned bytes into the queue and reuse the scratch
+buffer, shrinking large buffers when less than a quarter remains.
+Tests check the buffer addresses during the handoff, reads starting
+at a nonzero offset, one-byte tails, partial reads and the close
+barrier before releasing the final frame.
+
+Four rounds alternated two builds in AB, BA, BA, AB order. A was
+`nativewiredrain` at `972ed0df` and B was `nativeframeafter` with
+only the download change. We used 32 clients, each on its own drive,
+eight rotating paths, 64 KiB storage and HTTP chunks, a 64 KiB reuse
+threshold, paired checkpoints and the 768 KiB cache. Each cycle had
+one PUT, one GET and one DELETE. The 24 completed trials below
+verified 245,760 timed requests, 768 reopens and 4,608 denials.
+These are medians per trial. RSS was recorded after the timed work.
+
+| File per request | Allocated B/request A → B | Sampled peak live MiB A → B | RSS MiB A → B | GET p99 ms A → B |
+| --- | ---: | ---: | ---: | ---: |
+| [64 KiB + 113 B](journal-alloc-frames-edge.csv) | 195,081 → 173,211 | 22.68 → 22.65 | 53.59 → 52.89 | 4.04 → 4.54 |
+| [128 KiB](journal-alloc-frames-two.csv) | 330,075 → 328,918 | 38.92 → 39.08 | 75.45 → 75.82 | 6.73 → 6.18 |
+| [192 KiB + 113 B](journal-alloc-readframes-tailread.csv) | 520,037 → 498,263 | 36.27 → 37.64 | 81.38 → 84.04 | 9.65 → 7.72 |
+
+The two short tails saved about 21.3 KiB per operation averaged over
+all three methods, consistent with saving almost a whole 64 KiB
+allocation per GET. A file that fills both frames saves a copy but
+still requires two full buffers. Neither peak memory nor latency
+improved consistently.
+
+The first two rows ran for 128 cycles per drive with a 2 MiB block
+pack. The last row used 64 cycles with an 8 MiB pack on **both**
+builds. At 2 MiB the first control run completed, then the first
+modified run returned 507 on a PUT to drive 31 in cycle 10. That
+incomplete pair is excluded from the table. Neither build in this
+comparison included the later scan retry from `28772bb6`.
+
+| File | Counters | Allocation sizes | Live samples |
+| --- | --- | --- | --- |
+| 64 KiB + 113 B | [Counts](journal-alloc-frames-edge-counts.csv) | [Sizes](journal-alloc-frames-edge-sizes.csv) | [Live](journal-alloc-frames-edge-live.csv) |
+| 128 KiB | [Counts](journal-alloc-frames-two-counts.csv) | [Sizes](journal-alloc-frames-two-sizes.csv) | [Live](journal-alloc-frames-two-live.csv) |
+| 192 KiB + 113 B | [Counts](journal-alloc-readframes-tailread-counts.csv) | [Sizes](journal-alloc-readframes-tailread-sizes.csv) | [Live](journal-alloc-readframes-tailread-live.csv) |
+
+## Journal block references and reuse scans
+
+Every journal reference occupies 121 bytes. Formatting one field at
+a time kept growing the string. Both reserving the final length and
+encoding directly in a single buffer removed those reallocations.
+The direct encoder writes lower-case hexadecimal digits in the same
+field order. A test compares the complete reference with the old
+format, checks address ordering across uneven lengths and reads the
+blocks back.
+
+A second change lets the page scanner share the namespace with the
+filesystem. It still obtains the revision under the same lock, checks
+selected inode changes and includes unlinked files, open downloads
+and streamed writes. It skips pending access times, which cannot
+change the set of live blocks. The test holds a prior generation
+and a pending time update across the scan.
+
+We isolated both changes on the same instrumented `b02a4b06` base
+(`nativevalidator`). Five rounds rotated each variant through all
+five positions. Each of the [25 trials](journal-alloc-journalids-mixed.csv)
+used 1,000 clients, 36 cycles, eight paths per drive, 128 KiB HTTP
+reads and the usual 4/16/128 KiB mix. The trials verified 2,700,000
+requests, 25,000 reopens and 150,000 cross-drive denials. We resumed
+after a disk space check with the same binary hashes and arguments.
+See the [allocation counts](journal-alloc-journalids-mixed-counts.csv),
+[size groups](journal-alloc-journalids-mixed-sizes.csv) and
+[live samples](journal-alloc-journalids-mixed-live.csv).
+
+| Median | Calls/request | B/request | Sampled peak live MiB | Sampled peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 80.27 | 59,940 | 259.34 | 302.33 | 27,389 | 141.53 |
+| Share namespace (`nativeviewpin`) | 80.06 | 59,884 | 257.30 | 306.77 | 23,454 | 133.96 |
+| Reserve once (`nativeexactid`) | 79.18 | 59,848 | 255.33 | 304.62 | 27,593 | 167.33 |
+| Encode directly (`nativehexid`) | 79.19 | 59,856 | 255.88 | 307.52 | 24,515 | 129.57 |
+| Share and encode directly (`nativebothid`) | 78.98 | 59,849 | 257.20 | 305.20 | 22,327 | 156.90 |
+
+The combined change reduced allocation calls in all five rounds.
+Sharing accounted for about 0.21 fewer calls per request and the
+encoder for another 1.08. The median byte saving was modest and the
+combined build was slower in four rounds. These instrumented runs
+establish a reduction in allocation calls only.
+
+To separate the encoder from request scheduling, a local release
+test passed 256 precomputed digests and varying offsets and sizes
+through each encoder 1,024 times per trial. Each result passed through
+`black_box` and was dropped. The [nine rounds](journal-alloc-encoderns.csv)
+rotated which encoder went first. Encoding directly was faster than
+the old formatting in all nine rounds and faster than reserving once
+in eight. Median ratios within rounds were 4.40× and 2.65×,
+respectively. This measures only construction and disposal of the
+ID. It excludes hashing, storage and HTTP.
+
+## Pack pressure during large reads and writes
+
+We replayed the failed pair independently. One 196,721-byte file
+uses three 16-page blocks plus a single page for its tail. Each page
+is 4 KiB. A drive keeps one marker of that size and normally has
+seven of its eight work paths occupied. Some cycles PUT before
+DELETE, so the drive needs room for **nine** full files and the
+header, even with perfect reuse.
+
+First, at the original 512-page limit, both release builds completed
+[all five pairs](journal-alloc-shortpages.csv) of 64 cycles with no
+client retries. These were `scanreply` at `28772bb6` and
+`nextframe`, which adds both changes above. That covered 61,440
+requests and 320 reopens. These two executables did not log internal
+page misses.
+
+We then added a probe to the journal writer on a failed allocation.
+`roomprior` used the download change on `972ed0df` without the
+one-scan retry. `roomcheck` used `nextframe` with that retry. They
+also differ in scan and ID implementation. Each trial used 32
+private drives. Order reversed every round. Counts below are
+**whole trials completed**. The load generator stops on unexpected
+HTTP status. We claim no verified work from a stopped trial.
+
+| Page cap including header | Cycles/drive | Earlier build | Current candidate | Misses recorded by the server |
+| --- | ---: | ---: | ---: | --- |
+| [393, eight files](journal-alloc-eightpacks.csv) | 64 | 0/6 | 0/6 | [During setup](journal-alloc-eightpacks-misses.csv) |
+| [442, nine files](journal-alloc-ninepacks.csv) | 64 | 0/6 | 0/6 | [At the working set limit](journal-alloc-ninepacks-misses.csv) |
+| [491, ten files](journal-alloc-tenpacks.csv) | 64 | 5/6 | 6/6 | [One stopped trial](journal-alloc-tenpacks-misses.csv) |
+| [512, short](journal-alloc-fragpages.csv) | 64 | 10/10 | 10/10 | None |
+| [512, longer](journal-alloc-fivetwelvepacks.csv) | 384 | 2/4 | 4/4 | [Two stopped trials and a successful retry](journal-alloc-fivetwelvepacks-misses.csv) |
+
+The two longer earlier runs stopped on 507 in cycles 45 and 209.
+The journal had no free ranges and only five pages of unused space
+at the end when a block needed 16. It had written 49 pages since
+the previous scan. The candidate also hit two block allocation
+misses on one drive but finished the trial. A writer can reach the
+cap before the next scan even without fragmentation. The original failure
+had no page trace, so we cannot attribute that specific refusal
+to a particular ordering.
+
+At 442 pages, all recorded misses saw a scan result
+with 36 known blocks and no free pages. This is a pressure case
+where the retry can still fail. A miss describes one attempted
+block allocation. Several can belong to one file and the server
+may retry preparation once. The `failed_at_cycle` value −1 denotes
+a setup refusal.
