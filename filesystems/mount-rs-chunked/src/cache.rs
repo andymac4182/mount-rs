@@ -700,13 +700,17 @@ impl Drop for Sharing<'_> {
 
 impl Index {
     fn reserve_share(&self, len: usize) -> Option<Sharing<'_>> {
+        self.reserve_group(len, 1)
+    }
+
+    fn reserve_group(&self, len: usize, entries: usize) -> Option<Sharing<'_>> {
         // Called only for cacheable puts. Charge at least one slot, even
         // for empty data. One atomic then bounds both bytes and entries.
         let limit = self.max_entries.min(super::MAX_WRITE_PUTS);
         if limit == 0 || self.max_bytes == 0 {
             return None;
         }
-        let charge = len.max(self.max_bytes.div_ceil(limit));
+        let charge = len.max(self.max_bytes.div_ceil(limit).checked_mul(entries)?);
         self.sharing
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(charge)
@@ -984,6 +988,69 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
 }
 #[async_trait]
 impl<B: BlockStore + ?Sized> mount_rs_core::storage::SharedBlockWriter for CachedBlockStore<B> {
+    fn accepts_batches(&self) -> bool {
+        self.backing
+            .shared_writer()
+            .is_some_and(|writer| writer.accepts_batches())
+    }
+
+    async fn try_put_batch(
+        &self,
+        parts: &[mount_rs_core::storage::BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        use mount_rs_core::storage::BlockInput;
+        let Some(writer) = self.backing.shared_writer() else {
+            return Ok(None);
+        };
+        if !(2..=64).contains(&parts.len()) {
+            return Ok(None);
+        }
+        // Share buffers only while the cache can cover every part.
+        // A full cache may still submit the whole group by borrowing
+        // through the provider call and copying on acknowledgement.
+        let sizes = parts.iter().try_fold(0usize, |n, p| {
+            self.cacheable(p.as_ref()).then_some(())?;
+            n.checked_add(p.as_ref().len())
+        });
+        let budget = sizes.and_then(|bytes| self.index.reserve_group(bytes, parts.len()));
+        let stored;
+        let inputs = if budget.is_some() {
+            stored = parts
+                .iter()
+                .map(|p| {
+                    BlockInput::Shared(match p {
+                        BlockInput::Shared(owner) if owner.len() == owner.capacity() => {
+                            Arc::clone(owner)
+                        }
+                        _ => Arc::new(p.as_ref().to_vec()),
+                    })
+                })
+                .collect::<Vec<_>>();
+            &stored[..]
+        } else {
+            parts
+        };
+        let generations = self.front.generations();
+        let Some(ids) = writer.try_put_batch(inputs).await? else {
+            return Ok(None);
+        };
+        if ids.len() != parts.len() {
+            return Err(mount_rs_core::FsError::backend("incomplete block group"));
+        }
+        for (id, part) in ids.iter().zip(inputs) {
+            if !self.cacheable(part.as_ref()) {
+                continue;
+            }
+            let bytes = match part {
+                BlockInput::Shared(owner) if owner.len() == owner.capacity() => Arc::clone(owner),
+                _ => Arc::new(part.as_ref().to_vec()),
+            };
+            self.index
+                .insert(id.clone(), bytes, generations[Front::stripe(id)]);
+        }
+        Ok(Some(ids))
+    }
+
     async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
         // Caller-owned buffers already live through the await. Share
         // only an exact allocation, never a small prefix of a large
@@ -1417,6 +1484,159 @@ mod tests {
         assert_eq!(after.resident_entries, 0);
     }
 
+    #[tokio::test]
+    async fn dense_batches_keep_short_tails_and_never_publish_incomplete_replies() {
+        use crate::{ChunkedFs, ChunkedOptions};
+        use mount_rs_core::{
+            FsDriver,
+            storage::{BlockInput, SharedBlockWriter},
+        };
+        use mount_rs_memory::MemoryMetadataStore;
+
+        #[derive(Default)]
+        struct Recorder {
+            inner: MemoryBlockStore,
+            groups: AtomicUsize,
+            single: AtomicUsize,
+            mode: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl BlockStore for Recorder {
+            fn shared_writer(&self) -> Option<&dyn SharedBlockWriter> {
+                Some(self)
+            }
+            fn durable(&self) -> bool {
+                self.inner.durable()
+            }
+            async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
+                self.single.fetch_add(1, Ordering::Relaxed);
+                self.inner.put(bytes).await
+            }
+            async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
+                self.inner.get(id).await
+            }
+            async fn flush(&self) -> Result<()> {
+                self.inner.flush().await
+            }
+            async fn delete(&self, id: &BlockId) -> Result<()> {
+                self.inner.delete(id).await
+            }
+        }
+
+        #[async_trait]
+        impl SharedBlockWriter for Recorder {
+            fn accepts_batches(&self) -> bool {
+                true
+            }
+            async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+                self.put(bytes).await
+            }
+            async fn try_put_batch(
+                &self,
+                parts: &[BlockInput<'_>],
+            ) -> Result<Option<Vec<BlockId>>> {
+                self.groups.fetch_add(1, Ordering::Relaxed);
+                let mode = self.mode.load(Ordering::Relaxed);
+                if mode == 1 {
+                    return Ok(None);
+                }
+                let mut ids = Vec::new();
+                for part in parts {
+                    ids.push(self.inner.put(part.as_ref()).await?);
+                }
+                if mode == 2 {
+                    ids.pop();
+                }
+                if mode == 3 {
+                    return Err(FsError::new(ErrorCode::Eio));
+                }
+                Ok(Some(ids))
+            }
+        }
+
+        let store = Arc::new(Recorder::default());
+        let cache = CachedBlockStore::from_shared(store.clone(), 256, 64);
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            cache.clone(),
+            ChunkedOptions::fixed("dense", 4).unwrap(),
+        )
+        .await
+        .unwrap();
+        fs.write_file_owned("/file", b"abcdefg".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"abcdefg");
+        fs.write_file("/file", &[8; 256]).await.unwrap();
+        assert_eq!(store.groups.load(Ordering::Relaxed), 2);
+        assert_eq!(store.single.load(Ordering::Relaxed), 0);
+        assert_eq!(fs.read_file("/file").await.unwrap(), vec![8; 256]);
+
+        // One hole or one part past the batch limit takes the old path.
+        fs.write_file("/file", b"abcd\0\0\0\0xy").await.unwrap();
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"abcd\0\0\0\0xy");
+        assert_eq!(store.single.load(Ordering::Relaxed), 2);
+        fs.write_file("/file", &[9; 257]).await.unwrap();
+        assert_eq!(store.groups.load(Ordering::Relaxed), 2);
+        assert_eq!(store.single.load(Ordering::Relaxed), 67);
+
+        store.mode.store(1, Ordering::Relaxed);
+        fs.write_file("/file", b"last good").await.unwrap();
+        assert_eq!(store.single.load(Ordering::Relaxed), 70);
+        for mode in [2, 3] {
+            cache.clear().await;
+            store.mode.store(mode, Ordering::Relaxed);
+            let error = fs.write_file("/file", b"truncated").await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Eio);
+            assert_eq!(cache.stats().await.resident_entries, 0);
+            assert_eq!(fs.read_file("/file").await.unwrap(), b"last good");
+        }
+        assert_eq!(store.single.load(Ordering::Relaxed), 70);
+        assert_eq!(store.groups.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn a_pending_group_reserves_each_slot_and_releases_on_cancellation() {
+        use mount_rs_core::storage::BlockInput;
+        let stall = Arc::new(AtomicBool::new(true));
+        let cache = CachedBlockStore::new(
+            StalledIo {
+                inner: MemoryBlockStore::new(),
+                stall: stall.clone(),
+                resume: Arc::new(tokio::sync::Notify::new()),
+                entered: Arc::new(tokio::sync::Notify::new()),
+            },
+            16,
+            4,
+        );
+        let writer = cache.shared_writer().unwrap();
+        let parts = [
+            BlockInput::Borrowed(b"x"),
+            BlockInput::Borrowed(b"y"),
+            BlockInput::Borrowed(b"zz"),
+        ];
+        let mut pending = writer.try_put_batch(&parts);
+        assert!(
+            futures_lite::future::poll_once(&mut pending)
+                .await
+                .is_none()
+        );
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 12);
+        assert!(cache.index.reserve_group(2, 2).is_none());
+        stall.store(false, Ordering::SeqCst);
+        // The next group must proceed even without a cache reservation.
+        let ids = writer.try_put_batch(&parts).await.unwrap().unwrap();
+        assert_eq!(ids.len(), parts.len());
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 12);
+        drop(pending);
+        assert_eq!(cache.index.sharing.load(Ordering::Relaxed), 0);
+        for (part, id) in parts.iter().zip(&ids) {
+            assert_eq!(cache.get(id).await.unwrap(), part.as_ref());
+        }
+        assert_eq!(cache.stats().await.hits, 3);
+    }
+
     #[test]
     fn shared_write_budget_is_bounded_even_for_empty_blocks_and_large_limits() {
         for (bytes, entries) in [(1, 1), (10, 3), (1 << 20, 1000), (usize::MAX, 16)] {
@@ -1784,6 +2004,17 @@ mod tests {
     }
     #[async_trait]
     impl mount_rs_core::storage::SharedBlockWriter for StalledIo {
+        async fn try_put_batch(
+            &self,
+            parts: &[mount_rs_core::storage::BlockInput<'_>],
+        ) -> Result<Option<Vec<BlockId>>> {
+            let mut ids = Vec::new();
+            for part in parts {
+                ids.push(self.put(part.as_ref()).await?);
+            }
+            Ok(Some(ids))
+        }
+
         async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
             self.put(bytes).await
         }

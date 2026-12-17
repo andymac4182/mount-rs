@@ -1230,6 +1230,47 @@ impl ReplacementBytes<'_> {
         }
     }
 
+    // A short dense replacement can enqueue its whole group before the
+    // first block reaches a sync. Keep the old path for partial edits,
+    // holes, content-defined layouts, and unsupported or larger writes.
+    async fn group(
+        &self,
+        writer: &dyn mount_rs_core::storage::SharedBlockWriter,
+        size: usize,
+        path: &str,
+    ) -> Result<Option<Vec<BlockExtent>>> {
+        let data = self.as_slice();
+        let mut parts = Vec::with_capacity(data.len().div_ceil(size));
+        for bytes in data.chunks(size) {
+            if !bytes.iter().any(|&b| b != 0) {
+                return Ok(None);
+            }
+            parts.push(mount_rs_core::storage::BlockInput::Borrowed(bytes));
+        }
+        let Some(ids) = writer
+            .try_put_batch(&parts)
+            .await
+            .map_err(|e| with_context(e, "block-put", Some(path)))?
+        else {
+            return Ok(None);
+        };
+        if ids.len() != parts.len() {
+            return Err(FsError::backend("incomplete block group"));
+        }
+        let extents = ids
+            .into_iter()
+            .zip(parts)
+            .enumerate()
+            .map(|(n, (block, part))| BlockExtent {
+                file_offset: (n * size) as u64,
+                block,
+                block_offset: 0,
+                length: part.as_ref().len() as u64,
+            })
+            .collect();
+        Ok(Some(extents))
+    }
+
     // Only a dense, complete fixed-size block can use one allocation
     // from the request all the way through to a cached reply.
     async fn prepare<B: BlockStore>(
@@ -1239,24 +1280,35 @@ impl ReplacementBytes<'_> {
         path: &str,
     ) -> Result<FileLayout> {
         let data = self.as_slice();
-        if let Self::Shared(bytes) = self
-            && let Some(limit) = fixed_chunk_size(&layout.chunker)?
-            && data.len() <= limit
-            && let Some(writer) = blocks.shared_writer()
+        if let Some(writer) = blocks.shared_writer()
+            && let Some(size) = fixed_chunk_size(&layout.chunker)?
         {
-            if data.iter().any(|byte| *byte != 0) {
-                let block = writer
-                    .put_shared(bytes)
-                    .await
-                    .map_err(|error| with_context(error, "block-put", Some(path)))?;
-                layout.extents.push(BlockExtent {
-                    file_offset: 0,
-                    block,
-                    block_offset: 0,
-                    length: data.len() as u64,
-                });
+            if data.len() <= size
+                && let Self::Shared(bytes) = self
+            {
+                if data.iter().any(|byte| *byte != 0) {
+                    let block = writer
+                        .put_shared(bytes)
+                        .await
+                        .map_err(|error| with_context(error, "block-put", Some(path)))?;
+                    layout.extents = vec![BlockExtent {
+                        file_offset: 0,
+                        block,
+                        block_offset: 0,
+                        length: data.len() as u64,
+                    }];
+                }
+                return Ok(layout);
             }
-            return Ok(layout);
+            if data.len() > size
+                && data.len() as u64 <= MAX_WRITE_PUT_BYTES
+                && data.len().div_ceil(size) <= MAX_WRITE_PUTS
+                && writer.accepts_batches()
+                && let Some(extents) = Box::pin(self.group(writer, size, path)).await?
+            {
+                layout.extents = extents;
+                return Ok(layout);
+            }
         }
         rewrite_layout(
             blocks,

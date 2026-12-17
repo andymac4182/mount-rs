@@ -1281,6 +1281,23 @@ impl AsRef<[u8]> for SharedBlock {
     }
 }
 
+/// One immutable input to an optional grouped write. Borrowed data
+/// remains valid until the call returns. A store may retain a shared
+/// owner after cancellation, subject to its ordinary queue limits.
+pub enum BlockInput<'a> {
+    Borrowed(&'a [u8]),
+    Shared(std::sync::Arc<Vec<u8>>),
+}
+
+impl AsRef<[u8]> for BlockInput<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
 /// A block store that can share an immutable cache allocation with
 /// its write queue. The same durability, admission and error contracts
 /// apply as for a normal put. A queue retaining a different capacity
@@ -1288,6 +1305,20 @@ impl AsRef<[u8]> for SharedBlock {
 #[async_trait]
 pub trait SharedBlockWriter: Send + Sync {
     async fn put_shared(&self, bytes: &std::sync::Arc<Vec<u8>>) -> Result<BlockId>;
+
+    /// Whether to prepare a batch. Stores may still decline individual
+    /// groups, for example when the total would exceed their byte cap.
+    fn accepts_batches(&self) -> bool {
+        false
+    }
+
+    /// Optionally submit multiple complete blocks together. Return one
+    /// durable ID per input in order, or None before submitting anything
+    /// to let the caller use separate puts. On error some blocks may be
+    /// stored, but callers may not publish a partial response.
+    async fn try_put_batch(&self, _parts: &[BlockInput<'_>]) -> Result<Option<Vec<BlockId>>> {
+        Ok(None)
+    }
 }
 
 #[async_trait]

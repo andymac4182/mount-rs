@@ -65,7 +65,7 @@ impl Tracker {
     pub(super) fn finish(&self, batch: &[Put]) -> Result<()> {
         let mut state = self.lock()?;
         let mut full = false;
-        for put in batch {
+        for put in batch.iter().flat_map(|p| p.submission.parts()) {
             if let Some(id) = &put.id {
                 if let Some(valid) = &mut state.valid {
                     valid.insert(id.clone());

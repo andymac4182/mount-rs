@@ -5,6 +5,7 @@ mod reuse;
 use crate::{MAX_BLOCK_BYTES, PAGE, Volume, disk, invalid, overflow, workers::Workers};
 use async_trait::async_trait;
 use mount_rs_core::park_cell::ParkCell;
+use mount_rs_core::storage::BlockInput;
 use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{BlockId, BlockStore, Namespace, NodeData, NodeMetadata},
@@ -290,7 +291,7 @@ impl Pack {
         }
         let mut end = old;
         let mut wrote = false;
-        for put in puts.iter_mut() {
+        for put in puts.iter_mut().flat_map(|p| p.submission.parts_mut()) {
             put.id = self.write_block(&mut end, &put.bytes, put.digest)?;
             wrote |= put.id.is_some();
         }
@@ -325,13 +326,60 @@ impl std::ops::Deref for Payload {
     }
 }
 
-struct Put {
+struct Part {
     bytes: Payload,
     digest: Option<sha2::digest::Output<Sha256>>,
     id: Option<BlockId>,
-    response: oneshot::Sender<Result<BlockId>>,
+}
+
+enum Submission {
+    One(Part, oneshot::Sender<Result<BlockId>>),
+    Group(Vec<Part>, oneshot::Sender<Result<Vec<BlockId>>>),
+}
+
+impl Submission {
+    fn parts(&self) -> &[Part] {
+        match self {
+            Self::One(part, _) => std::slice::from_ref(part),
+            Self::Group(parts, _) => parts,
+        }
+    }
+
+    fn parts_mut(&mut self) -> &mut [Part] {
+        match self {
+            Self::One(part, _) => std::slice::from_mut(part),
+            Self::Group(parts, _) => parts,
+        }
+    }
+
+    fn finish(self, commit: Result<()>) {
+        let id = |part: Part| part.id.ok_or_else(|| FsError::new(ErrorCode::Enospc));
+        match self {
+            Self::One(part, reply) => {
+                let _ = reply.send(commit.and_then(|()| id(part)));
+            }
+            Self::Group(parts, reply) => {
+                let _ = reply.send(commit.and_then(|()| parts.into_iter().map(id).collect()));
+            }
+        }
+    }
+}
+
+// One permit pair and one completion per submission. Keep both charges
+// through the barrier, even when the waiting request is canceled.
+struct Put {
+    submission: Submission,
     _local: OwnedSemaphorePermit,
     _shared: OwnedSemaphorePermit,
+}
+
+fn grouped(puts: &[Put]) -> bool {
+    puts.len() >= GROUP_SIZE
+        || puts
+            .iter()
+            .map(|p| p.submission.parts().len())
+            .sum::<usize>()
+            >= GROUP_SIZE
 }
 
 #[derive(Default)]
@@ -359,6 +407,78 @@ struct Writer {
 
 #[async_trait]
 impl mount_rs_core::storage::SharedBlockWriter for JournalBlocks {
+    fn accepts_batches(&self) -> bool {
+        true
+    }
+
+    async fn try_put_batch(&self, parts: &[BlockInput<'_>]) -> Result<Option<Vec<BlockId>>> {
+        // Bound both the work and any rounding up to a page per part.
+        // A larger group must not wait on impossible semaphore requests.
+        if !(2..=64).contains(&parts.len()) {
+            return Ok(None);
+        }
+        let mut pages = 0;
+        for part in parts {
+            let len = part.as_ref().len();
+            if len > MAX_BLOCK_BYTES {
+                return Err(FsError::new(ErrorCode::Efbig));
+            }
+            pages += (len.max(1) as u64).div_ceil(PAGE) as u32;
+        }
+        if pages > 8 * 256 {
+            return Ok(None);
+        }
+        let local = self
+            .0
+            .pages
+            .clone()
+            .acquire_many_owned(pages)
+            .await
+            .map_err(|_| invalid("journal queue closed"))?;
+        let shared = self
+            .0
+            .workers
+            .pages
+            .clone()
+            .acquire_many_owned(pages)
+            .await
+            .map_err(|_| invalid("journal workers closed"))?;
+        // The worker sees the entire file group on its first turn.
+        // Parts never hold permits while waiting to admit their siblings.
+        // Under contention overlap at most 256 KiB of hashes with
+        // the previous sync. Leave larger blocks on the worker.
+        let busy = pages <= 64 && self.0.pages.available_permits() < LOCAL_PAGES - pages as usize;
+        let queued = parts
+            .iter()
+            .map(|part| Part {
+                bytes: match part {
+                    BlockInput::Shared(owner) if owner.len() == owner.capacity() => {
+                        Payload::Shared(Arc::clone(owner))
+                    }
+                    _ => Payload::Owned(part.as_ref().to_vec()),
+                },
+                digest: (busy && part.as_ref().len() <= 64 * 1024)
+                    .then(|| Sha256::digest(part.as_ref())),
+                id: None,
+            })
+            .collect();
+        let (tx, rx) = oneshot::channel();
+        self.0.enqueue(Put {
+            submission: Submission::Group(queued, tx),
+            _local: local,
+            _shared: shared,
+        })?;
+        match rx
+            .await
+            .map_err(|_| invalid("journal block worker dropped the request"))?
+        {
+            Err(error) if error.code == ErrorCode::Enospc && self.0.pack.reuse.get().is_some() => {
+                self.0.full(error).await
+            }
+            other => other.map(Some),
+        }
+    }
+
     async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
         self.queue_put(bytes, Some(bytes)).await
     }
@@ -395,17 +515,21 @@ impl JournalBlocks {
             < LOCAL_PAGES - pages as usize - MAX_INLINE_BYTES / PAGE as usize;
         let digest = (busy && bytes.len() <= MAX_INLINE_BYTES).then(|| Sha256::digest(bytes));
         self.0.enqueue(Put {
-            bytes: match owner {
-                // A tiny slice of a large allocation cannot consume
-                // more queue memory than its page permits allow.
-                Some(owner) if owner.capacity() == bytes.len() => {
-                    Payload::Shared(Arc::clone(owner))
-                }
-                _ => Payload::Owned(bytes.to_vec()),
-            },
-            digest,
-            id: None,
-            response,
+            submission: Submission::One(
+                Part {
+                    bytes: match owner {
+                        // A tiny slice of a large allocation cannot consume
+                        // more queue memory than its page permits allow.
+                        Some(owner) if owner.capacity() == bytes.len() => {
+                            Payload::Shared(Arc::clone(owner))
+                        }
+                        _ => Payload::Owned(bytes.to_vec()),
+                    },
+                    digest,
+                    id: None,
+                },
+                response,
+            ),
             _local: local,
             _shared: shared,
         })?;
@@ -452,7 +576,7 @@ impl Writer {
     fn schedule(self: &Arc<Self>, pending: &mut Pending) -> Result<()> {
         pending.scheduled = true;
         let writer = self.clone();
-        let grouped = pending.waiting.len() >= GROUP_SIZE || self.pack.take_batch_turn();
+        let grouped = grouped(&pending.waiting) || self.pack.take_batch_turn();
         if let Err(error) = self.workers.writes.post(grouped, move || writer.turn()) {
             self.pack.failed.store(true, Ordering::Release);
             pending.waiting.clear();
@@ -482,7 +606,7 @@ impl Writer {
     }
 
     // Keep the watch and error out of the ordinary put future.
-    async fn full(&self, error: FsError) -> Result<BlockId> {
+    async fn full<T>(&self, error: FsError) -> Result<T> {
         if let Some(mut done) = self.pending_turn()? {
             let _ = done.changed().await;
             self.pack.healthy()?;
@@ -498,7 +622,7 @@ impl Writer {
         // The first put on a quiet drive starts immediately. Later arrivals
         // can share this turn. Let the next block or metadata job use that
         // information instead of delaying lone writes to form a group.
-        if batch.len() >= GROUP_SIZE {
+        if grouped(&batch) {
             self.pack.batch_turns.store(BATCH_TURNS, Ordering::Relaxed);
         }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -525,10 +649,7 @@ impl Writer {
         drop((drained, idle));
         drop(self);
         for put in batch {
-            let response = result
-                .clone()
-                .and_then(|()| put.id.ok_or_else(|| FsError::new(ErrorCode::Enospc)));
-            let _ = put.response.send(response);
+            put.submission.finish(result.clone());
         }
     }
 }
@@ -728,7 +849,7 @@ async fn cancelled_pressure_waiters_do_not_mask_a_later_append_failure() {
     Arc::get_mut(&mut blocks.0).unwrap().workers = Arc::new(Workers::new(1, 1, 1).unwrap());
     let release = blocks.0.workers.writes.pause();
     let mut put = blocks.put(b"stalled");
-    let full = || Box::pin(blocks.0.full(FsError::new(ErrorCode::Enospc)));
+    let full = || Box::pin(blocks.0.full::<BlockId>(FsError::new(ErrorCode::Enospc)));
     let mut canceled = full();
     let mut waiter = full();
     std::future::poll_fn(|cx| {
@@ -750,6 +871,93 @@ async fn cancelled_pressure_waiters_do_not_mask_a_later_append_failure() {
     assert!(blocks.0.pending.lock().unwrap().drained.is_none());
     blocks.0.workers.writes.run(|| Ok(())).await.unwrap();
     assert_eq!(blocks.0.pages.available_permits(), LOCAL_PAGES);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn one_group_holds_all_page_permits_through_a_single_barrier() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut store) = crate::open(tmp.path().join("v"), None).await.unwrap();
+    Arc::get_mut(&mut store.0).unwrap().workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let writer = store.shared_writer().unwrap();
+    let worker = &store.0.workers;
+    let available = worker.pages.available_permits();
+
+    let mut wide = Vec::with_capacity(3 << 20);
+    wide.push(8);
+    let exact = Arc::new(vec![1; 4097]);
+    let wide = Arc::new(wide);
+    let parts = [
+        BlockInput::Shared(exact.clone()),
+        BlockInput::Borrowed(b""),
+        BlockInput::Shared(wide.clone()),
+    ];
+    let short: Vec<_> = (0..65).map(|_| BlockInput::Borrowed(&b"x"[..])).collect();
+    assert!(writer.try_put_batch(&short).await.unwrap().is_none());
+    let large = vec![0; 4 * 1024 * 1024 + 1];
+    assert!(
+        writer
+            .try_put_batch(&[BlockInput::Borrowed(&large), BlockInput::Borrowed(&large)])
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let release = worker.writes.pause();
+    let mut first = writer.try_put_batch(&parts);
+    let mut canceled = writer.try_put_batch(&parts);
+    std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(canceled.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(canceled);
+    assert_eq!(store.0.pages.available_permits(), LOCAL_PAGES - 8);
+    assert_eq!(worker.pages.available_permits(), available - 8);
+    assert_eq!(Arc::strong_count(&exact), 4);
+    assert_eq!(Arc::strong_count(&wide), 2);
+    assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 0);
+    release.send(()).unwrap();
+    let ids = first.await.unwrap().unwrap();
+    assert_eq!(ids.len(), parts.len());
+    assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 1);
+    for (part, id) in parts.iter().zip(&ids) {
+        assert_eq!(store.get(id).await.unwrap(), part.as_ref());
+    }
+    worker.writes.run(|| Ok(())).await.unwrap();
+    assert_eq!(store.0.pages.available_permits(), LOCAL_PAGES);
+    assert_eq!(worker.pages.available_permits(), available);
+    assert_eq!(Arc::strong_count(&exact), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn no_partial_group_receipt_when_only_a_prefix_fits() {
+    use mount_rs_core::storage::MetadataStore;
+    let tmp = tempfile::tempdir().unwrap();
+    let (metadata, store, reuse) =
+        crate::open_with_reuse(tmp.path().join("v"), Some(3 * PAGE), None, PAGE)
+            .await
+            .unwrap();
+    let lease = metadata
+        .acquire_writer("writer", std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    let old = store.put(b"before").await.unwrap();
+    let writer = store.shared_writer().unwrap();
+    let result = writer
+        .try_put_batch(&[BlockInput::Borrowed(b"fits"), BlockInput::Borrowed(b"over")])
+        .await;
+    assert_eq!(result.unwrap_err().code, ErrorCode::Enospc);
+    assert_eq!(store.get(&old).await.unwrap(), b"before");
+    reuse
+        .reclaimer
+        .apply(&lease, 0, [old.clone()].into_iter().collect())
+        .unwrap();
+    let new = store.put(b"fits now").await.unwrap();
+    assert_eq!(store.get(&new).await.unwrap(), b"fits now");
+    assert_eq!(store.get(&old).await.unwrap(), b"before");
 }
 
 #[cfg(test)]
@@ -816,7 +1024,7 @@ async fn a_cancelled_put_cannot_strand_a_batch_or_hold_back_reads() {
         assert_eq!(pending.waiting.len(), 32);
         for (i, (put, bytes)) in pending.waiting.iter().zip(&payloads).enumerate() {
             let expected = (i >= 4 && bytes.len() <= 65_536).then(|| Sha256::digest(bytes));
-            assert_eq!(put.digest, expected);
+            assert_eq!(put.submission.parts()[0].digest, expected);
         }
     }
     assert_eq!(blocks.0.pack.commits.load(Ordering::Relaxed), 1);

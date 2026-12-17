@@ -2616,3 +2616,130 @@ differ because each pair experienced different load. The median
 paired change in GET rate was −0.50% at 16 KiB and +0.86% at 64
 KiB. We kept the shared owners for their consistent reduction
 in bytes allocated per mixed request.
+
+## Submitting a replacement's blocks together
+
+At `c4f34564` the filesystem could start eight 16 KiB puts for a
+128 KiB file. The journal worker could already be syncing the first
+few blocks before the caller submitted the others. We tested
+submitting all of them in one turn. Each drive and the worker pool
+must first have room for all the pages, including any rounding per
+block. The worker retains these permits even if the caller leaves.
+It replies once after sync, with all block IDs in order or an error.
+The publication step still requires the full response.
+
+The filesystem tries this for a dense replacement with 2–64 fixed
+chunks including any short tail, up to 8 MiB. Sparse files, partial
+edits, unsupported stores and larger writes keep their existing
+paths. Under contention the caller can overlap up to 256 KiB of
+hashing with a previous sync. The block cache can share the queued
+buffers if it has budget for the whole group.
+
+### Where latency changed
+
+We instrumented `inoutmap` and `busycohort` as `cachediag` and
+`cohortdiag`. The [88 runs](journal-alloc-queue-writers-barrier.csv)
+recorded [worker events](journal-alloc-queue-writers-barrier-events.csv)
+and [server timings](journal-alloc-queue-writers-barrier-phases.csv)
+for 344,064 PUTs. Checks covered 123,632 concurrent reads and 944
+files after restarting. All four pairs per row kept the 12-entry
+cache, paired checkpoints and reuse after 64 KiB. The following
+medians use 128 KiB files and 16 KiB blocks. Times are means over
+requests within each trial, then medians over trials, in ms.
+Each PUT still wrote eight blocks.
+
+| Writers and paths | Block syncs/PUT | Path wait ms | Block stage ms | Publish stage ms |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 1.903 → 1.000 | 0.001 → 0.001 | 0.336 → 0.299 | 0.149 → 0.133 |
+| 8 separate | 0.492 → 0.444 | <0.001 → 0.001 | 1.099 → 0.932 | 0.274 → 0.318 |
+| 32 separate | 0.179 → 0.158 | <0.001 → <0.001 | 2.653 → 1.814 | 0.329 → 0.311 |
+| 32 on one path | 2.000 → 1.000 | 8.423 → 8.521 | 0.195 → 0.195 | 0.065 → 0.067 |
+| 32 on one path with four readers | 1.993 → 1.000 | 12.774 → 11.539 | 0.262 → 0.226 | 0.098 → 0.093 |
+
+Independent writers can share a sync, so each can average less
+than one. At 32 writers on separate paths the mean block stage
+fell 0.839 ms. The slowest 1% still showed long stalls. Their
+mean block stage rose from 8.328 to 13.567 ms. At eight writers,
+instrumented p99 rose from 7.21 to 13.21 ms. At 64 KiB chunks
+and 32 independent writers, block syncs per PUT actually rose
+from 0.226 to 0.284, though the block stage fell from 1.651 to
+1.220 ms.
+
+On a shared path a later PUT waits while the current one
+checks conditions, publishes and looks up its ETag. At 32 writers
+the path wait alone took 8.521 of 8.841 ms without readers and
+11.539 of 12.254 ms with readers. Combining block writes leaves
+that serialization in place.
+
+### Release writers and allocation costs
+
+We measured [40 alternating trials](journal-alloc-writers-samebusycohort.csv)
+and [48 more at 16 KiB](journal-alloc-writers-secondsync.csv) with
+the diagnostics disabled. The two builds completed 360,448 PUTs
+and 266,646 overlapping GETs. We checked 832 final files after
+restart. There were 32 persistent writers. Shared-path cases with
+readers used four more connections. Percentages compare the two
+servers within each pair before taking the median.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 12 | 3,636 → 3,753 | +4.14% | 9 | 13.63 → 12.75 | −8.09% |
+| 16 KiB, one with readers | 12 | 2,294 → 2,441 | +5.17% | 9 | 22.05 → 18.59 | −11.42% |
+| 16 KiB, separate | 8 | 5,276 → 7,005 | +38.72% | 8 | 13.64 → 9.88 | −28.00% |
+| 64 KiB, one | 4 | 3,252 → 4,071 | +25.83% | 4 | 20.30 → 12.77 | −36.21% |
+| 64 KiB, one with readers | 4 | 3,040 → 3,183 | +2.32% | 4 | 19.38 → 20.34 | +2.04% |
+| 64 KiB, separate | 4 | 6,445 → 6,867 | +2.62% | 3 | 13.26 → 10.43 | −4.80% |
+
+Throughput improved in all eight 16 KiB separate-path pairs. With
+readers, median paired GET throughput rose 3.90% at 16 KiB and
+fell 2.90% at 64 KiB. The largest paired p99 reduction on one
+path at 64 KiB had only four pairs. That case went the other
+way with diagnostics enabled, from 12.01 to 22.62 ms.
+
+The [allocator trials](journal-alloc-writer-meter-sharedsync.csv)
+and [size groups](journal-alloc-writer-buckets-sharedsync.csv) use
+`nativeinoutmap` and `nativebusycohort`. We verified 106,496 PUTs
+and 1,320 files across 80 trials. As in the previous writer
+comparison, the 32-block case requested reuse at 2 MiB. Files
+were 128 KiB unless specified.
+
+| Writers and paths | Chunk | Pairs | Calls/PUT | Allocated B/PUT | Peak live MiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One | 16 KiB | 4 | 230.61 → 195.02 | 532,481 → 516,807 | 0.69 → 0.71 | 0.50 → 0.47 |
+| One | 64 KiB | 4 | 136.38 → 127.08 | 523,561 → 517,670 | 1.40 → 1.25 | 0.45 → 0.46 |
+| 32 separate | 16 KiB | 6 | 208.44 → 166.83 | 672,395 → 691,267 | 15.13 → 15.69 | 11.88 → 8.44 |
+| 32 separate | 64 KiB | 6 | 118.57 → 112.01 | 644,341 → 639,102 | 16.58 → 14.26 | 8.92 → 7.55 |
+| 32 shared | 16 KiB | 6 | 227.41 → 191.79 | 567,974 → 557,943 | 13.88 → 13.84 | 8.64 → 8.39 |
+| 32 shared | 64 KiB | 6 | 134.16 → 123.94 | 548,042 → 545,728 | 14.21 → 13.99 | 8.14 → 8.45 |
+| 32 separate, 4 KiB files | 64 KiB | 4 | 95.21 → 95.32 | 36,451 → 36,352 | 1.32 → 1.31 | 6.72 → 6.63 |
+| 32 separate, 32 blocks | 4 KiB | 4 | 528.29 → 343.24 | 783,021 → 710,960 | 16.34 → 15.34 | 18.04 → 20.82 |
+
+All 36 multi-block pairs reduced allocation calls. Allocated
+bytes rose in five of six 16 KiB separate-path pairs. Large
+allocations accounted for most of that increase. The median
+per PUT in that size group went from 639,793 to 666,114 bytes.
+The single-block control used almost the same number of calls.
+At 32 blocks per PUT, allocation calls fell 35% but median p99
+rose by 2.78 ms.
+
+### Failure checks for grouped PUTs
+
+When a group could store only a prefix, the journal returned
+a space error. A regression test reads the prior block, runs a
+reuse scan and verifies a subsequent write. Other tests cover
+cancellation during sync, incomplete provider responses, pages
+for empty or misaligned buffers and cache budget exhaustion.
+
+With 32 writers and [no readers](journal-alloc-guards-togetheralone.csv)
+both builds accepted every ordinary replacement, 18,432 in all.
+With [four readers](journal-alloc-guards-togetherread.csv) the two
+servers accepted 9,209 and 9,213 of 9,216 attempts respectively.
+All ten 507 responses occurred with 16 KiB chunks and room for
+only two versions. Every one of 130,833 overlapping GETs matched
+the returned version. The two tests included 192 single-winner
+conditional races, 5,952 refused contenders, 24 interrupted bodies,
+48 intentional space errors and 72 verified restarts.
+
+In [six pairs at 442 pages per drive](journal-alloc-blockbarrier.csv)
+both servers passed all 256 cycles on each of 32 private drives.
+We checked 294,912 mixed operations, 384 reopens and 2,304 denials.
