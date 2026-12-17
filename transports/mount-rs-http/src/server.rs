@@ -1,6 +1,6 @@
 use mount_rs_core::diagnostics::RequestTrace;
 use mount_rs_core::turn_cell::TurnCell;
-use mount_rs_core::turn_gate::{TurnLock, TurnLockGuard};
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +32,7 @@ use mount_rs_observability::extract_headers;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, TcpSocket};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 /// The largest file a `PUT` may upload. Bodies above `max_request_bytes` are
@@ -2772,7 +2772,7 @@ async fn handle_file_write(
     if config.control.closing.load(Ordering::Acquire) != 0 {
         return Err(RequestError::server_closing());
     }
-    let (written, lock) = publish_upload(
+    let (written, version) = publish_upload(
         drive.driver(),
         &path,
         source,
@@ -2787,12 +2787,15 @@ async fn handle_file_write(
         return Ok(empty_response(StatusCode::OK));
     }
     trace.stage("published", format_args!("bytes={written}"));
-    // Read under the lock, so the tag is of this write and not a later one.
-    let etag = match current_state(drive.driver.as_ref(), &path, config).await {
-        Ok(Current::Tagged(etag)) => Some(etag.into_owned()),
-        _ => None,
+    let etag = match version {
+        UploadedVersion::Tagged(tag) => conditional::quoted_content_tag(tag),
+        UploadedVersion::Lookup(_lock) => {
+            match current_state(drive.driver.as_ref(), &path, config).await {
+                Ok(Current::Tagged(etag)) => Some(etag.into_owned()),
+                _ => None,
+            }
+        }
     };
-    drop(lock);
     let payload = serde_json::to_vec(&WritePayload {
         path: &path,
         bytes: written,
@@ -2837,31 +2840,45 @@ impl<'a> Preconditions<'a> {
         }
     }
 
-    /// Take the path's write lock, then check the preconditions. Every
-    /// HTTP write and delete of the path takes it while it publishes, so
-    /// none lands between another's check and its publication.
+    async fn enter(
+        &self,
+        config: &RequestConfig,
+        permits: u32,
+    ) -> Result<SemaphorePermit<'_>, RequestError> {
+        tokio::time::timeout(
+            positive_duration(config.request_timeout),
+            self.target.gate.acquire_many(permits),
+        )
+        .await
+        .map_err(|_| RequestError::request_timeout())?
+        .map_err(|_| RequestError::server_closing())
+    }
+
+    /// Drain any unconditional replacements before checking the
+    /// preconditions. Hold every permit through publication and
+    /// any lookup needed to return this version's ETag.
     async fn lock(
         &self,
         driver: &dyn FsDriver,
         config: &RequestConfig,
-    ) -> Result<TurnLockGuard<'_, ()>, RequestError> {
-        let lock = tokio::time::timeout(
-            positive_duration(config.request_timeout),
-            self.target.gate.lock(),
-        )
-        .await
-        .map_err(|_| RequestError::request_timeout())?;
+    ) -> Result<SemaphorePermit<'_>, RequestError> {
+        let lock = self.enter(config, REPLACEMENTS_PER_PATH).await?;
         self.check(driver, config).await?;
         Ok(lock)
     }
 }
+
+// Bound memory and block writes on a hot path. The semaphore queues
+// requests for all permits fairly with requests for one, so a stream
+// of unconditional replacements cannot starve a conditional request.
+const REPLACEMENTS_PER_PATH: u32 = 4;
 
 /// Only writers to the same drive and path share a publication gate.
 /// The last request drops the gate and its strings, even on cancellation.
 struct WriteTarget {
     drive: String,
     path: String,
-    gate: TurnLock<()>,
+    gate: Semaphore,
 }
 
 #[derive(Default)]
@@ -2885,7 +2902,7 @@ impl WriteBucket {
             let target = Arc::new(WriteTarget {
                 drive: drive.to_owned(),
                 path: path.to_owned(),
-                gate: TurnLock::new(()),
+                gate: Semaphore::new(REPLACEMENTS_PER_PATH as usize),
             });
             entries.push(Arc::downgrade(&target));
             target
@@ -3247,6 +3264,11 @@ async fn reserve_budget(
     }
 }
 
+enum UploadedVersion<'a> {
+    Tagged(String),
+    Lookup(SemaphorePermit<'a>),
+}
+
 /// Publish a received upload. A driver whose `write_file` is atomic does it
 /// in one call when the body was received whole; a driver with a streamed
 /// whole-file write takes the body as it arrives; for any other the bytes go
@@ -3258,11 +3280,30 @@ async fn publish_upload<'a>(
     preconditions: &'a Preconditions<'_>,
     config: &RequestConfig,
     publication: &Publication,
-) -> Result<(usize, TurnLockGuard<'a, ()>), RequestError> {
+) -> Result<(usize, UploadedVersion<'a>), RequestError> {
     if driver.write_file_is_atomic()
         && let UploadSource::Whole(data) = source
     {
         let mut trace = RequestTrace::new("http", "atomic_write");
+        // Only a writer that returns the exact committed tag can
+        // release its place before the response is built.
+        if !conditional::is_conditional(preconditions.headers)
+            && let Some(writer) = driver.tagged_file_writer()
+        {
+            let permits = if writer.overlap_replacements() {
+                1
+            } else {
+                REPLACEMENTS_PER_PATH
+            };
+            let _guard = preconditions.enter(config, permits).await?;
+            trace.stage("locked", format_args!(""));
+            let len = data.len();
+            let tag = publication
+                .submit(config, writer.write_file_tagged(path, data))
+                .await?;
+            trace.finish(format_args!("bytes={len}"));
+            return Ok((len, UploadedVersion::Tagged(tag)));
+        }
         let lock = preconditions.lock(driver.as_ref(), config).await?;
         trace.stage("locked", format_args!(""));
         let len = data.len();
@@ -3270,7 +3311,7 @@ async fn publish_upload<'a>(
             .submit(config, driver.write_file_owned(path, data))
             .await?;
         trace.finish(format_args!("bytes={len}"));
-        return Ok((len, lock));
+        return Ok((len, UploadedVersion::Lookup(lock)));
     }
     // A staged upload owns a stream, a temporary file or several
     // pending handle operations. Reserve their space only on this path.
@@ -3283,6 +3324,7 @@ async fn publish_upload<'a>(
         publication,
     ))
     .await
+    .map(|(len, lock)| (len, UploadedVersion::Lookup(lock)))
 }
 
 async fn publish_staged<'a>(
@@ -3292,7 +3334,7 @@ async fn publish_staged<'a>(
     preconditions: &'a Preconditions<'_>,
     config: &RequestConfig,
     publication: &Publication,
-) -> Result<(usize, TurnLockGuard<'a, ()>), RequestError> {
+) -> Result<(usize, SemaphorePermit<'a>), RequestError> {
     let existing = match bounded(config, driver.lstat(path)).await {
         Ok(stats) => Some(stats),
         Err(RequestError::Fs(error)) if error.code == ErrorCode::Enoent => None,
@@ -4982,18 +5024,180 @@ mod tests {
     }
     use mount_rs_memfs::MemoryFs;
 
+    #[tokio::test]
+    async fn overlapping_puts_return_their_own_tags_and_drain_before_a_condition_check() {
+        use mount_rs_core::{Capabilities, DirEntry, Result, driver::TaggedFileWriter};
+        use std::task::Waker;
+        struct Writes {
+            base: MemoryFs,
+            entered: AtomicUsize,
+            published: AtomicUsize,
+            lookups: AtomicUsize,
+            release: Semaphore,
+            overlap: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl TaggedFileWriter for Writes {
+            fn overlap_replacements(&self) -> bool {
+                self.overlap.load(Ordering::SeqCst)
+            }
+            async fn write_file_tagged(&self, _: &str, data: Vec<u8>) -> Result<String> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                self.release.acquire().await.unwrap().forget();
+                self.published.store(usize::from(data[0]), Ordering::SeqCst);
+                // Let another publication occur before returning the tag.
+                tokio::task::yield_now().await;
+                Ok(data[0].to_string())
+            }
+        }
+        #[async_trait::async_trait]
+        impl FsDriver for Writes {
+            fn capabilities(&self) -> Capabilities {
+                self.base.capabilities()
+            }
+            async fn stat(&self, path: &str) -> Result<Stats> {
+                self.base.stat(path).await
+            }
+            async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
+                self.base.readdir(path).await
+            }
+            async fn open(
+                &self,
+                path: &str,
+                flags: &str,
+                mode: u32,
+            ) -> Result<Arc<dyn FileHandle>> {
+                self.base.open(path, flags, mode).await
+            }
+            fn write_file_is_atomic(&self) -> bool {
+                true
+            }
+            fn tagged_file_writer(&self) -> Option<&dyn TaggedFileWriter> {
+                Some(self)
+            }
+            async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                let value = self.published.load(Ordering::SeqCst);
+                Ok((self.stat(path).await?, Some(value.to_string())))
+            }
+            async fn write_file(&self, _: &str, _: &[u8]) -> Result<()> {
+                panic!("an invalidated conditional write was published")
+            }
+        }
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let writer = Arc::new(Writes {
+            base: MemoryFs::empty(),
+            entered: 0.into(),
+            published: 0.into(),
+            lookups: 0.into(),
+            release: Semaphore::new(0),
+            overlap: true.into(),
+        });
+        writer.base.write_file("/file", b"0").await.unwrap();
+        let drive = DriveConfig::new("concurrent-tags", writer.clone(), "test-token").unwrap();
+        let put = |value: u8, conditional: bool| {
+            let mut request = Request::put("/file").header(header::CONTENT_LENGTH, "1");
+            if conditional {
+                request = request.header(header::IF_MATCH, "\"0\"");
+            }
+            let (parts, body) = request
+                .body(full_body(Bytes::from(vec![value])))
+                .unwrap()
+                .into_parts();
+            let d = &drive;
+            let config = &server.state.config;
+            Box::pin(async move {
+                handle_file(
+                    parts,
+                    body,
+                    d,
+                    "/file".into(),
+                    config,
+                    Some(&Publication::default()),
+                )
+                .await
+            })
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let n = REPLACEMENTS_PER_PATH as usize;
+        let mut pending: Vec<_> = (1..=n).map(|i| put(i as u8, false)).collect();
+        for x in &mut pending {
+            assert!(x.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(writer.entered.load(Ordering::SeqCst), n);
+        let mut check = put(101, true);
+        assert!(check.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(writer.lookups.load(Ordering::SeqCst), 1);
+        let mut later = put(102, false);
+        assert!(later.as_mut().poll(&mut cx).is_pending());
+        // Let every replacement commit while holding all the replies.
+        writer.release.add_permits(n);
+        for x in &mut pending {
+            assert!(x.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(writer.published.load(Ordering::SeqCst), n);
+        for (i, mut x) in pending.into_iter().enumerate() {
+            assert!(check.as_mut().poll(&mut cx).is_pending());
+            assert!(later.as_mut().poll(&mut cx).is_pending());
+            let Poll::Ready(Ok(reply)) = x.as_mut().poll(&mut cx) else {
+                panic!("expected completed PUT")
+            };
+            assert_eq!(reply.headers()[header::ETAG], format!("\"{}\"", i + 1));
+        }
+        assert_eq!(writer.entered.load(Ordering::SeqCst), n);
+        assert_eq!(writer.lookups.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            check.as_mut().poll(&mut cx),
+            Poll::Ready(Err(RequestError::Client {
+                status: StatusCode::PRECONDITION_FAILED,
+                ..
+            }))
+        ));
+        assert_eq!(writer.lookups.load(Ordering::SeqCst), 2);
+        writer.release.add_permits(1);
+        assert_eq!(later.await.unwrap().headers()[header::ETAG], "\"102\"");
+        // The same writer can report a tag but ask to serialize
+        // replacements, for example on a drive with a small quota.
+        writer.overlap.store(false, Ordering::SeqCst);
+        let mut first = put(103, false);
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        let mut abandoned = put(104, false);
+        assert!(abandoned.as_mut().poll(&mut cx).is_pending());
+        let mut next = put(105, false);
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(writer.entered.load(Ordering::SeqCst), n + 2);
+        drop(abandoned);
+        writer.release.add_permits(2);
+        assert_eq!(first.await.unwrap().headers()[header::ETAG], "\"103\"");
+        assert_eq!(next.await.unwrap().headers()[header::ETAG], "\"105\"");
+        assert_eq!(writer.entered.load(Ordering::SeqCst), n + 3);
+        assert_eq!(writer.lookups.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn colliding_paths_only_share_the_lookup_bucket() {
         let bucket = WriteBucket::default();
         let first = bucket.target("files", "/a");
-        let held = first.gate.try_lock().unwrap();
+        let held = first.gate.try_acquire_many(REPLACEMENTS_PER_PATH).unwrap();
         let same = bucket.target("files", "/a");
-        assert!(same.gate.try_lock().is_none());
-        assert!(bucket.target("files", "/b").gate.try_lock().is_some());
-        assert!(bucket.target("other", "/a").gate.try_lock().is_some());
+        assert!(same.gate.try_acquire_many(REPLACEMENTS_PER_PATH).is_err());
+        assert!(
+            bucket
+                .target("files", "/b")
+                .gate
+                .try_acquire_many(REPLACEMENTS_PER_PATH)
+                .is_ok()
+        );
+        assert!(
+            bucket
+                .target("other", "/a")
+                .gate
+                .try_acquire_many(REPLACEMENTS_PER_PATH)
+                .is_ok()
+        );
         drop(held);
         drop(first);
-        assert!(same.gate.try_lock().is_some());
+        assert!(same.gate.try_acquire_many(REPLACEMENTS_PER_PATH).is_ok());
         let weak = Arc::downgrade(&same);
         drop(same);
         assert!(weak.upgrade().is_none());

@@ -29,21 +29,27 @@ pub(crate) enum Outcome {
 /// where it has one, so the tag changes exactly when the bytes do, or else
 /// one made from the metadata that changes when they are written.
 pub(crate) fn entity_tag(stats: &Stats, content: Option<String>) -> String {
-    match content {
-        Some(mut tag) if usable(&tag) => {
-            // Reuse an owned tag for the response. A driver can return
-            // a short string with a much larger backing allocation.
-            tag.reserve_exact(2);
-            tag.insert(0, '"');
-            tag.push('"');
-            tag.shrink_to_fit();
-            tag
-        }
-        _ => format!(
+    content.and_then(quoted_content_tag).unwrap_or_else(|| {
+        format!(
             "\"m{:x}-{:x}-{:x}-{:x}-{:x}\"",
             stats.dev, stats.ino, stats.size, stats.mtime_ms, stats.ctime_ms
-        ),
+        )
+    })
+}
+
+/// Quote the tag supplied with a particular committed version. A
+/// fresh lookup might already describe a different write.
+pub(crate) fn quoted_content_tag(mut tag: String) -> Option<String> {
+    if !usable(&tag) {
+        return None;
     }
+    // Reuse an owned tag for the response. A driver can return
+    // a short string with a much larger backing allocation.
+    tag.reserve_exact(2);
+    tag.insert(0, '"');
+    tag.push('"');
+    tag.shrink_to_fit();
+    Some(tag)
 }
 
 /// A tag a driver gave that fits in a quoted entity tag unchanged.

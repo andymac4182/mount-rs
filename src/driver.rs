@@ -260,6 +260,25 @@ pub struct CachedFileSnapshot {
     pub bytes: Vec<crate::storage::SharedBlock>,
 }
 
+/// Atomic whole-file replacements with a version-specific receipt.
+/// A successful call returns the opaque, unquoted content tag for
+/// exactly the bytes this call committed, even if a later replacement
+/// is visible by the time the caller receives the reply.
+#[async_trait]
+pub trait TaggedFileWriter: Send + Sync {
+    /// Whether a caller may overlap unconditional replacements of
+    /// one path. Keep them serialized by default, for example if
+    /// the drive may have space for only one replacement at a time.
+    fn overlap_replacements(&self) -> bool {
+        false
+    }
+
+    /// Follow the same rules as [`FsDriver::write_file_owned`]. The
+    /// returned tag must agree with [`FsDriver::content_tag`] for
+    /// this version. A lookup after publication is insufficient.
+    async fn write_file_tagged(&self, path: &str, data: Vec<u8>) -> Result<String>;
+}
+
 /// The async filesystem driver contract shared by every backend.
 #[async_trait]
 pub trait FsDriver: Send + Sync {
@@ -302,6 +321,13 @@ pub trait FsDriver: Send + Sync {
     /// Wrappers must forward this to the driver they wrap.
     fn write_file_is_atomic(&self) -> bool {
         false
+    }
+
+    /// Optional support for returning the committed content tag.
+    /// Wrappers that change permissions, limits or tags must enforce
+    /// those same rules here or leave this disabled.
+    fn tagged_file_writer(&self) -> Option<&dyn TaggedFileWriter> {
+        None
     }
 
     /// Begin replacing the regular file at `path` (created if absent) with

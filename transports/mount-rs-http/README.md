@@ -342,10 +342,12 @@ refusal without being asked to send the body. With no `Expect` header
 the HTTP/1 listener reads and discards up to 64 MiB or 5 seconds of the
 refused upload so clients that finish sending before reading the reply
 can receive it. Beyond those limits the connection can still close early.
-Checking and publishing are one step with respect to every other `PUT` and
-`DELETE` of the path through the HTTP API, so of several writes made with
-`If-Match` and the same tag exactly one succeeds. Writers that reach the
-drive another way, such as a mount, are not covered.
+The final condition check and publication hold exclusive access
+against other HTTP PUTs and DELETEs of the same drive ID and path
+in this server. Once a replacement changes the tag, a following
+request with only the old tag in `If-Match` gets `412`. Two names for
+one inode can use different locks. Writers that reach the drive
+through a mount are outside this HTTP guarantee.
 
 **One version per file GET.** On the chunked split store, MemoryFs and
 its persisted wrappers, the server selects one version before
@@ -439,8 +441,12 @@ a link can leave an empty file or a prefix of the new data.
 - **Concurrent PUTs.** Two overlapping `PUT`s to one path leave exactly one of
   the two bodies, never a mix. Without preconditions, which one is not
   defined. With `If-Match`, only a write based on the current tag succeeds.
-  Publication locks are specific to the drive and path. Writes to different
-  paths can still queue for upload memory or at the storage provider. See
+  An [uncapped write-through journal](../../docs/local-journal.md#concurrent-http-replacements)
+  can prepare four unconditional buffered PUTs on one path together.
+  Each successful reply gives the tag of the version that request
+  published. Reply order does not establish which version is current.
+  Writes to different paths can still queue for upload memory or
+  at the storage provider. See
   the [concurrent write measurements](../../docs/request-performance.md#buffered-http-writes-sharing-one-drive).
 - **Parents.** The parent directory must exist (`404 ENOENT` otherwise). Use
   `mkdir` with `recursive: true` first.

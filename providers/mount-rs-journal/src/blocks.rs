@@ -55,10 +55,13 @@ pub(crate) struct Pack {
     directory: Arc<disk::Directory>,
     file: File,
     pub volume: Volume,
+    // All references in a pack must use this exact canonical prefix.
+    prefix: [u8; 33],
     // Actual end of acknowledged data, excluding padding after the last
     // extent. Only the single active append turn advances this counter.
     end: AtomicU64,
     limit: u64,
+    allow_overlap: bool,
     reuse: OnceLock<reuse::Tracker>,
     // Scheduling only. Every batch still owns the sole append turn.
     batch_turns: AtomicU8,
@@ -74,6 +77,15 @@ struct Address {
 
 fn bad_id() -> FsError {
     invalid("invalid local journal block reference")
+}
+
+// Only after validating lower-case hex. The low nibble is the
+// digit, or 1..=6 for a..=f. Only letters set bit 6, so add 9.
+fn hex_value(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0, |acc, &b| {
+        let digit = (b & 15) + 9 * (b >> 6);
+        (acc << 4) | u64::from(digit)
+    })
 }
 
 impl Pack {
@@ -105,11 +117,15 @@ impl Pack {
         let end = file.metadata().map_err(disk::io)?.len();
         let mut volume = [0; 16];
         volume.copy_from_slice(&page[8..24]);
+        let mut prefix = [b'j'; 33];
+        encode_hex(&mut prefix[1..], &volume);
         Ok(Self {
             directory,
             file,
             volume,
+            prefix,
             end: AtomicU64::new(end),
+            allow_overlap: limit.is_none(),
             limit: limit.unwrap_or(u64::MAX).min(i64::MAX as u64),
             reuse: OnceLock::new(),
             batch_turns: AtomicU8::new(0),
@@ -139,18 +155,21 @@ impl Pack {
     fn address(&self, id: &BlockId) -> Result<Address> {
         let s = &id.0;
         if s.len() != ID_LEN
-            || !s.starts_with('j')
-            || !s.as_bytes()[1..]
+            || !s.as_bytes().starts_with(&self.prefix)
+            || !s.as_bytes()[33..]
                 .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+                // Check the fixed-length field in one pass without
+                // branching on every digit of a random SHA-256 digest.
+                .fold(true, |valid, b| {
+                    valid & (b.is_ascii_digit() | (b'a'..=b'f').contains(b))
+                })
         {
             return Err(bad_id());
         }
-        let volume = u128::from_str_radix(&s[1..33], 16).map_err(|_| bad_id())?;
-        let at = u64::from_str_radix(&s[33..49], 16).map_err(|_| bad_id())?;
-        let len = usize::from_str_radix(&s[49..57], 16).map_err(|_| bad_id())?;
-        if volume.to_be_bytes() != self.volume
-            || len > MAX_BLOCK_BYTES
+
+        let at = hex_value(&s.as_bytes()[33..49]);
+        let len = hex_value(&s.as_bytes()[49..57]) as usize;
+        if len > MAX_BLOCK_BYTES
             || at < PAGE
             || !at.is_multiple_of(PAGE)
             || at
@@ -407,6 +426,12 @@ struct Writer {
 
 #[async_trait]
 impl mount_rs_core::storage::SharedBlockWriter for JournalBlocks {
+    fn overlap_replacements(&self) -> bool {
+        // A configured pack limit can leave room for just one
+        // replacement. Only use the parallel path without that limit.
+        self.0.pack.allow_overlap
+    }
+
     fn accepts_batches(&self) -> bool {
         true
     }
@@ -695,6 +720,49 @@ impl BlockStore for JournalBlocks {
 
     async fn delete(&self, _: &BlockId) -> Result<()> {
         Err(FsError::enotsup("delete from journal block file"))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn journal_addresses_require_the_exact_volume_and_canonical_digits() {
+    let root = tempfile::tempdir().unwrap();
+    let (_, store) = crate::open(root.path().join("v"), None).await.unwrap();
+    let pack = &store.0.pack;
+    let id = store.put(&[0xa5; 31]).await.unwrap();
+    assert_eq!(pack.address(&id).unwrap().at, PAGE);
+    for index in 0..ID_LEN {
+        // Every position must reject a non-digit, including the checksum.
+        for byte in ["+", ":", "A", "G", "_", "g"] {
+            let mut altered = id.clone();
+            altered.0.replace_range(index..index + 1, byte);
+            assert!(pack.address(&altered).is_err());
+        }
+    }
+    for start in [0, 1, 32, 33, 48, 49, 56, 57, ID_LEN - 2] {
+        // A byte boundary between fields can fall inside a UTF-8 scalar.
+        let mut altered = id.clone();
+        altered.0.replace_range(start..start + 2, "λ");
+        assert!(pack.address(&altered).is_err());
+    }
+    let mut other = pack.volume;
+    other[15] ^= 1;
+    let digest = Sha256::digest([0xa5; 31]);
+    assert!(pack.address(&block_id(other, PAGE, 31, &digest)).is_err());
+    for (at, len) in [
+        (0, 0),
+        (PAGE - 1, 1),
+        (PAGE + 1, 1),
+        (PAGE, 32),
+        (!(PAGE - 1), 31),
+    ] {
+        assert!(
+            pack.address(&block_id(pack.volume, at, len, &digest))
+                .is_err()
+        );
+    }
+    for bad in [String::new(), id.0[1..].to_owned(), format!("{}0", id.0)] {
+        assert!(pack.address(&BlockId(bad)).is_err());
     }
 }
 

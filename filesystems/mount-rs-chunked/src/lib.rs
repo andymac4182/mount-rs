@@ -307,7 +307,7 @@ struct RuntimeState {
     // Shared so a structural publish takes a pointer, not a copy, under the
     // state cell; a writer copies only while a publish still holds the old map.
     inode_revisions: Arc<BTreeMap<InodeId, u64>>,
-    selected_inodes: HashMap<InodeId, Arc<NodeMetadata>>,
+    selected_inodes: HashMap<InodeId, NodeSnapshot>,
     /// Local operation generation, incremented for every staged mutation.
     revision: u64,
     /// Provider CAS revision; local generations must never be used for fencing.
@@ -349,12 +349,10 @@ impl std::ops::Deref for NamespaceRef {
 
 enum ReadLayoutSnapshot {
     Pinned(NodeSnapshot),
-    Selected(Arc<NodeMetadata>),
     SharedNamespace {
         namespace: NamespaceRef,
         inode: InodeId,
     },
-    Owned(FileLayout),
 }
 
 impl ReadLayoutSnapshot {
@@ -364,11 +362,6 @@ impl ReadLayoutSnapshot {
                 NodeData::File(layout) => Ok(layout),
                 _ => Err(FsError::backend("download inode is not a file")),
             },
-            Self::Selected(node) => match &node.data {
-                NodeData::File(layout) => Ok(layout),
-                _ => Err(FsError::backend("captured inode is not a file")),
-            },
-            Self::Owned(layout) => Ok(layout),
             Self::SharedNamespace { namespace, inode } => {
                 match namespace.nodes.get(inode).map(|node| &node.data) {
                     Some(NodeData::File(layout)) => Ok(layout),
@@ -1134,22 +1127,8 @@ impl HandleVersion {
         stats
     }
 
-    fn metadata(&self) -> NodeMetadata {
-        NodeMetadata {
-            stats: self.stats(),
-            data: self.leaf.data.clone(),
-        }
-    }
-
     fn replace(&mut self, layout: FileLayout, size: u64, concurrent: bool) -> Result<()> {
-        let mut stats = self.stats();
-        set_file_size(&mut stats, size);
-        touch_modified(&mut stats, concurrent)?;
-        *self = NodeMetadata {
-            stats,
-            data: NodeData::File(layout),
-        }
-        .into();
+        *self = file_after_write(self.stats(), layout, size, concurrent)?.into();
         Ok(())
     }
 }
@@ -1197,7 +1176,7 @@ impl Orphans {
         }
     }
 
-    fn insert_if_absent(&mut self, inode: InodeId, node: NodeMetadata) {
+    fn insert_if_absent(&mut self, inode: InodeId, node: impl Into<HandleVersion>) {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.nodes.entry(inode) {
             entry.insert(node.into());
             self.added(inode);
@@ -1329,8 +1308,8 @@ fn retain_open_detached(state: &mut StateGuard<'_>, next: &Namespace) {
             state
                 .selected_inodes
                 .get(&inode)
-                .map(|node| (**node).clone())
-                .or_else(|| state.namespace.nodes.get(&inode).cloned())
+                .cloned()
+                .or_else(|| state.namespace.nodes.snapshot_node(&inode))
                 .map(|node| (inode, node))
         })
         .collect();
@@ -3292,11 +3271,7 @@ where
             }
             (
                 Arc::clone(&state.namespace),
-                state
-                    .selected_inodes
-                    .iter()
-                    .map(|(inode, node)| (*inode, Arc::clone(node)))
-                    .collect::<Vec<_>>(),
+                state.selected_inodes.values().cloned().collect::<Vec<_>>(),
                 state
                     .pending_atime
                     .iter()
@@ -3311,30 +3286,31 @@ where
         // Full snapshots are reserved for namespace operations. Fold selected
         // inode acknowledgements into that candidate without copying the
         // namespace on ordinary handle reads or writes.
-        for (inode, node) in selected {
-            if namespace.nodes.contains_key(&inode) {
-                namespace.nodes.insert(inode, (*node).clone());
-            }
+        for node in selected {
+            namespace.nodes.replace_from_snapshot(node);
         }
         Ok((namespace, revision, SnapshotAtimes(atimes)))
     }
 
-    fn node_snapshot(
+    /// Pin the size and contents for block I/O. The second result
+    /// identifies an unlinked handle. Its link count and timestamps
+    /// live separately, so always use current attributes at commit.
+    fn handle_contents(
         &self,
         namespace: &Namespace,
         inode: InodeId,
         syscall: &str,
         path: &str,
-    ) -> Result<(NodeMetadata, bool)> {
+    ) -> Result<(NodeSnapshot, bool)> {
         self.require_inode_authority(namespace, inode)?;
-        if let Some(node) = namespace.nodes.get(&inode) {
-            return Ok((node.clone(), false));
+        if let Some(node) = namespace.nodes.snapshot_node(&inode) {
+            return Ok((node, false));
         }
         let state = self.lock_state()?;
         state
             .orphans
             .get(&inode)
-            .map(|node| (node.metadata(), true))
+            .map(|node| (node.leaf.clone(), true))
             .ok_or_else(|| error_with_path(ErrorCode::Estale, syscall, path))
     }
 
@@ -3459,6 +3435,10 @@ where
         };
         self.check_inode_runtime()?;
         if let Some(loaded) = loaded {
+            // A snapshot carries its own key. Never overlay another inode.
+            if loaded.node.stats.ino != inode {
+                return Err(self.fail_closed(FsError::backend("selected inode identity changed")));
+            }
             if loaded.version.structural_generation != self.lock_state()?.persisted_revision {
                 self.refresh_concurrent_namespace().await?;
                 // The structural snapshot may have crossed another inode write.
@@ -3472,7 +3452,7 @@ where
                     .ok_or_else(|| FsError::new(ErrorCode::Eoverflow))?;
             }
             Arc::make_mut(&mut state.inode_revisions).insert(inode, loaded.version.inode_revision);
-            state.selected_inodes.insert(inode, Arc::new(loaded.node));
+            state.selected_inodes.insert(inode, loaded.node.into());
         }
         Ok(())
     }
@@ -3583,7 +3563,7 @@ where
                     .write_at_serial(inode, path, buffer, position, append)
                     .await;
             };
-            let layout = write_layout(&original, path)?;
+            let layout = file_layout(&original, "write", path)?;
             let start = if append {
                 original.stats.size
             } else {
@@ -3609,12 +3589,7 @@ where
             )
             .await?;
             self.flush_mutation_blocks().await?;
-            let mut node = NodeMetadata {
-                stats: original.stats.clone(),
-                data: NodeData::File(layout),
-            };
-            set_file_size(&mut node.stats, size);
-            touch_modified(&mut node.stats, true)?;
+            let node = file_after_write(original.stats.clone(), layout, size, true)?;
             let _gate = self.inner.gate.lock().await;
             self.check_inode_runtime()?;
             let backing = self
@@ -3657,7 +3632,7 @@ where
                     .checked_add(1)
                     .ok_or_else(|| FsError::new(ErrorCode::Eoverflow))?;
                 Arc::make_mut(&mut state.inode_revisions).insert(inode, version.inode_revision);
-                state.selected_inodes.insert(inode, Arc::new(node));
+                state.selected_inodes.insert(inode, node.into());
             }
             publication.disarm();
             return Ok((buffer.len(), end));
@@ -3712,7 +3687,7 @@ where
                 .checked_add(1)
                 .ok_or_else(|| FsError::new(ErrorCode::Eoverflow))?;
             Arc::make_mut(&mut state.inode_revisions).insert(inode, version.inode_revision);
-            state.selected_inodes.insert(inode, Arc::new(node));
+            state.selected_inodes.insert(inode, node.into());
         }
         publication.disarm();
         Ok(())
@@ -3813,10 +3788,7 @@ where
                 rewrite_layout(&self.inner.blocks, &empty, 0, 0, data, size, path).await?
             };
             self.flush_mutation_blocks().await?;
-            let mut node = (*original).clone();
-            node.data = NodeData::File(layout);
-            set_file_size(&mut node.stats, size);
-            touch_modified(&mut node.stats, true)?;
+            let node = file_after_write(original.stats.clone(), layout, size, true)?;
             let _gate = self.inner.gate.lock().await;
             match self.publish_selected_node(inode, expected, node).await {
                 Ok(()) => return Ok(true),
@@ -3868,10 +3840,10 @@ where
             if selected.is_none() && self.lock_state()?.persisted_revision != generation {
                 continue;
             }
-            let (mut node, expected) = {
+            let (current, expected) = {
                 let state = self.lock_state()?;
                 if let Some(node) = state.orphans.get(&inode) {
-                    (node.metadata(), None)
+                    (node.clone(), None)
                 } else {
                     let node = state
                         .selected_inodes
@@ -3882,7 +3854,7 @@ where
                         .get(&inode)
                         .ok_or_else(|| FsError::new(ErrorCode::Eio))?;
                     (
-                        (**node).clone(),
+                        HandleVersion::from(node.clone()),
                         Some(InodeVersion {
                             structural_generation: state.persisted_revision,
                             inode_revision: revision,
@@ -3890,31 +3862,13 @@ where
                     )
                 }
             };
-            let layout = match &mut node.data {
-                NodeData::File(layout) => layout,
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, syscall, path));
-                }
-                NodeData::Special => {
-                    return Err(error_with_path(
-                        if selected.is_some() {
-                            ErrorCode::Enxio
-                        } else {
-                            ErrorCode::Einval
-                        },
-                        syscall,
-                        path,
-                    ));
-                }
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, syscall, path));
-                }
+            let special = if selected.is_some() {
+                ErrorCode::Enxio
+            } else {
+                ErrorCode::Einval
             };
-            if length < node.stats.size {
-                trim_extents(&mut layout.extents, length)?;
-            }
-            set_file_size(&mut node.stats, length);
-            touch_modified(&mut node.stats, true)?;
+            let layout = resized_layout(&current.leaf, length, syscall, path, special)?;
+            let node = file_after_write(current.stats(), layout, length, true)?;
             let Some(expected) = expected else {
                 self.lock_state()?.orphans.insert(inode, node);
                 return Ok(());
@@ -4169,10 +4123,8 @@ where
         }
         let _profile = Span::new(Event::Snapshot).units(state.namespace.nodes.len() as u64);
         let mut namespace = state.namespace.as_ref().clone();
-        for (inode, node) in &state.selected_inodes {
-            if namespace.nodes.contains_key(inode) {
-                namespace.nodes.insert(*inode, (**node).clone());
-            }
+        for node in state.selected_inodes.values() {
+            namespace.nodes.replace_from_snapshot(node.clone());
         }
         Ok((Arc::new(namespace), state.revision))
     }
@@ -5125,7 +5077,12 @@ where
                 .read_at_exclusive(inode, path, buffer, position, version)
                 .await;
         }
-        let (layout, original, orphan, size, count) = {
+        // Both shared ownership modes refresh around block I/O.
+        // Neither records access times. Keep the refreshed namespace
+        // alive until the second check, or pin just the chosen version
+        // for a download, delegated read or selected inode.
+        debug_assert!(self.inner.options.concurrent_writes);
+        let (layout, size) = {
             let gate_profile = Span::new(Event::GateWait);
             let _gate = self.inner.gate.lock().await;
             drop(gate_profile);
@@ -5134,51 +5091,27 @@ where
             } else {
                 self.ensure_operation_lease().await?;
             }
-            let (layout, original, orphan, size) = if let Some(version) = version {
+            let pinned = |node: NodeSnapshot| -> Result<_> {
+                file_layout(&node, "read", path)?;
+                let size = node.stats.size;
+                Ok((ReadLayoutSnapshot::Pinned(node), size))
+            };
+            if let Some(version) = version {
                 self.check_download_runtime()?;
-                (
-                    ReadLayoutSnapshot::Pinned(version.clone()),
-                    None,
-                    false,
-                    version.stats.size,
-                )
+                pinned(version.clone())?
             } else if self.inner.options.inode_updates {
                 let state = self.lock_state()?;
-                if let Some(node) = state.orphans.get(&inode) {
-                    let NodeData::File(_) = &node.leaf.data else {
-                        return Err(error_with_path(ErrorCode::Eisdir, "read", path));
-                    };
-                    (
-                        ReadLayoutSnapshot::Pinned(node.leaf.clone()),
-                        None,
-                        true,
-                        node.leaf.stats.size,
-                    )
-                } else {
-                    let node = state
-                        .selected_inodes
-                        .get(&inode)
-                        .cloned()
-                        .ok_or_else(|| error_with_path(ErrorCode::Estale, "read", path))?;
-                    match &node.data {
-                        NodeData::File(_) => {}
-                        NodeData::Directory { .. } => {
-                            return Err(error_with_path(ErrorCode::Eisdir, "read", path));
-                        }
-                        NodeData::Special => {
-                            return Err(error_with_path(ErrorCode::Enxio, "read", path));
-                        }
-                        NodeData::Symlink { .. } => {
-                            return Err(error_with_path(ErrorCode::Eio, "read", path));
-                        }
-                    }
-                    let size = node.stats.size;
-                    (ReadLayoutSnapshot::Selected(node), None, false, size)
-                }
-            } else if self.inner.options.concurrent_writes && !self.inner.options.delegated {
-                // MRC2 reads do not record atime or compare the original node.
-                // Retain immutable metadata across block I/O without copying
-                // extents. Both freshness checks still surround that I/O.
+                let node = state
+                    .orphans
+                    .get(&inode)
+                    .map(|node| node.leaf.clone())
+                    .or_else(|| state.selected_inodes.get(&inode).cloned())
+                    .ok_or_else(|| error_with_path(ErrorCode::Estale, "read", path))?;
+                pinned(node)?
+            } else if self.inner.options.delegated {
+                let (namespace, _) = self.locked_read_view()?;
+                pinned(self.handle_contents(&namespace, inode, "read", path)?.0)?
+            } else {
                 let state = self.lock_state()?;
                 if let Some(error) = &state.failure {
                     return Err(error.clone());
@@ -5186,36 +5119,13 @@ where
                 if state.closed {
                     return Err(FsError::new(ErrorCode::Ebadf).with_message("filesystem is closed"));
                 }
-                let (layout, orphan, size) = state.read_layout(inode, path)?;
-                (layout, None, orphan, size)
-            } else {
-                let (namespace, _) = self.snapshot()?;
-                let (node, orphan) = self.node_snapshot(&namespace, inode, "read", path)?;
-                let layout = match &node.data {
-                    NodeData::File(layout) => layout.clone(),
-                    NodeData::Directory { .. } => {
-                        return Err(error_with_path(ErrorCode::Eisdir, "read", path));
-                    }
-                    NodeData::Special => {
-                        return Err(error_with_path(ErrorCode::Enxio, "read", path));
-                    }
-                    NodeData::Symlink { .. } => {
-                        return Err(error_with_path(ErrorCode::Eio, "read", path));
-                    }
-                };
-                let size = node.stats.size;
-                (ReadLayoutSnapshot::Owned(layout), Some(node), orphan, size)
-            };
-            let count = if position >= size {
-                0
-            } else {
-                let available = size - position;
-                buffer
-                    .len()
-                    .min(usize::try_from(available).unwrap_or(usize::MAX))
-            };
-            (layout, original, orphan, size, count)
+                let (layout, _, size) = state.read_layout(inode, path)?;
+                (layout, size)
+            }
         };
+        let count = buffer
+            .len()
+            .min(usize::try_from(size.saturating_sub(position)).unwrap_or(usize::MAX));
         if count > 0 {
             read_layout_into(
                 &self.inner.blocks,
@@ -5238,38 +5148,6 @@ where
         }
         if version.is_some() {
             self.check_download_runtime()?;
-        }
-        if self.inner.options.concurrent_writes
-            || self.inner.options.atime_policy == AtimePolicy::NoAtime
-        {
-            return Ok(count);
-        }
-        if count == 0 {
-            return Ok(0);
-        }
-        if orphan {
-            let mut state = self.lock_state()?;
-            if let Some(node) = state.orphans.get_mut(&inode) {
-                node.atime_ms = now_ms();
-            }
-            return Ok(count);
-        }
-        let original = version.map(|v| &**v).or(original.as_ref());
-        let (namespace, _) = self.snapshot()?;
-        if namespace.nodes.get(&inode).is_some_and(|node| {
-            original.is_some_and(|original| write_base_unchanged(node, original))
-        }) {
-            let atime_ms = now_ms();
-            let mut state = self.lock_state()?;
-            state
-                .pending_atime
-                .entry(inode)
-                .and_modify(|pending| *pending = (*pending).max(atime_ms))
-                .or_insert(atime_ms);
-        } else if let Some(node) = self.lock_state()?.orphans.get_mut(&inode)
-            && original.is_some_and(|original| write_base_unchanged(&node.leaf, original))
-        {
-            node.atime_ms = now_ms();
         }
         Ok(count)
     }
@@ -5356,7 +5234,6 @@ where
         let original = match &layout {
             ReadLayoutSnapshot::SharedNamespace { namespace, .. } => namespace.nodes.get(&inode),
             ReadLayoutSnapshot::Pinned(version) => Some(&**version),
-            _ => None,
         };
         if let Some(original) = original
             && let Some(current) = self.inner.state.published()
@@ -5414,9 +5291,9 @@ where
             drop(gate_profile);
             self.ensure_operation_lease().await?;
             let (namespace, _) = self.read_view_at_revision()?;
-            self.node_snapshot(&namespace, inode, "write", path)?
+            self.handle_contents(&namespace, inode, "write", path)?
         };
-        let layout = write_layout(&original, path)?;
+        let layout = file_layout(&original, "write", path)?;
         let start = if append {
             original.stats.size
         } else {
@@ -5467,21 +5344,23 @@ where
                     _ => None,
                 }
             } else {
-                let (mut namespace, revision) = self.snapshot()?;
-                let unchanged = namespace
+                let (mut namespace, revision, atimes) = self.batch_snapshot()?;
+                // Data must still match the version used to prepare the
+                // write. Metadata can change independently while block I/O
+                // is in flight, so install the new layout with current stats.
+                let current = namespace
                     .nodes
                     .get(&inode)
-                    .is_some_and(|target| write_base_unchanged(target, &original));
-                if !unchanged {
-                    None
-                } else {
-                    let target = namespace
-                        .nodes
-                        .get_mut(&inode)
-                        .ok_or_else(|| error_with_path(ErrorCode::Estale, "write", path))?;
-                    target.data = NodeData::File(new_layout);
-                    set_file_size(&mut target.stats, new_size);
-                    touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
+                    .filter(|target| write_base_unchanged(target, &original));
+                if let Some(target) = current {
+                    let replacement = file_after_write(
+                        target.stats.clone(),
+                        new_layout,
+                        new_size,
+                        self.inner.options.concurrent_writes,
+                    )?;
+                    namespace.nodes.insert_snapshot(inode, replacement);
+                    atimes.apply(&mut namespace);
                     match self.publish_namespace(revision, namespace, true).await {
                         Ok(_) => Some((buffer.len(), end)),
                         Err(error)
@@ -5495,6 +5374,8 @@ where
                         }
                         Err(error) => return Err(error),
                     }
+                } else {
+                    None
                 }
             }
         };
@@ -5528,9 +5409,9 @@ where
         };
         for attempt in 0..attempts {
             self.ensure_operation_lease().await?;
-            let (mut namespace, revision) = self.snapshot()?;
-            let (node, orphan) = self.node_snapshot(&namespace, inode, "write", path)?;
-            let layout = write_layout(&node, path)?;
+            let (mut namespace, revision, atimes) = self.batch_snapshot()?;
+            let (node, orphan) = self.handle_contents(&namespace, inode, "write", path)?;
+            let layout = file_layout(&node, "write", path)?;
             let start = if append { node.stats.size } else { position };
             let input_length = u64::try_from(buffer.len())
                 .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
@@ -5563,13 +5444,14 @@ where
                 target.replace(new_layout, new_size, self.inner.options.concurrent_writes)?;
                 return Ok((buffer.len(), end));
             }
-            let target = namespace
-                .nodes
-                .get_mut(&inode)
-                .ok_or_else(|| error_with_path(ErrorCode::Estale, "write", path))?;
-            target.data = NodeData::File(new_layout);
-            set_file_size(&mut target.stats, new_size);
-            touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
+            let replacement = file_after_write(
+                node.stats.clone(),
+                new_layout,
+                new_size,
+                self.inner.options.concurrent_writes,
+            )?;
+            namespace.nodes.insert_snapshot(inode, replacement);
+            atimes.apply(&mut namespace);
             match self.publish_namespace(revision, namespace, true).await {
                 Ok(_) => return Ok((buffer.len(), end)),
                 Err(error)
@@ -5587,12 +5469,34 @@ where
             .with_message("another writer repeatedly changed the file"))
     }
 
-    async fn write_file_atomic(&self, path: &str, content: ReplacementBytes<'_>) -> Result<()> {
+    async fn replace_owned(
+        &self,
+        path: &str,
+        data: Vec<u8>,
+        tagged: bool,
+    ) -> Result<Option<String>> {
+        let bytes = if !data.is_empty()
+            && data.len() == data.capacity()
+            && self.inner.blocks.shared_writer().is_some()
+        {
+            ReplacementBytes::Shared(Arc::new(data))
+        } else {
+            ReplacementBytes::Borrowed(&data)
+        };
+        self.write_file_atomic(path, bytes, tagged).await
+    }
+
+    async fn write_file_atomic(
+        &self,
+        path: &str,
+        content: ReplacementBytes<'_>,
+        tagged: bool,
+    ) -> Result<Option<String>> {
         let mut once = true;
         loop {
             let mut scan = None;
             let result = self
-                .try_write_file_atomic(path, &content, once.then_some(&mut scan))
+                .try_write_file_atomic(path, &content, tagged, once.then_some(&mut scan))
                 .await;
             // The attempt dropped every guard, including preparation and
             // lifecycle. Wait for a scan only after that boundary. On
@@ -5609,8 +5513,9 @@ where
         &self,
         path: &str,
         content: &ReplacementBytes<'_>,
+        tagged: bool,
         retry: Option<&mut Option<tokio::sync::oneshot::Receiver<()>>>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let data = content.as_slice();
         let mut trace = RequestTrace::new("chunked", "whole_write");
         let normalized = normalize_path(path);
@@ -5619,7 +5524,7 @@ where
         if self.inner.options.inode_updates && self.replace_selected_file(&normalized, data).await?
         {
             trace.finish(format_args!("bytes={} selected=true", data.len()));
-            return Ok(());
+            return Ok(None);
         }
         let preparation = self.begin_mutation_preparation();
         // This is an optimistic, read-only preparation snapshot. The state
@@ -5718,11 +5623,15 @@ where
         // other whole-file operations still doing immutable remote work, but
         // do not count this request while it waits for the shared publication
         // response; otherwise the first runner would wait on itself.
+        // The batch may install several versions of one inode. Hash
+        // this request's layout before handing it to the batch. Return
+        // the result only after a successful publication.
+        let tag = tagged.then(|| file_content_tag(&mutation.layout, mutation.data_length));
         preparation.release();
         let replay_layout = match self.submit_whole_file_mutation(mutation).await? {
             WholeFileReply::Committed => {
                 trace.finish(format_args!("bytes={}", data.len()));
-                return Ok(());
+                return Ok(tag);
             }
             WholeFileReply::Replay(layout) => layout,
         };
@@ -5735,15 +5644,17 @@ where
         let data_length = u64::try_from(data.len())
             .map_err(|_| error_with_path(ErrorCode::Efbig, "write", &normalized))?;
         trace.stage("replay", format_args!(""));
-        self.write_file_atomic_concurrent_replay(
-            &normalized,
-            Some(data),
-            data_length,
-            replay_layout,
-        )
-        .await?;
+        // A changed chunker can force replacement blocks on replay.
+        let committed = self
+            .write_file_atomic_concurrent_replay(
+                &normalized,
+                Some(data),
+                data_length,
+                replay_layout,
+            )
+            .await?;
         trace.finish(format_args!("bytes={data_length} replayed=true"));
-        Ok(())
+        Ok(tagged.then(|| file_content_tag(&committed, data_length)))
     }
 
     /// A prepared whole-file batch can lose its CAS to an unrelated writer.
@@ -5760,7 +5671,7 @@ where
         data: Option<&[u8]>,
         data_length: u64,
         mut prepared_layout: FileLayout,
-    ) -> Result<()> {
+    ) -> Result<FileLayout> {
         let gate_profile = Span::new(Event::GateWait);
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
@@ -5870,7 +5781,7 @@ where
             set_file_size(&mut target.stats, data_length);
             touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
             match self.publish_namespace(revision, namespace, true).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(prepared_layout),
                 Err(error)
                     if error.code == ErrorCode::Eagain
                         && attempt + 1 < MAX_CONCURRENT_CAS_RETRIES =>
@@ -5902,23 +5813,9 @@ where
         };
         for attempt in 0..attempts {
             self.ensure_operation_lease().await?;
-            let (mut namespace, revision) = self.snapshot()?;
-            let (node, orphan) = self.node_snapshot(&namespace, inode, "ftruncate", path)?;
-            let mut layout = match &node.data {
-                NodeData::File(layout) => layout.clone(),
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, "ftruncate", path));
-                }
-                NodeData::Special => {
-                    return Err(error_with_path(ErrorCode::Enxio, "ftruncate", path));
-                }
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, "ftruncate", path));
-                }
-            };
-            if length < node.stats.size {
-                trim_extents(&mut layout.extents, length)?;
-            }
+            let (mut namespace, revision, atimes) = self.batch_snapshot()?;
+            let (node, orphan) = self.handle_contents(&namespace, inode, "ftruncate", path)?;
+            let layout = resized_layout(&node, length, "ftruncate", path, ErrorCode::Enxio)?;
             if orphan {
                 let mut state = self.lock_state()?;
                 let target = state
@@ -5928,13 +5825,14 @@ where
                 target.replace(layout, length, self.inner.options.concurrent_writes)?;
                 return Ok(());
             }
-            let target = namespace
-                .nodes
-                .get_mut(&inode)
-                .ok_or_else(|| error_with_path(ErrorCode::Estale, "ftruncate", path))?;
-            target.data = NodeData::File(layout);
-            set_file_size(&mut target.stats, length);
-            touch_modified(&mut target.stats, self.inner.options.concurrent_writes)?;
+            let changed = file_after_write(
+                node.stats.clone(),
+                layout,
+                length,
+                self.inner.options.concurrent_writes,
+            )?;
+            namespace.nodes.insert_snapshot(inode, changed);
+            atimes.apply(&mut namespace);
             match self.publish_namespace(revision, namespace, false).await {
                 Ok(_) => return Ok(()),
                 Err(error)
@@ -6407,15 +6305,14 @@ where
                     return Err(error_with_path(ErrorCode::Enxio, "open", &entry.path));
                 }
                 if flags.truncate {
-                    let node = namespace
-                        .nodes
-                        .get_mut(&inode)
-                        .ok_or_else(|| error_with_path(ErrorCode::Estale, "open", &entry.path))?;
-                    if let NodeData::File(layout) = &mut node.data {
-                        layout.extents.clear();
-                    }
-                    set_file_size(&mut node.stats, 0);
-                    touch_modified(&mut node.stats, self.inner.options.concurrent_writes)?;
+                    let layout = resized_layout(node, 0, "open", &entry.path, ErrorCode::Enxio)?;
+                    let changed = file_after_write(
+                        node.stats.clone(),
+                        layout,
+                        0,
+                        self.inner.options.concurrent_writes,
+                    )?;
+                    namespace.nodes.insert_snapshot(inode, changed);
                 }
                 inode
             } else {
@@ -6548,13 +6445,27 @@ where
     }
 }
 
-fn write_layout<'a>(node: &'a NodeMetadata, path: &str) -> Result<&'a FileLayout> {
+fn file_layout<'a>(node: &'a NodeMetadata, syscall: &str, path: &str) -> Result<&'a FileLayout> {
     match &node.data {
         NodeData::File(layout) => Ok(layout),
-        NodeData::Directory { .. } => Err(error_with_path(ErrorCode::Eisdir, "write", path)),
-        NodeData::Special => Err(error_with_path(ErrorCode::Enxio, "write", path)),
-        NodeData::Symlink { .. } => Err(error_with_path(ErrorCode::Eio, "write", path)),
+        NodeData::Directory { .. } => Err(error_with_path(ErrorCode::Eisdir, syscall, path)),
+        NodeData::Special => Err(error_with_path(ErrorCode::Enxio, syscall, path)),
+        NodeData::Symlink { .. } => Err(error_with_path(ErrorCode::Eio, syscall, path)),
     }
+}
+
+fn file_after_write(
+    mut stats: Stats,
+    layout: FileLayout,
+    size: u64,
+    concurrent: bool,
+) -> Result<NodeMetadata> {
+    set_file_size(&mut stats, size);
+    touch_modified(&mut stats, concurrent)?;
+    Ok(NodeMetadata {
+        stats,
+        data: NodeData::File(layout),
+    })
 }
 
 fn write_base_unchanged(current: &NodeMetadata, original: &NodeMetadata) -> bool {
@@ -6575,13 +6486,17 @@ fn write_base_unchanged(current: &NodeMetadata, original: &NodeMetadata) -> bool
 /// bytes stored differently may still have different tags. `None` for
 /// anything but a file.
 fn layout_tag(node: &NodeMetadata) -> Option<String> {
-    use sha2::{Digest, Sha256};
     let NodeData::File(layout) = &node.data else {
         return None;
     };
+    Some(file_content_tag(layout, node.stats.size))
+}
+
+fn file_content_tag(layout: &FileLayout, size: u64) -> String {
+    use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(b"mount-rs layout tag 1\0");
-    digest.update(node.stats.size.to_le_bytes());
+    digest.update(size.to_le_bytes());
     for extent in &layout.extents {
         digest.update(extent.file_offset.to_le_bytes());
         digest.update(extent.block_offset.to_le_bytes());
@@ -6597,7 +6512,7 @@ fn layout_tag(node: &NodeMetadata) -> Option<String> {
         tag.push(HEX[usize::from(byte >> 4)] as char);
         tag.push(HEX[usize::from(byte & 15)] as char);
     }
-    Some(tag)
+    tag
 }
 
 struct ChunkedHandle<M, B>
@@ -6769,7 +6684,7 @@ where
             if let Some(node) = state.orphans.get(&self.inode) {
                 node.clone()
             } else if let Some(node) = state.selected_inodes.get(&self.inode) {
-                HandleVersion::from((**node).clone())
+                HandleVersion::from(node.clone())
             } else {
                 state
                     .namespace
@@ -7337,6 +7252,26 @@ async fn store_fixed_chunk<B: BlockStore + ?Sized>(
 }
 
 #[async_trait]
+impl<M: MetadataStore + 'static, B: BlockStore + 'static> mount_rs_core::driver::TaggedFileWriter
+    for ChunkedFs<M, B>
+{
+    fn overlap_replacements(&self) -> bool {
+        self.inner
+            .blocks
+            .shared_writer()
+            .is_some_and(|w| w.overlap_replacements())
+    }
+    async fn write_file_tagged(&self, path: &str, data: Vec<u8>) -> Result<String> {
+        if self.inner.options.concurrent_writes || self.inner.options.writeback {
+            return Err(FsError::enotsup("write_file_tagged"));
+        }
+        self.replace_owned(path, data, true)
+            .await?
+            .ok_or_else(|| FsError::backend("missing tag for whole-file replacement"))
+    }
+}
+
+#[async_trait]
 impl<M, B> FsDriver for ChunkedFs<M, B>
 where
     M: MetadataStore + 'static,
@@ -7404,6 +7339,14 @@ where
         Ok(Some(Box::new(ChunkedStreamedWrite::new(
             self, normalized, chunker, chunk_size,
         ))))
+    }
+
+    fn tagged_file_writer(&self) -> Option<&dyn mount_rs_core::driver::TaggedFileWriter> {
+        if !self.inner.options.concurrent_writes && !self.inner.options.writeback {
+            Some(self)
+        } else {
+            None
+        }
     }
 
     fn write_file_is_atomic(&self) -> bool {
@@ -7924,21 +7867,13 @@ where
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
-        self.write_file_atomic(path, ReplacementBytes::Borrowed(data))
+        self.write_file_atomic(path, ReplacementBytes::Borrowed(data), false)
             .await
+            .map(|_| ())
     }
 
     async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
-        if !data.is_empty()
-            && data.len() == data.capacity()
-            && self.inner.blocks.shared_writer().is_some()
-        {
-            self.write_file_atomic(path, ReplacementBytes::Shared(Arc::new(data)))
-                .await
-        } else {
-            self.write_file_atomic(path, ReplacementBytes::Borrowed(&data))
-                .await
-        }
+        self.replace_owned(path, data, false).await.map(|_| ())
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
@@ -8147,26 +8082,16 @@ where
             let inode = resolve(namespace, &normalized, true, "truncate")?;
             let node = namespace
                 .nodes
-                .get_mut(&inode)
+                .get(&inode)
                 .ok_or_else(|| error_with_path(ErrorCode::Estale, "truncate", &normalized))?;
-            let mut layout = match &node.data {
-                NodeData::File(layout) => layout.clone(),
-                NodeData::Directory { .. } => {
-                    return Err(error_with_path(ErrorCode::Eisdir, "truncate", &normalized));
-                }
-                NodeData::Special => {
-                    return Err(error_with_path(ErrorCode::Einval, "truncate", &normalized));
-                }
-                NodeData::Symlink { .. } => {
-                    return Err(error_with_path(ErrorCode::Eio, "truncate", &normalized));
-                }
-            };
-            if length < node.stats.size {
-                trim_extents(&mut layout.extents, length)?;
-            }
-            node.data = NodeData::File(layout);
-            set_file_size(&mut node.stats, length);
-            touch_modified(&mut node.stats, self.inner.options.concurrent_writes)?;
+            let layout = resized_layout(node, length, "truncate", &normalized, ErrorCode::Einval)?;
+            let changed = file_after_write(
+                node.stats.clone(),
+                layout,
+                length,
+                self.inner.options.concurrent_writes,
+            )?;
+            namespace.nodes.insert_snapshot(inode, changed);
             Ok(())
         })
         .await
@@ -8633,10 +8558,18 @@ fn apply_whole_file_mutation(
     let Some(target) = namespace.nodes.get(&mutation.inode) else {
         return Ok(WholeFileMutationResult::Conflict);
     };
-    if !mutation
-        .original
-        .as_ref()
-        .is_some_and(|original| write_base_unchanged(target, original))
+    // An unconditional whole-file replacement preserves no bytes
+    // from the old layout. An exclusive owner can order it after
+    // another write to this very inode, using the latest attributes.
+    // Checking the path above and the chunker here is essential.
+    let replaces_current = !concurrent
+        && !options.delegated
+        && matches!(&target.data,NodeData::File(layout) if layout.chunker == mutation.layout.chunker);
+    if !replaces_current
+        && !mutation
+            .original
+            .as_ref()
+            .is_some_and(|original| write_base_unchanged(target, original))
     {
         return Ok(WholeFileMutationResult::Conflict);
     }
@@ -8958,7 +8891,7 @@ fn apply_guarded_setattr(
     let inode = check_path_guard(namespace, target, "setattr")?;
     let node = namespace
         .nodes
-        .get_mut(&inode)
+        .get(&inode)
         .ok_or_else(|| stale_guard(&target.path, "setattr"))?;
     if change
         .expected_ctime_ms
@@ -8967,55 +8900,57 @@ fn apply_guarded_setattr(
         return Err(error_with_path(ErrorCode::Eagain, "setattr", &target.path)
             .with_message("change time guard does not match the current inode"));
     }
+    let mut stats = node.stats.clone();
     let mut metadata_changed = false;
     if let Some(mode) = change.mode {
-        node.stats.mode = (node.stats.mode & S_IFMT) | (mode & 0o7777);
+        stats.mode = (stats.mode & S_IFMT) | (mode & 0o7777);
         metadata_changed = true;
     }
     if let Some(uid) = change.uid
         && uid != u32::MAX
     {
-        node.stats.uid = uid;
+        stats.uid = uid;
         metadata_changed = true;
     }
     if let Some(gid) = change.gid
         && gid != u32::MAX
     {
-        node.stats.gid = gid;
+        stats.gid = gid;
         metadata_changed = true;
     }
-    let size_changed = if let Some(length) = change.size {
-        let layout = match &mut node.data {
-            NodeData::File(layout) => layout,
-            NodeData::Directory { .. } => {
-                return Err(error_with_path(ErrorCode::Eisdir, "setattr", &target.path));
-            }
-            NodeData::Special => {
-                return Err(error_with_path(ErrorCode::Einval, "setattr", &target.path));
-            }
-            NodeData::Symlink { .. } => {
-                return Err(error_with_path(ErrorCode::Eio, "setattr", &target.path));
-            }
-        };
-        if length < node.stats.size {
-            trim_extents(&mut layout.extents, length)?;
-        }
-        set_file_size(&mut node.stats, length);
-        touch_modified(&mut node.stats, concurrent)?;
-        true
+    let layout = if let Some(length) = change.size {
+        let layout = resized_layout(node, length, "setattr", &target.path, ErrorCode::Einval)?;
+        set_file_size(&mut stats, length);
+        touch_modified(&mut stats, concurrent)?;
+        Some(layout)
     } else {
-        false
+        None
     };
     if let Some(atime_ms) = change.atime_ms {
-        node.stats.atime_ms = atime_ms;
+        stats.atime_ms = atime_ms;
         metadata_changed = true;
     }
     if let Some(mtime_ms) = change.mtime_ms {
-        node.stats.mtime_ms = mtime_ms;
+        stats.mtime_ms = mtime_ms;
         metadata_changed = true;
     }
-    if metadata_changed && !size_changed {
-        touch_changed(&mut node.stats, concurrent)?;
+    if metadata_changed && layout.is_none() {
+        touch_changed(&mut stats, concurrent)?;
+    }
+    if let Some(layout) = layout {
+        namespace.nodes.insert_snapshot(
+            inode,
+            NodeMetadata {
+                stats,
+                data: NodeData::File(layout),
+            },
+        );
+    } else if metadata_changed {
+        namespace
+            .nodes
+            .get_mut(&inode)
+            .ok_or_else(|| stale_guard(&target.path, "setattr"))?
+            .stats = stats;
     }
     Ok(())
 }
@@ -9270,27 +9205,49 @@ fn detach_entry(
     Ok(inode)
 }
 
-fn trim_extents(extents: &mut Vec<BlockExtent>, length: u64) -> Result<()> {
-    let mut retained = Vec::with_capacity(extents.len());
-    for mut extent in extents.drain(..) {
+/// Retain just the surviving prefix. In particular an empty file
+/// needs neither a copy of the old block IDs nor space for them.
+fn resized_layout(
+    node: &NodeMetadata,
+    length: u64,
+    syscall: &str,
+    path: &str,
+    special: ErrorCode,
+) -> Result<FileLayout> {
+    let layout = match &node.data {
+        NodeData::File(layout) => layout,
+        NodeData::Directory { .. } => {
+            return Err(error_with_path(ErrorCode::Eisdir, syscall, path));
+        }
+        NodeData::Special => return Err(error_with_path(special, syscall, path)),
+        NodeData::Symlink { .. } => return Err(error_with_path(ErrorCode::Eio, syscall, path)),
+    };
+    if length >= node.stats.size {
+        return Ok(layout.clone());
+    }
+    let keep = layout
+        .extents
+        .partition_point(|extent| extent.file_offset < length);
+    let mut extents = Vec::with_capacity(keep);
+    for extent in &layout.extents {
+        // Preserve the overflow check even for discarded ranges.
         let end = extent
             .file_offset
             .checked_add(extent.length)
             .ok_or_else(|| {
                 FsError::new(ErrorCode::Eio).with_message("file extent range overflow")
             })?;
-        if extent.file_offset >= length {
-            continue;
-        }
-        if end > length {
-            extent.length = length - extent.file_offset;
-        }
-        if extent.length > 0 {
-            retained.push(extent);
+        if extent.file_offset < length && extent.length != 0 {
+            extents.push(BlockExtent {
+                length: end.min(length) - extent.file_offset,
+                ..extent.clone()
+            });
         }
     }
-    *extents = retained;
-    Ok(())
+    Ok(FileLayout {
+        chunker: layout.chunker.clone(),
+        extents,
+    })
 }
 
 /// Both inputs are sorted. Copy the two surviving runs once, trimming
@@ -9307,6 +9264,15 @@ fn replace_extent_range(
     }
     let before = extents.partition_point(|extent| extent.file_offset < start);
     let after = extents.partition_point(|extent| extent.file_offset < end);
+    if before == 0
+        && after == extents.len()
+        && extents
+            .last()
+            .is_some_and(|last| last.length <= end - last.file_offset)
+    {
+        // A complete overwrite already owns its final list of blocks.
+        return Ok(replacement);
+    }
     let mut kept = Vec::new();
     kept.try_reserve_exact(before + replacement.len() + (extents.len() - after) + 1)
         .map_err(|_| FsError::new(ErrorCode::Enomem).with_message("extent list is too large"))?;
@@ -12803,6 +12769,141 @@ mod tests {
     }
 
     #[test]
+    fn one_fenced_replacement_batch_keeps_the_tag_for_each_write() {
+        use mount_rs_core::driver::TaggedFileWriter;
+        let metadata = CountingMetadataStore {
+            inner: MemoryMetadataStore::new(),
+            publishes: Arc::new(0.into()),
+        };
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            MemoryBlockStore::new(),
+            options("tag-batch"),
+        ))
+        .unwrap();
+        // The in-memory store gives equal blocks equal IDs. Get the
+        // expected tag for each write from a serial publication.
+        let payloads: Vec<_> = (0..MUTATION_BATCH_REQUEST_TARGET)
+            .map(|i| vec![1 + i as u8; i * 3])
+            .collect();
+        let mut tags = Vec::new();
+        for body in &payloads {
+            block_on(fs.write_file("/file", body)).unwrap();
+            tags.push(block_on(fs.content_tag("/file")).unwrap().unwrap());
+        }
+        block_on(fs.write_file("/file", b"first")).unwrap();
+        block_on(fs.link("/file", "/other")).unwrap();
+        let before = metadata.publishes.load(Ordering::SeqCst);
+        let requests = payloads
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                let fs = fs.clone();
+                let data = data.clone();
+                Box::pin(async move {
+                    fs.write_file_tagged(if i % 2 == 0 { "/file" } else { "/other" }, data)
+                        .await
+                })
+            })
+            .collect();
+        let replies = block_on_all(requests);
+        assert_eq!(metadata.publishes.load(Ordering::SeqCst), before + 1);
+        for (got, expected) in replies.into_iter().zip(&tags) {
+            assert_eq!(&got.unwrap(), expected);
+        }
+        let final_body = block_on(fs.read_file("/other")).unwrap();
+        let index = payloads
+            .iter()
+            .position(|data| *data == final_body)
+            .unwrap();
+        assert_eq!(
+            block_on(fs.content_tag("/file")).unwrap().as_ref(),
+            Some(&tags[index])
+        );
+        assert_eq!(block_on(fs.stat("/file")).unwrap().nlink, 2);
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_replayed_replacement_uses_the_committed_chunker_for_its_tag() {
+        let blocks = ParkingBlockStore::new();
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            options("replayed-tag"),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/file", b"").await.unwrap();
+        let writer = fs.tagged_file_writer().unwrap();
+        assert!(!writer.overlap_replacements());
+        let body = b"abcdefgh";
+        blocks.park_puts.store(true, Ordering::SeqCst);
+        let mut request = Box::pin(writer.write_file_tagged("/file", body.to_vec()));
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert!(blocks.parked.load(Ordering::SeqCst) > 0);
+        // Change only the chunker of the empty file. Neither the path
+        // nor the inode number changes, but the old layout is invalid.
+        fs.mutate(|ns| {
+            let inode = resolve(ns, "/file", true, "test")?;
+            let NodeData::File(layout) = &mut ns.nodes.get_mut(&inode).unwrap().data else {
+                panic!("missing file")
+            };
+            layout.chunker = ChunkedOptions::fixed("new", 8)?.chunker.config();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        blocks.park_puts.store(false, Ordering::SeqCst);
+        let tag = request.await.unwrap();
+        assert_eq!(fs.read_file("/file").await.unwrap(), body);
+        assert_eq!(fs.content_tag("/file").await.unwrap(), Some(tag));
+        {
+            let (view, _) = fs.read_view_at_revision().unwrap();
+            let inode = resolve(&view, "/file", true, "test").unwrap();
+            let NodeData::File(layout) = &view.nodes[&inode].data else {
+                panic!("missing file")
+            };
+            assert_eq!(layout.extents.len(), 1);
+            assert_eq!(layout.extents[0].length, 8);
+        }
+        fs.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_prepared_tag_never_acknowledges_a_failed_publication() {
+        use mount_rs_core::driver::TaggedFileWriter;
+        for flush in [false, true] {
+            let metadata = TestMetadataStore {
+                fault_code: ErrorCode::Eio,
+                inner: MemoryMetadataStore::new(),
+                loaded: None,
+                fail_publish: Arc::new(false.into()),
+                fail_flush: Arc::new(false.into()),
+                publish_includes_flush_barrier: false,
+            };
+            let fs = block_on(ChunkedFs::open(
+                metadata.clone(),
+                MemoryBlockStore::new(),
+                options("tag-fail"),
+            ))
+            .unwrap();
+            block_on(fs.write_file("/file", b"original")).unwrap();
+            metadata.fail_publish.store(!flush, Ordering::SeqCst);
+            metadata.fail_flush.store(flush, Ordering::SeqCst);
+            let err = block_on(fs.write_file_tagged("/file", b"new".to_vec())).unwrap_err();
+            assert_eq!(err.code, ErrorCode::Eio);
+            assert!(fs.failed());
+            let loaded = block_on(metadata.inner.load()).unwrap().namespace.unwrap();
+            let inode = resolve(&loaded, "/file", true, "test").unwrap();
+            assert_eq!(loaded.nodes[&inode].stats.size, if flush { 3 } else { 8 });
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
     fn concurrent_whole_file_mutations_share_one_fenced_publication() {
         const PARTICIPANTS: usize = MUTATION_BATCH_REQUEST_TARGET;
         let metadata = CountingMetadataStore {
@@ -14185,12 +14286,22 @@ mod tests {
             collect_block_roots(&old, &mut selected);
             assert_eq!(selected.len(), 1);
             assert_ne!(current, selected);
-            let overlay = Arc::new(old.nodes.get(&stats.ino).unwrap().clone());
+            let overlay = old.nodes.snapshot_node(&stats.ino).unwrap();
             fs.lock_state()
                 .unwrap()
                 .selected_inodes
                 .insert(stats.ino, overlay);
             assert_eq!(fs.block_roots().unwrap(), (revision, selected));
+            let (view, _) = fs.locked_read_view().unwrap();
+            assert!(std::ptr::eq(
+                &view.nodes[&stats.ino],
+                &old.nodes[&stats.ino]
+            ));
+            let (next, _, _) = fs.batch_snapshot().unwrap();
+            assert!(std::ptr::eq(
+                &next.nodes[&stats.ino],
+                &old.nodes[&stats.ino]
+            ));
             fs.lock_state().unwrap().selected_inodes.clear();
             assert_eq!(fs.inner.state.atimes.get(stats.ino), Some(later));
         }
@@ -15154,6 +15265,114 @@ mod tests {
         async fn delete(&self, id: &mount_rs_core::storage::BlockId) -> Result<()> {
             self.inner.delete(id).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_handle_write_uses_the_current_metadata_and_retries_on_new_contents() {
+        for writeback in [false, true] {
+            let blocks = ParkingBlockStore::new();
+            let fs = ChunkedFs::open(
+                MemoryMetadataStore::new(),
+                blocks.clone(),
+                options("handle-replay")
+                    .with_writeback(writeback)
+                    .with_atime_policy(AtimePolicy::Strict),
+            )
+            .await
+            .unwrap();
+            fs.write_file("/file", b"abcd1234").await.unwrap();
+            let live = fs.open("/file", "r+", 0).await.unwrap();
+            let frozen = fs.open("/file", "r", 0).await.unwrap();
+            let pinned = frozen.pin_read_version().await.unwrap().unwrap();
+            let inode = pinned.ino;
+            let waker = Waker::from(Arc::new(NoopWaker));
+            let mut cx = Context::from_waker(&waker);
+
+            blocks.park_puts.store(true, Ordering::SeqCst);
+            let mut first = Box::pin(live.write(b"w", Some(1)));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(blocks.parked.load(Ordering::SeqCst), 1);
+            fs.link("/file", "/other").await.unwrap();
+            fs.chmod("/file", 0o640).await.unwrap();
+            let later = pinned.atime_ms + 123_456;
+            assert!(fs.inner.state.atimes.record(inode, later));
+            blocks.park_puts.store(false, Ordering::SeqCst);
+            assert_eq!(first.await.unwrap(), 1);
+            let changed = live.stat().await.unwrap();
+            assert_eq!(changed.nlink, 2);
+            assert_eq!(changed.mode & 0o777, 0o640);
+            assert_eq!(changed.atime_ms, later);
+            assert_eq!(fs.read_file("/other").await.unwrap(), b"awcd1234");
+
+            // The second partial write already read the old first block.
+            // Rebuild it against the winner, including the new length.
+            blocks.park_puts.store(true, Ordering::SeqCst);
+            let mut second = Box::pin(live.write(b"x", Some(2)));
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(blocks.parked.load(Ordering::SeqCst), 2);
+            blocks.park_puts.store(false, Ordering::SeqCst);
+            fs.write_file("/other", b"HELLO").await.unwrap();
+            assert_eq!(second.await.unwrap(), 1);
+            assert_eq!(fs.read_file("/file").await.unwrap(), b"HExLO");
+
+            fs.unlink("/other").await.unwrap();
+            blocks.park_puts.store(true, Ordering::SeqCst);
+            let mut last = Box::pin(live.write(b"y", Some(3)));
+            assert!(last.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(blocks.parked.load(Ordering::SeqCst), 3);
+            fs.unlink("/file").await.unwrap();
+            blocks.park_puts.store(false, Ordering::SeqCst);
+            fs.write_file("/file", b"another inode").await.unwrap();
+            assert_eq!(last.await.unwrap(), 1);
+            assert_eq!(live.stat().await.unwrap().nlink, 0);
+            let mut bytes = [0; 8];
+            assert_eq!(live.read(&mut bytes, Some(0)).await.unwrap(), 5);
+            assert_eq!(&bytes[..5], b"HExyO");
+            assert_eq!(frozen.read(&mut bytes, Some(0)).await.unwrap(), 8);
+            assert_eq!(&bytes, b"abcd1234");
+            assert_eq!(fs.read_file("/file").await.unwrap(), b"another inode");
+            live.close().await.unwrap();
+            frozen.close().await.unwrap();
+            fs.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn truncating_a_sparse_file_keeps_only_the_surviving_prefix() {
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("shrink"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"abcd\0\0\0\0ijklmnop")).unwrap();
+        let live = block_on(fs.open("/file", "r+", 0)).unwrap();
+        let frozen = block_on(fs.open("/file", "r", 0)).unwrap();
+        let old = block_on(frozen.pin_read_version()).unwrap().unwrap();
+        block_on(live.truncate(10)).unwrap();
+        block_on(fs.truncate("/file", 14)).unwrap();
+        assert_eq!(
+            block_on(fs.read_file("/file")).unwrap(),
+            b"abcd\0\0\0\0ij\0\0\0\0"
+        );
+        block_on(fs.truncate("/file", 6)).unwrap();
+        assert_eq!(block_on(fs.read_file("/file")).unwrap(), b"abcd\0\0");
+        let reset = block_on(fs.open("/file", "w", 0)).unwrap();
+        assert_eq!(block_on(live.stat()).unwrap().size, 0);
+        {
+            let ns = fs.read_view().unwrap();
+            let NodeData::File(layout) = &ns.nodes[&old.ino].data else {
+                panic!("file expected")
+            };
+            assert_eq!(layout.extents.capacity(), 0);
+        }
+        let mut bytes = [0; 16];
+        assert_eq!(block_on(frozen.read(&mut bytes, None)).unwrap(), 16);
+        assert_eq!(&bytes, b"abcd\0\0\0\0ijklmnop");
+        block_on(reset.close()).unwrap();
+        block_on(live.close()).unwrap();
+        block_on(frozen.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
     }
 
     fn snapshot_options() -> ChunkedOptions {

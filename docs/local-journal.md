@@ -240,6 +240,29 @@ Damage to either region stops recovery. The previous checkpoint
 can reference pages that have already been reused. Retain both
 files and follow the [restore procedure](#back-up-and-restore-a-journal).
 
+## Concurrent HTTP replacements
+
+On a write-through journal without `block_max_bytes`, up to four
+buffered, unconditional PUTs can prepare replacements for one path
+together. Each successful reply carries the ETag for its own
+publication. Another version can already be visible when the reply
+arrives. Read the current tag and use `If-Match` to avoid replacing a
+version you have not read.
+
+Each in-flight replacement needs room for its blocks. At 128 KiB per
+file, four complete replacements can occupy 512 KiB in addition to
+the old version, pinned blocks and the journal header. Allow for page
+rounding on smaller writes. The upload budget, block queue limits
+and available disk space still apply.
+
+Setting a pack limit, even a large one, keeps HTTP publication
+serial on each path. This allows a pack with room for one replacement
+to reclaim pages between writes. Conditional PUTs, staged uploads
+and DELETEs always have exclusive access to the path while they
+publish. Other names for the same inode can have separate gates.
+See the [32-writer tests](benchmarks/mixed-drives-20261214/allocation-checks.md#letting-writers-prepare-replacements-of-the-same-file-together)
+for the effects on reads, writes and space pressure.
+
 ## Reuse pages after deletes
 
 At 35,000 operations/s with equal PUTs, GETs and DELETEs and a mean

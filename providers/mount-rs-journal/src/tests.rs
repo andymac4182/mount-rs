@@ -18,6 +18,30 @@ use tempfile::tempdir;
 
 const TTL: Duration = Duration::from_secs(30);
 
+#[tokio::test]
+async fn replacement_preparations_overlap_only_on_uncapped_volumes() {
+    for limit in [None, Some(3 * PAGE), Some(u64::MAX)] {
+        for reuse in [false, true] {
+            let temp = tempdir().unwrap();
+            let dir = temp.path().join("volume");
+            if reuse {
+                let (_metadata, blocks, _reuse) =
+                    open_with_reuse(&dir, limit, None, PAGE).await.unwrap();
+                assert_eq!(
+                    blocks.shared_writer().unwrap().overlap_replacements(),
+                    limit.is_none()
+                );
+            } else {
+                let (_metadata, blocks) = open(&dir, limit).await.unwrap();
+                assert_eq!(
+                    blocks.shared_writer().unwrap().overlap_replacements(),
+                    limit.is_none()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_host_file_limit_is_storage_exhaustion_even_for_small_requests() {
     assert_eq!(

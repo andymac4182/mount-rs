@@ -173,12 +173,28 @@ impl NodeMap {
     /// A mutable reference to the inode. Only it and the branches leading to
     /// it are copied if they are shared with another map.
     pub fn get_mut(&mut self, key: &InodeId) -> Option<&mut NodeMetadata> {
+        Some(&mut Arc::make_mut(self.entry_mut(key)?).1)
+    }
+
+    /// Overlay an existing inode with the version held by the snapshot.
+    /// The new map and the reader share the same immutable leaf. Return
+    /// false if the inode was removed, without recreating a stale name.
+    pub fn replace_from_snapshot(&mut self, node: NodeSnapshot) -> bool {
+        let NodeSnapshot(leaf) = node;
+        let Some(entry) = self.entry_mut(&leaf.0) else {
+            return false;
+        };
+        *entry = leaf;
+        true
+    }
+
+    fn entry_mut(&mut self, key: &InodeId) -> Option<&mut Arc<Entry>> {
         // Look first: a miss must not copy anything.
         self.entry(*key)?;
         let branch = self.leaf_branch(*key, false)?;
         let position = branch.position(index_at(*key, 0))?;
         match &mut branch.slots[position] {
-            Slot::Leaf(entry) => Some(&mut Arc::make_mut(entry).1),
+            Slot::Leaf(entry) => Some(entry),
             Slot::Branch(_) => None,
         }
     }
@@ -640,6 +656,28 @@ mod tests {
             assert_eq!(old[&key].stats.size, 10);
             assert_eq!(map[&key].stats.size, 20);
             assert_eq!(map.insert(key, node(30)).unwrap(), node(20));
+        }
+    }
+
+    #[test]
+    fn a_snapshot_can_replace_an_existing_leaf_but_cannot_resurrect_one() {
+        for key in [1, 64, u64::MAX] {
+            let old = NodeMap::from([(key, node(7)), (0, node(5))]);
+            let version = old.snapshot_node(&key).unwrap();
+            let mut latest = old.clone();
+            latest.get_mut(&key).unwrap().stats.size = 10;
+            let mut view = latest.clone();
+            assert!(view.replace_from_snapshot(version.clone()));
+            assert_eq!(view.len(), 2);
+            assert!(std::ptr::eq(&view[&key], &*version));
+            assert_eq!(latest[&key].stats.size, 10);
+            view.get_mut(&key).unwrap().stats.size = 99;
+            assert_eq!(version.stats.size, 7);
+            view.remove(&key).unwrap();
+            let shared = view.clone();
+            assert!(!view.replace_from_snapshot(version));
+            assert!(Arc::ptr_eq(&view.root, &shared.root));
+            assert_eq!(view.len(), 1);
         }
     }
 

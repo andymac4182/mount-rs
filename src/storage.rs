@@ -1304,6 +1304,14 @@ impl AsRef<[u8]> for BlockInput<'_> {
 /// must account for that capacity or copy only the visible bytes.
 #[async_trait]
 pub trait SharedBlockWriter: Send + Sync {
+    /// Whether to overlap preparations that replace the same file.
+    /// Decline when a space limit may only fit the current version
+    /// and one replacement. This is a scheduling hint. All writes
+    /// still use the normal admission and durability checks.
+    fn overlap_replacements(&self) -> bool {
+        false
+    }
+
     async fn put_shared(&self, bytes: &std::sync::Arc<Vec<u8>>) -> Result<BlockId>;
 
     /// Whether to prepare a batch. Stores may still decline individual

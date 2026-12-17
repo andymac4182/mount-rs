@@ -988,6 +988,12 @@ impl<B: BlockStore + ?Sized> CachedBlockStore<B> {
 }
 #[async_trait]
 impl<B: BlockStore + ?Sized> mount_rs_core::storage::SharedBlockWriter for CachedBlockStore<B> {
+    fn overlap_replacements(&self) -> bool {
+        self.backing
+            .shared_writer()
+            .is_some_and(|writer| writer.overlap_replacements())
+    }
+
     fn accepts_batches(&self) -> bool {
         self.backing
             .shared_writer()

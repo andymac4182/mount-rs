@@ -20,6 +20,26 @@ include the binary digests. Tables report medians across runs.
 Paired percentages use the median of the changes within runs
 of the same round.
 
+## Replacement costs at a glance
+
+- [With 1,000 drives](#comparing-four-builds-on-1000-drives),
+  the combined build improved throughput in seven of eight
+  comparisons with `ab582960`. The median change within a round
+  was +10.10%. Median sampled peak RSS went from 301 to 298 MiB.
+- [With 32 writers on one file](#what-32-writers-waited-for),
+  most of the old handler time was spent waiting to write.
+  Four overlapping replacements reduced that wait. Only an
+  uncapped journal can take this path. In-flight versions need
+  more space, and readers can lose throughput.
+- [Writing the last 4 KiB of an 8 MiB file through a handle](#replacing-part-of-a-file-through-an-open-handle)
+  went from 6,192 to 2,088 allocations in the memory store.
+  Truncating it to zero went from 6,177 to 23. The cost depends
+  on how many blocks are in the old layout.
+
+The [comparison with the original server](README.md#rechecking-the-smaller-cache-against-the-original)
+measures a separate change in storage and settings. These
+percentages cannot be multiplied together.
+
 ## Buffer allocation and resident memory
 
 We sampled the server's allocator while it served the
@@ -3141,3 +3161,985 @@ median of paired rate changes was positive even though the
 median of the raw rates fell. We keep the change for correct
 handle contents and lower allocation costs. Shared-file PUT
 performance still depends on chunk size and contention.
+
+## Sharing file layouts during reads and handle writes
+
+### How a separately refreshed inode affects a lookup
+
+An inode refresh can supply a version newer than the rest of the
+namespace. The old code copied that version's block IDs each time
+it created a view. The new code overlays the immutable entry by
+reference only while the inode still exists in the namespace. It
+checks the inode number returned by the provider. The ordinary
+concurrent read still holds the namespace across block I/O and
+checks for changes on both sides of the read.
+
+[The memory-store experiment](journal-alloc-overlays.csv) isolates
+that local cost. It compares `ab582960` (`namedlinks`) with just
+the overlay change (`overlayleaves`). In the selected case we
+injected a saved version over a different file layout under the
+same inode. We checked which file size appeared in the read view
+and mutation snapshot. After removing the overlay, the live file
+had the other contents and the pinned handle still returned the
+original last 4 KiB. The plain control had no separate version.
+
+Each process counted one allocation sample per operation, then
+timed seven groups of 32 to 1,024 snapshots without counters.
+The version pin was counted only. In each of 12 pairs the two
+builds ran in separate processes, with each starting six pairs.
+The table reports medians. The data include 128 and 512 KiB
+files in addition to the sizes shown.
+
+| View | Operation | File KiB | Calls per operation | Requested bytes | Median µs | Faster rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | Read view | 4 | 0 → 0 | 0 → 0 | 0.01 → 0.02 | 2/12 |
+| Plain | Mutation snapshot | 4 | 3 → 3 | 388 → 388 | 0.13 → 0.13 | 7/12 |
+| Plain | Pin version | 4 | 12 → 12 | 1,618 → 1,618 | — | — |
+| Plain | Read view | 8,192 | 0 → 0 | 0 → 0 | 0.02 → 0.02 | 2/12 |
+| Plain | Mutation snapshot | 8,192 | 3 → 3 | 388 → 388 | 0.12 → 0.12 | 5/12 |
+| Plain | Pin version | 8,192 | 12 → 12 | 1,618 → 1,618 | — | — |
+| Selected | Read view | 4 | 17 → 6 | 1,846 → 596 | 0.53 → 0.19 | 12/12 |
+| Selected | Mutation snapshot | 4 | 17 → 6 | 1,782 → 500 | 0.54 → 0.20 | 12/12 |
+| Selected | Pin version | 4 | 18 → 12 | 2,347 → 1,618 | — | — |
+| Selected | Read view | 8,192 | 2,064 → 6 | 274,097 → 596 | 54.64 → 0.18 | 12/12 |
+| Selected | Mutation snapshot | 8,192 | 2,064 → 6 | 274,033 → 500 | 55.65 → 0.19 | 12/12 |
+| Selected | Pin version | 8,192 | 2,065 → 12 | 274,598 → 1,618 | — | — |
+
+At 8 MiB with 2,048 blocks the selected read view went from
+274,097 requested bytes to 596. The plain read view allocated
+nothing on either build. This measures local handling of an
+already loaded version and excludes provider round trips.
+
+### Replacing part of a file through an open handle
+
+To prepare a positioned write, `writerefs` pins the original inode
+instead of copying its layout. When the write commits, it checks
+that the contents and size still match. It combines the new layout
+with current permissions, link count and access time. A write
+that lost a content race starts again with the newer bytes.
+A complete overwrite can keep the prepared list of blocks.
+Truncation checks all extent ranges for overflow but copies only
+extents before the new end of the file.
+
+Tests pause block writes while another operation changes metadata,
+replaces the contents through a hard link, or unlinks and recreates
+the path. They verify both write-through and writeback. A separate
+test shrinks and extends a sparse file and checks the old pinned
+version after another open truncates the live file.
+
+[The handle measurements](journal-alloc-updatehandles.csv) used
+strict access times on the memory store. A second handle held the
+initial version throughout. Half the cases dropped the file's last
+name before any measurements. We restored the file before each
+type of update, checked the last 4 KiB, then counted one call.
+The timed runs disabled counters. Each reported time is the median
+of 12 process medians per build. Each process timed seven groups
+of one to 128 updates, with resets for truncation outside the
+timed interval. `namedlinks` and `writerefs` started six pairs each.
+We verified the live and pinned reads, link counts and cleanup.
+
+| File | Operation | File KiB | Calls per operation | Requested bytes | Median µs | Faster rounds |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Named | Write last 4 KiB | 4 | 52 → 41 | 12,645 → 11,195 | 10.29 → 10.05 | 9/12 |
+| Named | Replace all | 4 | 46 → 35 | 7,216 → 5,766 | 10.54 → 10.10 | 10/12 |
+| Named | Truncate to 1 B | 4 | 36 → 25 | 5,446 → 4,100 | 1.58 → 1.33 | 11/12 |
+| Named | Truncate to 0 B | 4 | 36 → 23 | 5,446 → 3,967 | 1.58 → 1.29 | 11/12 |
+| Named | Write last 4 KiB | 8,192 | 6,192 → 2,088 | 828,374 → 282,518 | 175.71 → 61.90 | 12/12 |
+| Named | Replace all | 8,192 | 18,475 → 14,370 | 1,720,603 → 1,076,395 | 17,962.31 → 17,909.90 | 6/12 |
+| Named | Truncate to 1 B | 8,192 | 6,177 → 25 | 920,455 → 4,100 | 189.40 → 33.42 | 12/12 |
+| Named | Truncate to 0 B | 8,192 | 6,177 → 23 | 920,455 → 3,967 | 192.85 → 33.17 | 12/12 |
+| Unlinked | Write last 4 KiB | 4 | 32 → 26 | 10,625 → 9,696 | 9.60 → 9.18 | 11/12 |
+| Unlinked | Replace all | 4 | 26 → 20 | 5,196 → 4,267 | 9.57 → 9.22 | 9/12 |
+| Unlinked | Truncate to 1 B | 4 | 18 → 12 | 3,798 → 2,973 | 0.83 → 0.67 | 11/12 |
+| Unlinked | Truncate to 0 B | 4 | 18 → 10 | 3,798 → 2,840 | 0.88 → 0.62 | 11/12 |
+| Unlinked | Write last 4 KiB | 8,192 | 4,125 → 2,073 | 554,103 → 281,019 | 121.50 → 60.32 | 11/12 |
+| Unlinked | Replace all | 8,192 | 16,408 → 14,355 | 1,446,332 → 1,074,896 | 18,117.31 → 18,183.73 | 7/12 |
+| Unlinked | Truncate to 1 B | 8,192 | 4,112 → 12 | 646,556 → 2,973 | 141.96 → 34.83 | 12/12 |
+| Unlinked | Truncate to 0 B | 8,192 | 4,112 → 10 | 646,556 → 2,840 | 138.42 → 34.52 | 12/12 |
+
+For an 8 MiB named file, changing the last block still copied the
+2,047 untouched block IDs into the new layout. Avoiding the other
+two copies saved 4,104 calls and 545,856 requested bytes. Truncating
+to zero used the same 23 calls at all four file sizes. A complete
+8 MiB write also requested fewer bytes, with little effect on its
+roughly 18 ms latency. These are costs per handle operation. The
+buffered HTTP PUT benchmark exercises a separate whole-file path.
+
+### Concurrent replacement with the handle changes
+
+[Forty release trials](journal-alloc-writers-activewriterefs.csv)
+used 32 writers, 128 KiB PUTs and, where indicated, four readers.
+We compared `namedlinks` with `writerefs` in alternating order,
+with 163,840 PUTs, 118,891 verified GETs and 288 checks after
+restart. Each row gives both build medians and the median of
+within-pair percentage changes.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 4 | 4,082 → 4,130 | +0.26% | 2 | 17.15 → 16.77 | −2.25% |
+| 16 KiB, one with readers | 4 | 2,410 → 2,588 | +2.43% | 3 | 26.32 → 22.28 | −6.39% |
+| 64 KiB, one | 4 | 4,282 → 4,439 | +1.58% | 2 | 17.84 → 18.25 | +2.33% |
+| 64 KiB, one with readers | 4 | 3,645 → 3,588 | −1.61% | 0 | 16.04 → 17.73 | +7.46% |
+| 64 KiB, separate | 4 | 8,870 → 8,873 | +4.59% | 3 | 10.67 → 10.70 | −26.40% |
+
+With 64 KiB chunks and four readers all four pairs lost write
+throughput. The corresponding GET rate changed by a median
++0.10% and GET p99 by −0.92%. With 16 KiB chunks those changes
+were +0.13% and −0.57%. The results give little evidence that
+the savings for positioned writes also speed up concurrent
+HTTP replacements.
+
+### Mixed traffic after the handle changes
+
+The same two release builds served 1,000 private drives, one
+client per drive. Each trial used 36 cycles on eight paths
+and 108,000 requests split evenly across PUT, GET and DELETE.
+The second series reversed the starting order of the first.
+All 3,456,000 requests, 32,000 drive reopen checks and 192,000
+access denials passed. The first series paused after five pairs
+at the free space guard. We cleared the temporary compiler cache
+and finished the three remaining pairs with the same executables.
+The files preserve every trial, including the slowest.
+
+- `filepins` [requests](journal-alloc-filepins-mixed.csv), [client checks](journal-alloc-filepins-clients.csv), [pre-run samples](journal-alloc-filepins-mixed-pre.csv), [host samples](journal-alloc-filepins-mixed-host.csv)
+- `refcheck` [requests](journal-alloc-refcheck-mixed.csv), [client checks](journal-alloc-refcheck-clients.csv), [pre-run samples](journal-alloc-refcheck-mixed-pre.csv), [host samples](journal-alloc-refcheck-mixed-host.csv)
+
+| Series | Measurement | namedlinks | writerefs | Median paired change | Improved pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| filepins | Requests/s | 31,144 | 29,483 | −13.94% | 3/8 |
+| filepins | p99 ms | 90.89 | 101.97 | +23.45% | 2/8 |
+| filepins | Peak RSS MiB | 302.37 | 308.71 | +2.32% | 3/8 |
+| refcheck | Requests/s | 28,121 | 26,802 | −2.53% | 4/8 |
+| refcheck | p99 ms | 111.85 | 117.71 | −0.92% | 4/8 |
+| refcheck | Peak RSS MiB | 301.03 | 295.46 | −1.48% | 6/8 |
+| Combined | Requests/s | 30,219 | 27,293 | −10.21% | 7/16 |
+| Combined | First 2 s | 26,624 | 25,499 | +1.40% | 9/16 |
+| Combined | Including setup | 23,757 | 21,788 | −6.91% | 7/16 |
+| Combined | p99 ms | 102.52 | 112.20 | +9.80% | 6/16 |
+| Combined | PUT p99 ms | 113.47 | 133.66 | +16.57% | 6/16 |
+| Combined | GET p99 ms | 26.55 | 32.92 | +18.78% | 6/16 |
+| Combined | DELETE p99 ms | 103.15 | 112.84 | +8.51% | 7/16 |
+| Combined | Peak RSS MiB | 301.09 | 305.55 | −0.62% | 9/16 |
+
+The paired changes compare the two builds within each round.
+Their medians can differ from the ratio of the column medians.
+The second series was closer, with four throughput wins each.
+Across the 16 pairs, the change ranged from −39.53% to +30.08%.
+The median was −0.07% when `namedlinks` ran first and −12.32%
+when `writerefs` ran first. The opposite signs of the full-run
+and first-two-second results also warrant caution. We count the
+full-run decrease as a regression in this comparison and keep
+`namedlinks` as a control for the next change.
+
+## Letting writers prepare replacements of the same file together
+
+A buffered PUT used to hold the HTTP path lock while it prepared
+blocks, waited for the data and metadata barriers and looked up the
+ETag. A lookup after unlocking could give the caller the tag for
+a later PUT. The `tagbatch` experiment returns a tag for the
+prepared layout only if its publication succeeded. If replay
+changes the layout, the returned tag uses the committed blocks.
+An exclusive owner can order two complete replacements of the
+same inode without replaying the second one. It checks the path
+and chunker and keeps the latest attributes.
+
+This experiment admitted four unconditional buffered replacements
+of a path on an uncapped local journal. A conditional write or
+delete took all four permits, checked the condition again after
+the preceding writes and held the permits through publication.
+Only drivers that provide the exact committed tag and opt in to
+overlapping writes can use the parallel path. A configured pack
+limit, even a very large one, keeps the writes serialized. Other
+drivers and staged uploads also keep exclusive access to the path
+during HTTP publication. The HTTP gate still covers a single
+drive ID and path within this server. Two aliases for one inode
+can have different gates.
+
+### First comparison with 32 writers
+
+[The 40 release runs](journal-alloc-writers-paralleltagbatch.csv)
+compare `writerefs` with `tagbatch`. Both use the same paired
+journal, reuse from 64 KiB, a cache of 12 entries up to 768 KiB,
+128 KiB random bodies and 4,096 PUTs per run. The reader cases
+add four GET clients on the same file. There were 163,840 PUTs,
+76,223 verified overlapping GETs and 288 files checked again after
+restart. Each pair used the same payloads, alternating the order
+of the two servers between trials.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 4 | 3,940 → 6,204 | +51.39% | 4 | 16.62 → 10.08 | −30.25% |
+| 16 KiB, one with readers | 4 | 2,447 → 4,667 | +87.44% | 4 | 21.51 → 13.50 | −37.25% |
+| 64 KiB, one | 4 | 4,757 → 8,317 | +73.70% | 4 | 9.03 → 5.69 | −36.57% |
+| 64 KiB, one with readers | 4 | 3,469 → 7,371 | +103.62% | 4 | 15.14 → 8.36 | −43.10% |
+| 64 KiB, separate | 4 | 9,023 → 9,059 | +2.49% | 3 | 6.83 → 6.69 | −0.62% |
+
+| Chunk and paths | Median pack KiB | Median GETs/s | GET p99 ms | Median PUTs + GETs/s | Median paired total change | More total requests/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 260 → 644 | — | — | — | — | — |
+| 16 KiB, one with readers | 388 → 900 | 5,330 → 3,364 | 1.52 → 2.75 | 7,783 → 7,940 | +2.44% | 4/4 |
+| 64 KiB, one | 260 → 644 | — | — | — | — | — |
+| 64 KiB, one with readers | 388 → 772 | 5,117 → 2,037 | 1.69 → 4.83 | 8,586 → 9,342 | +7.08% | 4/4 |
+| 64 KiB, separate | 7,748 → 7,748 | — | — | — | — | — |
+
+All 16 same-file pairs gained PUT throughput, yet the four readers
+lost throughput in every pair. With 64 KiB chunks the median
+paired change for GETs was −61.02% and GET p99 increased 181.56%.
+The median paired gain in combined throughput was only 7.08%.
+Holding multiple pending replacements also increased the high
+water mark of the reusable block file. The pack sizes here include
+the header and space available for later reuse.
+
+### Verifying the version in every reply
+
+[The uncapped integrity runs](journal-alloc-receipts-clienttags.csv)
+compared both servers twice at each chunk size, with reuse from
+64 KiB and in append-only mode. Four readers overlapped 32 writers.
+All 8,192 unconditional replacements succeeded. Every one of
+89,072 observed reads matched the bytes of a published version
+with the same ETag.
+
+For the append-only pack we reconstructed each block ID using its
+volume, offset, length and SHA-256 digest. From these IDs and the
+file layout we independently computed all 4,168 ETags covering
+20,840 blocks. This checked even versions overwritten before the
+first GET could see them. The count includes each initial file
+and the successful conditional replacements. With reuse enabled,
+an overwritten block may no longer be in the pack, so the audit
+there used live reads and restart checks.
+
+In each of 128 groups, 32 writers raced either to replace a
+matching ETag or create a missing file. One request succeeded
+per group and 3,968 lost with HTTP 412. We closed a half-written
+upload in each run and verified the final version and ETag again
+after all 16 restarts.
+
+[Limited packs with writers only](journal-alloc-guards-parallelalone.csv)
+and [with four readers](journal-alloc-guards-parallelread.csv) held
+two, six or 64 payloads. Without readers all 12,288 replacements
+succeeded. With readers, five of 12,288 returned HTTP 507, all
+with `tagbatch`, 16 KiB chunks and space for two payloads.
+A reader can pin an old version while the current version takes
+the remaining space. All 145,215 reads returned complete accepted
+versions. All 32 deliberately oversized uploads failed as expected.
+Each of the 48 volumes reopened with the last successful contents.
+
+### What 32 writers waited for
+
+The [instrumented runs](journal-alloc-queue-writers-servedinitial.csv)
+include [per-request phases](journal-alloc-queue-writers-servedinitial-phases.csv)
+and [storage events](journal-alloc-queue-writers-servedinitial-events.csv).
+`servedbefore` and `servedtags` add the same clocks to `writerefs`
+and `tagbatch`. The table shows the median of four trial means in
+milliseconds. The server clock runs from entering the file write
+handler to preparing its reply. The path interval starts after
+the body is available and ends just before publication admission.
+It includes the wait to enter the path gate. The individual
+medians need not sum to the median total.
+
+| Chunk and paths | Gate before | Gate after | Handler before | Handler after |
+| --- | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 13.739 | 6.370 | 14.244 | 7.460 |
+| 16 KiB, one with four readers | 14.600 | 5.103 | 15.428 | 6.541 |
+| 16 KiB, separate | 0.001 | 0.001 | 4.162 | 4.906 |
+| 64 KiB, one | 18.356 | 6.301 | 19.046 | 7.411 |
+| 64 KiB, one with four readers | 13.042 | 4.317 | 13.792 | 5.942 |
+| 64 KiB, separate | 0.001 | 0.001 | 3.914 | 3.883 |
+
+With a single target the wait to enter the path gate dominated.
+Overlapping four replacements shortened that wait, though the
+block work itself took longer. On separate paths with 64 KiB
+chunks the new build spent 1.26 ms entering the writer side of
+page reuse and 1.50 ms preparing and storing blocks. The gate
+was a negligible cost there. All 98,304 PUTs completed without
+a conflict replay. We checked 43,353 GETs during writes and
+544 files after restart.
+
+A GET that streamed two 64 KiB chunks took 39 → 56 µs on the
+server through closing the read handle. With 16 KiB storage
+chunks it took 258 → 361 µs, largely in the two read calls.
+These means omit socket completion, client scheduling and
+validation. The Python client's GET p99 on 64 KiB chunks was
+3.17 → 6.97 ms. The two clocks cover different work. The trace
+can also include reads completed by the server before the cutoff
+whose clients finished afterwards.
+
+### Trying a larger cache shortcut
+
+`pairreads` allowed up to two response chunks of already resident
+data in a snapshot. The [second trace](journal-alloc-queue-writers-servedpair.csv),
+[phases](journal-alloc-queue-writers-servedpair-phases.csv) and
+[events](journal-alloc-queue-writers-servedpair-events.csv) compare
+`servedtags` with this change (`servedreads`). In the four trials with
+64 KiB storage chunks, 98.67% of completed server reads on the new
+build used snapshots. Preparing a snapshot took 8 µs at the median
+of trial means. GET p99 still went from 8.66 to 8.88 ms. With
+16 KiB chunks only 13.69% used snapshots. This series covered
+98,304 PUTs, 23,212 verified concurrent GETs and 544 reopen checks.
+
+In [40 uninstrumented trials](journal-alloc-writers-hotpairreads.csv)
+with 64 KiB chunks and four readers, median GET throughput was
+1,750 → 1,749/s. The median paired change in combined throughput
+was −2.04% and PUT p99 rose 13.37%. With 16 KiB chunks and four
+readers combined throughput gained 0.69%. There were 163,840 PUTs,
+35,779 verified GETs and 288 reopen checks across all cases.
+We kept the one-chunk limit.
+
+### Checking the result with a Rust client
+
+The relative throughput of PUT and GET depends on the client.
+We reran the comparison with four Tokio worker threads and
+one persistent HTTP/1 connection per worker issuing requests.
+A worker had only one request outstanding. Each PUT sent a
+different precomputed 128 KiB payload, with the same sequence
+within each pair. The client timed each request through receiving
+and checking its response. It checked every GET against the exact
+body and then matched its ETag to the corresponding PUT, including
+GETs that finished after the last PUT. Only GETs completed by the
+last PUT contribute to throughput. We also checked the last
+version and tag before and after restart. There were no retries.
+
+The first [72 trials](journal-alloc-hot-nativerace.csv)
+([host counters](journal-alloc-hot-nativerace-host.csv)) used
+2,048 timed PUTs per trial. The [24 lower-rate trials](journal-alloc-hot-levelrate.csv)
+([host counters](journal-alloc-hot-levelrate-host.csv)) used
+1,536 each. The two sets check 184,320 PUTs, 754,743 overlapping
+GETs and 96 restarts. Setup including initial PUT and warm reads
+was outside the timer. A target rate paces the next PUT per
+worker. A delayed worker can fall behind, and latency starts when
+it issues each request. There is no synthetic latency sample
+for a missed slot.
+
+All rows use 32 writers replacing one file on one paired journal.
+Arrows compare the medians for `writerefs` and `tagbatch`.
+Percentages are medians of changes within each pair. Parentheses
+count pairs with lower PUT p99 or higher combined throughput.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 1,937 → 3,991 | 28.83 → 11.98 | −59.91% (5/6) | — | — | 1,937 → 3,991 | +115.60% (5/6) |
+| 16 KiB, 4, unlimited | 1,249 → 3,284 | 49.81 → 17.25 | −65.09% (6/6) | 4,459 → 4,007 | 3.07 → 2.82 | 5,805 → 7,254 | +30.00% (6/6) |
+| 16 KiB, 4, 2,000 | 1,326 → 1,998 | 48.71 → 6.68 | −88.52% (6/6) | 4,635 → 4,750 | 2.99 → 2.48 | 5,962 → 6,748 | +14.56% (5/6) |
+| 64 KiB, 0, unlimited | 2,610 → 5,796 | 21.98 → 8.91 | −57.72% (5/6) | — | — | 2,610 → 5,796 | +122.83% (6/6) |
+| 64 KiB, 4, unlimited | 1,584 → 5,128 | 97.42 → 9.41 | −91.72% (6/6) | 8,557 → 8,217 | 1.78 → 1.61 | 10,357 → 13,360 | +43.10% (5/6) |
+| 64 KiB, 4, 2,000 | 1,677 → 1,996 | 35.50 → 3.64 | −91.39% (6/6) | 7,838 → 8,031 | 1.65 → 1.57 | 9,715 → 10,029 | +2.24% (4/6) |
+| 16 KiB, 4, 768 | 768 → 768 | 20.29 → 3.88 | −44.32% (4/6) | 7,034 → 6,756 | 2.10 → 1.88 | 7,802 → 7,523 | −0.04% (3/6) |
+| 64 KiB, 4, 768 | 759 → 766 | 61.07 → 11.07 | −27.52% (4/6) | 8,524 → 8,980 | 2.25 → 1.92 | 9,246 → 9,740 | +1.21% (3/6) |
+
+The earlier build fell short of 2,000 PUTs/s in the median run
+at both chunk sizes. The 768/s trials were closer to equal load.
+At 64 KiB, GETs/s changed by +0.86% in the median pair and the
+pack grew by 37.21%. Without pacing, GETs/s varied by workload.
+At 16 KiB with readers they fell 7.20% in the median pair, with
+one of six gains. At 64 KiB they rose 5.70% in the median pair,
+with four gains, though the median rate was lower. The pack grew
+by 98.97% in the latter case. These are tradeoffs on one hot
+file. They do not establish a change to mixed throughput on
+separate drives.
+
+The free space check stopped the first series after 7, 30 and
+46 trials and the second after 12. Completed trials were checked
+and kept on each resume, including a write p99 of 837 ms on
+`writerefs`. Host samples cover 65 of 72 and 24 of 24 trials.
+The half-second host counters span the whole server run including
+startup and restart. A blank delta means fewer than two samples.
+They include other machine activity.
+
+### Comparing four builds on 1,000 drives
+
+We compared both changes separately and together against
+`ab582960` (`namedlinks`). A round used all four builds, and
+every build ran twice in each position across eight rounds.
+Each client had its own drive and a persistent connection. The
+36 cycles per client used eight rotating paths, one write, one
+read and one delete per cycle. The file size mix was 70% at
+4 KiB, 20% at 16 KiB and 10% at 128 KiB.
+
+All builds used 64 KiB chunks, 128 KiB HTTP reads, 12 cache entries
+up to 768 KiB, paired checkpoints and reuse after 64 KiB.
+The 2 MiB limit on each block file kept same-path replacements
+serialized. Each client issued one request at a time. This
+comparison therefore checks the common request path, including
+the tag returned at publication, without overlapping writes
+on the same path.
+
+The [32 release trials](journal-alloc-jointtags-mixed.csv) and
+[per-client checks](journal-alloc-jointtags-clients.csv) cover
+3,456,000 timed operations, 32,000 reopens and 192,000 expected
+denials. The [pre-run](journal-alloc-jointtags-mixed-pre.csv) and
+[timed host samples](journal-alloc-jointtags-mixed-host.csv) include
+other programs' activity. Rates are HTTP operations per second.
+Each cell gives the median across eight trials for that build.
+
+| Variant | First two seconds | Including setup | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `namedlinks`, pushed server | 20,734 | 16,768 | 300.52 | 23,073 | 149.60 |
+| `writerefs`, handle changes | 21,270 | 17,299 | 302.92 | 22,457 | 169.08 |
+| `tagfresh`, PUT changes | 24,691 | 21,159 | 298.45 | 26,590 | 135.56 |
+| `tagbatch`, both | 23,505 | 18,723 | 297.87 | 25,043 | 143.23 |
+
+Each cell below gives the median percentage change within a round
+and, in parentheses, how often the second build improved. A lower
+p99 or smaller peak RSS counts as an improvement.
+
+| Change | Requests/s | p99 | GET p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `namedlinks` → `writerefs` | −0.44% (4/8) | +10.78% (4/8) | −12.29% (6/8) | +0.20% (3/8) |
+| `namedlinks` → `tagfresh` | +14.40% (7/8) | −9.23% (5/8) | +3.41% (4/8) | −1.82% (6/8) |
+| `namedlinks` → `tagbatch` | +10.10% (7/8) | −8.67% (5/8) | −9.17% (6/8) | −1.00% (6/8) |
+| `writerefs` → `tagbatch` | +7.05% (6/8) | −21.54% (5/8) | +6.18% (2/8) | −2.78% (5/8) |
+| `tagfresh` → `tagbatch` | +2.46% (6/8) | +11.46% (3/8) | −19.70% (6/8) | −0.21% (4/8) |
+
+The PUT changes improved the rate against `namedlinks` in seven of
+eight rounds with either version of the file handles. Comparing
+`tagbatch` with `namedlinks`, the median paired changes were
+−7.17% for PUT p99, −9.17% for GET p99 and −7.55% for DELETE p99.
+The rate gain was 21.15% when `namedlinks` ran earlier and 7.52%
+in the reverse order. The individual changes ranged from −0.61%
+to +41.83%. These figures are specific to this run on a shared
+host. The 25× comparison uses the original server in separate
+trials.
+
+`tagfresh` had the highest median rate. In the direct comparison
+`tagbatch` won six of eight rounds for both throughput and GET
+p99, though its overall p99 was higher in five. The median paired
+change in throughput was +2.46%. The handle changes by themselves
+again gave no clear gain in this workload. Their strongest benefit
+was the reduction in copies when updating large files through
+open handles.
+
+### Comparing only the PUT changes with the pushed server
+
+The [first 40 trials](journal-alloc-writers-batchbasetagfresh.csv)
+and [32 more on separate paths](journal-alloc-writers-separatetagfresh.csv)
+compare `namedlinks` with `tagfresh` using the Python client.
+Both builds used 32 writers and identical journal settings as
+in the first comparison above. We checked 294,912 PUTs, 72,545
+concurrent GETs and 1,312 files after restart.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 4 | 2,275 → 4,269 | +90.43% | 4 | 23.78 → 12.74 | −43.61% |
+| 16 KiB, one with readers | 4 | 1,491 → 3,277 | +107.29% | 4 | 39.23 → 18.11 | −52.81% |
+| 16 KiB, separate | 8 | 5,548 → 5,465 | −0.74% | 4 | 13.25 → 14.66 | +5.00% |
+| 64 KiB, one | 4 | 2,461 → 5,094 | +112.09% | 4 | 20.05 → 9.71 | −51.58% |
+| 64 KiB, one with readers | 4 | 2,299 → 4,572 | +101.73% | 4 | 23.47 → 13.17 | −43.72% |
+| 64 KiB, separate | 12 | 5,765 → 5,431 | −5.83% | 2 | 15.61 → 29.79 | +78.10% |
+
+| Chunk and paths | Median pack KiB | Median GETs/s | GET p99 ms | Median PUTs + GETs/s | Median paired total change | More total requests/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 260 → 900 | — | — | — | — | — |
+| 16 KiB, one with readers | 516 → 1,028 | 2,870 → 2,273 | 4.71 → 5.10 | 4,361 → 5,550 | +21.28% | 4/4 |
+| 16 KiB, separate | 8,196 → 8,196 | — | — | — | — | — |
+| 64 KiB, one | 324 → 644 | — | — | — | — | — |
+| 64 KiB, one with readers | 516 → 772 | 3,166 → 1,836 | 4.86 → 7.46 | 5,427 → 6,418 | +15.27% | 4/4 |
+| 64 KiB, separate | 8,196 → 8,196 | — | — | — | — | — |
+
+The first four pairs with separate files and 64 KiB chunks all
+lost throughput. The median change was −18.79%. In the additional
+eight it was −3.88%, with only two gains. The pooled p99 increase
+on separate files warrants caution. For a shared file, both GET
+rates fell even though the total request rate rose in all eight
+pairs with readers.
+
+The [Rust client](journal-alloc-hot-batchbasenative.csv) ran
+[72 more trials](journal-alloc-hot-batchbasenative-host.csv) on
+one file with 2,048 PUTs per trial. We checked 147,456 writes,
+374,808 overlapping reads and 72 reopens. The table includes
+the median paired change and the number of improved pairs.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 2,276 → 4,652 | 19.96 → 8.92 | −55.13% (6/6) | — | — | 2,276 → 4,652 | +97.91% (6/6) |
+| 16 KiB, 4, unlimited | 1,430 → 3,316 | 33.31 → 14.27 | −57.08% (6/6) | 5,482 → 4,366 | 1.88 → 2.17 | 6,912 → 7,729 | +15.83% (6/6) |
+| 16 KiB, 4, 2,000 | 1,370 → 1,998 | 41.61 → 2.85 | −91.11% (6/6) | 5,182 → 5,473 | 2.13 → 1.91 | 6,552 → 7,471 | +9.28% (5/6) |
+| 64 KiB, 0, unlimited | 2,488 → 5,536 | 19.20 → 8.95 | −51.78% (6/6) | — | — | 2,488 → 5,536 | +115.43% (6/6) |
+| 64 KiB, 4, unlimited | 1,838 → 5,061 | 41.35 → 10.27 | −70.80% (6/6) | 9,851 → 9,764 | 1.70 → 1.41 | 11,686 → 14,627 | +26.36% (6/6) |
+| 64 KiB, 4, 2,000 | 1,854 → 1,998 | 26.40 → 3.14 | −89.01% (5/6) | 10,657 → 10,676 | 1.13 → 1.15 | 12,595 → 12,672 | +0.67% (3/6) |
+
+With unlimited writes and four readers, PUT p99 improved in
+every pair with this client. At 64 KiB the GET rate stayed
+close to the control. At 16 KiB it fell and GET p99 increased.
+A faster issuing client changes the ratio of reads to writes.
+These two tests cannot be combined into one estimate.
+
+### Comparing the combined changes with the pushed server
+
+The [104 Python trials](journal-alloc-writers-batchbasetagbatch.csv)
+compare `ab582960` (`namedlinks`) with `tagbatch`. Each trial
+used 32 writers for a total of 4,096 PUTs, each carrying
+128 KiB. Where present, four readers shared the file.
+We verified 425,984 PUTs, 142,541 GETs and 1,096 files after
+restarting the server.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 8 | 2,007 → 4,100 | +101.17% | 8 | 27.61 → 12.29 | −54.17% |
+| 16 KiB, one with readers | 8 | 1,588 → 3,246 | +107.94% | 8 | 35.91 → 17.64 | −48.91% |
+| 16 KiB, separate | 8 | 5,191 → 5,191 | −1.71% | 4 | 16.28 → 16.35 | −0.51% |
+| 64 KiB, one | 12 | 2,212 → 4,509 | +106.45% | 12 | 30.01 → 13.49 | −56.55% |
+| 64 KiB, one with readers | 8 | 2,266 → 4,559 | +99.92% | 8 | 24.67 → 12.66 | −43.11% |
+| 64 KiB, separate | 8 | 6,285 → 5,740 | +2.31% | 4 | 13.98 → 15.27 | −2.67% |
+
+| Chunk and paths | Median pack KiB | Median GETs/s | GET p99 ms | Median PUTs + GETs/s | Median paired total change | More total requests/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 324 → 644 | — | — | — | — | — |
+| 16 KiB, one with readers | 516 → 1,092 | 2,910 → 2,253 | 5.35 → 5.59 | 4,504 → 5,478 | +24.16% | 8/8 |
+| 16 KiB, separate | 8,196 → 8,196 | — | — | — | — | — |
+| 64 KiB, one | 388 → 644 | — | — | — | — | — |
+| 64 KiB, one with readers | 388 → 1,028 | 2,999 → 2,083 | 6.55 → 6.63 | 5,258 → 6,674 | +27.43% | 8/8 |
+| 64 KiB, separate | 8,196 → 8,196 | — | — | — | — | — |
+
+On one path, throughput increased in all 36 pairs. With four
+readers, the median paired reduction in GETs/s was 22% at
+16 KiB and 31% at 64 KiB. Total requests/s went up in all
+16 pairs with readers. Multiple versions in flight can make the
+block file larger even with reuse enabled.
+
+On separate paths, the builds split the wins evenly at both chunk
+sizes. With 64 KiB chunks, comparing the two medians of PUTs/s gives
+a drop of 8.7%, while taking the median of the changes inside each
+pair gives a gain of 2.3%. Individual p99s ranged from 9.82 to
+56.54 ms. These trials give no clear speedup on separate files.
+
+The [72 Rust client trials](journal-alloc-hot-basebothnative.csv)
+with [host samples](journal-alloc-hot-basebothnative-host.csv)
+verified 147,456 PUTs, 298,158 overlapping GETs and 72 files on
+restart. Each trial used 32 writers on one path. The PUT limit
+is the combined offered rate. Latency starts when a worker issues
+a PUT, so it excludes any delay in reaching the scheduled time.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 2,096 → 4,661 | 24.11 → 9.44 | −59.04% (6/6) | — | — | 2,096 → 4,661 | +119.61% (6/6) |
+| 16 KiB, 4, unlimited | 1,344 → 3,391 | 41.07 → 14.08 | −59.37% (6/6) | 4,414 → 4,051 | 2.58 → 2.37 | 5,755 → 7,524 | +29.92% (6/6) |
+| 16 KiB, 4, 2,000 | 1,384 → 1,998 | 38.13 → 3.80 | −88.19% (6/6) | 4,363 → 4,358 | 2.48 → 2.33 | 5,680 → 6,356 | +7.01% (5/6) |
+| 64 KiB, 0, unlimited | 2,279 → 5,259 | 22.91 → 9.38 | −52.34% (6/6) | — | — | 2,279 → 5,259 | +126.87% (6/6) |
+| 64 KiB, 4, unlimited | 1,829 → 4,590 | 49.25 → 12.33 | −71.26% (6/6) | 7,731 → 6,931 | 1.77 → 1.78 | 9,598 → 11,615 | +22.33% (6/6) |
+| 64 KiB, 4, 2,000 | 1,820 → 1,997 | 30.63 → 5.01 | −85.76% (6/6) | 7,930 → 7,951 | 1.58 → 1.54 | 9,579 → 9,948 | +2.88% (6/6) |
+
+PUT p99 fell in all 36 pairs. With 64 KiB chunks and unlimited
+writes, the higher PUT rate came with about 10% fewer GETs per
+second. With an offered 2,000 PUTs/s the combined build kept up
+with that rate and the GET rate remained close to the control.
+
+We tested the combined build further for the savings on large
+files and the results across 1,000 drives. Its lowest mixed rate
+was 19,831 requests/s compared with 17,448 for the PUT changes
+alone. The higher overall p99 in five of eight direct comparisons
+with the PUT changes alone is a tradeoff. The uncapped journal
+has an additional tradeoff between shared-file write latency,
+reader throughput and space for concurrent versions.
+
+### A second check on separate files
+
+The Rust client also ran with a separate path per writer on one
+journal. Each writer issued one request at a time on a persistent
+connection. Each PUT carried a different 128 KiB payload with a
+unique version number. When present, four readers continuously
+checked the first four paths. Each GET had to match a version on
+that path and the corresponding PUT's tag. We checked every final
+version before shutdown, then regenerated its bytes in Python and
+verified both content and tag in a fresh process. The connection
+warmups and restart checks are outside the timed window.
+
+The [first 64 trials](journal-alloc-hot-pathsbase.csv) alternated
+`namedlinks` and `tagbatch` for eight rounds and checked 262,144
+PUTs, 181,902 overlapping GETs and 2,048 files after restart.
+The [host sampler](journal-alloc-hot-pathsbase-host.csv) recorded
+at least one observation in 63 of the 64 trials.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 8,420 → 7,111 | 7.70 → 13.34 | +64.56% (2/8) | — | — | 8,420 → 7,111 | −14.43% (1/8) |
+| 16 KiB, 4, unlimited | 6,498 → 5,699 | 11.97 → 17.89 | +45.01% (2/8) | 5,733 → 5,983 | 1.53 → 1.56 | 12,251 → 11,434 | −2.88% (4/8) |
+| 64 KiB, 0, unlimited | 9,904 → 9,822 | 8.11 → 11.31 | −7.73% (6/8) | — | — | 9,904 → 9,822 | −0.74% (3/8) |
+| 64 KiB, 4, unlimited | 7,431 → 7,261 | 14.80 → 13.35 | +12.72% (3/8) | 12,702 → 12,722 | 1.16 → 1.35 | 20,117 → 19,075 | −5.68% (3/8) |
+
+The [next 128 trials](journal-alloc-hot-pathparts.csv) rotated
+all four builds from the 1,000-drive comparison through each
+position twice. These trials checked 524,288 PUTs, 303,697 GETs
+and 4,096 files after restart. [Host samples](journal-alloc-hot-pathparts-host.csv)
+cover all runs. Below are the same two builds within those rounds.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 8,589 → 8,092 | 8.70 → 9.27 | +16.37% (3/8) | — | — | 8,589 → 8,092 | −5.72% (3/8) |
+| 16 KiB, 4, unlimited | 6,764 → 6,835 | 12.34 → 11.79 | +2.64% (3/8) | 5,660 → 5,769 | 1.48 → 1.54 | 12,432 → 12,564 | +0.92% (6/8) |
+| 64 KiB, 0, unlimited | 11,395 → 11,065 | 5.98 → 6.08 | −1.49% (5/8) | — | — | 11,395 → 11,065 | +0.30% (4/8) |
+| 64 KiB, 4, unlimited | 8,680 → 8,576 | 8.50 → 8.54 | −7.13% (5/8) | 11,649 → 11,764 | 1.12 → 1.20 | 20,612 → 20,097 | −1.39% (4/8) |
+
+The separate-file case with 16 KiB chunks and no readers
+regressed in both comparisons. Against `namedlinks`, the median
+paired change in PUTs/s was −14.43% and then −5.72%. In the
+four-build series the corresponding changes were +3.25% for the
+handle change alone and +2.46% for the PUT change alone. The
+regression in the combination warrants checking with a faster
+client even though we saw no clear change using Python.
+With 64 KiB chunks and no readers, the median paired change in
+PUTs/s was within 1% of zero in both comparisons.
+
+## Allocation costs when a file changes its parent directory
+
+Directory entries contain owned names. When another version of
+the namespace still refers to a directory, changing even one
+entry can copy the whole list. We tested using an older copy of
+the same directory to supply the vector and string buffers.
+The experiment (`dirreuse`) required exclusive ownership of the
+spare copy and replaced every name, inode number and attribute
+from the current version. A map and its clones could retain
+one directory with at least four entries. The limit of 64 KiB
+counts the capacity of the entry vector and all its names.
+The queue, inode record and allocator overhead are additional.
+
+[12 paired runs](journal-alloc-directories.csv) compared
+`tagbatch` with `dirreuse` in isolated, single-threaded release
+tests. The pair operation created one empty file by name in a
+cloned namespace and unlinked it in the next clone. Other files
+had 13-byte names. These operations include the namespace changes
+and disposal of the previous map. They exclude the provider's
+publication, HTTP, content and disk I/O.
+
+We warmed up with five operations, counted allocator calls and
+bytes for one operation, then timed seven groups without counters.
+The table shows medians across the 12 processes per build, using
+the middle of each process's seven group averages for time. An
+operation in this table includes both the create and the unlink.
+
+| Other entries | Calls/pair | Bytes requested/pair | Time µs/pair | Faster trials |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 28 → 28 | 2,601 → 2,601 | 1.50 → 1.54 | 3/12 |
+| 1 | 31 → 31 | 2,723 → 2,723 | 1.49 → 1.53 | 2/12 |
+| 8 | 45 → 24 | 4,185 → 2,505 | 1.96 → 1.46 | 12/12 |
+| 32 | 93 → 24 | 9,417 → 4,041 | 2.97 → 1.75 | 12/12 |
+| 128 | 293 → 32 | 24,521 → 4,361 | 7.67 → 3.33 | 12/12 |
+| 512 | 1,061 → 32 | 83,849 → 4,553 | 25.88 → 8.50 | 12/12 |
+| 1,024 | 2,085 → 32 | 162,953 → 4,809 | 50.14 → 15.28 | 12/12 |
+| 2,048 | 4,133 → 4,133 | 321,161 → 321,161 | 97.13 → 97.06 | 8/12 |
+| 8,192 | 16,429 → 16,429 | 1,268,649 → 1,268,649 | 381.17 → 380.81 | 6/12 |
+
+For a metadata edit alone in a directory with 512 entries, the
+call count fell from 521 to 7. Time fell from 11.96 to 3.46 µs.
+When a reader held the previous version open for every edit, both
+builds used 521 calls and time rose from 11.86 to 12.12 µs.
+The retained version was unchanged. Directories with 2,048 and
+8,192 entries exceeded the limit and saved no allocations. This
+test cannot tell how much memory 1,000 drives retain at idle.
+
+### Checking edits without a second owner
+
+A [second run](journal-alloc-dirbuffer.csv) used all six orders
+of three builds twice. We added an edit to a directory with no
+other owner. All three versions performed that edit without
+allocating. At 512 entries, though, `dirreuse` spent 259 ns on an
+edit that took 13 ns originally. It counted the capacity of every
+name even when there was no need for a copy.
+
+The `dirlean` experiment skips that walk if the current directory
+is unshared. It uses the reference count only to decide whether
+to try the spare. Reuse still requires exclusive access to the
+spare, and the node being edited still goes through `Arc::make_mut`.
+Median timings for a directory with 512 entries follow. The last
+column counts calls for the entire operation.
+
+| Operation | Original ns | First attempt ns | Skip the walk ns | Original → skip the walk, allocator calls |
+| --- | ---: | ---: | ---: | ---: |
+| Edit in place | 13 | 259 | 13 | 0 → 0 |
+| Edit in a new snapshot | 12,495 | 3,607 | 3,576 | 521 → 7 |
+| Edit with a reader holding the prior snapshot | 12,390 | 12,666 | 12,632 | 521 → 521 |
+| Create and unlink in successive snapshots | 27,216 | 8,896 | 8,830 | 1,061 → 32 |
+
+Here the original is `tagbatch`. The in-place cost at 1,024
+entries was 13, 508 and 13 ns respectively. Holding the old
+snapshot prevents reuse. Even the revised path then has some
+overhead, about 2% at 512 entries.
+
+## Checking journal block IDs
+
+The journal checks each extent before publishing new metadata.
+It also validates live block addresses before reusing pages. A
+128 KiB file uses eight IDs at a 16 KiB chunk size and two IDs
+at 64 KiB. The reference format is unchanged in these trials.
+
+The [release timing test](journal-alloc-decoderns.csv) ran 16
+rounds with each implementation in each position four times.
+Each sample checked the addresses of 256 generated references
+512 times. The test passed the IDs and results through
+`black_box` and excluded all storage I/O. All four paths agreed
+on the addresses. They also agreed when we replaced each character
+of one reference with other ASCII characters and three non-ASCII
+characters, comparing both rejection and the decoded fields.
+
+| Check | Median ns/ID |
+| --- | ---: |
+| `tagbatch`, parse the volume, address and length | 108.09 |
+| `validid`, check all hex digits in one pass | 49.31 |
+| `volumeid`, also compare the 33-byte canonical prefix | 22.83 |
+| `fastid`, also decode the validated offset and length directly | 15.16 |
+
+The direct decoder was faster than the original in all 16 rounds.
+This measures address parsing only. Reads must still verify the
+checksum. The pack end, alignment, size, volume and lower-case
+format checks still apply.
+
+### Block ID costs during separate writes
+
+These runs used the separate-file Rust client above. We rotated
+the order of the servers, holding the payload sequence, request
+count and number of writers fixed within each round. Each rate
+and latency column shows a median of trials. Each change column
+shows the median of the percentage changes within rounds, with
+the number that improved. These two summaries can point in
+different directions.
+
+The [eight rounds](journal-alloc-hot-iatimes.csv) checked 524,288
+PUTs, 287,316 GETs and 4,096 files after restart. Across 128
+trials the [median one-minute load averages](journal-alloc-hot-iatimes-host.csv)
+ranged from 6.08 to 14.96 with a median of 8.39.
+
+| Chunks, readers | Build | Median PUTs/s | Paired change (faster) | PUT p99 ms | Paired change (lower) | GETs/s | GET p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0 | `namedlinks` | 5,851 | — | 22.14 | — | — | — |
+| 16 KiB, 0 | `tagbatch` | 5,815 | +6.07% (5/8) | 17.57 | +19.72% (3/8) | — | — |
+| 16 KiB, 0 | `volumeid` | 6,339 | +0.12% (4/8) | 15.38 | −21.54% (6/8) | — | — |
+| 16 KiB, 0 | `fastid` | 6,105 | −0.16% (4/8) | 28.23 | +11.81% (4/8) | — | — |
+| 16 KiB, 4 | `namedlinks` | 4,330 | — | 27.89 | — | 2,638 | 4.66 |
+| 16 KiB, 4 | `tagbatch` | 4,878 | +7.36% (5/8) | 24.79 | −2.43% (4/8) | 2,802 | 3.64 |
+| 16 KiB, 4 | `volumeid` | 4,479 | +3.80% (5/8) | 27.58 | −2.56% (4/8) | 2,788 | 4.59 |
+| 16 KiB, 4 | `fastid` | 4,722 | +11.49% (5/8) | 24.04 | −24.11% (5/8) | 3,164 | 4.10 |
+| 64 KiB, 0 | `namedlinks` | 7,027 | — | 13.82 | — | — | — |
+| 64 KiB, 0 | `tagbatch` | 6,579 | −2.34% (3/8) | 12.65 | +15.93% (3/8) | — | — |
+| 64 KiB, 0 | `volumeid` | 7,522 | +2.32% (5/8) | 12.43 | +15.24% (3/8) | — | — |
+| 64 KiB, 0 | `fastid` | 7,938 | +3.72% (5/8) | 13.59 | +3.32% (4/8) | — | — |
+| 64 KiB, 4 | `namedlinks` | 5,703 | — | 21.10 | — | 10,327 | 1.89 |
+| 64 KiB, 4 | `tagbatch` | 6,080 | +10.31% (5/8) | 17.59 | −15.01% (5/8) | 9,604 | 1.99 |
+| 64 KiB, 4 | `volumeid` | 6,978 | +33.35% (6/8) | 14.19 | −47.37% (6/8) | 10,797 | 1.66 |
+| 64 KiB, 4 | `fastid` | 6,736 | +25.27% (7/8) | 14.08 | −2.37% (5/8) | 11,175 | 1.52 |
+
+A [12-round repeat](journal-alloc-hot-idrepeat.csv) kept both
+prefix checks and the published server. It verified 589,824
+PUTs, 281,319 GETs and 4,608 files after restart. The host was
+busier. The [load samples](journal-alloc-hot-idrepeat-host.csv)
+gave trial medians between 15.68 and 23.19 and a median of
+17.82 for the 144 trials.
+
+| Chunks, readers | Build | Median PUTs/s | Paired change (faster) | PUT p99 ms | Paired change (lower) | GETs/s | GET p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0 | `namedlinks` | 5,468 | — | 19.43 | — | — | — |
+| 16 KiB, 0 | `volumeid` | 5,661 | +8.08% (9/12) | 17.25 | −12.21% (8/12) | — | — |
+| 16 KiB, 0 | `fastid` | 5,777 | +3.47% (7/12) | 14.38 | −26.98% (10/12) | — | — |
+| 16 KiB, 4 | `namedlinks` | 4,194 | — | 35.78 | — | 2,787 | 5.24 |
+| 16 KiB, 4 | `volumeid` | 4,705 | +11.46% (9/12) | 35.38 | −19.59% (8/12) | 2,925 | 3.88 |
+| 16 KiB, 4 | `fastid` | 4,459 | +11.80% (9/12) | 31.05 | −6.72% (7/12) | 2,684 | 5.42 |
+| 64 KiB, 0 | `namedlinks` | 7,251 | — | 12.74 | — | — | — |
+| 64 KiB, 0 | `volumeid` | 6,651 | −9.36% (4/12) | 14.90 | +23.45% (3/12) | — | — |
+| 64 KiB, 0 | `fastid` | 7,224 | −2.83% (5/12) | 15.24 | +21.38% (4/12) | — | — |
+| 64 KiB, 4 | `namedlinks` | 5,095 | — | 27.96 | — | 6,204 | 3.26 |
+| 64 KiB, 4 | `volumeid` | 5,515 | +16.59% (7/12) | 21.07 | −21.42% (7/12) | 6,225 | 2.89 |
+| 64 KiB, 4 | `fastid` | 5,178 | +9.53% (7/12) | 27.45 | +1.31% (5/12) | 6,501 | 2.84 |
+
+With four readers, both candidates tended to complete more
+writes in both comparisons. Without readers, the 16 KiB result
+for `volumeid` went from +0.12% to +8.08%. The 64 KiB result
+went from +2.32% to −9.36% and p99 worsened in both comparisons.
+The direct decoder was faster in isolation, but neither decoder
+won consistently against the other on HTTP operations. The
+difference in load between comparisons also limits what we can
+conclude about the effect on tail latency.
+
+### Repeating the mixed workload with both ID checks
+
+The [32 release trials](journal-alloc-addressmix-mixed.csv)
+used 1,000 clients with separate drives. Each round ran all four
+servers once, with each in every position twice across eight
+rounds. The [client results](journal-alloc-addressmix-clients.csv)
+cover 3,456,000 timed operations,
+32,000 drive reopens and 192,000
+cross-drive denials. Every client completed at least 15 requests
+in the first two seconds. The earliest client finished at
+2.75 s. The highest sampled counts were 4,010 file descriptors
+and 35 threads.
+
+The first table gives the median across runs except for the last
+column. The setup column includes the time to prepare the client
+files. Each p99 is the median of the corresponding per-run p99s.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `namedlinks` | 28,704 | 28,200 | 23,032 | 110.28 | 127.76 / 35.75 / 112.47 | 299.23 | 25 |
+| `tagbatch` | 24,919 | 24,751 | 20,490 | 139.23 | 155.48 / 45.24 / 140.12 | 293.88 | 17 |
+| `volumeid` | 19,512 | 18,684 | 16,053 | 156.57 | 176.96 / 49.75 / 144.78 | 299.45 | 15 |
+| `fastid` | 26,459 | 27,324 | 21,611 | 137.81 | 149.72 / 36.48 / 137.03 | 295.15 | 24 |
+
+These changes are paired against `namedlinks`. Positive
+rates and negative costs are improvements. The counts give
+the number of rounds that improved.
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `tagbatch` | −4.50% (3/8) | −4.88% (3/8) | −5.63% (2/8) | +2.34% (4/8) | +1.66% (3/8) | −4.26% (4/8) | +3.50% (4/8) | −0.06% (4/8) |
+| `volumeid` | −8.29% (1/8) | −13.87% (3/8) | −8.62% (2/8) | +9.18% (4/8) | +12.01% (3/8) | +6.71% (4/8) | +5.84% (4/8) | −0.91% (6/8) |
+| `fastid` | −0.64% (4/8) | −1.39% (3/8) | −2.66% (3/8) | +4.10% (4/8) | +2.98% (4/8) | −0.25% (4/8) | +9.49% (4/8) | −2.33% (6/8) |
+
+The [host samples](journal-alloc-addressmix-mixed-host.csv)
+recorded one-minute load averages from 6.51 to 33.83. The
+[pre-run samples](journal-alloc-addressmix-mixed-pre.csv)
+cover 31 trials. The first trial started before a full pre-run
+window. For the eight slowest trials with a window, the median
+rate was 15,695/s. The host was compressing 1,250 MiB/s of
+memory before those trials. The eight fastest ran at a median
+32,573/s after 80 MiB/s of compression. These are whole-machine
+counters, including other processes. They cannot tell us how
+much of a difference to attribute to the server.
+
+We kept all trials. Against the same `namedlinks` binary,
+`tagbatch` went from +10.10% in the earlier eight pairs to
+−4.50% in these eight. Across all 16 pairs the median change
+was +6.26%, with ten throughput wins, a 0.55% reduction in
+paired p99 and a 1.00% reduction in sampled peak RSS. Both
+studies set the 2 MiB pack limit, so they exercised the new
+write response without overlapping same-path publications.
+
+### Repeating the address comparison in six orders
+
+We repeated the comparison with the same `namedlinks`,
+`volumeid` and `fastid` executables. Each of the six orders ran
+once. The [18 trials](journal-alloc-addressagain-mixed.csv)
+and [client checks](journal-alloc-addressagain-clients.csv) cover
+1,944,000 requests, 18,000 drive reopens and 108,000 denials.
+The earliest finish was at 2.83 s. The [pre-run samples](journal-alloc-addressagain-mixed-pre.csv)
+showed a median of 82 MiB/s of memory compression, down from 490
+in the previous comparison. The [load during the test](journal-alloc-addressagain-mixed-host.csv)
+still varied from 7.40 to 20.81. Both tables use the same units
+and calculations as the preceding comparison.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `namedlinks` | 23,667 | 24,325 | 19,066 | 131.37 | 140.73 / 50.37 / 133.76 | 302.95 | 33 |
+| `fastid` | 27,837 | 27,829 | 22,481 | 112.46 | 125.72 / 38.60 / 112.07 | 302.62 | 28 |
+| `volumeid` | 27,347 | 26,866 | 22,169 | 111.77 | 123.88 / 42.35 / 112.42 | 300.68 | 31 |
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fastid` | +5.57% (4/6) | +2.19% (4/6) | +4.78% (5/6) | −10.55% (4/6) | −8.41% (4/6) | −8.76% (3/6) | −11.69% (4/6) | −0.94% (4/6) |
+| `volumeid` | +1.66% (4/6) | −2.55% (2/6) | +2.18% (4/6) | −2.70% (4/6) | +0.43% (3/6) | −0.08% (3/6) | −2.08% (3/6) | −0.63% (3/6) |
+
+Across all 14 pairs against `namedlinks`, `fastid` gained 0.80%
+on throughput and 0.66% during the first two seconds. It won eight
+of the 14 pairs on throughput. Paired p99 fell 5.39% and peak RSS
+fell 1.64%. The throughput change ranged from −53.04% to +27.34%.
+Its median was +1.34% when the published server ran first and
+−1.53% in the reverse order. The data provide little evidence of
+a substantial gain from these changes on a thousand private drives.
+
+We selected `fastid` for further checks. Its paired throughput
+beat `volumeid` in nine of 14 comparisons by a median of 1.60%
+over all pairs. Its p99 was 3.45% higher by the same calculation.
+Both candidates check the complete reference before decoding.
+In `fastid`, a decimal digit carries its value in the bottom four
+bits. Lower-case hexadecimal letters carry 1–6 in those bits and
+have bit 6 set, so adding nine gives 10–15. This calculation is
+valid only after rejecting all noncanonical bytes.
+
+### Checking the selected build with 32 writers
+
+The server and Rust load client in `fastproof` matched the `fastid`
+executables byte for byte after a comment and a test expression
+changed. The server SHA-256 was
+`01546e02a488e229fc9c139f1b82063852ab5f9e2a2d98ee5d7f73fc2acc79b8`.
+We compared it with `namedlinks` at `ab582960`. Each of the
+[72 trials](journal-alloc-hot-addressnative.csv) replaced **one**
+128 KiB file on an uncapped journal 2,048 times. We used paired
+checkpoints and enabled reuse from 64 KiB. Where specified,
+2,000 PUTs/s was the aggregate offered rate. Four concurrent
+readers, when present, ran without pacing. All 147,456 PUTs,
+360,580 GETs and 72 reopens passed the content checks.
+[Host samples](journal-alloc-hot-addressnative-host.csv) put
+the one-minute load between 16.48 and 23.94 across trials.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 2,033 → 4,485 | 25.98 → 9.44 | −67.12% (6/6) | — | — | 2,033 → 4,485 | +111.35% (6/6) |
+| 16 KiB, 4, unlimited | 1,416 → 3,518 | 35.98 → 16.11 | −52.14% (6/6) | 5,120 → 4,685 | 2.19 → 2.32 | 6,521 → 8,203 | +21.52% (5/6) |
+| 16 KiB, 4, 2,000 | 1,371 → 1,997 | 43.15 → 6.02 | −86.51% (5/6) | 4,800 → 4,716 | 2.54 → 2.55 | 6,126 → 6,713 | +6.46% (5/6) |
+| 64 KiB, 0, unlimited | 2,404 → 5,744 | 23.96 → 9.77 | −59.49% (6/6) | — | — | 2,404 → 5,744 | +128.68% (6/6) |
+| 64 KiB, 4, unlimited | 1,538 → 4,812 | 75.70 → 12.36 | −79.70% (6/6) | 8,102 → 8,306 | 1.65 → 1.74 | 9,955 → 12,764 | +33.21% (6/6) |
+| 64 KiB, 4, 2,000 | 1,835 → 1,997 | 28.54 → 6.34 | −77.08% (6/6) | 8,040 → 8,773 | 1.62 → 1.53 | 9,897 → 10,769 | +7.91% (6/6) |
+
+The selected build served more PUTs/s in all 36 pairs and
+reduced PUT p99 in 35. Readers saw a tradeoff. With four
+readers and unlimited writers, paired GET throughput fell 7.04%
+with 16 KiB chunks and rose 2.70% with 64 KiB chunks. The
+corresponding paired PUT gains were 132.29% and 211.45%.
+Allowing more in-flight versions used more disk. With 64 KiB
+chunks and no readers, the median final pack grew from 388 KiB
+to 644 KiB. With four readers and unlimited writers it grew
+from 388 KiB to 772 KiB.
+
+The [version checks](journal-alloc-receipts-addresstags.csv)
+repeated the append and reuse tests on both servers. All 8,192
+unconditional PUTs succeeded. Each of 49,150 GETs matched an
+accepted version. We reconstructed the ETags of 4,168 versions
+from 20,840 blocks on the append-only packs. All 128 groups of
+32 conditional requests had one winner and 31 HTTP 412 replies.
+After interrupting an upload in each trial we reopened all 16
+volumes and verified the last successful version. A separate
+run of the HTTP regression test on `fastproof` also passed
+with 1,060 accepted PUTs and 6,792 concurrent GETs.
+
+[Writers alone](journal-alloc-guards-addressalone.csv) and
+[writers with four readers](journal-alloc-guards-addressread.csv)
+also exercised limits of two, six and 64 payloads per pack.
+All 12,288 replacements without readers succeeded. With readers,
+five of 12,288 returned HTTP 507, two on `namedlinks` and three
+on `fastproof`. All five involved 16 KiB chunks and a limit of
+two payloads. This leaves no space for the next replacement if
+a reader still pins the prior version. All 88,167 GETs matched
+accepted versions. All 32 deliberately oversized uploads returned
+507 and all 48 drives reopened with the correct contents.
+
+## Allocation cost of journal page reuse
+
+A scan needs all the block IDs that must survive reuse. The
+original built an owned, ordered set for every scan and replaced
+the previous set. The `retireroots` experiment borrowed the IDs
+from an immutable namespace, added pins from unlinked files,
+uploads and downloads and sorted and deduplicated the references.
+It only removed obsolete entries from the journal's existing set.
+The journal still checked the lease, revision, durable coverage,
+membership, address and overlap before exposing any free pages.
+
+The [12 paired rounds](journal-alloc-borrowroots.csv) ran in
+separate release test processes. Each file held distinct 4 KiB
+blocks at offsets visited in a permuted order. We prewrote the file
+and published its namespace before the measurements. Each scan
+checked every durable ID and rebuilt the free space index. The
+first case kept one extra page pinned. Both tests prepared the pin
+in a separate set. The original then added it to its owned set.
+The second case let that page go.
+After the timed scans we checked a new block could use the released
+page without changing a live block.
+
+Values are medians of 12 runs, first `tagbatch`, then
+`retireroots`. Five warmups preceded one counted scan and seven
+groups timed with counting off. We used each process's median
+group time per scan. Calls include reallocations. Bytes are the
+sum of requested sizes. These are repeated scans of a stable file
+and exclude initial writes, fsync, setup and HTTP.
+
+| File blocks | Extra pins | Calls/scan | Bytes requested/scan | µs/scan | Faster rounds |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | 3 → 2 | 593 → 224 | 0.30 → 0.26 | 12/12 |
+| 8 | 0 | 10 → 2 | 1,440 → 256 | 1.74 → 1.44 | 12/12 |
+| 64 | 0 | 74 → 2 | 10,552 → 704 | 15.79 → 13.56 | 12/12 |
+| 256 | 0 | 294 → 2 | 42,008 → 2,240 | 77.76 → 62.91 | 12/12 |
+| 1,024 | 0 | 1,146 → 2 | 159,512 → 8,384 | 392.42 → 291.36 | 11/12 |
+| 4,096 | 0 | 4,592 → 2 | 639,784 → 32,960 | 2,042.18 → 1,549.41 | 12/12 |
+| 4,096 | 1 | 4,593 → 3 | 639,993 → 33,177 | 1,893.03 → 1,567.72 | 12/12 |
+
+A separate recovery test used a pack limited to 32 data pages.
+It kept alternating pages pinned, filled the gaps and rejected
+retired IDs. It also checked that a stale lease, a stale revision
+and an incomplete view freed no space, and that the durable file
+survived release and reopen. A fragmented pack and a large number
+of pins can still require more allocations than the table shows.

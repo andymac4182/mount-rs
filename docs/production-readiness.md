@@ -452,7 +452,7 @@ of one is in test code.
 That is a statement about lock types, not about everything that makes a
 caller wait or excludes one. Outside it, and not in the table below:
 
-- `tokio` semaphores used as budgets (in-flight requests, cache workers and
+- `tokio` semaphores used only as budgets (in-flight requests, cache workers and
   fills, local write bytes), and `tokio` channels, `watch` and `Notify`,
   which keep their waiters behind an internal lock of their own.
 - Try-only atomic claims that never wait: the combining queues (`Serial` in
@@ -520,7 +520,7 @@ caller wait or excludes one. Outside it, and not in the table below:
 | transports/mount-rs-9p | `SessionInner.state` | S | Two opens of one fid both pass the "not open" check and both open a backend handle; the first is never closed. A copied snapshot copies an unbounded fid table per walk step |
 | transports/mount-rs-9p | `path_lock` | A | A walk reads fid path `/a` and stats `/a/x`; a rename moves `/a` to `/b` and rewrites fid paths; the walk then stores `/a/x`: a fid naming a path that no longer exists |
 | transports/mount-rs-http | `WRITE_LOCKS` lookup in `WriteBucket` | S | Concurrent arrivals for one drive and path must find the same gate. Each bucket holds weak references and releases its turn before any I/O. |
-| transports/mount-rs-http | `WriteTarget.gate` | A | Serializes the final precondition check, publication and ETag lookup on one drive and path. Without the gate, `concurrent_writes_conditioned_on_one_tag_have_one_winner` saw 11 winners in one run and 2 in another. |
+| transports/mount-rs-http | `WriteTarget.gate` | A | A fair semaphore reserves all four permits for the final precondition check, publication and any ETag lookup. Without exclusivity, `concurrent_writes_conditioned_on_one_tag_have_one_winner` saw 11 winners in one run and 2 in another. Only buffered, unconditional replacements that return their own committed tag on a driver allowing overlap can take one permit. A later lookup could return another writer’s tag. |
 | transports/mount-rs-nfs | `FileHandleTable.state` | S | One call inserts handle N unpinned; another call's limit check evicts N; the first then pins a missing entry: `ESTALE` on a file just looked up. That defeats split atomics, not one atomically published table, which was built and measured slower: see below |
 | transports/mount-rs-nfs | NFSv4 `state` (`Nfs4Session`, `InFlightSlot`) | S | Two retransmissions of one (session, slot, sequence) both see nothing in flight and both run a non-idempotent operation. Two LOCK owners both find no conflict and both insert overlapping exclusive ranges |
 | transports/mount-rs-nfs | `listen_lock` | A | Two closes: the second finds the accept task already taken, skips the connection drain and destroys the session, closing retained descriptors while the first close is still draining connections whose READ and WRITE hold no path lock. Two listens both read the address and both bind: `EADDRINUSE` on a fixed port, two listeners on port 0. Taken once per listen and once per close |
