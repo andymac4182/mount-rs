@@ -65,15 +65,19 @@ track memory per drive, pending copies and throughput separately.
 A resident cache count alone missed more than 1 GiB of process
 memory in the 32-reader test.
 
-For [1,000 open HTTP uploads](benchmarks/mixed-drives-20261214/allocation-checks.md#keeping-1000-streamed-http-uploads-open),
-the fixed chunk writer now allocates scratch space when it sees
-part of a chunk. An empty or aligned write needs none. With
-64 KiB chunks and one upload paused per drive, live Rust
-allocations fell from 185.71 to 123.21 MiB before the first
-body byte. The test allowed all 1,000 requests to reserve an
-HTTP buffer. Resident memory changed much less. We checked
-the original file after every interruption and verified both
-commits and abandoned writes after restart.
+With [1,000 open HTTP uploads](benchmarks/mixed-drives-20261214/allocation-checks.md#when-to-allocate-the-http-write-buffer),
+the server keeps the full admission charge while allocating the
+HTTP buffer as data arrives. The chunk writer needs scratch
+space only for a partial chunk. At 64 KiB the two changes took
+live Rust allocations before the first body byte from 185.70 to
+60.71 MiB. With the filesystem change alone they were 123.20
+MiB. While clients waited to send the last 113 bytes, releasing
+the HTTP buffer cut live allocations from 226.39 to 163.44 MiB.
+These tests allowed all 1,000 uploads to reserve space. They
+checked that interrupted uploads preserved the original file and
+that committed uploads survived restart. Resident memory varied
+with the chunk size and the host. [Repeated release tests](benchmarks/mixed-drives-20261214/allocation-checks.md#testing-upload-buffer-changes-without-allocation-counters)
+did not establish a throughput gain from the HTTP change.
 
 ### SQLite comparisons
 

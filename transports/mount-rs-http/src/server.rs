@@ -2870,7 +2870,7 @@ async fn read_body_or_spill(
     expected_bytes: Option<usize>,
     config: &RequestConfig,
 ) -> Result<UploadSource, RequestError> {
-    let mut bytes = Vec::with_capacity(expected_bytes.unwrap_or(0));
+    let mut bytes = Vec::new();
     while let Some(frame) = next_upload_frame(&mut body, config).await? {
         let Ok(data) = frame.into_data() else {
             continue;
@@ -2891,12 +2891,38 @@ async fn read_body_or_spill(
             stream.frame = data;
             return Ok(UploadSource::Stream(stream));
         }
-        append_bounded(&mut bytes, &data, config.max_request_bytes);
+        if let Some(length) = expected_bytes {
+            append_upload(&mut bytes, &data, length.min(config.max_request_bytes));
+        } else {
+            append_bounded(&mut bytes, &data, config.max_request_bytes);
+        }
     }
     if expected_bytes.is_some_and(|n| n != bytes.len()) {
         return Err(upload_length_mismatch());
     }
     Ok(UploadSource::Whole(bytes))
+}
+
+// Keep the admission permit from the start of the request. A client
+// waiting for 100 Continue, or between headers and its first data
+// frame, does not need a body allocation yet. Callers verify lengths
+// before appending, including on transports that supply their own frames.
+fn append_upload(bytes: &mut Vec<u8>, data: &[u8], limit: usize) {
+    if data.is_empty() {
+        return;
+    }
+    debug_assert!(data.len() <= limit - bytes.len());
+    // A few initial bytes can arrive well ahead of the rest. Keep
+    // those prefixes small without growing a full upload frame by frame.
+    // Even the first few complete transport frames of a large
+    // upload can represent a tiny fraction of its declared length.
+    let prefix = (limit / 8).min(64 * 1024);
+    if limit > 4096 && bytes.len() + data.len() <= prefix {
+        append_bounded(bytes, data, prefix);
+        return;
+    }
+    bytes.reserve_exact(limit - bytes.len());
+    bytes.extend_from_slice(data);
 }
 
 fn upload_length_mismatch() -> RequestError {
@@ -2972,13 +2998,26 @@ impl StreamedUpload {
             self.handed = false;
         }
         let buffer = config.stream_buffer();
-        if !self.finished && self.pending.capacity() < buffer {
-            self.pending.reserve_exact(buffer - self.pending.len());
+        let remaining = self
+            .expected
+            .and_then(|total| usize::try_from(total - self.offset).ok())
+            .unwrap_or(buffer)
+            .min(buffer);
+        // A short final piece might not arrive for another request
+        // timeout. Keep the full buffer for successive large writes,
+        // but give it back before waiting for that small tail.
+        if self.pending.is_empty()
+            && self.pending.capacity() >= 16 * 1024
+            && remaining < self.pending.capacity() / 4
+        {
+            self.pending = Vec::new();
         }
+        // Limit the reservation, not the loop. Even with zero bytes
+        // remaining we have to validate all trailing frames and EOF.
         while !self.finished && self.pending.len() < buffer {
             if !self.frame.is_empty() {
                 let count = self.frame.len().min(buffer - self.pending.len());
-                self.pending.extend_from_slice(&self.frame.split_to(count));
+                append_upload(&mut self.pending, &self.frame.split_to(count), remaining);
                 continue;
             }
             let Some(frame) = next_upload_frame(&mut self.body, config).await? else {
@@ -4803,6 +4842,194 @@ mod tests {
         assert_eq!(upload.next_piece(config).await.unwrap().unwrap(), b"tiny");
         assert!(upload.next_piece(config).await.unwrap().is_none());
         assert_eq!(upload.pending.capacity(), capacity);
+    }
+
+    #[tokio::test]
+    async fn pending_uploads_wait_for_data_before_allocating_their_write_buffer() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let config = &server.state.config;
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let mut upload = StreamedUpload::new(
+            Vec::new(),
+            OrderedResponseBody { receiver }.boxed_unsync(),
+            Some(3),
+        );
+        async fn pending(upload: &mut StreamedUpload, config: &RequestConfig) {
+            let future = upload.next_piece(config);
+            tokio::pin!(future);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+            );
+        }
+        pending(&mut upload, config).await;
+        assert_eq!(upload.pending.capacity(), 0);
+        sender.send(Ok(Bytes::new())).await.unwrap();
+        pending(&mut upload, config).await;
+        assert_eq!(upload.pending.capacity(), 0);
+        sender.send(Ok(Bytes::from_static(b"ab"))).await.unwrap();
+        pending(&mut upload, config).await;
+        assert_eq!(upload.pending, b"ab");
+        assert!(upload.pending.capacity() <= 4096);
+        sender.send(Ok(Bytes::from_static(b"c"))).await.unwrap();
+        drop(sender);
+        assert_eq!(upload.next_piece(config).await.unwrap().unwrap(), b"abc");
+        assert!(upload.next_piece(config).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn declared_uploads_validate_late_frames_even_after_filling_the_buffer() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let config = &server.state.config;
+        for (size, expected) in [
+            (0, 0),
+            (1, 1),
+            (23, 24),
+            (24, 23),
+            (4095, 4095),
+            (4096, 4096),
+            (4097, 4097),
+            (65536, 65536),
+        ] {
+            let (sender, receiver) = tokio::sync::mpsc::channel(10);
+            sender.try_send(Ok(Bytes::new())).unwrap();
+            let original: Vec<_> = (0..size).map(|x| (x % 239) as u8).collect();
+            let mut next = 0;
+            for n in [1, 127, 257, 3710, 1, 65536] {
+                let end = (next + n).min(size);
+                sender
+                    .try_send(Ok(Bytes::copy_from_slice(&original[next..end])))
+                    .unwrap();
+                next = end;
+            }
+            drop(sender);
+            let data = read_body_or_spill(
+                OrderedResponseBody { receiver }.boxed_unsync(),
+                Some(expected),
+                config,
+            )
+            .await;
+            if size == expected {
+                let UploadSource::Whole(data) = data.unwrap() else {
+                    panic!("unexpected spill")
+                };
+                assert_eq!(data, original);
+                assert!(data.capacity() <= expected);
+            } else {
+                assert!(data.is_err())
+            }
+        }
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        sender.try_send(Ok(Bytes::from_static(b"x"))).unwrap();
+        sender
+            .try_send(Err(std::io::Error::other("late upload error").into()))
+            .unwrap();
+        drop(sender);
+        assert!(
+            read_body_or_spill(
+                OrderedResponseBody { receiver }.boxed_unsync(),
+                Some(1),
+                config
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_final_piece_releases_the_previous_buffer_and_still_checks_eof() {
+        const K: usize = 64 * 1024;
+        let server = HttpServer::unbound(
+            DriveRegistry::new(),
+            HttpServerOptions {
+                max_request_bytes: K,
+                ..HttpServerOptions::default()
+            },
+        );
+        let config = &server.state.config;
+        let piece = Bytes::from(vec![21; K]);
+        for delta in [0usize, 113, K / 2] {
+            let (sender, receiver) = tokio::sync::mpsc::channel(3);
+            let mut upload = StreamedUpload::new(
+                Vec::new(),
+                OrderedResponseBody { receiver }.boxed_unsync(),
+                Some((2 * K + delta) as u64),
+            );
+            for _ in 0..2 {
+                sender.try_send(Ok(piece.clone())).unwrap();
+                assert_eq!(
+                    upload.next_piece(config).await.unwrap().unwrap(),
+                    &piece[..]
+                );
+                assert_eq!(upload.pending.capacity(), K);
+            }
+            {
+                let future = upload.next_piece(config);
+                tokio::pin!(future);
+                assert!(
+                    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx).is_pending()))
+                        .await
+                );
+            }
+            assert_eq!(upload.pending.capacity(), if delta < K / 4 { 0 } else { K });
+            sender.try_send(Ok(piece.slice(..delta))).unwrap();
+            drop(sender);
+            if delta != 0 {
+                assert_eq!(
+                    upload.next_piece(config).await.unwrap().unwrap(),
+                    &piece[..delta]
+                );
+                assert_eq!(
+                    upload.pending.capacity(),
+                    if delta < K / 4 { delta } else { K }
+                );
+            }
+            assert!(upload.next_piece(config).await.unwrap().is_none());
+        }
+        for delta in [0, 1] {
+            for late in [
+                Ok(Bytes::from_static(b"z")),
+                Err(std::io::Error::other("failed tail").into()),
+            ] {
+                let (sender, receiver) = tokio::sync::mpsc::channel(3);
+                let mut upload = StreamedUpload::new(
+                    Vec::new(),
+                    OrderedResponseBody { receiver }.boxed_unsync(),
+                    Some((K + delta) as u64),
+                );
+                sender.try_send(Ok(piece.slice(..K / 2))).unwrap();
+                // The frame can span the boundary.
+                sender.try_send(Ok(piece.slice(..K / 2 + delta))).unwrap();
+                sender.try_send(late).unwrap();
+                drop(sender);
+                assert_eq!(
+                    upload.next_piece(config).await.unwrap().unwrap(),
+                    &piece[..]
+                );
+                assert!(upload.next_piece(config).await.is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_small_prefix_of_a_large_upload_does_not_reserve_the_declared_length() {
+        for (length, prefix) in [
+            (8192, 1024),
+            (16384, 2048),
+            (65536, 8192),
+            (262144, 32768),
+            (8 * 1024 * 1024, 65536),
+        ] {
+            let mut bytes = Vec::new();
+            for i in 0..prefix / 1024 {
+                append_upload(&mut bytes, &[i as u8; 1024], length);
+                assert!(bytes.capacity() <= prefix);
+            }
+            assert_eq!(bytes.len(), prefix);
+            append_upload(&mut bytes, &[32], length);
+            assert_eq!(bytes.capacity(), length);
+            assert_eq!(bytes[prefix - 1], (prefix / 1024 - 1) as u8);
+            assert_eq!(bytes[prefix], 32);
+        }
     }
 
     #[tokio::test]

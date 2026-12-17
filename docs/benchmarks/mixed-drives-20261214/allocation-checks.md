@@ -1584,3 +1584,311 @@ from −95.56 to +193.64 MiB. At 16 and 64 KiB both measures fell
 in all four pairs. Median RSS fell 19.29 and 2.34 MiB respectively
 within rounds. We keep the separate medians above so the effect
 of the calculation is visible.
+
+### When to allocate the HTTP write buffer
+
+We repeated the experiment with [streamed
+uploads](journal-alloc-prefix-latestream.csv) and [buffered
+uploads](journal-alloc-prefix-latebuffer.csv). The first two tables
+give live Rust allocations in MiB for the whole server. Every sample
+covered 1,000 drives. The request body was 113 bytes longer than a
+chunk. For the buffered path we increased the request limit to fit the
+body. For the streamed path it remained one chunk. Both paths kept the
+full admission charge from the start. These builds used the same
+queues as in the previous upload test.
+
+We rotated each build through every position, once per chunk size.
+After 100 Continue, the generator paused after sending 1 byte, 4 KiB,
+8 KiB and a complete chunk. We limited the client send buffer to 16
+KiB and drained the largest sends in groups of eight. The pauses after
+sending small prefixes allowed 350 ms for delivery. At one chunk we
+also checked every block file. It had to contain the staged chunk on
+the streaming path and remain unchanged on the buffered path. Clients
+still read the previous content and tag on both paths.
+
+All build names start with `nativepeakzoneidle`. The builds used the
+following changes, applied in order.
+
+* `cut` uses the earlier filesystem and HTTP buffers.
+* `carry` allocates chunk assembly space on demand.
+* `wait` delays the HTTP allocation until the first nonempty data
+  frame.
+* `prefix` grows the HTTP buffer gradually below 4 KiB.
+* `tail` releases a streamed buffer of at least 16 KiB when less than
+  one quarter of its capacity remains to be received. It still checks
+  the final frame and end of stream.
+* `step` grows gradually up to one eighth of the intended allocation,
+  clamped to 4–64 KiB. On the buffered path, `tail` would add no
+  change, so we omitted it.
+
+#### Live memory during streamed uploads
+
+| Chunk KiB | Phase | cut | carry | wait | prefix | tail | step |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | Before data | 91.96 | 76.33 | 60.71 | 60.71 | 60.71 | 60.70 |
+| 16 | 1 byte | 92.06 | 76.43 | 76.43 | 60.93 | 60.93 | 60.93 |
+| 16 | 4 KiB | 92.06 | 76.43 | 76.43 | 76.43 | 76.43 | 64.71 |
+| 16 | 8 KiB | 92.06 | 76.43 | 76.43 | 76.43 | 76.43 | 76.43 |
+| 16 | One chunk | 124.17 | 108.41 | 108.41 | 108.41 | 92.78 | 92.78 |
+| 64 | Before data | 185.70 | 123.20 | 60.71 | 60.70 | 60.71 | 60.71 |
+| 64 | 1 byte | 185.80 | 123.30 | 123.31 | 60.92 | 60.93 | 60.93 |
+| 64 | 4 KiB | 185.80 | 123.30 | 123.31 | 123.30 | 123.31 | 64.71 |
+| 64 | 8 KiB | 185.80 | 123.30 | 123.31 | 123.30 | 123.31 | 68.62 |
+| 64 | One chunk | 288.47 | 226.39 | 225.81 | 226.20 | 163.02 | 163.44 |
+| 256 | Before data | 560.71 | 310.71 | 60.71 | 60.70 | 60.71 | 60.71 |
+| 256 | 1 byte | 560.81 | 310.80 | 310.81 | 60.93 | 60.93 | 60.93 |
+| 256 | 4 KiB | 560.81 | 310.80 | 310.81 | 310.80 | 310.81 | 64.71 |
+| 256 | 8 KiB | 560.81 | 310.80 | 310.81 | 310.80 | 310.81 | 68.62 |
+| 256 | One chunk | 852.24 | 602.73 | 601.13 | 601.39 | 353.28 | 351.58 |
+
+#### Live memory during buffered uploads
+
+| Chunk KiB | Phase | carry | wait | prefix | step |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | Before data | 72.90 | 57.17 | 57.17 | 57.18 |
+| 16 | 1 byte | 73.00 | 73.01 | 57.39 | 57.40 |
+| 16 | 4 KiB | 73.00 | 73.01 | 73.00 | 61.18 |
+| 16 | 8 KiB | 73.00 | 73.01 | 73.00 | 73.01 |
+| 16 | One chunk | 88.63 | 88.63 | 88.63 | 88.63 |
+| 64 | Before data | 119.78 | 57.17 | 57.18 | 57.18 |
+| 64 | 1 byte | 119.88 | 119.88 | 57.40 | 57.40 |
+| 64 | 4 KiB | 119.88 | 119.88 | 119.88 | 61.18 |
+| 64 | 8 KiB | 119.88 | 119.88 | 119.88 | 65.09 |
+| 64 | One chunk | 160.47 | 162.23 | 159.01 | 161.57 |
+| 256 | Before data | 307.28 | 57.17 | 57.18 | 57.17 |
+| 256 | 1 byte | 307.38 | 307.38 | 57.40 | 57.39 |
+| 256 | 4 KiB | 307.38 | 307.38 | 307.38 | 61.18 |
+| 256 | 8 KiB | 307.38 | 307.38 | 307.38 | 65.08 |
+| 256 | One chunk | 348.17 | 348.20 | 347.14 | 353.46 |
+
+#### Resident memory while waiting for more data
+
+This table compares `carry` and `step` in MiB. The paired change uses
+the median difference in RSS within each round. The last column counts
+rounds where RSS fell. The one-chunk measurement includes the wait for
+the last 113 bytes.
+
+| Path | Chunk KiB | Phase | Live before | Live after | RSS before | RSS after | Paired RSS change | Lower RSS |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stream | 16 | 8 KiB | 76.43 | 76.43 | 100.30 | 104.98 | 4.72 | 1/6 |
+| Stream | 16 | One chunk | 108.41 | 92.78 | 132.63 | 137.19 | 4.61 | 1/6 |
+| Stream | 16 | After checks | 37.67 | 37.67 | 140.98 | 152.17 | 13.02 | 1/6 |
+| Stream | 64 | 8 KiB | 123.30 | 68.62 | 97.45 | 94.17 | -3.66 | 5/6 |
+| Stream | 64 | One chunk | 226.39 | 163.44 | 246.64 | 187.17 | -52.07 | 5/6 |
+| Stream | 64 | After checks | 84.60 | 84.60 | 249.88 | 195.83 | -52.13 | 5/6 |
+| Stream | 256 | 8 KiB | 310.80 | 68.62 | 100.83 | 96.95 | -3.93 | 4/6 |
+| Stream | 256 | One chunk | 602.73 | 351.58 | 296.41 | 294.37 | -19.14 | 5/6 |
+| Stream | 256 | After checks | 278.02 | 278.02 | 415.17 | 338.59 | -59.80 | 5/6 |
+| Buffer | 16 | 8 KiB | 73.00 | 73.01 | 95.20 | 100.45 | 7.76 | 1/4 |
+| Buffer | 16 | One chunk | 88.63 | 88.63 | 100.90 | 114.65 | 17.92 | 1/4 |
+| Buffer | 16 | After checks | 33.48 | 33.49 | 151.34 | 154.11 | 2.63 | 1/4 |
+| Buffer | 64 | 8 KiB | 119.88 | 65.09 | 71.55 | 71.64 | -5.57 | 3/4 |
+| Buffer | 64 | One chunk | 160.47 | 161.57 | 114.23 | 133.77 | 44.30 | 2/4 |
+| Buffer | 64 | After checks | 68.73 | 68.74 | 182.98 | 176.85 | 7.30 | 2/4 |
+| Buffer | 256 | 8 KiB | 307.38 | 65.08 | 78.59 | 86.20 | 7.02 | 1/4 |
+| Buffer | 256 | One chunk | 348.17 | 353.46 | 237.09 | 250.45 | 45.32 | 1/4 |
+| Buffer | 256 | After checks | 215.27 | 215.27 | 395.80 | 458.09 | 78.29 | 1/4 |
+
+The 156 complete runs verified 117,000 commits, 39,000 interrupted
+uploads, 468,000 readbacks, 312,000 cross-drive denials and 156,000
+reopens. The harness checked that no prefix became visible and that
+the expected content and tag survived restart.
+
+The size counters isolate the change at 64 KiB. On the streaming path,
+in all six rounds, each server held 62.50 MiB in allocations of
+exactly 64 KiB with `carry` and none with `step` until after the 8 KiB
+sample. At one chunk these totals were 125 and 62.50 MiB respectively.
+After the checks both held 62.50 MiB in that size. With a buffered
+request the HTTP buffer holds the full chunk plus 113 bytes. The two
+versions converged on similar live totals as that buffer filled.
+
+At one chunk the smaller streaming allocations came with lower RSS in
+five of six pairs at 64 and 256 KiB. At 16 KiB **RSS increased** in
+five of six. We saw no consistent RSS improvement for the buffered
+upload. These runs shared a host with other work. For example, during
+the 64 KiB buffered trials, from seeding until the full chunk, the
+host compressed a median of 2,908 and 2,011 MiB with `carry` and
+`step`. These counters cover the whole machine. The CSVs include the
+cumulative macOS page counts at each sample. Each page was 16 KiB.
+
+#### Ordinary requests with the upload allocation changes
+
+We ran 36 cycles per drive with the same sizes and path rotation
+as the throughput comparison. All four builds used the same Rust
+allocation counts and macOS heap sampling. Each build appeared once
+in every position over four rounds.
+
+Across 16 runs on 1,000 drives, the [run
+results](journal-alloc-httptail-mixed.csv) cover 1,728,000 requests,
+16,000 reopens and 96,000 cross-drive denials. The 6,230 [live
+samples](journal-alloc-httptail-mixed-live.csv) and 646 [native
+samples](journal-alloc-httptail-mixed-allocator.csv) cover the timed
+window. See the [allocator calls by
+size](journal-alloc-httptail-mixed-counts.csv), [allocation totals by
+size](journal-alloc-httptail-mixed-sizes.csv), [peak
+breakdown](journal-alloc-httptail-mixed-peaks.csv), [timing
+intervals](journal-alloc-httptail-mixed-ranges.csv) and [native
+summaries](journal-alloc-httptail-mixed-allocator-summary.csv).
+
+| Median | carry | wait | tail | step |
+| --- | ---: | ---: | ---: | ---: |
+| Allocation calls/op | 80.27 | 80.27 | 80.27 | 80.26 |
+| Requested bytes/op | 59,898 | 59,859 | 59,877 | 59,913 |
+| Peak live MiB | 259.60 | 259.73 | 257.70 | 264.06 |
+| Peak native heap in use MiB | 262.65 | 262.95 | 261.33 | 265.68 |
+| Peak native heap reserved MiB | 330.27 | 328.27 | 338.27 | 334.27 |
+| Peak RSS MiB at heap samples | 307.06 | 306.92 | 316.68 | 303.88 |
+| Peak RSS MiB from client | 310.60 | 308.03 | 318.28 | 305.12 |
+| Final live MiB | 220.29 | 220.13 | 220.37 | 220.34 |
+| Final RSS MiB | 303.81 | 306.32 | 314.66 | 301.23 |
+| Instrumented requests/s | 23,925 | 25,528 | 27,725 | 21,691 |
+| Instrumented p99 ms | 175.02 | 136.44 | 121.89 | 163.75 |
+
+The four builds differed by at most 55 requested bytes per
+operation at the median. These are ordinary uploads without the
+deliberate pauses. The allocation savings for waiting clients did
+not carry over to the peak during the mixed run. Timing moved far
+more than allocation counts. Compared with `carry` within rounds,
+`step` was 12.98% slower at the median while `tail` was 14.95%
+faster. The `step` runs ranged from 15,487 to 31,428 requests/s.
+We use separate builds without counters to test throughput.
+
+#### A smaller threshold at 16 KiB
+
+We also tested `fine`, which removes the 4 KiB floor from `step`
+for requests larger than 4 KiB. Both variants reserve enough for
+the full request at or below 4 KiB. At 16 KiB, `fine` grows
+gradually up to 2 KiB. At 64 and 256 KiB the two variants
+use the same threshold.
+
+Three more rounds each of [streaming](journal-alloc-prefix-tinystream.csv)
+and [buffering](journal-alloc-prefix-tinybuffer.csv) kept the
+same 16 KiB chunk size. The 18 runs passed 13,500 commits,
+4,500 interruptions, 54,000 read checks, 36,000 isolation
+checks and 18,000 reopens. The table gives medians in MiB.
+
+| Path | Phase | Live carry | Live step | Live fine | RSS carry | RSS step | RSS fine |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stream | Before data | 76.33 | 60.70 | 60.70 | 93.34 | 78.63 | 78.83 |
+| Stream | 4 KiB | 76.43 | 64.71 | 76.43 | 77.97 | 81.86 | 76.17 |
+| Stream | 8 KiB | 76.43 | 76.43 | 76.43 | 70.58 | 95.53 | 76.16 |
+| Stream | One chunk | 108.41 | 92.78 | 92.78 | 78.91 | 94.33 | 108.00 |
+| Stream | After readback | 37.67 | 37.67 | 37.67 | 110.09 | 125.91 | 138.73 |
+| Buffer | Before data | 72.91 | 57.17 | 57.17 | 73.77 | 76.28 | 71.30 |
+| Buffer | 4 KiB | 73.00 | 61.18 | 73.00 | 35.63 | 61.80 | 49.22 |
+| Buffer | 8 KiB | 73.00 | 73.01 | 73.00 | 40.53 | 79.89 | 64.95 |
+| Buffer | One chunk | 88.63 | 88.63 | 88.63 | 20.05 | 35.67 | 39.19 |
+| Buffer | After readback | 33.48 | 33.48 | 33.48 | 64.73 | 146.77 | 80.56 |
+
+Moving the threshold saved a growth step when the first
+4 KiB arrived in parts. It also brought the full reservation
+forward, increasing live memory at that point. It did not
+consistently bring down resident use at one chunk. In two
+of three pairs in each mode, RSS at that point was higher
+with `fine` than with `step`.
+
+#### Longer runs with the varying thresholds
+
+We ran 216 cycles per drive in three rounds, again rotating the
+builds through every position.
+
+Across 9 runs on 1,000 drives, the [run
+results](journal-alloc-httpprefix-long.csv) cover 5,832,000 requests,
+9,000 reopens and 54,000 cross-drive denials. The 19,753 [live
+samples](journal-alloc-httpprefix-long-live.csv) and 1,987 [native
+samples](journal-alloc-httpprefix-long-allocator.csv) cover the timed
+window. See the [allocator calls by
+size](journal-alloc-httpprefix-long-counts.csv), [allocation totals by
+size](journal-alloc-httpprefix-long-sizes.csv), [peak
+breakdown](journal-alloc-httpprefix-long-peaks.csv), [timing
+intervals](journal-alloc-httpprefix-long-ranges.csv) and [native
+summaries](journal-alloc-httpprefix-long-allocator-summary.csv).
+
+| Median | carry | step | fine |
+| --- | ---: | ---: | ---: |
+| Allocation calls/op | 84.69 | 84.68 | 84.67 |
+| Requested bytes/op | 60,021 | 60,239 | 60,116 |
+| Peak live MiB | 258.97 | 285.40 | 273.94 |
+| Peak native heap in use MiB | 264.64 | 288.75 | 278.49 |
+| Peak native heap reserved MiB | 374.27 | 414.27 | 402.27 |
+| Peak RSS MiB at heap samples | 354.92 | 379.47 | 363.39 |
+| Peak RSS MiB from client | 355.28 | 380.23 | 364.20 |
+| Final live MiB | 220.09 | 220.08 | 220.49 |
+| Final RSS MiB | 354.92 | 379.47 | 363.39 |
+| Instrumented requests/s | 24,233 | 27,572 | 28,346 |
+| Instrumented p99 ms | 130.59 | 206.25 | 219.38 |
+
+For both variants the median increase in requested bytes was
+below 0.4% within rounds. The peak RSS from native samples
+increased in every pair. The median increase was 6.85% for
+`step` and 2.87% for `fine`. The ranking by median throughput
+also differed from the ranking by paired gains. Compared with
+`carry`, `step` gained 3.38% at the median within rounds and
+`fine` lost 4.72%. In these three rounds p99 increased 27.31%
+and 3.09% respectively. The short and long trials together
+give no evidence of a consistent throughput gain from delaying
+these allocations.
+
+#### Testing upload buffer changes without allocation counters
+
+We compared the release code in `92743cc1` (`safestream`), a
+byte-for-byte copy (`repeatsafestream`), the fixed prefix and short
+final buffer (`bodytail`) and the smaller variable prefix with the
+same final buffer change (`bodyfine`). These builds include the
+updated writer and reader queues. Unlike the pause experiment, this
+test uses the normal shared HTTP budget. The ordinary file sizes all
+fit in the request buffer.
+
+In eight rounds each build ran twice in every position. The [run
+results](journal-alloc-httpdelta-mixed.csv) and [client
+counts](journal-alloc-httpdelta-clients.csv) cover 3,456,000 verified
+requests, 32,000 reopens and 192,000 cross-drive denials. Each run
+used 1,000 clients on separate drives, 36 cycles, setting C and the
+same client executable. Rates count completed HTTP requests per
+second. The latency columns show medians of per-run p99s.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT ms | GET ms | DELETE ms | Peak RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| safestream | 28,968 | 28,229 | 22,445 | 109.25 | 122.58 | 35.23 | 109.57 | 322.62 |
+| repeat | 30,951 | 30,324 | 24,645 | 86.09 | 94.86 | 27.25 | 91.34 | 317.44 |
+| bodytail | 34,255 | 32,422 | 27,120 | 90.74 | 99.43 | 22.44 | 93.90 | 317.37 |
+| bodyfine | 32,815 | 32,117 | 25,480 | 87.92 | 94.55 | 21.57 | 82.51 | 320.99 |
+
+We calculated the midpoint of the two copies separately for each
+metric in each round. The table gives the median paired changes.
+Counts in parentheses show how often the new build had higher
+throughput, lower p99 or lower peak RSS.
+
+| Build | Rate vs first | Rate vs copy | Rate vs midpoint | p99 vs midpoint | Peak RSS vs midpoint |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| bodytail | +13.69% (5/8) | +2.88% (4/8) | +2.26% (5/8) | -2.87% (4/8) | -2.19% (5/8) |
+| bodyfine | +9.43% (5/8) | +9.80% (6/8) | +11.53% (6/8) | -9.93% (7/8) | +0.33% (4/8) |
+
+For the two identical copies, the median absolute change in rate was
+24.57% within a round. For p99 it was 34.05%. The [host
+counters](journal-alloc-httpdelta-mixed-host.csv) cover the timed
+runs. We also recorded [periods before 31
+runs](journal-alloc-httpdelta-mixed-pre.csv). In the eight slowest
+runs the median compression rate in the preceding window was 39.98
+MiB/s. In the eight fastest it was 92.73 MiB/s. These are machine-wide
+rates.
+
+We chose `bodyfine` to keep large upload buffers small when the
+client has sent only a few bytes. Above 4 KiB, the threshold is
+one eighth of the intended allocation up to 64 KiB. At 64 and
+256 KiB this is the same policy as `step` in the first pause
+experiment. The 16 KiB repeat measured `fine` directly. It
+avoids an extra growth step there when the first few frames
+add up to 4 KiB. The main benefit is the lower live allocation
+while a client waits. In the release trial the paired p99 was
+lower in seven of eight rounds, but the differences between
+identical copies were larger than the median paired improvements.
+We cannot attribute a speedup to this change.
+
+Tests feed empty, fragmented and oversized bodies, including
+frames that straddle a write boundary. The regression test
+held a request open before sending the last 113 bytes. The
+previous buffer still had capacity for 65,536 bytes before
+the change and zero after. We keep validating the final
+length and checking for late errors even if the declared
+body ends on an exact buffer boundary.
