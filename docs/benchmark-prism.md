@@ -446,6 +446,35 @@ measurement window. It had already allocated the receive buffer at
 startup. The live memory needed by that buffer stayed roughly the same.
 Use an uninstrumented build for latency and throughput.
 
+### Allocations with logging off
+
+The CLI used to copy the path, format flags and wrap each handle to
+log operations even on a quiet mount. When logging and request tracing
+are both off, the CLI now returns the original handle and skips that work.
+It still records driver and handle traces when `MOUNT_RS_TRACE_REQUESTS=1`.
+
+[Four alternating pairs per driver](benchmarks/prism-quiet-allocations.csv)
+compare `f1d6a45d` with the change to the CLI watch layer. The columns
+show medians from the same four workloads as above. The replacement
+workload uses 32 writers with no readers. MB is decimal. These are
+server allocation counters collected separately from timing.
+
+| Driver | Work per trial | Allocation calls | Requested MB | Sampled peak live MB |
+| --- | --- | ---: | ---: | ---: |
+| memory | 256 reads | 5,632 → 3,840 | 0.267 → 0.168 | 1.144 → 1.144 |
+| memory | 256 overwrites | 9,972 → 7,413 | 0.556 → 0.368 | 1.144 → 1.144 |
+| memory | 256 replacements | 45,403 → 37,246 | 3.403 → 2.972 | 1.264 → 1.275 |
+| memory | PRISM smoke | 29,442 → 24,573 | 5.002 → 4.649 | 2.282 → 2.283 |
+| journal | 256 reads | 8,217 → 6,168 | 2.082 → 1.923 | 1.186 → 1.186 |
+| journal | 256 overwrites | 22,268 → 19,453 | 5.632 → 5.384 | 1.270 → 1.270 |
+| journal | 256 replacements | 82,808 → 74,461 | 13.191 → 12.702 | 1.440 → 1.441 |
+| journal | PRISM smoke | 42,637 → 37,351 | 12.562 → 12.070 | 1.867 → 1.853 |
+
+The savings are mostly in short-lived allocations. The sampled live peak
+moved by less than 1% in every row. On an additional pair of mounts per
+driver with tracing enabled, both builds emitted driver and handle events.
+All 16 mounts in the measured comparisons ran with tracing off.
+
 ## Disk syncs on a journal mount
 
 The [server syscall counts](benchmarks/prism-journal-sync.csv) compare

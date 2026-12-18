@@ -65,7 +65,16 @@ pub fn watch_driver(driver: Arc<dyn FsDriver>, options: WatchOptions) -> Watched
 }
 
 impl WatchedDriver {
+    fn observing(&self) -> bool {
+        self.options.enabled || RequestTrace::configured()
+    }
+
     fn wrap_handle(&self, path: &str, inner: Arc<dyn FileHandle>) -> Arc<dyn FileHandle> {
+        // Even quiet mounts must emit opted-in request traces. When
+        // neither is active the original handle already does all the work.
+        if !self.observing() {
+            return inner;
+        }
         Arc::new(WatchedHandle {
             inner,
             path: path.to_owned(),
@@ -80,13 +89,16 @@ impl WatchedDriver {
     async fn watched<T, F>(
         &self,
         operation: &'static str,
-        subject: String,
-        note: String,
+        subject: &str,
+        note: impl FnOnce() -> String,
         future: F,
     ) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
+        if !self.observing() {
+            return future.await;
+        }
         let mut trace = RequestTrace::new("driver", operation);
         trace.stage("await", format_args!("path={subject}"));
         let result = future.await;
@@ -97,17 +109,20 @@ impl WatchedDriver {
                 .err()
                 .map_or("ok", |error| error.code.as_str()),
         ));
+        if !self.options.enabled {
+            return result;
+        }
         match result {
             Ok(value) => {
-                if self.options.enabled && (self.options.verbose || !NOISY.contains(&operation)) {
-                    self.emit(operation, &subject, &note);
+                if self.options.verbose || !NOISY.contains(&operation) {
+                    self.emit(operation, subject, &note());
                 }
                 Ok(value)
             }
             Err(error) => {
                 self.emit(
                     operation,
-                    &subject,
+                    subject,
                     &format!("{} {}", self.options.color.red("→"), error.code.as_str()),
                 );
                 Err(error)
@@ -115,17 +130,11 @@ impl WatchedDriver {
         }
     }
 
-    fn subject(operation: &str, first: &str, second: Option<&str>) -> String {
-        if matches!(operation, "rename" | "link" | "symlink") {
-            format!(
-                "{} {} {}",
-                first,
-                Color::disabled().paint(DIM, "→"),
-                second.unwrap_or_default()
-            )
-        } else {
-            first.to_owned()
+    fn pair(&self, first: &str, second: &str) -> String {
+        if !self.observing() {
+            return String::new();
         }
+        format!("{} {} {}", first, Color::disabled().paint(DIM, "→"), second)
     }
 }
 
@@ -163,7 +172,12 @@ impl WatchedHandle {
         emit_line(&self.options, operation, &self.path, note);
     }
 
-    async fn watched<T, F>(&self, operation: &'static str, note: String, future: F) -> Result<T>
+    async fn watched<T, F>(
+        &self,
+        operation: &'static str,
+        note: impl FnOnce() -> String,
+        future: F,
+    ) -> Result<T>
     where
         F: Future<Output = Result<T>>,
     {
@@ -178,10 +192,13 @@ impl WatchedHandle {
                 .err()
                 .map_or("ok", |error| error.code.as_str()),
         ));
+        if !self.options.enabled {
+            return result;
+        }
         match result {
             Ok(value) => {
-                if self.options.enabled && (self.options.verbose || !NOISY.contains(&operation)) {
-                    self.emit(operation, &note);
+                if self.options.verbose || !NOISY.contains(&operation) {
+                    self.emit(operation, &note());
                 }
                 Ok(value)
             }
@@ -210,7 +227,7 @@ impl FileHandle for WatchedHandle {
         let requested = buffer.len();
         self.watched(
             "read",
-            format!("{requested} B"),
+            || format!("{requested} B"),
             self.inner.read(buffer, position),
         )
         .await
@@ -220,18 +237,18 @@ impl FileHandle for WatchedHandle {
         let requested = buffer.len();
         self.watched(
             "write",
-            format!("{requested} B"),
+            || format!("{requested} B"),
             self.inner.write(buffer, position),
         )
         .await
     }
 
     async fn stat(&self) -> Result<Stats> {
-        self.watched("stat", String::new(), self.inner.stat()).await
+        self.watched("stat", String::new, self.inner.stat()).await
     }
 
     async fn pin_read_version(&self) -> Result<Option<Stats>> {
-        self.watched("stat", String::new(), self.inner.pin_read_version())
+        self.watched("stat", String::new, self.inner.pin_read_version())
             .await
     }
 
@@ -242,24 +259,23 @@ impl FileHandle for WatchedHandle {
     async fn truncate(&self, length: u64) -> Result<()> {
         self.watched(
             "truncate",
-            format!("{length} B"),
+            || format!("{length} B"),
             self.inner.truncate(length),
         )
         .await
     }
 
     async fn sync(&self) -> Result<()> {
-        self.watched("sync", String::new(), self.inner.sync()).await
+        self.watched("sync", String::new, self.inner.sync()).await
     }
 
     async fn datasync(&self) -> Result<()> {
-        self.watched("datasync", String::new(), self.inner.datasync())
+        self.watched("datasync", String::new, self.inner.datasync())
             .await
     }
 
     async fn close(&self) -> Result<()> {
-        self.watched("close", String::new(), self.inner.close())
-            .await
+        self.watched("close", String::new, self.inner.close()).await
     }
 }
 
@@ -290,6 +306,9 @@ impl FsDriver for WatchedDriver {
     }
 
     async fn guarded_read(&self, request: GuardedRead) -> Result<GuardedReadResult> {
+        if !self.observing() {
+            return self.inner.guarded_read(request).await;
+        }
         let (operation, subject) = match &request {
             GuardedRead::Stat { target } => ("stat", target.path.clone()),
             GuardedRead::Lookup { parent, name } => (
@@ -301,14 +320,17 @@ impl FsDriver for WatchedDriver {
         };
         self.watched(
             operation,
-            subject,
-            String::new(),
+            &subject,
+            String::new,
             self.inner.guarded_read(request),
         )
         .await
     }
 
     async fn guarded_mutation(&self, request: GuardedMutation) -> Result<GuardedMutationResult> {
+        if !self.observing() {
+            return self.inner.guarded_mutation(request).await;
+        }
         let child_path =
             |parent: &str, name: &str| format!("{}/{}", parent.trim_end_matches('/'), name);
         let (operation, subject) = match &request {
@@ -340,33 +362,28 @@ impl FsDriver for WatchedDriver {
         };
         self.watched(
             operation,
-            subject,
-            String::new(),
+            &subject,
+            String::new,
             self.inner.guarded_mutation(request),
         )
         .await
     }
 
     async fn syncfs(&self) -> Result<()> {
-        self.watched("syncfs", "/".to_owned(), String::new(), self.inner.syncfs())
+        self.watched("syncfs", "/", String::new, self.inner.syncfs())
             .await
     }
 
     async fn stat(&self, path: &str) -> Result<Stats> {
-        self.watched(
-            "stat",
-            path.to_owned(),
-            String::new(),
-            self.inner.stat(path),
-        )
-        .await
+        self.watched("stat", path, String::new, self.inner.stat(path))
+            .await
     }
 
     async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
         self.watched(
             "stat",
-            path.to_owned(),
-            String::new(),
+            path,
+            String::new,
             self.inner.stat_with_content_tag(path),
         )
         .await
@@ -377,40 +394,25 @@ impl FsDriver for WatchedDriver {
     }
 
     async fn lstat(&self, path: &str) -> Result<Stats> {
-        self.watched(
-            "lstat",
-            path.to_owned(),
-            String::new(),
-            self.inner.lstat(path),
-        )
-        .await
+        self.watched("lstat", path, String::new, self.inner.lstat(path))
+            .await
     }
 
     async fn statfs(&self, path: &str) -> Result<StatsFs> {
-        self.watched(
-            "statfs",
-            path.to_owned(),
-            String::new(),
-            self.inner.statfs(path),
-        )
-        .await
+        self.watched("statfs", path, String::new, self.inner.statfs(path))
+            .await
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
-        self.watched(
-            "readdir",
-            path.to_owned(),
-            String::new(),
-            self.inner.readdir(path),
-        )
-        .await
+        self.watched("readdir", path, String::new, self.inner.readdir(path))
+            .await
     }
 
     async fn readdir_bounded(&self, path: &str, max_entries: usize) -> Result<Vec<DirEntry>> {
         self.watched(
             "readdir_bounded",
-            path.to_owned(),
-            format!("max {max_entries}"),
+            path,
+            || format!("max {max_entries}"),
             self.inner.readdir_bounded(path, max_entries),
         )
         .await
@@ -424,8 +426,8 @@ impl FsDriver for WatchedDriver {
     ) -> Result<(Vec<DirEntry>, bool)> {
         self.watched(
             "readdir_page_bounded",
-            path.to_owned(),
-            format!("max {max_entries}, page {}", page.limit),
+            path,
+            || format!("max {max_entries}, page {}", page.limit),
             self.inner.readdir_page_bounded(path, max_entries, page),
         )
         .await
@@ -439,8 +441,8 @@ impl FsDriver for WatchedDriver {
         let handle = self
             .watched(
                 "open",
-                path.to_owned(),
-                flag_text(OpenFlags::READ_ONLY),
+                path,
+                || flag_text(OpenFlags::READ_ONLY),
                 self.inner.open_lookup_read(path, expected),
             )
             .await?;
@@ -451,10 +453,12 @@ impl FsDriver for WatchedDriver {
         let handle = self
             .watched(
                 "open",
-                path.to_owned(),
-                OpenFlags::parse(flags, path)
-                    .map(flag_text)
-                    .unwrap_or_else(|_| flags.to_owned()),
+                path,
+                || {
+                    OpenFlags::parse(flags, path)
+                        .map(flag_text)
+                        .unwrap_or_else(|_| flags.to_owned())
+                },
                 self.inner.open(path, flags, mode),
             )
             .await?;
@@ -472,8 +476,8 @@ impl FsDriver for WatchedDriver {
         let handle = self
             .watched(
                 "try_open",
-                path.to_owned(),
-                flag_text(flags),
+                path,
+                || flag_text(flags),
                 self.inner
                     .try_open_with_create_owner(path, flags, mode, uid, gid),
             )
@@ -490,8 +494,8 @@ impl FsDriver for WatchedDriver {
         let handle = self
             .watched(
                 "open",
-                path.to_owned(),
-                flag_text(flags),
+                path,
+                || flag_text(flags),
                 self.inner.open_flags(path, flags, mode),
             )
             .await?;
@@ -501,11 +505,13 @@ impl FsDriver for WatchedDriver {
     async fn mkdir(&self, path: &str, options: MkdirOptions) -> Result<Option<String>> {
         self.watched(
             "mkdir",
-            path.to_owned(),
-            if options.recursive {
-                "recursive".to_owned()
-            } else {
-                String::new()
+            path,
+            || {
+                if options.recursive {
+                    "recursive".to_owned()
+                } else {
+                    String::new()
+                }
             },
             self.inner.mkdir(path, options),
         )
@@ -513,30 +519,20 @@ impl FsDriver for WatchedDriver {
     }
 
     async fn rmdir(&self, path: &str) -> Result<()> {
-        self.watched(
-            "rmdir",
-            path.to_owned(),
-            String::new(),
-            self.inner.rmdir(path),
-        )
-        .await
+        self.watched("rmdir", path, String::new, self.inner.rmdir(path))
+            .await
     }
 
     async fn unlink(&self, path: &str) -> Result<()> {
-        self.watched(
-            "unlink",
-            path.to_owned(),
-            String::new(),
-            self.inner.unlink(path),
-        )
-        .await
+        self.watched("unlink", path, String::new, self.inner.unlink(path))
+            .await
     }
 
     async fn rename(&self, old_path: &str, new_path: &str) -> Result<()> {
         self.watched(
             "rename",
-            Self::subject("rename", old_path, Some(new_path)),
-            String::new(),
+            &self.pair(old_path, new_path),
+            String::new,
             self.inner.rename(old_path, new_path),
         )
         .await
@@ -545,8 +541,8 @@ impl FsDriver for WatchedDriver {
     async fn link(&self, existing_path: &str, new_path: &str) -> Result<()> {
         self.watched(
             "link",
-            Self::subject("link", existing_path, Some(new_path)),
-            String::new(),
+            &self.pair(existing_path, new_path),
+            String::new,
             self.inner.link(existing_path, new_path),
         )
         .await
@@ -555,28 +551,23 @@ impl FsDriver for WatchedDriver {
     async fn symlink(&self, target: &str, path: &str) -> Result<()> {
         self.watched(
             "symlink",
-            Self::subject("symlink", target, Some(path)),
-            String::new(),
+            &self.pair(target, path),
+            String::new,
             self.inner.symlink(target, path),
         )
         .await
     }
 
     async fn readlink(&self, path: &str) -> Result<String> {
-        self.watched(
-            "readlink",
-            path.to_owned(),
-            String::new(),
-            self.inner.readlink(path),
-        )
-        .await
+        self.watched("readlink", path, String::new, self.inner.readlink(path))
+            .await
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
         self.watched(
             "chmod",
-            path.to_owned(),
-            format!("0{mode:o}"),
+            path,
+            || format!("0{mode:o}"),
             self.inner.chmod(path, mode),
         )
         .await
@@ -585,8 +576,8 @@ impl FsDriver for WatchedDriver {
     async fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
         self.watched(
             "chown",
-            path.to_owned(),
-            format!("{uid}:{gid}"),
+            path,
+            || format!("{uid}:{gid}"),
             self.inner.chown(path, uid, gid),
         )
         .await
@@ -595,8 +586,8 @@ impl FsDriver for WatchedDriver {
     async fn lchown(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
         self.watched(
             "lchown",
-            path.to_owned(),
-            format!("{uid}:{gid}"),
+            path,
+            || format!("{uid}:{gid}"),
             self.inner.lchown(path, uid, gid),
         )
         .await
@@ -605,8 +596,8 @@ impl FsDriver for WatchedDriver {
     async fn truncate(&self, path: &str, length: u64) -> Result<()> {
         self.watched(
             "truncate",
-            path.to_owned(),
-            format!("{length} B"),
+            path,
+            || format!("{length} B"),
             self.inner.truncate(path, length),
         )
         .await
@@ -625,8 +616,8 @@ impl FsDriver for WatchedDriver {
     ) -> Result<()> {
         self.watched(
             "utimens",
-            path.to_owned(),
-            String::new(),
+            path,
+            String::new,
             self.inner
                 .utimens(path, atime_ns, mtime_ns, follow_symlinks),
         )
@@ -636,8 +627,8 @@ impl FsDriver for WatchedDriver {
     async fn utimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> Result<()> {
         self.watched(
             "utimes",
-            path.to_owned(),
-            String::new(),
+            path,
+            String::new,
             self.inner.utimes(path, atime_ms, mtime_ms),
         )
         .await
@@ -646,8 +637,8 @@ impl FsDriver for WatchedDriver {
     async fn lutimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> Result<()> {
         self.watched(
             "lutimes",
-            path.to_owned(),
-            String::new(),
+            path,
+            String::new,
             self.inner.lutimes(path, atime_ms, mtime_ms),
         )
         .await
@@ -656,8 +647,8 @@ impl FsDriver for WatchedDriver {
     async fn mknod(&self, path: &str, mode: u32, dev: u64) -> Result<()> {
         self.watched(
             "mknod",
-            path.to_owned(),
-            String::new(),
+            path,
+            String::new,
             self.inner.mknod(path, mode, dev),
         )
         .await
@@ -680,20 +671,19 @@ fn flag_text(flags: OpenFlags) -> String {
         (false, true) => "w",
         _ => "r",
     };
-    let mut parts = vec![access.to_owned()];
-    if flags.create {
-        parts.push("create".to_owned());
+    let mut text = String::with_capacity("rw,create,excl,trunc,append".len());
+    text.push_str(access);
+    for (set, name) in [
+        (flags.create, ",create"),
+        (flags.exclusive, ",excl"),
+        (flags.truncate, ",trunc"),
+        (flags.append, ",append"),
+    ] {
+        if set {
+            text.push_str(name);
+        }
     }
-    if flags.exclusive {
-        parts.push("excl".to_owned());
-    }
-    if flags.truncate {
-        parts.push("trunc".to_owned());
-    }
-    if flags.append {
-        parts.push("append".to_owned());
-    }
-    parts.join(",")
+    text
 }
 
 fn timestamp() -> String {
@@ -765,6 +755,55 @@ mod tests {
         assert!(lines.iter().any(|line| line.contains("open")));
         assert!(lines.iter().any(|line| line.contains("write")));
         assert!(!lines.iter().any(|line| line.contains(" stat ")));
+    }
+
+    #[tokio::test]
+    async fn quiet_mount_skips_formatting_and_only_wraps_handles_for_tracing() {
+        let backend = Arc::new(MemoryFs::empty());
+        let driver = watch_driver(
+            backend.clone(),
+            WatchOptions::new(false, Color::disabled(), false)
+                .with_logger(Arc::new(|_| panic!("unexpected log"))),
+        );
+        let handle = backend.open("/quiet", "w", 0o600).await.unwrap();
+        let wrapped = driver.wrap_handle("/quiet", handle.clone());
+        assert_eq!(Arc::ptr_eq(&handle, &wrapped), !RequestTrace::configured());
+        driver
+            .watched(
+                "open",
+                "/quiet",
+                || panic!("formatted quiet request"),
+                async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        wrapped.write(b"note", Some(0)).await.unwrap();
+        wrapped.close().await.unwrap();
+        assert_eq!(driver.read_file("/quiet").await.unwrap(), b"note");
+        let root = mount_rs_core::PathGuard {
+            path: "/".to_owned(),
+            identity: mount_rs_core::PathIdentity::from_stats(&backend.stat("/").await.unwrap())
+                .unwrap(),
+        };
+        driver
+            .guarded_mutation(GuardedMutation::Mkdir {
+                parent: root.clone(),
+                name: "folder".to_owned(),
+                mode: 0o755,
+            })
+            .await
+            .unwrap();
+        let GuardedReadResult::Lookup { child, .. } = driver
+            .guarded_read(GuardedRead::Lookup {
+                parent: root,
+                name: "folder".to_owned(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected lookup")
+        };
+        assert_eq!(child.ino, backend.stat("/folder").await.unwrap().ino);
     }
 
     #[test]

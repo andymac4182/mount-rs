@@ -107,9 +107,14 @@ impl RequestTrace {
         self.enabled.is_some()
     }
 
+    /// Whether request tracing is enabled, without starting an operation.
+    pub fn configured() -> bool {
+        *ENABLED
+            .get_or_init(|| std::env::var_os("MOUNT_RS_TRACE_REQUESTS").is_some_and(|v| v == "1"))
+    }
+
     pub fn new(component: &'static str, operation: &'static str) -> Self {
-        let enabled = *ENABLED
-            .get_or_init(|| std::env::var_os("MOUNT_RS_TRACE_REQUESTS").is_some_and(|v| v == "1"));
+        let enabled = Self::configured();
         let mut trace = Self {
             component,
             operation,
