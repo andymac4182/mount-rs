@@ -5,7 +5,7 @@ mod reuse;
 use crate::{MAX_BLOCK_BYTES, PAGE, Volume, disk, invalid, overflow, workers::Workers};
 use async_trait::async_trait;
 use mount_rs_core::park_cell::ParkCell;
-use mount_rs_core::storage::BlockInput;
+use mount_rs_core::storage::{BlockInput, write_group};
 use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{BlockFlushTarget, BlockId, BlockStore, Namespace, NodeData, NodeMetadata},
@@ -494,11 +494,13 @@ impl mount_rs_core::storage::SharedBlockWriter for JournalBlocks {
             })
             .collect();
         let (tx, rx) = oneshot::channel();
-        self.0.enqueue(Put {
-            submission: Submission::Group(queued, tx),
-            _local: local,
-            _shared: shared,
-        })?;
+        self.0
+            .enqueue(Put {
+                submission: Submission::Group(queued, tx),
+                _local: local,
+                _shared: shared,
+            })
+            .await?;
         match rx
             .await
             .map_err(|_| invalid("journal block worker dropped the request"))?
@@ -545,25 +547,27 @@ impl JournalBlocks {
         let busy = self.0.pages.available_permits()
             < LOCAL_PAGES - pages as usize - MAX_INLINE_BYTES / PAGE as usize;
         let digest = (busy && bytes.len() <= MAX_INLINE_BYTES).then(|| Sha256::digest(bytes));
-        self.0.enqueue(Put {
-            submission: Submission::One(
-                Part {
-                    bytes: match owner {
-                        // A tiny slice of a large allocation cannot consume
-                        // more queue memory than its page permits allow.
-                        Some(owner) if owner.capacity() == bytes.len() => {
-                            Payload::Shared(Arc::clone(owner))
-                        }
-                        _ => Payload::Owned(bytes.to_vec()),
+        self.0
+            .enqueue(Put {
+                submission: Submission::One(
+                    Part {
+                        bytes: match owner {
+                            // A tiny slice of a large allocation cannot consume
+                            // more queue memory than its page permits allow.
+                            Some(owner) if owner.capacity() == bytes.len() => {
+                                Payload::Shared(Arc::clone(owner))
+                            }
+                            _ => Payload::Owned(bytes.to_vec()),
+                        },
+                        digest,
+                        id: None,
                     },
-                    digest,
-                    id: None,
-                },
-                response,
-            ),
-            _local: local,
-            _shared: shared,
-        })?;
+                    response,
+                ),
+                _local: local,
+                _shared: shared,
+            })
+            .await?;
         // Drop the reply temporaries before waiting. Otherwise a
         // capacity error inflates the future allocated by every put.
         let full = match reply
@@ -588,8 +592,33 @@ impl JournalBlocks {
     }
 }
 
+impl write_group::WriteQueue for Writer {
+    fn submit(self: Arc<Self>) {
+        let drained = {
+            let mut pending = self.pending.lock_recovered();
+            // On failure schedule fences the pack and drops every
+            // queued reply, just like a failed post between turns.
+            if self.schedule(&mut pending).is_ok() {
+                return;
+            }
+            pending.scheduled = false;
+            pending.drained.take()
+        };
+        drop(drained);
+    }
+}
+
 impl Writer {
-    fn enqueue(self: &Arc<Self>, put: Put) -> Result<()> {
+    fn enqueue(self: &Arc<Self>, put: Put) -> impl Future<Output = Result<()>> {
+        // Keep one copy of Put in the caller's future. Admission and
+        // handoff take one poll. Siblings share one poll context.
+        let mut put = Some(put);
+        std::future::poll_fn(move |cx| {
+            std::task::Poll::Ready(self.push(put.take().expect("one enqueue poll"), cx))
+        })
+    }
+
+    fn push(self: &Arc<Self>, put: Put, cx: &std::task::Context<'_>) -> Result<()> {
         let mut pending = self
             .pending
             .lock()
@@ -597,7 +626,13 @@ impl Writer {
         self.pack.healthy()?;
         pending.waiting.push(put);
         if !pending.scheduled {
-            self.schedule(&mut pending)?;
+            if write_group::defer(self, cx) {
+                // Own this turn now. Other submissions can join it,
+                // but cannot start a second append before the handoff.
+                pending.scheduled = true;
+            } else {
+                self.schedule(&mut pending)?;
+            }
         }
         Ok(())
     }
@@ -1028,6 +1063,74 @@ async fn no_partial_group_receipt_when_only_a_prefix_fits() {
     let new = store.put(b"fits now").await.unwrap();
     assert_eq!(store.get(&new).await.unwrap(), b"fits now");
     assert_eq!(store.get(&old).await.unwrap(), b"before");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_poll_group_submits_one_barrier_even_if_the_first_waiter_cancels() {
+    use std::future::poll_fn;
+    use std::task::Poll;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut store) = crate::open(tmp.path().join("drive"), None).await.unwrap();
+    Arc::get_mut(&mut store.0).unwrap().workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let data: Vec<_> = (0..8u8).map(|i| vec![i; 4096]).collect();
+    let mut puts: Vec<_> = data.iter().map(|bytes| store.put(bytes)).collect();
+    write_group::run(poll_fn(|cx| {
+        for put in &mut puts {
+            assert!(put.as_mut().poll(cx).is_pending());
+        }
+        drop(puts.remove(0));
+        let pending = store.0.pending.lock().unwrap();
+        assert!(pending.scheduled);
+        assert_eq!(pending.waiting.len(), 8);
+        assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 0);
+        assert_eq!(store.0.pages.available_permits(), LOCAL_PAGES - 8);
+        Poll::Ready(())
+    }))
+    .await;
+    for (put, bytes) in puts.into_iter().zip(&data[1..]) {
+        let id = put.await.unwrap();
+        assert_eq!(store.get(&id).await.unwrap(), bytes.as_slice());
+    }
+    store.0.workers.writes.run(|| Ok(())).await.unwrap();
+    assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 1);
+    assert_eq!(store.0.pages.available_permits(), LOCAL_PAGES);
+    assert_eq!(store.0.workers.pages.available_permits(), 128 * 256);
+    // A subsequent ungrouped put makes progress without another poll group.
+    let id = store.put(b"next").await.unwrap();
+    assert_eq!(store.get(&id).await.unwrap(), b"next");
+    assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn failed_poll_group_releases_the_queue_and_drain_waiters() {
+    use std::task::Poll;
+    let tmp = tempfile::tempdir().unwrap();
+    let (_, mut store) = crate::open(tmp.path().join("drive"), None).await.unwrap();
+    Arc::get_mut(&mut store.0).unwrap().workers = Arc::new(Workers::new(1, 1, 1).unwrap());
+    let mut first = store.put(b"first");
+    let mut next = store.put(b"next");
+    let mut drained = write_group::run(std::future::poll_fn(|cx| {
+        assert!(first.as_mut().poll(cx).is_pending());
+        assert!(next.as_mut().poll(cx).is_pending());
+        let waiter = store.0.pending_turn().unwrap().unwrap();
+        store.0.pack.failed.store(true, Ordering::Release);
+        Poll::Ready(waiter)
+    }))
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert!(drained.changed().await.is_err());
+        assert_eq!(first.await.unwrap_err().code, ErrorCode::Eio);
+        assert_eq!(next.await.unwrap_err().code, ErrorCode::Eio);
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.put(b"after").await.unwrap_err().code, ErrorCode::Eio);
+    store.0.workers.writes.run(|| Ok(())).await.unwrap();
+    assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 0);
+    assert!(!store.0.pending.lock().unwrap().scheduled);
+    assert_eq!(store.0.pages.available_permits(), LOCAL_PAGES);
 }
 
 #[cfg(test)]

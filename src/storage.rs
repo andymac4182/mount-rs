@@ -22,6 +22,7 @@ pub use crate::delegation::{
 };
 
 pub mod records;
+pub mod write_group;
 
 pub type InodeId = u64;
 

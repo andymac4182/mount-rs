@@ -14,6 +14,7 @@ tokio = { version = "1", default-features = false, features = ["io-util", "macro
 [target.'cfg(target_os = "linux")'.dependencies]
 arc-swap = "1.9"
 libc = "0.2"
+rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 [dev-dependencies]
 mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }

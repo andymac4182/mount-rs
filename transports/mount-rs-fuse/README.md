@@ -153,6 +153,40 @@ largest such group, or zero if there were none. Storage can still
 commit writes separately. Use the [open-file test](../../docs/benchmark-prism.md#writing-through-open-files)
 to check offsets and data after remounting.
 
+## Starting child processes with active Linux mounts
+
+When a process serves a FUSE mount and has files open on it, children
+can inherit both. During unmount, even an unrelated child can get
+stuck in `exec`. Closing a file can wait for a flush while the child's
+device descriptor keeps the session alive.
+
+Use [`spawn_child`](src/device.rs) for Tokio commands in that process.
+It closes the child's copies of registered devices before Linux closes
+the files. The parent continues serving its mounts. This applies to the
+specific command. With procfs the child also checks its own descriptor
+table for close-on-exec copies of `/dev/fuse`. These can survive a fork
+between unregistering a device and closing it. The registry covers up to
+1,024 active devices even without procfs. The mount and unmount helpers
+already apply this cleanup.
+
+```rust
+async fn check_reader() -> std::io::Result<std::process::ExitStatus> {
+    let mut command = tokio::process::Command::new("dd");
+    command.arg("--version");
+    mount_rs_fuse::device::spawn_child(command)?.wait().await
+}
+```
+
+The Linux [interrupt test](tests/native_mount.rs) starts a reader
+while other tests may be opening files or stopping their own mounts.
+To exercise the interval between removal from the registry and close,
+run the following on a Linux host with procfs and access to `/dev/fuse`.
+
+```sh
+./scripts/cargo-shared test --locked -p mount-rs-fuse --lib \
+    fork_between_unregister_and_close -- --ignored
+```
+
 ## Native mount-object scope
 
 The root N-API `mount()` facade returns one transport-neutral `Mounted` object.

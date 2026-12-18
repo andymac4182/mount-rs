@@ -1444,8 +1444,8 @@ impl ReplacementBytes<'_> {
         Ok(Some(extents))
     }
 
-    // Only a dense, complete fixed-size block can use one allocation
-    // from the request all the way through to a cached reply.
+    // A small owned replacement can share its entire allocation with
+    // the write queue and cache.
     async fn prepare<B: BlockStore>(
         &self,
         blocks: &Arc<B>,
@@ -1459,18 +1459,7 @@ impl ReplacementBytes<'_> {
             if data.len() <= size
                 && let Self::Shared(bytes) = self
             {
-                if data.iter().any(|byte| *byte != 0) {
-                    let block = writer
-                        .put_shared(bytes)
-                        .await
-                        .map_err(|error| with_context(error, "block-put", Some(path)))?;
-                    layout.extents = vec![BlockExtent {
-                        file_offset: 0,
-                        block,
-                        block_offset: 0,
-                        length: data.len() as u64,
-                    }];
-                }
+                layout.extents = store_shared_chunk(writer, path, 0, bytes).await?;
                 return Ok(layout);
             }
             if data.len() > size
@@ -7438,6 +7427,29 @@ impl ChunkPut<'_> {
     }
 }
 
+/// Share a complete, immutable block with a provider that can retain
+/// its allocation. An all-zero replacement removes the old extent.
+async fn store_shared_chunk(
+    writer: &dyn mount_rs_core::storage::SharedBlockWriter,
+    path: &str,
+    file_offset: u64,
+    bytes: &Arc<Vec<u8>>,
+) -> Result<Vec<BlockExtent>> {
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Ok(Vec::new());
+    }
+    let block = writer
+        .put_shared(bytes)
+        .await
+        .map_err(|error| with_context(error, "block-put", Some(path)))?;
+    Ok(vec![BlockExtent {
+        file_offset,
+        block,
+        block_offset: 0,
+        length: bytes.len() as u64,
+    }])
+}
+
 async fn store_fixed_chunk<B: BlockStore + ?Sized>(
     blocks: &B,
     path: &str,
@@ -9713,7 +9725,7 @@ async fn rewrite_layout<B: BlockStore>(
         // Only partial edge chunks need a read and a scratch buffer. A
         // write wholly inside one chunk is handled by just one edge.
         let mut middle = input;
-        let head = if position != start {
+        let mut head = if position != start {
             let length = (start.saturating_add(size).min(new_size) - start) as usize;
             let offset = (position - start) as usize;
             let (bytes, rest) = middle.split_at((length - offset).min(middle.len()));
@@ -9724,7 +9736,7 @@ async fn rewrite_layout<B: BlockStore>(
         } else {
             None
         };
-        let tail = if input_end < end && !middle.is_empty() {
+        let mut tail = if input_end < end && !middle.is_empty() {
             let (rest, bytes) = middle.split_at(middle.len() - (input_end - last) as usize);
             middle = rest;
             let mut chunk =
@@ -9735,10 +9747,19 @@ async fn rewrite_layout<B: BlockStore>(
         } else {
             None
         };
-        // Full chunks (including a short final chunk at EOF) borrow the
-        // caller's bytes. The bounded batches retain file order and holes.
-        let chunks = fixed_chunks(head.as_deref(), middle, tail.as_deref(), chunk_size);
-        let replacement = store_fixed_chunks(blocks.as_ref(), path, start, size, chunks).await?;
+        // A small write inside one chunk already owns the entire updated
+        // block. Give that scratch allocation to the queue and cache to
+        // avoid a second copy. Full chunks borrow the caller's bytes.
+        let replacement = if start == last
+            && middle.is_empty()
+            && let Some(writer) = blocks.shared_writer()
+            && let Some(chunk) = head.take().or_else(|| tail.take())
+        {
+            store_shared_chunk(writer, path, start, &Arc::new(chunk)).await?
+        } else {
+            let chunks = fixed_chunks(head.as_deref(), middle, tail.as_deref(), chunk_size);
+            store_fixed_chunks(blocks.as_ref(), path, start, size, chunks).await?
+        };
         let extents = replace_extent_range(&layout.extents, start, end, replacement)?;
         return Ok(FileLayout {
             chunker: layout.chunker.clone(),
@@ -9804,15 +9825,14 @@ fn fixed_chunk_size(config: &mount_rs_core::chunking::ChunkerConfig) -> Result<O
     if config.algorithm != "fixed-size" {
         return Ok(None);
     }
-    let chunker = from_config(config)?;
+    // validate checks the algorithm version, the exact parameter set
+    // and a positive, representable size without rebuilding the config.
+    config.validate()?;
     let size = config
         .parameters
         .get("chunk_size")
         .and_then(|value| usize::try_from(*value).ok())
         .ok_or_else(|| FsError::new(ErrorCode::Einval).with_message("invalid chunk_size"))?;
-    if chunker.config() != *config {
-        return Err(FsError::new(ErrorCode::Eproto).with_message("chunker configuration mismatch"));
-    }
     Ok(Some(size))
 }
 
@@ -9986,6 +10006,7 @@ mod tests {
         inner: MemoryBlockStore,
         fault_code: ErrorCode,
         puts_before_failure: Arc<AtomicUsize>,
+        shared_puts: Option<Arc<AtomicUsize>>,
         put_includes_flush_barrier: bool,
         pause_flush: Arc<AtomicBool>,
         fail_flush: Arc<AtomicBool>,
@@ -10000,6 +10021,7 @@ mod tests {
                 inner: MemoryBlockStore::new(),
                 fault_code: ErrorCode::Eio,
                 puts_before_failure: Arc::new(AtomicUsize::new(usize::MAX)),
+                shared_puts: None,
                 put_includes_flush_barrier: false,
                 pause_flush: Arc::new(AtomicBool::new(false)),
                 fail_flush: Arc::new(AtomicBool::new(false)),
@@ -10048,6 +10070,67 @@ mod tests {
         .unwrap();
         assert_eq!(&one, b"BC\0");
         assert_eq!(*blocks.read_batches.lock().unwrap(), [3, 3, 3, 2, 3, 3]);
+    }
+
+    #[test]
+    fn single_chunk_edits_share_owned_edges_and_preserve_holes_on_error() {
+        let count = Arc::new(AtomicUsize::new(0));
+        let blocks = FaultBlockStore {
+            shared_puts: Some(count.clone()),
+            ..FaultBlockStore::new()
+        };
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            ChunkedOptions::fixed("edge", 4).unwrap(),
+        ))
+        .unwrap();
+        let file = block_on(fs.open("/file", "w+", 0o600)).unwrap();
+        // The first write entirely covers the new data. The next writes
+        // keep bytes on the right, on the left and across a sparse gap.
+        block_on(file.write(b"abcdef", Some(0))).unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        block_on(file.write(b"X", Some(4))).unwrap();
+        block_on(file.write(b"Y", Some(7))).unwrap();
+        block_on(file.write(b"Z", Some(10))).unwrap();
+        let data = b"abcdXf\0Y\0\0Z";
+        assert_eq!(block_on(fs.read_file("/file")).unwrap(), data);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+
+        // A failed shared put must never fall through to another put
+        // or publish a partial layout. Erasing the last nonzero byte
+        // still succeeds with no block store space.
+        blocks.puts_before_failure.store(0, Ordering::SeqCst);
+        let err = block_on(file.write(b"!", Some(9))).unwrap_err();
+        assert_eq!(err.code, ErrorCode::Eio);
+        assert_eq!(block_on(fs.read_file("/file")).unwrap(), data);
+        block_on(file.write(&[0], Some(10))).unwrap();
+        assert_eq!(block_on(fs.read_file("/file")).unwrap(), b"abcdXf\0Y\0\0\0");
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        block_on(file.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn restoring_a_fixed_chunk_rejects_invalid_layout_parameters() {
+        let mut config = FixedSizeChunker::new(4096).unwrap().config();
+        assert_eq!(fixed_chunk_size(&config).unwrap(), Some(4096));
+        config.parameters.insert("extra".to_owned(), 1);
+        assert_eq!(
+            fixed_chunk_size(&config).unwrap_err().code,
+            ErrorCode::Einval
+        );
+        config.parameters.remove("extra");
+        config.parameters.insert("chunk_size".to_owned(), 0);
+        assert_eq!(
+            fixed_chunk_size(&config).unwrap_err().code,
+            ErrorCode::Einval
+        );
+        config.version += 1;
+        assert_eq!(
+            fixed_chunk_size(&config).unwrap_err().code,
+            ErrorCode::Enotsup
+        );
     }
 
     #[test]
@@ -11553,7 +11636,26 @@ mod tests {
     }
 
     #[async_trait]
+    impl mount_rs_core::storage::SharedBlockWriter for FaultBlockStore {
+        async fn put_shared(
+            &self,
+            bytes: &Arc<Vec<u8>>,
+        ) -> Result<mount_rs_core::storage::BlockId> {
+            self.shared_puts
+                .as_ref()
+                .unwrap()
+                .fetch_add(1, Ordering::SeqCst);
+            self.put(bytes).await
+        }
+    }
+
+    #[async_trait]
     impl BlockStore for FaultBlockStore {
+        fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
+            self.shared_puts.as_ref()?;
+            Some(self)
+        }
+
         fn durable(&self) -> bool {
             false
         }

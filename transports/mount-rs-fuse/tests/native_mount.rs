@@ -366,12 +366,14 @@ mod linux {
         let result = timeout(limit, async {
             let mut source = std::ffi::OsString::from("if=");
             source.push(mountpoint.join("blocked"));
-            let mut child = tokio::process::Command::new("dd")
+            let mut command = tokio::process::Command::new("dd");
+            command
                 .arg(source)
                 .args(["bs=4096", "count=1", "iflag=direct"])
                 .stdout(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
+                .kill_on_drop(true);
+            // Other tests may be unmounting while this reader starts.
+            let mut child = mount_rs_fuse::device::spawn_child(command)?;
             tokio::select! {
                 _ = entered.notified() => {}
                 status = child.wait() => return Err(std::io::Error::other(
@@ -568,7 +570,7 @@ mod linux {
         );
     }
 
-    /// Sixteen readers and a stat loop at once on the real kernel device.
+    /// Sixty-four readers and a stat loop at once on the real kernel device.
     /// Replies come from the session loop and from the positional-read
     /// workers concurrently and take no lock: the kernel accepts each reply
     /// as one whole write. Every read must return its own file's bytes and
@@ -694,9 +696,10 @@ mod linux {
         let removed = std::fs::remove_dir(&mountpoint);
         let client = client.expect("native parallel clients timed out");
         assert!(client.iter().all(Result::is_ok), "{client:?}");
+        let observed = observed.lock().expect("transport callback lock");
         assert!(
-            observed.lock().expect("transport callback lock").is_empty(),
-            "parallel replies must not fail the transport"
+            observed.is_empty(),
+            "parallel replies must not fail the transport, got {observed:?} with unmount {unmounted:?}"
         );
         assert!(unmounted.is_ok(), "native unmount timed out: {unmounted:?}");
         assert!(unmounted.as_ref().is_ok_and(Result::is_ok), "{unmounted:?}");

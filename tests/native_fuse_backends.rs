@@ -166,7 +166,10 @@ async fn sqlite_engine_round_trip(driver: Arc<dyn FsDriver>) {
         .kill_on_drop(true)
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
-    let output = tokio::time::timeout(std::time::Duration::from_secs(90), command.status()).await;
+    let output = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+        mount_rs_fuse::device::spawn_child(command)?.wait().await
+    })
+    .await;
     let unmounted =
         tokio::time::timeout(std::time::Duration::from_secs(15), unmount(mounted)).await;
     if unmounted.as_ref().is_ok_and(Result::is_ok) {

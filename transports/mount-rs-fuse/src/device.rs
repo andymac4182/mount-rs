@@ -102,22 +102,18 @@ impl std::fmt::Debug for FuseDevice {
 /// Descriptor numbers of the FUSE devices this process has open, so a child
 /// can drop its inherited copies before `exec`.
 ///
-/// `O_CLOEXEC` is not enough. `exec` closes close-on-exec descriptors one at
-/// a time in ascending order, and closing a file that lives on a FUSE mount
-/// sends `FUSE_FLUSH` and waits for the answer. If that mount's session has
-/// stopped, the request can only end when the connection is aborted, which
-/// happens when the last copy of its device descriptor is closed. A child
-/// that inherited both the file and a higher-numbered device descriptor
-/// would wait on the flush while holding the descriptor that keeps the
-/// connection alive: it never reaches `exec`, and the unmount helper it was
-/// meant to become never runs.
+/// Closing a file on a FUSE mount can wait for a FUSE_FLUSH reply.
+/// Linux can defer the final device release during close-on-exec.
+/// A child can therefore hold the last reference to a stopped mount
+/// while waiting for that same mount to answer a flush. Explicitly
+/// close the device in the child before exec starts closing files.
 #[cfg(target_os = "linux")]
 static OPEN_DEVICES: [std::sync::atomic::AtomicI32; MAX_REGISTERED_DEVICES] =
     [const { std::sync::atomic::AtomicI32::new(-1) }; MAX_REGISTERED_DEVICES];
 
-/// Devices beyond this many are not registered and keep the old behavior.
+/// Also covers custom paths and hosts without procfs.
 #[cfg(target_os = "linux")]
-const MAX_REGISTERED_DEVICES: usize = 256;
+const MAX_REGISTERED_DEVICES: usize = 1024;
 
 /// One slot of [`OPEN_DEVICES`], released on drop.
 #[cfg(target_os = "linux")]
@@ -128,8 +124,10 @@ impl RegisteredDevice {
     fn new(fd: std::os::fd::RawFd) -> Self {
         use std::sync::atomic::Ordering;
         Self(OPEN_DEVICES.iter().position(|slot| {
-            slot.compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
+            slot.load(Ordering::Relaxed) == -1
+                && slot
+                    .compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
         }))
     }
 }
@@ -143,19 +141,94 @@ impl Drop for RegisteredDevice {
     }
 }
 
+/// Spawn a helper while serving Linux FUSE mounts in this process.
+///
+/// During unmount, even an unrelated child can block in `exec` if it
+/// inherits a file awaiting a flush and the last copy of its device.
+/// Close registered devices first. The parent keeps all its handles.
+/// With procfs, this also closes any remaining close-on-exec copies
+/// of `/dev/fuse`. The registry covers up to 1,024 active devices per
+/// process even without procfs. Avoid earlier `pre_exec` hooks that
+/// repurpose device descriptor numbers.
+/// On other platforms this calls Tokio's `Command::spawn` directly.
+pub fn spawn_child(mut command: tokio::process::Command) -> io::Result<tokio::process::Child> {
+    #[cfg(target_os = "linux")]
+    prepare_child(command.as_std_mut());
+    command.spawn()
+}
+
+// Keep the configured command private. CommandExt::exec can run its
+// hooks in the parent and then return on error, leaving invalid devices.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_child(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: used only with spawn. No locks or allocations after
+    // fork. See close_inherited_devices for the Linux system calls.
+    unsafe {
+        command.pre_exec(|| {
+            close_inherited_devices();
+            Ok(())
+        });
+    }
+}
 /// Close this process's copies of every registered FUSE device.
 ///
 /// Call it only in a forked child before `exec`: it closes descriptors the
-/// parent still uses. It reads atomics and calls `close(2)`, both of which
-/// are async-signal-safe.
+/// parent still uses. Use only stack storage, atomics and direct
+/// descriptor operations. In particular, std::fs::read_dir allocates.
 #[cfg(target_os = "linux")]
-pub(crate) fn close_inherited_devices() {
+fn close_inherited_devices() {
     for slot in &OPEN_DEVICES {
         let fd = slot.load(std::sync::atomic::Ordering::Acquire);
         if fd >= 0 {
             // SAFETY: the child owns its copy of the descriptor table, and
             // nothing in the child uses these descriptors before `exec`.
             unsafe { libc::close(fd) };
+        }
+    }
+    close_unregistered_devices();
+}
+
+// A fork can copy the descriptor table while a device is being retired.
+// The registry must forget a number before close can free it for reuse.
+// Consult the child's actual table to cover that gap. Never stat an
+// arbitrary open file here. It can issue a GETATTR to a stopped mount.
+#[cfg(target_os = "linux")]
+fn close_unregistered_devices() {
+    use rustix::fs::{Mode, OFlags, RawDir, open, readlinkat_raw};
+    use std::mem::MaybeUninit;
+
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let Ok(dir) = open(c"/proc/self/fd", flags, Mode::empty()) else {
+        return;
+    };
+    // RawDir uses getdents64 with the caller's buffer. Both paths are
+    // C strings, so rustix needs no temporary conversion or allocation.
+    let mut buf = [MaybeUninit::<u8>::uninit(); 2048];
+    let mut entries = RawDir::new(&dir, &mut buf);
+    const DEVICE: &[u8] = b"/dev/fuse";
+    while let Some(Ok(entry)) = entries.next() {
+        let name = entry.file_name();
+        let Some(fd) = name.to_str().ok().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        if fd <= libc::STDERR_FILENO {
+            continue;
+        }
+        // One extra byte distinguishes longer names with the same prefix.
+        let mut target = [0; DEVICE.len() + 1];
+        if readlinkat_raw(&dir, name, &mut target[..]) != Ok(DEVICE.len())
+            || &target[..DEVICE.len()] != DEVICE
+        {
+            continue;
+        }
+        // SAFETY: the child is single threaded. Only move the close
+        // earlier for descriptors exec would close anyway.
+        unsafe {
+            if libc::fcntl(fd, libc::F_GETFD) == libc::FD_CLOEXEC {
+                libc::close(fd);
+            }
         }
     }
 }
@@ -224,11 +297,19 @@ impl FuseDevice {
         use std::os::fd::AsRawFd;
 
         validate_max_frame(max_frame)?;
+        // Command installs stdin/stdout/stderr before pre_exec runs.
+        // Keep the registry away from descriptors it can replace. On
+        // Linux try_clone duplicates with F_DUPFD_CLOEXEC starting at 3.
+        let fd = if fd.as_raw_fd() <= libc::STDERR_FILENO {
+            fd.try_clone()?
+        } else {
+            fd
+        };
         set_nonblocking(fd.as_raw_fd())?;
-        let registered = RegisteredDevice::new(fd.as_raw_fd());
         // SAFETY: `fd` is an owned, open descriptor that the `AsyncFd` takes
         // and keeps for its whole life; nothing else closes or replaces it.
         let io = unsafe { tokio::io::unix::AsyncFd::register(fd) }?;
+        let registered = RegisteredDevice::new(io.get_ref().as_raw_fd());
         Ok(Self {
             _registered: registered,
             io,
@@ -448,6 +529,104 @@ mod tests {
         let error = FuseDevice::open("/dev/fuse", DEFAULT_MAX_FRAME)
             .expect_err("macOS must not attempt a Linux FUSE open");
         assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn child_drops_only_registered_devices_before_exec() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::{net::UnixDatagram, process::CommandExt};
+
+        let (first, peer) = UnixDatagram::pair().unwrap();
+        let (second, other) = UnixDatagram::pair().unwrap();
+        let a = first.as_raw_fd();
+        let b = second.as_raw_fd();
+        let keep = peer.as_raw_fd();
+        let first = FuseDevice::from_owned_fd(first.into(), 4096).unwrap();
+        let second = FuseDevice::from_owned_fd(second.into(), 4096).unwrap();
+
+        for protected in [false, true] {
+            let mut child = std::process::Command::new("/bin/true");
+            if protected {
+                prepare_child(&mut child);
+            }
+            // Inspect the forked child before CLOEXEC runs. Once the
+            // program starts both versions would look identical.
+            // SAFETY: fcntl(F_GETFD) is async-signal-safe. The closure
+            // only touches integers and constructs a raw OS error.
+            unsafe {
+                child.pre_exec(move || {
+                    for fd in [a, b] {
+                        if (libc::fcntl(fd, libc::F_GETFD) < 0) != protected {
+                            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                        }
+                    }
+                    if libc::fcntl(keep, libc::F_GETFD) < 0 {
+                        return Err(io::Error::from_raw_os_error(libc::EBADF));
+                    }
+                    Ok(())
+                });
+            }
+            assert!(child.status().unwrap().success());
+        }
+
+        let mut command = tokio::process::Command::new("/bin/true");
+        command.stdout(std::process::Stdio::piped());
+        let child = spawn_child(command).unwrap();
+        assert!(child.wait_with_output().await.unwrap().status.success());
+
+        peer.send(b"first").unwrap();
+        other.send(b"second").unwrap();
+        assert_eq!(first.read_frame().await.unwrap().unwrap(), b"first");
+        assert_eq!(second.read_frame().await.unwrap().unwrap(), b"second");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires /dev/fuse and procfs on Linux"]
+    fn fork_between_unregister_and_close_drops_the_device() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+
+        // Hold the exact window between the two field destructors in
+        // FuseDevice. A concurrent spawn can still inherit the open fd.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .unwrap();
+        let fd = file.as_raw_fd();
+        assert!(fd > libc::STDERR_FILENO);
+        let slot = RegisteredDevice::new(fd);
+        assert!(slot.0.is_some());
+        drop(slot);
+        let other = file.try_clone().unwrap();
+        let pass = other.as_raw_fd();
+        let mut child = std::process::Command::new("/bin/true");
+        // SAFETY: opt the duplicate into inheritance in the child only.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::fcntl(pass, libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        prepare_child(&mut child);
+        // SAFETY: the forked child only inspects descriptor flags.
+        unsafe {
+            child.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_GETFD) >= 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EBUSY));
+                }
+                if libc::fcntl(pass, libc::F_GETFD) != 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EBADF));
+                }
+                Ok(())
+            });
+        }
+        assert!(child.status().unwrap().success());
+        require_message_framing(file.as_raw_fd()).unwrap();
     }
 
     #[cfg(target_os = "linux")]

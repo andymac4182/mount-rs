@@ -1986,6 +1986,7 @@ dependencies = [
  "libc",
  "mount-rs-core",
  "mount-rs-memfs",
+ "rustix",
  "tokio",
 ]
 

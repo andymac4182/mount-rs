@@ -676,6 +676,23 @@ impl MountState {
             .clone()
     }
 
+    // Linux can disconnect the device before fusermount returns. A read
+    // then sees ENODEV. The kernel can also discard a background RELEASE
+    // that already closed its handle, so its reply no longer has a waiter.
+    // Keep reporting errors during normal service and on all data replies.
+    fn device_disconnected(&self, error: &io::Error) -> bool {
+        error.raw_os_error() == Some(libc::ENODEV)
+            && self.lifecycle.borrow().unmount == UnmountPhase::Running
+    }
+
+    fn discarded_release(&self, opcode: u32, reply: &[u8], error: &FuseTransportError) -> bool {
+        matches!(opcode, crate::FUSE_RELEASE | crate::FUSE_RELEASEDIR)
+            && error.kind == FuseTransportErrorKind::Write
+            && error.raw_os_error == Some(libc::ENOENT)
+            && reply.get(4..8) == Some(0i32.to_le_bytes().as_slice())
+            && self.lifecycle.borrow().unmount == UnmountPhase::Running
+    }
+
     fn record_transport_error(&self, error: FuseTransportError) {
         self.transport_error.get_or_init(|| error.message.clone());
         if self.transport_error_reported.swap(true, Ordering::AcqRel) {
@@ -1105,7 +1122,8 @@ impl WriteGroup {
             // One backend failure becomes one errno reply. Finish every
             // job even if writing a different reply to the device fails.
             let tasks = (0..self.jobs.len()).map(|i| self.reply(device, state, i));
-            for result in futures_util::future::join_all(tasks).await {
+            let writes = futures_util::future::join_all(tasks);
+            for result in mount_rs_core::storage::write_group::run(writes).await {
                 result?;
             }
         }
@@ -1324,6 +1342,7 @@ async fn run_session_loop(
         let frame = match frame {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
+            Err(error) if state.device_disconnected(&error) => break,
             Err(error) => {
                 failure = Some(FuseTransportError::from_io(
                     FuseTransportErrorKind::Read,
@@ -1445,6 +1464,7 @@ async fn run_session_loop(
             }
             continue;
         }
+        let opcode = request.header.opcode;
         let reply = tokio::select! {
             _ = state.stop.wait() => break,
             result = session.handle_request(request) => match result {
@@ -1463,6 +1483,11 @@ async fn run_session_loop(
             // uses the receive buffer, and it awaits the write before reading.
             let bytes = reply.encode(&mut receive);
             if let Err(error) = write_reply_until_stop(&device, &state, &bytes).await {
+                if state.discarded_release(opcode, &bytes, &error) {
+                    // A busy unmount can still fail. Keep serving until
+                    // the stop signal or the device itself ends the loop.
+                    continue;
+                }
                 failure = Some(error);
                 break;
             }
@@ -1729,10 +1754,10 @@ async fn mount_rootless(
     // The helper expects the fd number named by _FUSE_COMMFD to survive exec.
     // socketpair uses CLOEXEC, so dup2 is needed even when the original number
     // already happens to be three.
+    // Before the dup2, as comm_fd may reuse a device's number.
+    crate::device::prepare_child(command.as_std_mut());
     unsafe {
         command.as_std_mut().pre_exec(move || {
-            // Before the dup2: `comm_fd` may reuse a device's number.
-            crate::device::close_inherited_devices();
             if libc::dup2(child_fd, comm_fd) < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1956,7 +1981,6 @@ async fn run_child(
     arguments: &[PathBuf],
     timeout: Duration,
 ) -> Result<Option<ChildOutcome>, MountError> {
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
 
@@ -1967,16 +1991,7 @@ async fn run_child(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Without this the child can hang before it ever becomes the helper: see
-    // `close_inherited_devices`.
-    // SAFETY: the hook only reads atomics and calls close(2).
-    unsafe {
-        command.as_std_mut().pre_exec(|| {
-            crate::device::close_inherited_devices();
-            Ok(())
-        });
-    }
-    let mut child = command.spawn().map_err(|error| {
+    let mut child = crate::device::spawn_child(command).map_err(|error| {
         MountError::Native(format!(
             "could not run {}: {error}",
             program.to_string_lossy()
@@ -2370,6 +2385,61 @@ mod tests {
             helper.to_str().expect("mount data is UTF-8"),
             "fsname=mount-rs-test,default_permissions,ro,subtype=mount-rs"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_discarded_close_replies_and_disconnects_during_unmount_are_expected() {
+        let state = MountState::new(
+            MountMode::Rootless,
+            PathBuf::from("/tmp/mount-rs-fuse-disconnect-test"),
+            MountOptions::default(),
+            None,
+            FuseMountHooks::default(),
+        );
+        state.mark_serving();
+        let disconnected = io::Error::from_raw_os_error(libc::ENODEV);
+        let missing = FuseTransportError::from_io(
+            FuseTransportErrorKind::Write,
+            &io::Error::from_raw_os_error(libc::ENOENT),
+        );
+        let failed = FuseTransportError::from_io(
+            FuseTransportErrorKind::Write,
+            &io::Error::from_raw_os_error(libc::EIO),
+        );
+        let reply = crate::protocol::encode_out_header(crate::protocol::FuseOutHeader {
+            len: crate::OUT_HEADER_SIZE as u32,
+            error: 0,
+            unique: 7,
+        });
+        let check_active = || {
+            assert!(!state.device_disconnected(&disconnected));
+            assert!(!state.discarded_release(crate::FUSE_RELEASE, &reply, &missing));
+        };
+        check_active();
+        state
+            .lifecycle
+            .send_modify(|lifecycle| assert!(lifecycle.begin_unmount()));
+        assert!(state.device_disconnected(&disconnected));
+        assert!(!state.device_disconnected(&io::Error::from_raw_os_error(libc::ECONNABORTED)));
+        for opcode in [crate::FUSE_RELEASE, crate::FUSE_RELEASEDIR] {
+            assert!(state.discarded_release(opcode, &reply, &missing));
+            assert!(!state.discarded_release(opcode, &reply, &failed));
+            let error = crate::error_reply(7, ErrorCode::Eio);
+            assert!(!state.discarded_release(opcode, &error, &missing));
+        }
+        for opcode in [
+            crate::FUSE_FLUSH,
+            crate::FUSE_FSYNC,
+            crate::FUSE_READ,
+            crate::FUSE_WRITE,
+        ] {
+            assert!(!state.discarded_release(opcode, &reply, &missing));
+        }
+        state
+            .lifecycle
+            .send_modify(|lifecycle| lifecycle.finish_unmount(Err("busy".into()), None));
+        check_active();
     }
 
     #[cfg(target_os = "linux")]
