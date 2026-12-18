@@ -34,6 +34,7 @@ struct HttpChild {
     stderr: Receiver<String>,
     readers: Vec<JoinHandle<()>>,
     root: PathBuf,
+    remove_root: bool,
 }
 
 impl HttpChild {
@@ -80,6 +81,7 @@ impl HttpChild {
             stderr: stderr_receiver,
             readers: vec![stdout_reader, stderr_reader],
             root,
+            remove_root: true,
         }
     }
 
@@ -162,7 +164,9 @@ impl Drop for HttpChild {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-        let _ = fs::remove_dir_all(&self.root);
+        if self.remove_root {
+            let _ = fs::remove_dir_all(&self.root);
+        }
     }
 }
 
@@ -2522,7 +2526,7 @@ fn stalled_put(address: SocketAddr, path: &str, declared: usize, sent: usize) ->
 
 /// Send a request the way the API contract tells a client to: a 503 that
 /// carries `Retry-After` means the drive is briefly busy, so send it again.
-/// The two-second lease this test uses makes that likely on a slow machine.
+/// The short lease this test uses makes that likely on a slow machine.
 /// Any other answer, including a 503 without `Retry-After`, is returned.
 fn request_when_not_busy(
     address: SocketAddr,
@@ -2605,8 +2609,13 @@ fn an_acknowledged_upload_survives_the_process_being_killed() {
     // wait: restart it, as a supervisor would.
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let (_reopened, address) = loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!left.is_zero(), "the killed process's lease never expired");
         let mut candidate = HttpChild::start(&config_path, root.clone());
-        match candidate.stdout.recv_timeout(Duration::from_secs(30)) {
+        // The original guard owns the on-disk volume through all attempts.
+        // Each rejected child must still close its pipes and process handle.
+        candidate.remove_root = false;
+        match candidate.stdout.recv_timeout(left) {
             Ok(line) => {
                 let address = line
                     .split_whitespace()
@@ -2616,8 +2625,8 @@ fn an_acknowledged_upload_survives_the_process_being_killed() {
                     .expect("readiness address");
                 break (candidate, address);
             }
-            Err(_) => {
-                let _ = candidate.child.wait();
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("restart timed out before readiness"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
                 // The child has exited, but its stderr lines reach this
                 // channel through a reader thread that may not have sent
                 // them yet. Read until that thread sees the pipe close,
@@ -2631,8 +2640,7 @@ fn an_acknowledged_upload_survives_the_process_being_killed() {
                     std::time::Instant::now() < deadline,
                     "the killed process's lease never expired: {stderr:?}"
                 );
-                // Not `drop`: that would remove the volume with the child.
-                std::mem::forget(candidate);
+                drop(candidate);
                 thread::sleep(Duration::from_millis(250));
             }
         }

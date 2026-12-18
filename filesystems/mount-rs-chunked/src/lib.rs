@@ -47,16 +47,17 @@ const BLOCK_SIZE: u64 = 4096;
 const MAX_SYMLINK_DEPTH: usize = 40;
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
 const LEASE_RENEWAL_MARGIN: Duration = Duration::from_secs(5);
-/// The least time the owner heartbeat allows one provider renewal, however
-/// short the heartbeat window: an ordinary storage stall of a few hundred
-/// milliseconds must not fail a healthy owner closed.
-const HEARTBEAT_RENEWAL_FLOOR: Duration = Duration::from_secs(1);
+/// Give the provider time to wait out ordinary storage contention. A SQLite
+/// transaction can spend up to five seconds waiting for a writer. Abandoning
+/// a dispatched renewal can leave a committed token with no local owner.
+const HEARTBEAT_RENEWAL_FLOOR: Duration = Duration::from_secs(5);
 
 /// How long the owner heartbeat waits for one renewal before it fails the
 /// volume closed. Half the heartbeat window, but never less than
 /// [`HEARTBEAT_RENEWAL_FLOOR`] unless that is more than half the lease: the
-/// heartbeat fires every half window, at most an eighth of the lease, so a
-/// renewal bounded by half the lease still ends before the lease does.
+/// heartbeat is scheduled every half window, at most an eighth of the lease.
+/// This only budgets how long to await the reply. A slow renewal never
+/// extends read trust before confirmation or relaxes publication fencing.
 fn heartbeat_renewal_limit(window: Duration, lease_ttl: Duration) -> Duration {
     (window / 2).max(HEARTBEAT_RENEWAL_FLOOR.min(lease_ttl / 2))
 }
@@ -12006,11 +12007,60 @@ mod tests {
         // A short window does not make the limit shorter than a stall.
         assert_eq!(heartbeat_renewal_limit(ms(500), ms(2_000)), ms(1_000));
         assert_eq!(heartbeat_renewal_limit(ms(20), ms(80)), ms(40));
+        // Crash recovery uses an eight-second lease. The first heartbeat
+        // can wait out a multi-second writer stall without losing its token.
+        assert_eq!(heartbeat_renewal_limit(ms(2_000), ms(8_000)), ms(4_000));
+        assert_eq!(heartbeat_renewal_limit(ms(2_000), ms(60_000)), ms(5_000));
         // The default window keeps half of itself.
         assert_eq!(
             heartbeat_renewal_limit(Duration::from_secs(60), Duration::from_secs(240)),
             Duration::from_secs(30)
         );
+    }
+
+    /// A slow first heartbeat on a reopened volume must get its exact token
+    /// back. A later read or publication must not have to take over again.
+    #[tokio::test]
+    async fn an_eight_second_owner_survives_a_slow_first_heartbeat() {
+        let metadata = SlowRenewalMetadata {
+            inner: MemoryMetadataStore::new(),
+            delay_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let options = ChunkedOptions::fixed("reopen", 4)
+            .unwrap()
+            .with_lease_ttl(Duration::from_secs(8))
+            .with_read_lease_cache_window(Duration::from_secs(2));
+        let blocks = MemoryBlockStore::new();
+        let original = ChunkedFs::open(metadata.clone(), blocks.clone(), options.clone())
+            .await
+            .unwrap();
+        original.write_file("/file", b"whole").await.unwrap();
+        original.shutdown().await.unwrap();
+        let fs = ChunkedFs::open(metadata.clone(), blocks, options)
+            .await
+            .unwrap();
+        let before = fs.current_lease().unwrap();
+        metadata.delay_ms.store(1_400, Ordering::SeqCst);
+        // Observe the new expiry before sending any foreground operation.
+        // A foreground renewal would hide a missed heartbeat.
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let lease = fs.current_lease().unwrap();
+                assert_eq!(lease.fence, before.fence);
+                if lease.expires_at_ms > before.expires_at_ms {
+                    break;
+                }
+                assert!(fs.lock_state().unwrap().failure.is_none());
+            }
+        })
+        .await
+        .expect("background renewal did not finish");
+        metadata.delay_ms.store(0, Ordering::SeqCst);
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"whole");
+        fs.write_file("/file", b"after").await.unwrap();
+        assert_eq!(fs.current_lease().unwrap().fence, before.fence);
+        fs.shutdown().await.unwrap();
     }
 
     /// A renewal that takes longer than half the heartbeat window, as when
