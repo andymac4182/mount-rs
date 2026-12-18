@@ -250,44 +250,69 @@ impl FuseDevice {
     pub async fn read_frame(&self) -> io::Result<Option<Vec<u8>>> {
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
-
-            // One byte of sentinel space lets us report an oversized message
-            // rather than silently handing a truncated request to the session.
-            let mut buffer = vec![0_u8; self.max_frame.saturating_add(1)];
-            loop {
-                let mut ready = self.io.readable().await?;
-                match ready.try_io(|inner| {
-                    let fd = inner.get_ref().as_raw_fd();
-                    let bytes = unsafe {
-                        libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len())
-                    };
-                    if bytes < 0 {
-                        Err(io::Error::last_os_error())
-                    } else {
-                        Ok(bytes as usize)
-                    }
-                }) {
-                    Ok(Ok(0)) => return Ok(None),
-                    Ok(Ok(bytes)) if bytes > self.max_frame => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "FUSE request exceeds the session frame limit",
-                        ));
-                    }
-                    Ok(Ok(bytes)) => {
-                        buffer.truncate(bytes);
-                        return Ok(Some(buffer));
-                    }
-                    Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(Err(error)) => return Err(error),
-                    Err(_would_block) => continue,
-                }
-            }
+            let mut buffer = self.frame_buffer();
+            let Some(frame) = self.read_frame_into(&mut buffer).await? else {
+                return Ok(None);
+            };
+            let len = frame.len();
+            buffer.truncate(len);
+            Ok(Some(buffer))
         }
         #[cfg(not(target_os = "linux"))]
         {
             Err(unsupported())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn frame_buffer(&self) -> Vec<u8> {
+        // A sentinel byte lets us reject an oversized message even if
+        // the kernel truncates it to the supplied buffer length.
+        vec![0; self.max_frame.saturating_add(1)]
+    }
+
+    /// Return only the initialized prefix of the current message. Leave the
+    /// receive buffer at full length so the next read needs no resize or fill.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn read_frame_into<'a>(
+        &self,
+        buffer: &'a mut [u8],
+    ) -> io::Result<Option<&'a [u8]>> {
+        use std::os::fd::AsRawFd;
+
+        if buffer.len() <= self.max_frame {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "FUSE receive buffer has no room for the sentinel",
+            ));
+        }
+        loop {
+            let mut ready = self.io.readable().await?;
+            match ready.try_io(|inner| {
+                let fd = inner.get_ref().as_raw_fd();
+                // SAFETY: the device owns fd and buffer is exclusively
+                // borrowed for the entire nonblocking read.
+                let bytes = unsafe {
+                    libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len())
+                };
+                if bytes < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(bytes as usize)
+                }
+            }) {
+                Ok(Ok(0)) => return Ok(None),
+                Ok(Ok(bytes)) if bytes > self.max_frame => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FUSE request exceeds the session frame limit",
+                    ));
+                }
+                Ok(Ok(bytes)) => return Ok(Some(&buffer[..bytes])),
+                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(Err(error)) => return Err(error),
+                Err(_would_block) => continue,
+            }
         }
     }
 
@@ -478,6 +503,39 @@ mod tests {
             .await
             .unwrap();
         peer.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn receive_scratch_survives_cancellation_and_size_changes() {
+        use std::os::unix::net::UnixDatagram;
+
+        let (fd, peer) = UnixDatagram::pair().unwrap();
+        let device = FuseDevice::from_owned_fd(fd.into(), 64).unwrap();
+        let mut buffer = device.frame_buffer();
+        assert_eq!(buffer.len(), 65);
+        // Joining a completed read worker can cancel the device wait.
+        tokio::select! {
+            biased;
+            _ = device.read_frame_into(&mut buffer) => panic!("no frame is ready"),
+            () = std::future::ready(()) => {}
+        }
+        for message in [&[1u8; 64][..], b"short", &[2; 64]] {
+            peer.send(message).unwrap();
+            let frame = device.read_frame_into(&mut buffer).await.unwrap().unwrap();
+            assert_eq!(frame, message);
+        }
+
+        peer.send(&[3; 66]).unwrap();
+        let err = device.read_frame_into(&mut buffer[..64]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let err = device.read_frame_into(&mut buffer).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        peer.send(b"next").unwrap();
+        assert_eq!(
+            device.read_frame_into(&mut buffer).await.unwrap(),
+            Some(&b"next"[..])
+        );
     }
 
     #[cfg(target_os = "linux")]

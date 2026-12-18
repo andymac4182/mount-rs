@@ -233,6 +233,9 @@ impl<S: StateStore> PersistedFs<S> {
 struct PersistedHandle<S: StateStore> {
     inner: Arc<dyn FileHandle>,
     filesystem: PersistedFs<S>,
+    // An internal reference obtained before rename cannot write data.
+    // Dropping it must not turn each replacement into two snapshot saves.
+    save_on_close: bool,
 }
 
 #[async_trait]
@@ -284,7 +287,10 @@ impl<S: StateStore + 'static> FileHandle for PersistedHandle<S> {
 
     async fn close(&self) -> Result<()> {
         self.inner.close().await?;
-        self.filesystem.persist().await
+        if self.save_on_close {
+            self.filesystem.persist().await?;
+        }
+        Ok(())
     }
 }
 
@@ -349,6 +355,21 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
         self.core.statfs(path).await
     }
 
+    async fn open_lookup_read(
+        &self,
+        path: &str,
+        expected: mount_rs_core::PathIdentity,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        let handle = self.core.open_lookup_read(path, expected).await?;
+        Ok(handle.map(|inner| {
+            Arc::new(PersistedHandle {
+                inner,
+                filesystem: self.clone(),
+                save_on_close: false,
+            }) as Arc<dyn FileHandle>
+        }))
+    }
+
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
         let parsed = OpenFlags::parse(flags, path)?;
         let handle = self.core.open(path, flags, mode).await?;
@@ -358,6 +379,7 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
         Ok(Arc::new(PersistedHandle {
             inner: handle,
             filesystem: self.clone(),
+            save_on_close: true,
         }))
     }
 
@@ -374,6 +396,7 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
         Ok(Arc::new(PersistedHandle {
             inner: handle,
             filesystem: self.clone(),
+            save_on_close: true,
         }))
     }
 
@@ -1440,6 +1463,31 @@ mod tests {
         fs.health().unwrap();
         let saved = MemoryFs::from_snapshot(&fs.store.snapshot()).unwrap();
         assert_eq!(read_file(&saved, "/included"), b"second");
+    }
+
+    #[test]
+    fn lookup_read_keeps_old_data_without_an_extra_snapshot() {
+        use mount_rs_core::PathIdentity;
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            fs.write_file("/live", b"before").await.unwrap();
+            fs.write_file("/tmp", b"after").await.unwrap();
+            let id = PathIdentity::from_stats(&fs.lstat("/live").await.unwrap()).unwrap();
+            let before = store.save_calls();
+            let handle = fs.open_lookup_read("/live", id).await.unwrap().unwrap();
+            assert_eq!(store.save_calls(), before);
+            fs.rename("/tmp", "/live").await.unwrap();
+            assert!(fs.open_lookup_read("/live", id).await.unwrap().is_none());
+            let mut bytes = [0; 6];
+            assert_eq!(handle.read(&mut bytes, Some(0)).await.unwrap(), bytes.len());
+            assert_eq!(&bytes, b"before");
+            assert!(handle.write(b"no", Some(0)).await.is_err());
+            handle.close().await.unwrap();
+            assert_eq!(store.save_calls(), before + 1);
+            let reopened = PersistedFs::open(store).await.unwrap();
+            assert_eq!(reopened.read_file("/live").await.unwrap(), b"after");
+        });
     }
 
     #[test]

@@ -1009,6 +1009,22 @@ struct HostHandle {
     fd: Option<u64>,
 }
 
+fn host_handle(file: File, path: String, flags: OpenFlags) -> Arc<dyn FileHandle> {
+    #[cfg(unix)]
+    let fd = u64::try_from(file.as_raw_fd()).ok();
+    #[cfg(not(unix))]
+    let fd = None;
+    Arc::new(HostHandle {
+        state: Arc::new(TurnLock::new(HandleState {
+            file: Some(file),
+            flags,
+            position: 0,
+        })),
+        path,
+        fd,
+    })
+}
+
 #[async_trait]
 impl FileHandle for HostHandle {
     fn fd(&self) -> Option<u64> {
@@ -1266,6 +1282,45 @@ impl FsDriver for HostFs {
         run_blocking(move || read_dir_host(&real, &parent_path, Some(max_entries))).await
     }
 
+    #[cfg(unix)]
+    async fn open_lookup_read(
+        &self,
+        path: &str,
+        expected: mount_rs_core::PathIdentity,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        use mount_rs_core::PathIdentity;
+        use std::os::unix::fs::OpenOptionsExt;
+        if expected.ino == 0 {
+            return Ok(None);
+        }
+        let path = normalize_path(path);
+        let real = self.secure(&path, false, "open").await?;
+        run_blocking(move || {
+            let on_error = |err| fs_error_from_io(err, "open", path.clone());
+            let entry = fs::symlink_metadata(&real).map_err(on_error)?;
+            if !entry.is_file()
+                || PathIdentity::from_stats(&stats_from_metadata(&entry)) != Some(expected)
+            {
+                return Ok(None);
+            }
+            // The entry could change between the two syscalls. Avoid
+            // following a link or waiting on a FIFO, and check the opened
+            // descriptor before handing it to the session. Holding that
+            // descriptor keeps its inode alive through a later rename.
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(&real)
+                .map_err(on_error)?;
+            let actual = fstat_host(&file).map_err(on_error)?;
+            if !actual.is_file() || PathIdentity::from_stats(&actual) != Some(expected) {
+                return Ok(None);
+            }
+            Ok(Some(host_handle(file, path, OpenFlags::READ_ONLY)))
+        })
+        .await
+    }
+
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
         let normalized = normalize_path(path);
         let flags = OpenFlags::parse(flags, &normalized)?;
@@ -1295,19 +1350,7 @@ impl FsDriver for HostFs {
         run_blocking(move || {
             let file = open_host(&real, flags, mode)
                 .map_err(|error| fs_error_from_io(error, "open", path_string(&error_path)))?;
-            #[cfg(unix)]
-            let fd = u64::try_from(file.as_raw_fd()).ok();
-            #[cfg(not(unix))]
-            let fd = None;
-            Ok(Arc::new(HostHandle {
-                state: Arc::new(TurnLock::new(HandleState {
-                    file: Some(file),
-                    flags,
-                    position: 0,
-                })),
-                path: normalized,
-                fd,
-            }) as Arc<dyn FileHandle>)
+            Ok(host_handle(file, normalized, flags))
         })
         .await
     }
@@ -1557,6 +1600,34 @@ mod tests {
                 "Win32 {raw}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lookup_read_pins_a_regular_descriptor_and_never_follows_a_link() {
+        use mount_rs_core::PathIdentity;
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("live"), b"before").unwrap();
+        fs::write(root.path().join("tmp"), b"after").unwrap();
+        std::os::unix::fs::symlink("live", root.path().join("link")).unwrap();
+        let host = HostFs::new(root.path());
+        let id = PathIdentity::from_stats(&host.lstat("/live").await.unwrap()).unwrap();
+        let dir = PathIdentity::from_stats(&host.lstat("/").await.unwrap()).unwrap();
+        assert!(host.open_lookup_read("/link", id).await.unwrap().is_none());
+        assert!(host.open_lookup_read("/", dir).await.unwrap().is_none());
+        let handle = host.open_lookup_read("/live", id).await.unwrap().unwrap();
+        host.rename("/tmp", "/live").await.unwrap();
+        assert!(host.open_lookup_read("/live", id).await.unwrap().is_none());
+        assert_eq!(
+            PathIdentity::from_stats(&handle.stat().await.unwrap()),
+            Some(id)
+        );
+        let mut bytes = [0; 6];
+        assert_eq!(handle.read(&mut bytes, Some(0)).await.unwrap(), bytes.len());
+        assert_eq!(&bytes, b"before");
+        assert!(handle.write(b"no", Some(0)).await.is_err());
+        handle.close().await.unwrap();
+        assert_eq!(host.read_file("/live").await.unwrap(), b"after");
     }
 
     #[tokio::test]

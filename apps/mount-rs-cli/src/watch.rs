@@ -423,6 +423,28 @@ impl FsDriver for WatchedDriver {
         .await
     }
 
+    async fn open_lookup_read(
+        &self,
+        path: &str,
+        expected: mount_rs_core::PathIdentity,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        let handle = self
+            .watched(
+                "open",
+                path.to_owned(),
+                flag_text(OpenFlags::READ_ONLY),
+                self.inner.open_lookup_read(path, expected),
+            )
+            .await?;
+        Ok(handle.map(|inner| {
+            Arc::new(WatchedHandle {
+                inner,
+                path: path.to_owned(),
+                options: self.options.clone(),
+            }) as Arc<dyn FileHandle>
+        }))
+    }
+
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
         let handle = self
             .watched(
@@ -693,7 +715,19 @@ mod tests {
         let handle = driver.open("/note", "w", 0o644).await.unwrap();
         handle.write(b"hello", Some(0)).await.unwrap();
         handle.close().await.unwrap();
+        let expected =
+            mount_rs_core::PathIdentity::from_stats(&driver.stat("/note").await.unwrap()).unwrap();
+        let pinned = driver
+            .open_lookup_read("/note", expected)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = [0; 5];
+        pinned.read(&mut bytes, Some(0)).await.unwrap();
+        assert_eq!(&bytes, b"hello");
+        pinned.close().await.unwrap();
         let lines = lines.lock().unwrap();
+        assert!(lines.iter().any(|line| line.contains("read")));
         assert!(lines.iter().any(|line| line.contains("open")));
         assert!(lines.iter().any(|line| line.contains("write")));
         assert!(!lines.iter().any(|line| line.contains(" stat ")));

@@ -109,6 +109,11 @@ raw samples, and explicit backend/cleanup status. Run
 Remote, mounted-path, and small-operation dispatch performance acceptance
 remains tracked in [`REQUIREMENTS.md`](REQUIREMENTS.md).
 
+For Linux mounts, [run PRISM](docs/benchmark-prism.md) to compare workspace
+startup, editing steps, Git and shell commands, and concurrent file operations
+with a local filesystem. The launcher uses fresh mounts and checks the
+observed results of concurrent operations.
+
 For [mixed reads, writes and deletes](docs/request-performance.md#mixed-requests-on-separate-drives),
 the local benchmark compares release binaries, verifies access boundaries
 and reopens every drive. See the [1,000-client HTTP settings](docs/serve-http-runbook.md#one-thousand-clients-with-separate-drives)

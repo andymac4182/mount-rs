@@ -867,6 +867,28 @@ impl FsDriver for InstrumentedDriver {
             .await
     }
 
+    async fn open_lookup_read(
+        &self,
+        path: &str,
+        expected: mount_rs_core::PathIdentity,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        let handle = self
+            .telemetry
+            .observe_fs(
+                "core",
+                "open",
+                Some(path),
+                self.inner.open_lookup_read(path, expected),
+            )
+            .await?;
+        Ok(handle.map(|inner| {
+            Arc::new(InstrumentedFileHandle {
+                inner,
+                telemetry: self.telemetry.clone(),
+            }) as Arc<dyn FileHandle>
+        }))
+    }
+
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
         let result = self
             .telemetry
@@ -2115,6 +2137,16 @@ mod tests {
             PathIdentity::from_stats(&driver.stat("/file").await.unwrap()),
             Some(identity)
         );
+        let pinned = driver
+            .open_lookup_read("/file", identity)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = [0; 5];
+        pinned.read(&mut bytes, Some(0)).await.unwrap();
+        pinned.close().await.unwrap();
+        assert_eq!(&bytes, b"hello");
+        assert_eq!(telemetry.snapshot().bytes_read, 5);
         assert_eq!(telemetry.snapshot().bytes_written, 5);
     }
 

@@ -7,10 +7,11 @@ use mount_rs_fuse::{
     constants::{
         FUSE_ACCESS, FUSE_BATCH_FORGET, FUSE_BMAP, FUSE_COPY_FILE_RANGE, FUSE_FALLOCATE,
         FUSE_FORGET, FUSE_GETATTR, FUSE_GETLK, FUSE_GETXATTR, FUSE_INTERRUPT, FUSE_IOCTL,
-        FUSE_LINK, FUSE_LISTXATTR, FUSE_LOOKUP, FUSE_LSEEK, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPENDIR,
-        FUSE_PAGE_SIZE, FUSE_POLL, FUSE_READLINK, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_REMOVEXATTR,
-        FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR, FUSE_SETATTR, FUSE_SETLK, FUSE_SETLKW,
-        FUSE_SETXATTR, FUSE_SETXATTR_EXT, FUSE_STATFS, FUSE_SYMLINK, FUSE_UNLINK,
+        FUSE_LINK, FUSE_LISTXATTR, FUSE_LOOKUP, FUSE_LSEEK, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN,
+        FUSE_OPENDIR, FUSE_PAGE_SIZE, FUSE_POLL, FUSE_READ, FUSE_READLINK, FUSE_RELEASE,
+        FUSE_RELEASEDIR, FUSE_REMOVEXATTR, FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR, FUSE_SETATTR,
+        FUSE_SETLK, FUSE_SETLKW, FUSE_SETXATTR, FUSE_SETXATTR_EXT, FUSE_STATFS, FUSE_SYMLINK,
+        FUSE_UNLINK,
     },
     protocol::{FuseReplyBody, ProtocolContext, decode_reply_body},
     session::{FuseFlushMechanism, FuseSession, FuseSessionOptions},
@@ -1551,6 +1552,166 @@ async fn directory_pages_use_stable_cookies_and_refresh_on_rewind() {
         .unwrap()
         .unwrap();
     assert_eq!(i32::from_le_bytes(reply[4..8].try_into().unwrap()), -9);
+}
+
+async fn replace_fixture() -> (FuseSession, u64, u64) {
+    let fs = Arc::new(MemoryFs::empty());
+    for (path, bytes) in [("/live", "before"), ("/tmp", "after")] {
+        let file = fs.open(path, "w", 0o644).await.unwrap();
+        file.write(bytes.as_bytes(), None).await.unwrap();
+        file.close().await.unwrap();
+    }
+    let mut session = FuseSession::new(fs);
+    let old = number(&request(&mut session, FUSE_LOOKUP, 1, b"live\0").await, 0);
+    let new = number(&request(&mut session, FUSE_LOOKUP, 1, b"tmp\0").await, 0);
+    (session, old, new)
+}
+
+#[tokio::test]
+async fn rename_between_lookup_and_open_preserves_both_versions() {
+    let (mut session, old, new) = replace_fixture().await;
+    request(&mut session, FUSE_RENAME, 1, &rename_body(1, "tmp", "live")).await;
+    assert_eq!(
+        number(&request(&mut session, FUSE_LOOKUP, 1, b"live\0").await, 0),
+        new
+    );
+    let old_fh = number(&request(&mut session, FUSE_OPEN, old, &[0; 8]).await, 0);
+    let late_fh = number(&request(&mut session, FUSE_OPEN, old, &[0; 8]).await, 0);
+    let new_fh = number(&request(&mut session, FUSE_OPEN, new, &[0; 8]).await, 0);
+    assert_eq!(session.open_handles(), 3);
+    assert_ne!(old_fh, late_fh);
+    assert_eq!(
+        request(&mut session, FUSE_READ, old, &io_body(old_fh, 0, 32)).await,
+        b"before"
+    );
+    assert_eq!(
+        failed_request(&mut session, FUSE_READ, new, &io_body(old_fh, 0, 32)).await,
+        -9
+    );
+    request(&mut session, FUSE_RELEASE, old, &release_body(old_fh)).await;
+    // A writable or truncating open must never use the shared read pin.
+    assert_eq!(
+        failed_request(&mut session, FUSE_OPEN, old, &[2, 2, 0, 0, 0, 0, 0, 0]).await,
+        -2
+    );
+    assert!(
+        session
+            .handle(&frame(FUSE_FORGET, old, &1u64.to_le_bytes()))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(session.inodes.get(old).is_none());
+    assert_eq!(
+        request(&mut session, FUSE_READ, old, &io_body(late_fh, 2, 32)).await,
+        b"fore"
+    );
+    assert_eq!(
+        request(&mut session, FUSE_READ, new, &io_body(new_fh, 0, 32)).await,
+        b"after"
+    );
+    request(&mut session, FUSE_RELEASE, old, &release_body(late_fh)).await;
+    request(&mut session, FUSE_RELEASE, new, &release_body(new_fh)).await;
+    assert_eq!(session.open_handles(), 0);
+}
+
+#[tokio::test]
+async fn replaced_lookup_survives_getattr_and_partial_forget_until_final_batch() {
+    let (mut session, old, _) = replace_fixture().await;
+    assert_eq!(
+        number(&request(&mut session, FUSE_LOOKUP, 1, b"live\0").await, 0),
+        old
+    );
+    let mut body = rename_body(1, "tmp", "live");
+    body.splice(8..8, [0; 8]);
+    request(&mut session, FUSE_RENAME2, 1, &body).await;
+    session
+        .handle(&frame(FUSE_FORGET, old, &1u64.to_le_bytes()))
+        .await
+        .unwrap();
+    assert_eq!(
+        number(
+            &request(&mut session, FUSE_GETATTR, old, &[0; 16]).await,
+            24
+        ),
+        6
+    );
+    request(&mut session, FUSE_ACCESS, old, &access_body(4)).await;
+    assert_eq!(session.open_handles(), 0);
+    let batch = [1u64, old, 1]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect::<Vec<_>>();
+    assert!(
+        session
+            .handle(&frame(FUSE_BATCH_FORGET, 0, &batch))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        failed_request(&mut session, FUSE_OPEN, old, &[0; 8]).await,
+        -116
+    );
+}
+
+#[tokio::test]
+async fn detached_read_without_identity_requests_kernel_revalidation() {
+    let fs = Arc::new(MemoryFs::empty());
+    for path in ["/live", "/tmp"] {
+        fs.open(path, "w", 0o644)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+    let mut session = FuseSession::with_options(
+        fs,
+        FuseSessionOptions {
+            use_driver_ino: false,
+            ..Default::default()
+        },
+    );
+    let old = number(&request(&mut session, FUSE_LOOKUP, 1, b"live\0").await, 0);
+    request(&mut session, FUSE_RENAME, 1, &rename_body(1, "tmp", "live")).await;
+    assert_eq!(
+        failed_request(&mut session, FUSE_OPEN, old, &[0; 8]).await,
+        -116
+    );
+    assert_eq!(
+        failed_request(&mut session, FUSE_GETATTR, old, &[0; 16]).await,
+        -116
+    );
+    assert_eq!(
+        failed_request(&mut session, FUSE_ACCESS, old, &access_body(4)).await,
+        -116
+    );
+    assert_eq!(session.open_handles(), 0);
+    let new = number(&request(&mut session, FUSE_LOOKUP, 1, b"live\0").await, 0);
+    assert_ne!(old, new);
+    request(&mut session, FUSE_OPEN, new, &[0; 8]).await;
+    session.destroy().await;
+}
+
+#[tokio::test]
+async fn failed_rename_leaves_no_pin_and_destroy_drops_unforgotten_replacements() {
+    let (mut session, old, _) = replace_fixture().await;
+    assert_eq!(
+        failed_request(
+            &mut session,
+            FUSE_RENAME,
+            1,
+            &rename_body(1, "missing", "live")
+        )
+        .await,
+        -2
+    );
+    assert_eq!(session.inodes.require_path(old).unwrap(), "/live");
+    request(&mut session, FUSE_RENAME, 1, &rename_body(1, "tmp", "live")).await;
+    request(&mut session, FUSE_OPEN, old, &[0; 8]).await;
+    session.destroy().await;
+    assert_eq!(session.open_handles(), 0);
 }
 
 #[tokio::test]

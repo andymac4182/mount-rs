@@ -1,5 +1,8 @@
 use mount_rs_core::{ErrorCode, FsError, Result, Stats};
-use std::collections::HashMap;
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Bound::{Included, Unbounded},
+};
 
 #[derive(Debug)]
 pub struct Inode {
@@ -12,7 +15,7 @@ pub struct Inode {
 
 pub struct InodeTable {
     nodes: HashMap<u64, Inode>,
-    paths: HashMap<String, u64>,
+    paths: BTreeMap<String, u64>,
     identities: HashMap<(u64, u64), u64>,
     next: u64,
     use_driver_ino: bool,
@@ -34,7 +37,7 @@ impl InodeTable {
         };
         Self {
             nodes: HashMap::from([(1, root)]),
-            paths: HashMap::from([("/".into(), 1)]),
+            paths: BTreeMap::from([("/".into(), 1)]),
             identities: HashMap::new(),
             next: 2,
             use_driver_ino,
@@ -62,6 +65,13 @@ impl InodeTable {
     pub fn bind(&mut self, path: &str, stats: &Stats) -> u64 {
         let key = (self.use_driver_ino && stats.ino > 0).then_some((stats.dev, stats.ino));
         let previous = self.paths.get(path).copied();
+        // Revalidation of an unchanged dentry is common with short TTLs.
+        // Its path and identity indexes are already populated.
+        if let Some(id) = previous
+            && self.nodes[&id].key == key
+        {
+            return id;
+        }
         let same = previous.filter(|id| self.nodes[id].key.is_none() || self.nodes[id].key == key);
         let id = key
             .and_then(|key| self.identities.get(&key).copied())
@@ -145,30 +155,40 @@ impl InodeTable {
         }
         true
     }
-    pub fn remap(&mut self, from: &str, to: &str) {
-        if from == to {
-            return;
-        }
-        let inside =
-            |path: &str, parent: &str| path == parent || path.starts_with(&format!("{parent}/"));
-        let moved: Vec<_> = self
+    /// Detach the exact name and its descendants. The prefix range never
+    /// visits unrelated entries, even if the parent itself was forgotten.
+    fn detach_tree(&mut self, root: &str) -> Vec<(String, u64)> {
+        let prefix = format!("{root}/");
+        let entries: Vec<_> = self
             .paths
-            .iter()
-            .filter(|(path, _)| inside(path, from))
+            .get_key_value(root)
+            .into_iter()
+            .chain(
+                self.paths
+                    .range::<str, _>((Included(prefix.as_str()), Unbounded))
+                    .take_while(|(path, _)| path.starts_with(&prefix)),
+            )
             .map(|(path, id)| (path.clone(), *id))
             .collect();
-        let replaced: Vec<_> = self
-            .paths
-            .keys()
-            .filter(|path| inside(path, to))
-            .cloned()
-            .collect();
-        for path in replaced {
-            self.unbind(&path);
-        }
-        for (path, _) in &moved {
+        for (path, _) in &entries {
             self.unbind(path);
         }
+        entries
+    }
+
+    pub fn remap(&mut self, from: &str, to: &str) {
+        if from == to
+            || self
+                .paths
+                .get(from)
+                .is_some_and(|id| self.paths.get(to) == Some(id))
+        {
+            // Renaming a hard link over another name for the same file is
+            // a successful no-op. Both names remain valid.
+            return;
+        }
+        let moved = self.detach_tree(from);
+        self.detach_tree(to);
         for (path, id) in moved {
             self.attach(id, format!("{to}{}", &path[from.len()..]));
         }
@@ -196,6 +216,26 @@ mod tests {
             birthtime_ms: 0,
         }
     }
+    #[test]
+    fn hardlink_rename_keeps_both_names_and_skips_similar_prefixes() {
+        let mut table = InodeTable::default();
+        let file = table.bind("/one", &stat(2));
+        table.bind("/two", &stat(2));
+        table.remap("/one", "/two");
+        assert_eq!(table.at("/one").unwrap().nodeid, file);
+        assert_eq!(table.at("/two").unwrap().nodeid, file);
+
+        let child = table.bind("/tree/a", &stat(3));
+        let old_neighbor = table.bind("/tree-other", &stat(4));
+        let new_neighbor = table.bind("/dest3/b", &stat(5));
+        let sibling = table.bind("/tree!", &stat(6));
+        table.remap("/tree", "/dest");
+        assert_eq!(table.require_path(child).unwrap(), "/dest/a");
+        assert_eq!(table.require_path(old_neighbor).unwrap(), "/tree-other");
+        assert_eq!(table.require_path(new_neighbor).unwrap(), "/dest3/b");
+        assert_eq!(table.require_path(sibling).unwrap(), "/tree!");
+    }
+
     #[test]
     fn hardlinks_orphans_and_reused_driver_identity() {
         let mut table = InodeTable::default();

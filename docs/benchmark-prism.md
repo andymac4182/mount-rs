@@ -1,0 +1,376 @@
+# Running PRISM on mount-rs
+
+[PRISM](https://github.com/facebookresearch/prism) times operations on a mounted
+filesystem. Use it to measure workspace creation, coding steps, tool calls
+and coordination between processes. The [research paper](https://arxiv.org/abs/2607.21746)
+explains why the filesystem calls in an application matter alongside bandwidth.
+
+For 1,000 independent drives, use the
+[HTTP benchmark](request-performance.md). Each of those clients has a private
+drive, credential and storage directory. PRISM's private workspaces in the
+runs below are directories on one shared mount. A step can make thousands
+of filesystem calls. Count it once and keep its rate separate from HTTP
+requests/s, FUSE requests/s and physical disk IOPS.
+
+## Quick start on Linux
+
+Use a Linux host or guest with Python 3.10 or newer, Git, a working Rust
+toolchain, access to `/dev/fuse` and `fusermount3`. Run as a regular user
+from the mount-rs checkout. Use a private local filesystem with enough space
+for the source tree, all workspaces, metadata, old file versions and the
+PRISM output. The upstream runner reads Linux `/proc/self/mountinfo`, even
+for a one-process run. A macOS checkout alone cannot run this test.
+
+```sh
+set -eu
+lab=$(mktemp -d)
+git clone https://github.com/facebookresearch/prism.git "$lab/prism"
+git -C "$lab/prism" checkout --detach 1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a
+python3 -m venv "$lab/venv"
+py="$lab/venv/bin/python"
+"$py" -m pip install "$lab/prism"
+"$py" -m prism_bench --version
+
+./scripts/cargo-shared build --locked --release -p mount-rs-cli
+build=$(./scripts/cargo-shared metadata --format-version 1 --no-deps --locked |
+    "$py" -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
+binary="$build/release/mount-rs"
+"$binary" --probe
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/smoke"
+cat "$lab/smoke/phases.csv"
+```
+
+The [launcher](../scripts/bench-prism.py) starts a fresh mount-rs process per
+trial and checks that PRISM actually saw FUSE. The smoke run copies and scans
+32 files, then performs four synthetic coding steps on each target. Its
+purpose is to verify the path to storage. Use a longer run for comparisons.
+The smoke test runs on the local filesystem and journal by default. Add `--drivers local memory host sqlite journal`
+to exercise every supported launcher configuration.
+
+Each output directory must be new. It holds the binary digest, per-run
+configuration and logs, the original PRISM records and a summary CSV.
+Keep the raw records private. They can contain hostnames, mount options
+and paths. Temporary stores live under the output directory by default.
+Use `--scratch` to place them on another local filesystem with space. A
+failed run makes the launcher exit nonzero. Review the log before using
+any other rows. Never assume a missing run completed with zero latency.
+
+## Measuring work on a mount
+
+For a comparison, first install the fio benchmark and GNU dd. On each
+target [cross-check PRISM against fio and dd](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/guides.md#cross-check-a-target-against-fio-and-dd)
+using a fresh output directory.
+
+```sh
+"$py" scripts/bench-prism.py --profile selfcheck --binary "$binary" \
+    --drivers local memory journal --out "$lab/preflight"
+cat "$lab/preflight/selfcheck.csv"
+```
+
+This is a substantial workload. Each of 12 rounds writes and reads
+three files using direct I/O in 1 MiB requests. Each file uses an eighth
+of the free space the mount reports, capped at 1 GiB. Check actual RAM
+and disk capacity too. For example, a driver reporting 4 GiB free gets
+three 512 MiB files per round. Allow for copies, metadata and retained
+blocks. Run a single driver at a time with `--drivers NAME` if necessary.
+Check each trial's `stdout.log` and `stderr.log`. The command fails if a
+target is unsupported or either read or write fails the cross-check.
+Investigate a failure before comparing rates on that target. Passing
+covers this sequential I/O pattern alone.
+
+The [upstream agents-per-node plan](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/examples/plans/agents-per-node.yaml)
+calls for a calibration on local disk. Set the per-agent iteration limit
+to at least 1.5 times the single-agent local steps/s times the planned
+duration in seconds, rounded up. Use the same limit on each target.
+If a timed steady phase has a nonzero `exhausted_ranks`, increase the
+limit and re-run the group. A larger limit needs more memory for plans.
+
+```sh
+"$py" scripts/bench-prism.py --drivers local --profile session \
+    --agents 1 --seconds 10 --iterations 60000 --out "$lab/calibrate"
+steps=$("$py" - "$lab/calibrate/phases.csv" <<'PY'
+import csv, math, sys
+with open(sys.argv[1]) as f:
+    steady, = (r for r in csv.DictReader(f) if r["phase"] == "steady")
+if int(steady["exhausted_ranks"] or 0):
+    sys.exit("Increase calibration iterations and retry in a new output directory")
+print(max(30000, math.ceil(1.5 * float(steady["ops_per_s"]) * 60)))
+PY
+)
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/session" \
+    --drivers local memory journal --profile session --agents 1 8 32 \
+    --seconds 60 --iterations "$steps" --repeat 3
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/tools" \
+    --drivers local memory journal --profile tools --agents 1 8 \
+    --seconds 180 --repeat 3
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/checks" \
+    --drivers local memory journal --profile checks --repeat 3
+```
+
+Start with `--agents 1` to size each run. At 32 agents the session job
+creates 32,000 workspace files plus the seed tree on a single mount. Journal
+metadata can outgrow the compact format and switch to ordinary checkpoints.
+Time setup and teardown as well as the measured phases before choosing
+`--timeout` (seconds per process). For interactive tools use 180 seconds to
+collect enough samples for p99. Run a separate experiment with
+`--think-scale 0` to test back-to-back tool calls.
+
+To reproduce the one-rank case of upstream's
+[Git clone plan](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/examples/plans/git-clone.yaml),
+start with local disk and the memory driver. Check memory and time for
+untimed setup and teardown before adding backends.
+
+```sh
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/clone" \
+    --profile git --drivers local memory --repeat 3
+```
+
+PRISM runs five clones per trial from a seeded 10,000-file, 64 MiB
+repository. They use `--no-hardlinks`. The plan requests a cold client
+page cache. A backend's own caches can still be warm. The seed is random
+binary data, so the Git pack can be larger than a source tree's pack.
+The upstream plan also includes 8 and 64 ranks on shared storage.
+
+The order rotates across repetitions. `local` runs on the scratch filesystem
+directly. `memory` includes the kernel, FUSE and the mount-rs memory driver
+and loses state on exit. `journal` uses a [private local journal](local-journal.md)
+with paired checkpoints, page reuse starting at 64 MiB, 64 KiB chunks and
+a block cache bounded by 1 MiB and 16 entries. `sqlite` and `host` select
+the corresponding mount-rs drivers. All FUSE runs use normal client
+caching. Mount startup and shutdown are outside PRISM's timers.
+
+| Profile | Work per rank | What to compare |
+| --- | --- | --- |
+| selfcheck | 12 rounds of direct reads and writes by PRISM, fio and dd | Read and write verdicts and relative differences from fio |
+| [session](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/agent.session.md) | One rank starts private workspaces on a 1,000-file, 16 MiB tree. Each step looks up the tree, reads 20 files, replaces two via rename and appends 256 bytes. No think time or peer reads. | Slowest startup, aggregate steady steps/s, p50 and p99 per step |
+| [tools](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/agent.tools.md) | Agents clone a seeded `repo-small@1` repository. Each turn runs a real program from `bash-only@1` with `public-openhands@1` pauses scaled by 0.1. | Slowest clone and p50 and p99 per turn. Rates include think time. Turn latency excludes it. |
+| git | Five clones of a 10,000-file repository under the cold cache policy | Median clone time per trial |
+| metadata | Separate create, stat, rename and delete scenarios with 1,000 names each | Operations/s and p99 for each call type |
+| replace | One writer replaces a 4 KiB file 500 times while three readers verify it | Whole versions, no missing names or stale handles |
+| checks | Two local ranks test replacement, close-to-open visibility, task ownership, atomic append and fcntl locks | Verified outcomes and violations. A lost claim can return ENOENT. |
+
+Use the [timing protocol](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/timing-protocol.md)
+when interpreting a phase. Keep timing quality with the measurements. A
+blank percentile means too few samples. PRISM does setup, verification
+and teardown outside measured phases. In the session profile a step
+includes closing writes. The default PRISM close policy does not add
+an explicit fsync to each operation. Different storage drivers can do
+different work at that boundary.
+
+## Reading the results
+
+The launcher keeps the same PRISM target template for each backend while
+creating a different storage directory and mount for each repetition. This
+lets upstream group repeated measurements. Give its report command only the
+upstream record files from a single experiment. For example, after the
+session sweep succeeds, use
+
+```sh
+"$py" -m prism_bench report --out "$lab/session-report" \
+    "$lab"/session/agent.session-*/agent.session-*.json
+```
+
+Open `$lab/session-report/index.html` locally. Keep the dashboard and
+`disclosure.json` with the original records. The per-phase CSV contains
+wall times and latencies in nanoseconds. For startup, compare the maximum
+latency, which is the last agent to finish. For steady work compare median
+rates across repetitions and inspect the p50 and p99 at the same agent
+count. Check individual runs for stalls and errors. Never merge percentiles
+by averaging them.
+
+A coordination test can report `status=ok` even if a property that PRISM
+does not assume for a given mount failed. The launcher also checks the
+actual observations. For example, a reader of a file repeatedly replaced
+by rename must always see one complete version of the file. The launcher
+rejects a missing name, a partial version or missing verification.
+`coord.claim` explicitly allows the losing rank to find a name gone.
+
+The local runs here are engineering tests. A public comparison under
+[PRISM's run rules](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/run-rules.md)
+also needs a selfcheck against fio on each target, the same plan on two
+different days, a disclosure and all attempts. Do not describe a single
+guest or an abbreviated run as a qualified comparison with another service.
+
+The [upstream profiles](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/agent-profiles.md)
+derive the small tree from pytest, the command mix from the
+SWE-smith mini-swe-agent-plus trajectories and the pauses from OpenHands
+Feedback. Upstream lists the MIT license and the revision for each source.
+`agent.tools` uses synthetic content and executes real tools on it.
+
+## What the replacement test caught
+
+A lookup can precede an atomic rename while the read-only open for that
+lookup follows it. The session used to discard the last pathname for the
+old inode. The reader could then get `ENOENT` even though the live name
+was always present. The updated session keeps a guarded read handle until
+both the last lookup and the last reader release it when the driver can
+pin the original file. A new lookup still returns the replacement. If no
+pin is available, the session reports a stale lookup for read-only opens,
+attributes and access checks. [Linux 6.12 can revalidate the path](https://github.com/torvalds/linux/blob/v6.12/fs/namei.c#L3716-L3732)
+in that case. Revalidation has a limited retry budget. Write opens never
+use a shared read handle.
+
+The [verification counts](benchmarks/prism-fuse-checks.csv) come from
+upstream PRISM 0.1.0 at the revision in the quick start. A Debian 13
+arm64 VM ran Linux 6.12 with three virtual CPUs, 3 GiB RAM and local ext4.
+We built the Linux CLI in release mode with Rust 1.95.0. Each test used
+one mount and ran its processes on this single guest.
+
+| Target | First test, failures / observations | Updated, one reader | Updated, three readers |
+| --- | ---: | ---: | ---: |
+| ext4 | 0 / 1,340 | 0 / 4,214 | 0 / 175,756 |
+| memory | 33 / 244 | 0 / 941 | 0 / 13,586 |
+| journal | 65 / 269 | 0 / 679 | 0 / 11,440 |
+| host | 80 / 289 | 0 / 841 | 0 / 12,161 |
+| SQLite | 38 / 237 | 0 / 694 | 0 / 11,735 |
+
+One reader checks versions while a writer replaces a 64 KiB file 100
+times. The three-reader test uses 500 replacements of a 4 KiB file.
+Both counts include a final verification per reader. Readers loop freely
+so a slower writer can result in more observations. The counts describe
+file consistency.
+
+The first test used one repetition. The CSV labels the unmodified build
+at `77c9b19b` as `release` and the intermediate build with guarded reads
+as `fusefix`. The latter already fixed memory and journal mounts. It provided
+the first test for host and SQLite, which lacked that mechanism. The
+`retryread` build added path revalidation. It passed the single-writer
+checks, but 32 writers could replace the name again during the retry.
+The last two columns use `pinclose`, which also pins the file on host
+and SQLite. Each column totals three repetitions per target.
+
+All 75 two-process trials and all 15 four-process trials passed on
+`pinclose`. These tests exercise file consistency on one kernel. They
+cannot establish power-loss durability or cross-machine cache coherence.
+
+## Racing writers on a single name
+
+The PRISM replacement workload gives each file one writer. The separate
+[many-writer probe](../scripts/bench-fuse-replace.py) checks the case where
+multiple renames can land between the reader's lookup, open and any retry.
+It reuses the fresh-mount code above and needs only the Python standard
+library. Run the current release by itself with
+
+```sh
+"$py" scripts/bench-fuse-replace.py --binary "$binary" --out "$lab/writers" \
+    --writers 32 --steps 32 --readers 4 --repeat 4 \
+    --drivers local memory journal host sqlite
+```
+
+To measure changes, add `--baseline /path/to/previous/mount-rs` and use a new
+output directory. Every pair runs in reverse order on alternate repetitions.
+The exit code is nonzero if **either** build has a violation. Check
+`writes.csv`, the binary digests in `manifest.json` and per-run `events.json`.
+The local control bypasses both executables. Use `--readers 0` for a
+separate write-only run. It still checks the final contents and listing.
+
+Each of 32 threads writes and closes a distinct 4 KiB temporary file,
+then renames it to `live`. It repeats this 32 times. Over the same interval,
+four readers continuously open, read and close `live`. Each read must
+return exactly one whole version. The final version must be the last
+write of one of the writers, with no extra files left. Per-write time
+starts at opening the temporary file and ends when rename returns. It
+includes close and excludes payload generation. Each thread waits for
+the last operation to finish before starting the next one. There is no
+extra fsync in the probe.
+
+The [paired measurements](benchmarks/prism-fuse-writers.csv) compare
+`release` and `pinclose` in the same Debian guest. Each side completed
+4,096 replacements per target. The first two columns give missing reads
+over all read attempts. No read returned a partial version or a stale
+handle in these pairs. The right columns give the median of four trial
+rates and the median of the four per-trial p99s. Both include trials
+where readers failed.
+
+| Target | Original missing / attempts | Updated missing / attempts | Replacements/s | p99 per replacement (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| ext4 | 0 / 136,547 | 0 / 217,473 | 2,628.6 → 1,508.2 | 67.0 → 97.0 |
+| memory | 7,627 / 31,610 | 0 / 27,907 | 584.0 → 2,115.7 | 123.5 → 67.4 |
+| journal | 6,463 / 27,389 | 0 / 23,720 | 109.4 → 119.0 | 650.6 → 848.3 |
+| host | 9,521 / 34,203 | 0 / 32,092 | 285.9 → 370.2 | 259.1 → 243.9 |
+| SQLite | 7,162 / 29,408 | 0 / 25,417 | 28.2 → 28.7 | 2,998.7 → 2,280.5 |
+
+The original session lost the name of a replaced inode. A failed read
+can finish with less work than a successful one, so the two builds can
+impose different reader loads. The local ext4 pairs repeat the same
+code on both sides and show how far rates can move within this guest.
+The host was also running other work. Journal p99 increased in this
+set even though its median rate rose. The variation in the control is
+large enough to make the timing comparison inconclusive.
+
+A retained read handle costs resources until the kernel releases the
+last lookup and file handle. The host driver keeps a file descriptor
+open and verifies the opened file's identity. On SQLite the session's
+internal read reference can close without saving the whole filesystem
+again. Normal handles and explicit sync calls retain their barriers.
+The Linux session also reuses one receive buffer per mount. Previously
+each wait for a kernel request allocated a new buffer just over 1 MiB.
+
+In a [separate write-only run](benchmarks/prism-fuse-solo.csv), the
+same two executables handled 32 writers with no competing readers.
+We used four pairs on each target with the same operation count and
+alternating order. Each trial verified the final file and directory.
+The table shows original → updated medians across trials.
+
+| Target | Replacements/s | p50 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: |
+| ext4 | 13701.85 → 11983.33 | 2.094 → 2.225 | 6.313 → 10.171 |
+| memory | 3415.56 → 3854.05 | 9.295 → 8.342 | 11.902 → 13.116 |
+| journal | 323.09 → 340.46 | 91.536 → 86.979 | 196.505 → 170.436 |
+| host | 1558.72 → 1589.28 | 19.097 → 18.673 | 37.834 → 34.552 |
+
+A write-only run removes the large and variable number of reader
+operations. This changes the work, and the two sets also ran at
+different times. Do not subtract their latency values to estimate
+the cost of a single read.
+
+## Isolating FUSE rename costs
+
+Repeated edits to a temporary file exercise the FUSE session's path index.
+Run the [release example](../transports/mount-rs-fuse/examples/rename_index.rs)
+to measure just this index. Use the same example on both revisions.
+
+```sh
+./scripts/cargo-shared run --locked --release -p mount-rs-fuse --example rename_index
+```
+
+The [two paired runs](benchmarks/prism-fuse-index.csv) compare the index
+in [77c9b19b](https://github.com/andymac4182/mount-rs/blob/77c9b19bd6e75ff1a69a9196f1e29c58baab6781/transports/mount-rs-fuse/src/inodes.rs)
+with an ordered path index. The host was an Apple M1 Pro running macOS
+27.0 and Rust 1.95.0. The new index went first in pair A and second in
+pair B. Each cell below is the median time per operation over ten batches.
+Each rename moves one name back and forth within a directory. Each lookup
+finds the same known path. Both operate entirely in memory, with no FUSE
+device, filesystem driver or storage I/O in the timed section.
+
+| Unrelated names | Old rename | Ordered rename | Old lookup | Ordered lookup |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 605 ns | 476 ns | 43 ns | 18 ns |
+| 1,000 | 227 µs | 778 ns | 51 ns | 80 ns |
+| 32,000 | 7.09 ms | 1.05 µs | 45 ns | 116 ns |
+
+The old code inspected the entire path table twice for every rename. It
+constructed a prefix string inside both scans. The ordered index searches
+for the exact source and destination and visits descendants in prefix
+order. Single path queries took longer in the larger tables. Revalidating
+an unchanged name can now reuse its existing entry. This benchmark does
+not measure the extra backend work of retaining a displaced inode.
+
+## Testing a shared filesystem
+
+To exercise an existing shared mount, run upstream directly from the
+same environment. Supply a new writable directory on the intended mount
+and put the records on local disk.
+
+```sh
+"$py" -m prism_bench run agent.session --target "$shared_directory" \
+    --set agents_per_rank=8 --set total_bytes=16777216 --set peer_reads=0 \
+    --set duration_s=60 --set iterations="$steps" --out "$lab/shared" --json
+```
+
+Use [multiple real nodes](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/quickstart.md#run-several-ranks)
+and a filesystem supported for that topology to evaluate cross-node
+behavior. Match the PRISM revision, parameters, driver, caching, sync
+contract, machine and network before comparing to an external result.
+[Archil's post](https://x.com/jhleath/status/2133593485261603250) does
+not specify a reproducible plan in the accompanying text.

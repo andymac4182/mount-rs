@@ -19,7 +19,9 @@ use crate::{
         FuseRequestBody, ProtocolContext, decode_request_body,
     },
 };
-use mount_rs_core::{ErrorCode, FileHandle, FsDriver, FsError, MkdirOptions, Result, Stats};
+use mount_rs_core::{
+    ErrorCode, FileHandle, FsDriver, FsError, MkdirOptions, OpenFlags, PathIdentity, Result, Stats,
+};
 use std::{collections::HashMap, sync::Arc};
 
 type DirectorySnapshot = Option<Vec<(String, u32)>>;
@@ -110,11 +112,18 @@ async fn stat_of(driver: &dyn FsDriver, path: &str) -> Result<Stats> {
     }
 }
 
+struct OpenFile {
+    node: u64,
+    // Late readers of the same replaced inode share its positional read
+    // handle. Only the session closes that handle, after FORGET and RELEASE.
+    owned: Option<Arc<dyn FileHandle>>,
+}
+
 pub struct FuseSession {
     pub inodes: InodeTable,
     driver: Arc<dyn FsDriver>,
-    handles: HashMap<u64, Arc<dyn FileHandle>>,
-    handle_nodes: HashMap<u64, u64>,
+    handles: HashMap<u64, OpenFile>,
+    replaced: HashMap<u64, Arc<dyn FileHandle>>,
     inode_handles: HashMap<u64, Vec<u64>>,
     locks: HashMap<u64, Vec<HeldLock>>,
     directories: HashMap<u64, (u64, DirectorySnapshot)>,
@@ -438,21 +447,53 @@ impl FuseSession {
         }
         self.entry(path).await
     }
-    fn register_handle(&mut self, id: u64, inode: u64, handle: Arc<dyn FileHandle>) {
-        self.handles.insert(id, handle);
-        self.handle_nodes.insert(id, inode);
+    fn register_handle(&mut self, id: u64, inode: u64, owned: Option<Arc<dyn FileHandle>>) {
+        self.handles.insert(id, OpenFile { node: inode, owned });
         self.inode_handles.entry(inode).or_default().push(id);
     }
 
     fn file_handle(&self, fh: u64, inode: u64) -> Result<&Arc<dyn FileHandle>> {
-        let handle = self
-            .handles
+        self.handles
             .get(&fh)
-            .ok_or_else(|| FsError::new(ErrorCode::Ebadf))?;
-        if self.handle_nodes.get(&fh).copied() != Some(inode) {
-            return Err(FsError::new(ErrorCode::Ebadf));
+            .filter(|file| file.node == inode)
+            .and_then(|file| file.owned.as_ref().or_else(|| self.replaced.get(&inode)))
+            .ok_or_else(|| FsError::new(ErrorCode::Ebadf))
+    }
+
+    // LOOKUP and OPEN are separate FUSE requests. If RENAME replaces the
+    // last known name between them, the old node still names the original
+    // file. Never reopen the replacement on behalf of that node. Only pin
+    // regular files with a live lookup and a guardable backend identity.
+    async fn pin_destination(&self, to: &str) -> Option<(u64, Arc<dyn FileHandle>)> {
+        let node = self.inodes.at(to)?;
+        if node.nlookup == 0 || node.paths.len() != 1 {
+            return None;
         }
-        Ok(handle)
+        let (dev, ino) = node.key?;
+        // Rename may be permitted even when reading the destination isn't.
+        // Failure to obtain a pin must not change rename's result.
+        let handle = self
+            .driver
+            .open_lookup_read(to, PathIdentity { dev, ino })
+            .await
+            .ok()??;
+        Some((node.nodeid, handle))
+    }
+
+    async fn release_pin(&mut self, node: u64) {
+        if !self.replaced.is_empty()
+            && !self.inode_handles.contains_key(&node)
+            && self.inodes.get(node).is_none()
+            && let Some(handle) = self.replaced.remove(&node)
+        {
+            let _ = handle.close().await;
+        }
+    }
+
+    async fn forget(&mut self, node: u64, nlookup: u64) {
+        if self.inodes.forget(node, nlookup) {
+            self.release_pin(node).await;
+        }
     }
 
     fn require_directory_handle(&self, fh: u64, inode: u64) -> Result<()> {
@@ -477,9 +518,9 @@ impl FuseSession {
     }
 
     fn lock_node(&self, fh: u64) -> Result<u64> {
-        self.handle_nodes
+        self.handles
             .get(&fh)
-            .copied()
+            .map(|file| file.node)
             .ok_or_else(|| FsError::new(ErrorCode::Ebadf))
     }
 
@@ -603,9 +644,24 @@ impl FuseSession {
         Ok(self
             .inode_handles
             .get(&inode)
-            .and_then(|ids| ids.iter().find_map(|id| self.handles.get(id)))
+            .and_then(|ids| {
+                ids.iter()
+                    .find_map(|id| self.handles.get(id)?.owned.as_ref())
+            })
+            .or_else(|| self.replaced.get(&inode))
             .cloned())
     }
+    // If a driver cannot pin the old file, it is the lookup that is
+    // stale. Linux can then revalidate the name instead of reporting a
+    // missing file. Never resolve it to the new file under the old node ID.
+    fn read_path(&self, inode: u64) -> Result<&str> {
+        self.inodes
+            .get(inode)
+            .and_then(|node| node.paths.first())
+            .map(String::as_str)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))
+    }
+
     fn child(&self, parent: u64, name: &str) -> Result<String> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(FsError::new(ErrorCode::Einval));
@@ -642,7 +698,7 @@ impl FuseSession {
             driver,
             inodes: InodeTable::new(options.use_driver_ino),
             handles: HashMap::new(),
-            handle_nodes: HashMap::new(),
+            replaced: HashMap::new(),
             inode_handles: HashMap::new(),
             locks: HashMap::new(),
             directories: HashMap::new(),
@@ -767,7 +823,7 @@ impl FuseSession {
             if let Ok(FuseRequestBody::Forget(value)) =
                 decode_request_body(FUSE_FORGET, request.body, None)
             {
-                self.inodes.forget(request.header.nodeid, value.nlookup);
+                self.forget(request.header.nodeid, value.nlookup).await;
             }
             return Ok(None);
         }
@@ -788,7 +844,7 @@ impl FuseSession {
             let decoded = decode_request_body(FUSE_BATCH_FORGET, request.body, None)?;
             if let FuseRequestBody::BatchForget(value) = decoded {
                 for forget in value.forgets {
-                    self.inodes.forget(forget.nodeid, forget.nlookup);
+                    self.forget(forget.nodeid, forget.nlookup).await;
                 }
             } else {
                 unreachable!("batch-forget opcode decoded to another body");
@@ -1146,14 +1202,17 @@ impl FuseSession {
                 )
             }
             34 => {
-                let path = self.inodes.require_path(r.header.nodeid)?;
-                // ACCESS follows symbolic links. Drivers that only expose
-                // lstat retain the explicit fallback used by this transport.
-                let stats = match self.driver.stat(path).await {
-                    Err(error) if error.code == ErrorCode::Enosys => {
-                        self.driver.lstat(path).await?
+                let stats = if let Some(handle) = self.metadata_handle(r.header.nodeid, None)? {
+                    handle.stat().await?
+                } else {
+                    let path = self.read_path(r.header.nodeid)?;
+                    // ACCESS follows symbolic links, falling back to lstat.
+                    match self.driver.stat(path).await {
+                        Err(error) if error.code == ErrorCode::Enosys => {
+                            self.driver.lstat(path).await?
+                        }
+                        result => result?,
                     }
-                    result => result?,
                 };
                 check_access(&stats, r.header.uid, r.header.gid, u32_at(r.body, 0)?)?;
                 Ok(vec![])
@@ -1230,7 +1289,7 @@ impl FuseSession {
                 };
                 let id = self.next_handle;
                 self.next_handle += 1;
-                self.register_handle(id, u64_at(&body, 0)?, handle);
+                self.register_handle(id, u64_at(&body, 0)?, Some(handle));
                 body.extend(id.to_le_bytes());
                 body.extend(self.open_flags().to_le_bytes());
                 body.extend([0; 4]);
@@ -1298,8 +1357,21 @@ impl FuseSession {
                 let (new, _) = string(rest)?;
                 let from = self.child(r.header.nodeid, old)?;
                 let to = self.child(parent, new)?;
-                self.driver.rename(&from, &to).await?;
+                let pin = if from == to {
+                    None
+                } else {
+                    self.pin_destination(&to).await
+                };
+                if let Err(error) = self.driver.rename(&from, &to).await {
+                    if let Some((_, handle)) = pin {
+                        let _ = handle.close().await;
+                    }
+                    return Err(error);
+                }
                 self.inodes.remap(&from, &to);
+                if let Some((node, handle)) = pin {
+                    self.replaced.insert(node, handle);
+                }
                 Ok(vec![])
             }
             13 => {
@@ -1340,11 +1412,7 @@ impl FuseSession {
                 let stats = if let Some(handle) = handle {
                     handle.stat().await?
                 } else {
-                    stat_of(
-                        self.driver.as_ref(),
-                        self.inodes.require_path(r.header.nodeid)?,
-                    )
-                    .await?
+                    stat_of(self.driver.as_ref(), self.read_path(r.header.nodeid)?).await?
                 };
                 let mut body = vec![0; 16];
                 Self::write_attr_timeout(&mut body, self.session_options.attr_timeout);
@@ -1352,11 +1420,23 @@ impl FuseSession {
                 Ok(body)
             }
             14 => {
-                let path = self.inodes.require_path(r.header.nodeid)?;
-                let handle = self
-                    .driver
-                    .open_flags(path, open_flags(u32_at(r.body, 0)?), 0o666)
-                    .await?;
+                let flags = open_flags(u32_at(r.body, 0)?);
+                let handle = if flags == OpenFlags::READ_ONLY
+                    && self.replaced.contains_key(&r.header.nodeid)
+                    && self
+                        .inodes
+                        .get(r.header.nodeid)
+                        .is_some_and(|node| node.paths.is_empty())
+                {
+                    None
+                } else {
+                    let path = if flags == OpenFlags::READ_ONLY {
+                        self.read_path(r.header.nodeid)?
+                    } else {
+                        self.inodes.require_path(r.header.nodeid)?
+                    };
+                    Some(self.driver.open_flags(path, flags, 0o666).await?)
+                };
                 let id = self.next_handle;
                 self.next_handle += 1;
                 self.register_handle(id, r.header.nodeid, handle);
@@ -1402,16 +1482,18 @@ impl FuseSession {
                     .handles
                     .remove(&id)
                     .ok_or_else(|| FsError::new(ErrorCode::Ebadf))?;
-                if let Some(node) = self.handle_nodes.remove(&id) {
-                    self.release_locks_for_node(node, lock_owner);
-                    if let Some(ids) = self.inode_handles.get_mut(&node) {
-                        ids.retain(|entry| *entry != id);
-                        if ids.is_empty() {
-                            self.inode_handles.remove(&node);
-                        }
+                let node = handle.node;
+                self.release_locks_for_node(node, lock_owner);
+                if let Some(ids) = self.inode_handles.get_mut(&node) {
+                    ids.retain(|entry| *entry != id);
+                    if ids.is_empty() {
+                        self.inode_handles.remove(&node);
                     }
                 }
-                handle.close().await?;
+                self.release_pin(node).await;
+                if let Some(owned) = handle.owned {
+                    owned.close().await?;
+                }
                 Ok(vec![])
             }
             _ => Err(FsError::enosys("fuse")),
@@ -1422,17 +1504,21 @@ impl FuseSession {
         self.destroyed = true;
         self.locks.clear();
         self.directories.clear();
-        self.handle_nodes.clear();
         self.inode_handles.clear();
-        for (_, handle) in self.handles.drain() {
+        for handle in self
+            .handles
+            .drain()
+            .filter_map(|(_, file)| file.owned)
+            .chain(self.replaced.drain().map(|(_, handle)| handle))
+        {
             let _ = handle.close().await;
         }
         self.inodes = InodeTable::new(self.session_options.use_driver_ino);
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod fast_read_tests {
+#[cfg(test)]
+mod handle_tests {
     use super::*;
     use mount_rs_memfs::MemoryFs;
 
@@ -1454,6 +1540,54 @@ mod fast_read_tests {
     }
 
     #[tokio::test]
+    async fn last_lookup_and_last_release_close_the_pinned_file_in_either_order() {
+        for first in [
+            FUSE_FORGET,
+            crate::constants::FUSE_RELEASE,
+            crate::constants::FUSE_DESTROY,
+        ] {
+            let fs = Arc::new(MemoryFs::empty());
+            fs.open("/old", "w", 0o644)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            let mut session = FuseSession::new(fs.clone());
+            let init: Vec<u8> = [7u32, 41, 65536, u32::MAX, u32::MAX]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            session.handle(&frame(26, 0, &init)).await.unwrap();
+            let id = session
+                .inodes
+                .bind("/old", &fs.lstat("/old").await.unwrap());
+            session.inodes.acquire(id).unwrap();
+            let (_, handle) = session.pin_destination("/old").await.unwrap();
+            session.inodes.unbind("/old");
+            session.replaced.insert(id, handle.clone());
+            session.register_handle(7, id, None);
+            let mut body = [0; 24];
+            body[..8].copy_from_slice(&7u64.to_le_bytes());
+            let release = frame(crate::constants::FUSE_RELEASE, id, &body);
+            if first == crate::constants::FUSE_DESTROY {
+                session.destroy().await;
+            } else if first == FUSE_FORGET {
+                session.forget(id, 1).await;
+                handle.stat().await.unwrap();
+                session.handle(&release).await.unwrap();
+            } else {
+                session.handle(&release).await.unwrap();
+                handle.stat().await.unwrap();
+                session.forget(id, 1).await;
+            }
+            assert!(session.replaced.is_empty());
+            assert_eq!(handle.stat().await.unwrap_err().code, ErrorCode::Ebadf);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn prepared_read_rejects_a_foreign_live_handle() {
         let fs = Arc::new(MemoryFs::empty());
         for path in ["/one", "/two"] {
@@ -1473,7 +1607,7 @@ mod fast_read_tests {
             .inodes
             .bind("/two", &fs.lstat("/two").await.unwrap());
         let two_handle = fs.open("/two", "r", 0).await.unwrap();
-        session.register_handle(9, two, two_handle);
+        session.register_handle(9, two, Some(two_handle));
         let mut read = [0; 40];
         read[..8].copy_from_slice(&9u64.to_le_bytes());
         read[16..20].copy_from_slice(&1u32.to_le_bytes());

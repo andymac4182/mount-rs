@@ -1111,6 +1111,9 @@ async fn run_session_loop(
     let mut in_flight: std::collections::HashMap<u64, tokio::task::AbortHandle> =
         std::collections::HashMap::new();
     let mut pending_reads = std::collections::VecDeque::<PreparedRead>::new();
+    // This loop is the sole receiver. Prepared reads own everything they
+    // need, so the next kernel request can reuse the same allocation.
+    let mut receive = device.frame_buffer();
     let mut serving = false;
     loop {
         if state.stop.is_set() {
@@ -1158,7 +1161,7 @@ async fn run_session_loop(
                 }
                 continue;
             }
-            result = device.read_frame() => result,
+            result = device.read_frame_into(&mut receive) => result,
         };
         let frame = match frame {
             Ok(Some(frame)) => frame,
@@ -1174,7 +1177,7 @@ async fn run_session_loop(
         if state.stop.is_set() {
             break;
         }
-        let destroy = match session.is_destroy_frame(&frame) {
+        let destroy = match session.is_destroy_frame(frame) {
             Ok(destroy) => destroy,
             Err(error) => {
                 failure = Some(FuseTransportError::from_message(
@@ -1202,7 +1205,7 @@ async fn run_session_loop(
             read_tasks.abort_all();
             break;
         }
-        match session.prepare_read(&frame) {
+        match session.prepare_read(frame) {
             Ok(Some(prepared)) => {
                 if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
                     spawn_prepared_read(
@@ -1227,7 +1230,7 @@ async fn run_session_loop(
                 continue;
             }
             Ok(None) => {
-                match session.interrupt_target(&frame) {
+                match session.interrupt_target(frame) {
                     Ok(Some(target)) => {
                         if let Some(abort) = in_flight.remove(&target) {
                             abort.abort();
@@ -1260,7 +1263,7 @@ async fn run_session_loop(
         }
         let reply = tokio::select! {
             _ = state.stop.wait() => break,
-            result = session.handle(&frame) => match result {
+            result = session.handle(frame) => match result {
                 Ok(reply) => reply,
                 Err(error) => {
                     failure = Some(FuseTransportError::from_message(

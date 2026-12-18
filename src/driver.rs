@@ -415,6 +415,52 @@ pub trait FsDriver: Send + Sync {
         let entries = self.readdir_bounded(path, max_entries).await?;
         Ok(page.select(entries, |entry| &entry.name))
     }
+    /// Retain a regular file for a read-only OPEN arriving after a namespace
+    /// replacement. Only return a handle to the observed object, independent
+    /// of future path resolution. Never follow a final symlink. Return None
+    /// when this driver cannot pin the lookup. A pin does not freeze the
+    /// contents of the file against writes through other open handles.
+    async fn open_lookup_read(
+        &self,
+        path: &str,
+        expected: PathIdentity,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        if expected.ino == 0 || !self.stable_inode_ids() || !self.supports_guarded_mutations() {
+            return Ok(None);
+        }
+        let Some((parent, name)) = path.rsplit_once('/') else {
+            return Ok(None);
+        };
+        let target = self.lstat(path).await?;
+        if !target.is_file() || PathIdentity::from_stats(&target) != Some(expected) {
+            return Ok(None);
+        }
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let Some(identity) = PathIdentity::from_stats(&self.lstat(parent).await?) else {
+            return Ok(None);
+        };
+        let request = GuardedMutation::Open {
+            parent: PathGuard {
+                path: parent.to_owned(),
+                identity,
+            },
+            name: name.to_owned(),
+            observed: ObservedEntry::Identity(expected),
+            flags: crate::OpenFlags::READ_ONLY,
+            mode: 0,
+        };
+        let GuardedMutationResult::Opened { handle, identity } =
+            self.guarded_mutation(request).await?
+        else {
+            return Ok(None);
+        };
+        if identity != expected {
+            handle.close().await?;
+            return Ok(None);
+        }
+        Ok(Some(handle))
+    }
+
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>>;
 
     /// Open using decoded flags. Transports decode their own flag namespace.
