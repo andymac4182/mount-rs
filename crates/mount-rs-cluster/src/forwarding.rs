@@ -1649,7 +1649,8 @@ mod upload_progress_tests {
     use std::{sync::Arc, time::Duration};
     use tokio::time::{Instant, sleep};
 
-    #[tokio::test]
+    // Keep the simulated chunk interval independent of runner load.
+    #[tokio::test(start_paused = true)]
     async fn the_header_wait_lasts_while_the_upload_advances() {
         let idle = Duration::from_millis(150);
         let start = Instant::now();
@@ -1670,7 +1671,7 @@ mod upload_progress_tests {
         upload.await.unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_header_wait_ends_when_the_upload_stalls() {
         let idle = Duration::from_millis(100);
         let start = Instant::now();
@@ -1679,6 +1680,25 @@ mod upload_progress_tests {
             .wait(sleep(Duration::from_secs(5)), start + idle, idle)
             .await;
         assert!(waited.is_err());
-        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(start.elapsed() >= idle);
+        assert!(start.elapsed() < idle * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_upload_expires_one_idle_period_after_its_last_chunk() {
+        let idle = Duration::from_millis(100);
+        let start = Instant::now();
+        let progress = UploadProgress::new(start);
+        let send_chunk = async {
+            sleep(Duration::from_millis(60)).await;
+            progress.advanced();
+            Instant::now()
+        };
+        let wait = progress.wait(sleep(Duration::from_secs(5)), start + idle, idle);
+        let (sent, waited) = tokio::join!(send_chunk, wait);
+        assert!(waited.is_err());
+        assert!(sent.elapsed() >= idle);
+        // Restarting the timer at the original deadline would wait 200 ms.
+        assert!(start.elapsed() < idle * 2);
     }
 }
