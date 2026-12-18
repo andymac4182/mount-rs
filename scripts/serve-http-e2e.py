@@ -1,8 +1,19 @@
 #!/usr/bin/env python3
 """End-to-end probe of `mount-rs serve-http` on a durable split-store drive.
 
-usage: scripts/serve-http-e2e.py [--smoke | --write-profile [--baseline PATH]] <mount-rs binary> <empty work dir>
+usage: scripts/serve-http-e2e.py [--smoke | --check-journal-tags | --check-journal-pressure | --check-journal-stall | --write-profile [--baseline PATH]] <mount-rs binary> <empty work dir>
 Prints one line per check: PASS/FAIL name detail. Exits 1 on any FAIL.
+
+On Unix, --check-journal-tags runs 32 writers and four readers on
+one file. It checks concurrent responses and restarts on reusable and
+append-only volumes and reconstructs every tag in the append-only packs.
+Use --check-journal-pressure to limit the journal to two versions
+with 4 to 32 readers. It reports transient HTTP 507s, checks the
+last successful write after an oversized PUT and verifies restart.
+Use --check-journal-stall to hold an 8 MiB GET open while 32
+writers run out of space, then verify recovery after the reader
+finishes or disconnects. Run on loopback with less than 8 MiB
+of socket buffering so the entire GET cannot queue in the kernel.
 
 `--write-profile` runs only the write diagnostic, with a fresh
 SQLite split store for each number of simultaneous writers. Supply a
@@ -58,6 +69,9 @@ parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--smoke", action="store_true")
+mode.add_argument("--check-journal-tags", action="store_true")
+mode.add_argument("--check-journal-pressure", action="store_true")
+mode.add_argument("--check-journal-stall", action="store_true")
 mode.add_argument("--write-profile", action="store_true")
 parser.add_argument("--baseline", help="reference executable for --write-profile")
 parser.add_argument("--trials", type=int, help="trials per writer count (default 3)")
@@ -106,6 +120,8 @@ if args.writes < 1 or args.writes % (args.writers or 32):
 if args.readers is not None and args.readers < 0:
     parser.error("--readers cannot be negative")
 WINDOWS = os.name == "nt"
+if (args.check_journal_tags or args.check_journal_pressure or args.check_journal_stall) and (WINDOWS or not __debug__):
+    parser.error("journal checks require Unix and Python assertions enabled")
 
 
 def executable(path):
@@ -608,19 +624,26 @@ def format_latency(values):
 
 
 def measure_batch(name, count, operation):
-    """Time each request from its worker, excluding the executor queue.
+    """Use one connection per client and time responses through validation.
 
-    Each request opens its own connection. Latency includes the response
-    body and validation. Only correctness determines whether the probe passes.
+    The first request includes connecting. Fresh-socket concurrency is
+    checked separately. Opening thousands of sockets here can exhaust
+    the Windows client's network buffers before it finishes the probe.
     """
-    def timed(index):
-        start = time.perf_counter()
-        ok = operation(index)
-        return ok, (time.perf_counter() - start) * 1000
+    clients = 32
+
+    def run(client):
+        results = []
+        with closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)) as conn:
+            for index in range(client * count // clients, (client + 1) * count // clients):
+                start = time.perf_counter()
+                ok = operation(index, conn)
+                results.append((ok, (time.perf_counter() - start) * 1000))
+        return results
 
     start = time.perf_counter()
-    with cf.ThreadPoolExecutor(32) as pool:
-        results = list(pool.map(timed, range(count)))
+    with cf.ThreadPoolExecutor(clients) as pool:
+        results = [result for batch in pool.map(run, range(clients)) for result in batch]
     elapsed = time.perf_counter() - start
     samples = [ms for ok, ms in results if ok]
     good = len(samples)
@@ -802,6 +825,301 @@ def write_profile():
                   + format_latency(percentiles))
 
 
+def audit_append_tags(path, chunk, size, receipts):
+    """Reconstruct every returned tag, including versions no GET saw."""
+    import struct
+
+    with open(path, "rb") as pack:
+        page = pack.read(4096)
+        assert len(page) == 4096
+        volume = page[8:24].hex()
+        blocks = {}
+        while True:
+            offset = pack.tell()
+            data = pack.read(chunk)
+            if not data:
+                break
+            assert len(data) == chunk
+            digest = hashlib.sha256(data).hexdigest()
+            # Each write has independent random bytes. Every complete
+            # block in this append-only pack must identify just one PUT.
+            assert digest not in blocks
+            blocks[digest] = f"j{volume}{offset:016x}{chunk:08x}{digest}".encode("ascii")
+
+    for tag, pieces in receipts:
+        layout = hashlib.sha256(b"mount-rs layout tag 1\x00" + struct.pack("<Q", size))
+        for index, digest in enumerate(pieces):
+            block = blocks.pop(digest)
+            layout.update(struct.pack("<QQQQ", index * chunk, 0, chunk, len(block)))
+            layout.update(block)
+        expected = '"' + layout.hexdigest()[:32] + '"'
+        assert tag == expected, (tag, expected)
+    assert not blocks, "found blocks outside acknowledged replacements"
+
+
+def check_journal_tags():
+    """Keep the integrity checks separate from the write timing profile."""
+    os.makedirs(WORK, exist_ok=True)
+    for chunk in (16384, 65536):
+        if args.check_journal_pressure:
+            for readers, cached in ((4, True), (8, True), (32, True), (4, False), (32, False)):
+                check_replacements(chunk, readers, cached, reuse=True, pressure=True)
+        else:
+            for reuse in (False, True):
+                check_replacements(chunk, 4, True, reuse=reuse, pressure=False)
+
+
+def check_replacements(chunk, readers, cached, *, reuse, pressure):
+    size, writers = 128 * 1024, 32
+    per_writer = 32 if pressure else 8
+    pack_limit = 4096 + 2 * size
+    path = FS + "/target"
+
+    def connect():
+        return http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+    def version(headers, data):
+        tag = {k.lower(): v for k, v in headers.items()}["etag"]
+        assert re.fullmatch(r'"[0-9a-f]{32}"', tag), tag
+        assert len(data) == size
+        return tag, hashlib.sha256(data).digest()
+
+    def read(conn):
+        status, headers, data = req("GET", path, connection=conn)
+        assert status == 200, status
+        return version(headers, data)
+
+    def replace(conn, conditions=None):
+        data = os.urandom(size)
+        status, headers, body = req("PUT", path, data, headers=conditions, connection=conn)
+        if (conditions and status == 412) or (pressure and status == 507):
+            return None
+        assert status == 200 and json.loads(body)["bytes"] == size, status
+        result = version(headers, data)
+        if not reuse:
+            pieces = [hashlib.sha256(data[i:i + chunk]).hexdigest() for i in range(0, size, chunk)]
+            with receipt_lock:
+                receipts.append((result[0], pieces))
+        return result
+
+    def run(worker):
+        try:
+            with closing(connect()) as conn:
+                assert read(conn) == initial
+                ready.wait()
+                if worker >= writers:
+                    seen = []
+                    while not done.is_set() or not seen:
+                        seen.append(read(conn))
+                    return seen
+                replies = [replace(conn) for _ in range(per_writer)]
+                finish.wait()
+                return replies
+        except BaseException:
+            done.set()
+            ready.abort()
+            finish.abort()
+            raise
+
+    def conditional_races(conn, final):
+        def contend(_):
+            with closing(connect()) as other:
+                together.wait()
+                return replace(other, condition)
+
+        # A PUT with a missing tail must not interfere with a
+        # replacement or become visible after the socket closes.
+        with closing(connect()) as incomplete:
+            incomplete.putrequest("PUT", path)
+            incomplete.putheader("Authorization", "Bearer " + TOKEN)
+            incomplete.putheader("Content-Length", str(size))
+            incomplete.endheaders()
+            incomplete.send(os.urandom(size // 2))
+            for create in [False, True] * 4:
+                condition = {"If-Match": final[0]}
+                if create:
+                    assert req("DELETE", path, headers=condition, connection=conn)[0] == 204
+                    condition = {"If-None-Match": "*"}
+                together = threading.Barrier(writers, timeout=30)
+                with cf.ThreadPoolExecutor(writers) as pool:
+                    replies = list(pool.map(contend, range(writers)))
+                [final] = [value for value in replies if value is not None]
+                assert read(conn) == final
+        assert read(conn) == final
+        return final
+
+    with tempfile.TemporaryDirectory(dir=WORK) as work:
+        config = write_config(work=work, chunk=chunk, local_journal=True, timeout_ms=15000)
+        with open(config) as f:
+            cfg = json.load(f)
+        storage = cfg["http"]["drives"][0]["driver"]["storage"]
+        journal = storage["local_journal"]
+        journal["paired_checkpoints"] = True
+        if reuse:
+            journal["reuse_after_bytes"] = 65536
+        if pressure:
+            journal["block_max_bytes"] = pack_limit
+        if cached:
+            storage["block_cache"] = {"max_entries": 12, "max_bytes": 786432}
+        with open(config, "w") as f:
+            json.dump(cfg, f)
+
+        receipts, receipt_lock = [], threading.Lock()
+        ready = threading.Barrier(writers + readers, timeout=30)
+        done = threading.Event()
+        finish = threading.Barrier(writers, action=done.set, timeout=30)
+        proc, port = start(config)
+        try:
+            with closing(connect()) as conn:
+                initial = replace(conn)
+                assert initial is not None
+            with cf.ThreadPoolExecutor(writers + readers) as pool:
+                groups = list(pool.map(run, range(writers + readers)))
+            successes = [[v for v in group if v is not None] for group in groups[:writers]]
+            accepted = sum(map(len, successes))
+            refused = writers * per_writer - accepted
+            known = dict([initial] + [v for group in successes for v in group])
+            assert accepted and len(known) == accepted + 1
+            for group in groups[writers:]:
+                for tag, digest in group:
+                    assert known[tag] == digest
+            with closing(connect()) as conn:
+                final = read(conn)
+                assert final in [w[-1] for w in successes if w]
+                if pressure:
+                    # An oversized write cannot fit even after every reader closes.
+                    status = req("PUT", path, os.urandom(3 * size), connection=conn)[0]
+                    assert status == 507 and read(conn) == final
+                else:
+                    assert refused == 0
+                    final = conditional_races(conn, final)
+        finally:
+            stop(proc)
+
+        pack = os.path.join(work, "state", "volume", "blocks.pack")
+        if pressure:
+            assert 4096 < os.path.getsize(pack) <= pack_limit
+        if not reuse:
+            assert len(receipts) == accepted + 9
+            audit_append_tags(pack, chunk, size, receipts)
+        proc, port = start(config)
+        try:
+            with closing(connect()) as conn:
+                assert read(conn) == final
+                assert req("DELETE", path, headers={"If-Match": final[0]}, connection=conn)[0] == 204
+                assert req("GET", path, connection=conn)[0] == 404
+        finally:
+            stop(proc)
+        check(f"journal tags chunk={chunk} reuse={reuse} readers={readers} cache={cached}", not failures,
+              f"{accepted} concurrent PUTs accepted, {refused} full, {sum(map(len, groups[writers:]))} GETs")
+
+
+def check_blocked_download(chunk, *, disconnect=False):
+    """Pause an older GET on a two-version drive through a burst of 32 PUTs."""
+    path = FS + "/blocked"
+    large = 8 << 20
+    size = 128 << 10
+    limit = 4096 + large + size
+    writers = 32
+    first = os.urandom(large)
+    current = os.urandom(size)
+    final = os.urandom(size)
+
+    def connect():
+        return http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+
+    def version(conn, method, data, expected=None):
+        status, headers, body = req(method, path, data if method == "PUT" else None, connection=conn)
+        assert status == 200, (status, body[:120])
+        if method == "GET":
+            assert body == data
+        else:
+            assert json.loads(body)["bytes"] == len(data)
+        tag = {k.lower(): v for k, v in headers.items()}["etag"]
+        assert re.fullmatch(r'"[0-9a-f]{32}"', tag), tag
+        assert expected is None or expected == tag
+        return tag
+
+    def race(data):
+        try:
+            with closing(connect()) as conn:
+                version(conn, "GET", current, active)
+                ready.wait()
+                start_ns = time.monotonic_ns()
+                status, _, _ = req("PUT", path, data, connection=conn)
+                end_ns = time.monotonic_ns()
+                assert status == 507, (status, "expected a pinned GET, check socket buffering")
+                return start_ns, end_ns
+        except BaseException:
+            ready.abort()
+            raise
+
+    with tempfile.TemporaryDirectory(dir=WORK) as work:
+        config = write_config(work=work, chunk=chunk, local_journal=True, timeout_ms=30000, upload=large)
+        with open(config) as f:
+            cfg = json.load(f)
+        storage = cfg["http"]["drives"][0]["driver"]["storage"]
+        storage["local_journal"].update(paired_checkpoints=True, reuse_after_bytes=65536, block_max_bytes=limit)
+        storage["block_cache"] = {"max_entries": 12, "max_bytes": 786432}
+        with open(config, "w") as f:
+            json.dump(cfg, f)
+        ready = threading.Barrier(writers, timeout=30)
+        proc, port = start(config)
+        try:
+            with closing(connect()) as conn:
+                old = version(conn, "PUT", first)
+                with closing(connect()) as slow:
+                    # Constrain the advertised window before the handshake.
+                    slow.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                    slow.sock.settimeout(30)
+                    slow.sock.connect(("127.0.0.1", port))
+                    slow.request("GET", path, headers={"Authorization": "Bearer " + TOKEN})
+                    with slow.getresponse() as response:
+                        assert response.status == 200
+                        assert response.getheader("ETag") == old
+                        assert response.read(1) == first[:1]
+                        active = version(conn, "PUT", current)
+                        data = [os.urandom(size) for _ in range(writers)]
+                        with cf.ThreadPoolExecutor(writers) as pool:
+                            intervals = list(pool.map(race, data))
+                        version(conn, "GET", current, active)
+                        if not disconnect:
+                            assert response.read() == first[1:]
+                # An aborted connection can take time to release the server's handle.
+                start_ns = time.monotonic_ns()
+                retried = 0
+                while True:
+                    status, headers, body = req("PUT", path, final, connection=conn)
+                    if status == 200:
+                        assert json.loads(body)["bytes"] == size
+                        tag = {k.lower(): v for k, v in headers.items()}["etag"]
+                        break
+                    assert status == 507 and time.monotonic_ns() - start_ns < 5_000_000_000, (status, retried)
+                    retried += 1
+                    version(conn, "GET", current, active)
+                    time.sleep(0.005)
+                recovery = time.monotonic_ns() - start_ns
+                version(conn, "GET", final, tag)
+        finally:
+            stop(proc)
+        pack = os.path.join(work, "state", "volume", "blocks.pack")
+        assert os.path.getsize(pack) == limit
+        proc, port = start(config)
+        try:
+            with closing(connect()) as conn:
+                version(conn, "GET", final, tag)
+                assert req("DELETE", path, headers={"If-Match": tag}, connection=conn)[0] == 204
+                assert req("GET", path, connection=conn)[0] == 404
+        finally:
+            stop(proc)
+        span = max(b for a, b in intervals) - min(a for a, b in intervals)
+        durations = [b - a for a, b in intervals]
+        check(f"blocked GET chunk={chunk} disconnect={disconnect}", not failures,
+              f"{writers} full, burst {span} ns, median {int(statistics.median(durations))} ns, "
+              f"max {max(durations)} ns, recovery {recovery} ns, retries {retried}")
+
+
 def concurrency():
     req("POST", "/v1/drives/files/ops/mkdir", {"path": "/conc"})
     blobs = {i: os.urandom(50_000 + i) for i in range(64)}
@@ -813,8 +1131,8 @@ def concurrency():
         statuses = list(pool.map(put, blobs))
     check("64 parallel distinct puts", all(s == 200 for s in statuses), sorted(set(statuses)))
 
-    def get(i):
-        s, _, d = req("GET", FS + f"/conc/{i}")
+    def get(i, connection=None):
+        s, _, d = req("GET", FS + f"/conc/{i}", connection=connection)
         return s == 200 and d == blobs[i]
 
     with cf.ThreadPoolExecutor(32) as pool:
@@ -832,15 +1150,16 @@ def concurrency():
     check("racing puts to one file leave one whole version",
           all(x == 200 for x in statuses) and d in versions, (sorted(set(statuses)), len(d), len(set(d))))
 
-    measure_batch("2000 reads of ~50 KB over 32 clients", 2000, lambda i: get(i % len(blobs)))
+    measure_batch("2000 reads of ~50 KB over 32 persistent clients", 2000,
+                  lambda i, conn: get(i % len(blobs), conn))
 
     payload = b"y" * 4096
 
-    def put_small(i):
-        status, _, data = req("PUT", FS + f"/conc/w{i % 128}", payload)
+    def put_small(i, conn):
+        status, _, data = req("PUT", FS + f"/conc/w{i % 128}", payload, connection=conn)
         return status == 200 and json.loads(data).get("bytes") == len(payload)
 
-    measure_batch("1000 4 KiB writes over 32 clients", 1000, put_small)
+    measure_batch("1000 4 KiB writes over 32 persistent clients", 1000, put_small)
 
 
 def shutdown_and_restart(proc, config):
@@ -910,6 +1229,15 @@ def main():
     sys.exit(1 if failures else 0)
 
 
+if args.check_journal_stall:
+    os.makedirs(WORK, exist_ok=True)
+    for chunk in (16384, 65536):
+        for disconnect in (False, True):
+            check_blocked_download(chunk, disconnect=disconnect)
+    sys.exit(1 if failures else 0)
+if args.check_journal_tags or args.check_journal_pressure:
+    check_journal_tags()
+    sys.exit(1 if failures else 0)
 if WRITE_PROFILE:
     write_profile()
     sys.exit(1 if failures else 0)
