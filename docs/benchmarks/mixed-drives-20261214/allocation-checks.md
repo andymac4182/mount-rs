@@ -7581,3 +7581,756 @@ Tokio notifications. On `sockwide` these counts were 408
 and 180 out of 745. This suggests looking at how often an
 upload joins the shutdown queue, especially when the body
 frame is already available.
+
+## Waiting for a request body during shutdown
+
+The [worker samples](#where-the-workers-wait-with-1000-drives)
+showed some of the HTTP server's lock waits in Tokio
+notifications. The server enrolled every incoming body frame
+in a shared shutdown queue, even if the frame was already
+available. We compared four builds with **no socket read
+limit** beyond Hyper's usual behavior.
+
+- `fullgrace` keeps the existing shutdown and header handling.
+- `waitframes` creates a notification future before polling the
+  body and only joins the queue if that poll returns Pending.
+  It checks for shutdown before each poll and before accepting
+  a ready frame.
+- `checkwireopen` keeps the original queue. It releases headers
+  earlier for unconditional PUTs over 16 KiB or of unknown
+  length. The server keeps the declared length and refusal
+  policy. Conditional and Range requests keep their headers.
+- `waitopen` combines the queue and header changes.
+
+We tested a body that starts shutdown from inside its first
+poll. With the control, a ready frame reached the caller
+even though shutdown had begun. This reproduced the race at
+the internal body reader. It does not show that an interrupted
+upload replaced a file. The revised reader returned the shutdown
+error for both a ready frame and a pending one. Creating the
+notification future first covers a wakeup between the initial
+check and waiting on the shared queue.
+
+For the header test, the URI and a header shared a 64 KiB
+buffer with the body. The control retained the buffer on the
+first body poll at a declared size of 16,385 bytes. Both builds
+that release headers early passed with lengths of 3, 16,385
+and 131,072 bytes, one byte past the request buffer threshold
+and no length. A premature end to a declared upload still
+produced a 400 response.
+
+The release HTTP suites passed 264 tests each on `waitframes`
+and `checkwireopen`, and 265 on `waitopen`. We compared the
+server source in each tested build byte for byte with the
+source used for the measured executable. Clippy passed without
+warnings.
+
+The [eight loopback checks](journal-alloc-uploadwaitcheck.csv)
+repeated the [pipeline and interruption tests](#rechecking-http1-uploads-in-release-builds)
+with 64 KiB and 1 MiB buffering thresholds. We verified 184
+fixed-length and 184 chunked uploads with a GET immediately
+following each PUT. We also verified 112 Continue responses,
+16 oversized request rejections, preservation of the previous
+file after 128 interrupted uploads and all 368 files after
+restart.
+
+### Waits and early header release on 1,000 drives
+
+The [32 release trials](journal-alloc-uploadwait-mixed.csv) and
+[client checks](journal-alloc-uploadwait-clients.csv) covered 3,456,000 requests,
+32,000 drive reopens and 192,000 cross-drive denials.
+Each of 1,000 clients issued 36 cycles on its own drive with
+eight rotating paths and the 70/20/10 mix of 4, 16 and 128 KiB
+payloads. The slowest client completed at least 15 requests
+in the first two seconds. The one-minute [host load](journal-alloc-uploadwait-mixed-host.csv)
+ranged from 7.22 to 39.98. We also recorded
+[pre-run counters](journal-alloc-uploadwait-mixed-pre.csv) for 31 trials.
+
+Rows in the first table are medians. The second reports
+median paired changes from `fullgrace`. Counts in parentheses
+show faster rates, lower p99 or lower sampled peak RSS.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 27,605 | 27,022 | 22,113 | 101.30 | 109.45 / 36.04 / 99.63 | 301.68 | 33 |
+| `waitframes` | 27,990 | 27,600 | 22,575 | 96.17 | 104.40 / 36.10 / 95.94 | 303.80 | 29 |
+| `checkwireopen` | 27,144 | 27,260 | 21,858 | 97.94 | 107.35 / 34.89 / 98.52 | 291.45 | 27 |
+| `waitopen` | 28,181 | 28,092 | 22,720 | 98.03 | 109.08 / 37.04 / 94.87 | 294.97 | 15 |
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `waitframes` | +2.71% (7/8) | +1.62% (4/8) | +1.58% (6/8) | −0.28% (4/8) | +0.34% (4/8) | +7.46% (2/8) | −1.73% (5/8) | −0.35% (4/8) |
+| `checkwireopen` | +0.71% (4/8) | +2.31% (4/8) | +0.08% (4/8) | −1.18% (5/8) | −4.00% (5/8) | −0.06% (4/8) | +0.12% (4/8) | −2.55% (6/8) |
+| `waitopen` | +7.77% (6/8) | +6.50% (6/8) | +4.31% (5/8) | −6.11% (6/8) | −6.18% (5/8) | −3.20% (4/8) | −6.13% (6/8) | −1.45% (7/8) |
+
+In these short trials, waiting only when a frame was pending
+improved throughput in seven of eight rounds. The change in
+GET p99 was less favorable. It rose 7.46% in the median pair,
+and fell in just two pairs. Releasing headers as well improved
+the overall rate by 7.77% relative to the control in the
+median pair, with a range of −41.32% to +25.84%.
+
+We retained the slowest run. In round eight `waitopen` completed
+13,132 requests/s with a p99 of 434.88 ms, compared with 22,379/s
+and 128.33 ms for `fullgrace`. The host's one-minute load average
+rose from 15.88 to 39.98 between these samples. We recorded 4,570
+pages swapped in during the last run and 40 during its control.
+The counters cover the whole host, so we cannot attribute the
+drop to any single cause.
+
+### Waiting for frames with 32 writers
+
+The Python client ran 120 trials with 32 writers and 128 KiB
+PUTs. For each comparison we alternated the order of the
+servers and used identical payloads within each pair. Each
+trial wrote 4,096 files or replacements. Each pair used a
+new drive for each build. In total we checked 491,520 PUTs,
+114,029 GETs and 864 final files on reopen. The three
+comparisons repeated the same control binary at different
+times, so its medians can differ.
+
+The data for
+[waitframes](journal-alloc-writers-uploadwaitwaitframes.csv),
+[checkwireopen](journal-alloc-writers-uploadwaitcheckwireopen.csv),
+[waitopen](journal-alloc-writers-uploadwaitwaitopen.csv)
+include both positions in each pair. We show medians for
+each build and the median change within matched pairs.
+For the reader cases, all clients used the same path.
+
+| Candidate | Chunk KiB | Paths | Median PUT/s | Throughput change | Faster | PUT p99 ms | p99 change | Lower | GET/s change | GET p99 change |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `waitframes` | 16 | One | 3,227 → 3,345 | +4.53% | 2/4 | 26.02 → 22.35 | −11.73% | 2/4 | — | — |
+| `waitframes` | 16 | One + 4 readers | 2,427 → 2,674 | +5.87% | 3/4 | 25.46 → 22.26 | −4.15% | 2/4 | +2.47% | −9.67% |
+| `waitframes` | 64 | One | 3,981 → 4,017 | +2.98% | 2/4 | 16.59 → 13.06 | −30.40% | 3/4 | — | — |
+| `waitframes` | 64 | One + 4 readers | 3,186 → 3,799 | +8.71% | 4/4 | 21.07 → 17.70 | −3.50% | 2/4 | +1.48% | −8.08% |
+| `waitframes` | 64 | Separate | 5,152 → 4,922 | −4.40% | 1/4 | 19.12 → 19.41 | +1.59% | 2/4 | — | — |
+| `checkwireopen` | 16 | One | 2,973 → 3,167 | +4.67% | 4/4 | 22.42 → 18.80 | −13.77% | 2/4 | — | — |
+| `checkwireopen` | 16 | One + 4 readers | 2,449 → 2,477 | +3.04% | 3/4 | 27.26 → 26.52 | −4.54% | 2/4 | +0.14% | −6.24% |
+| `checkwireopen` | 64 | One | 3,972 → 3,842 | −2.38% | 1/4 | 14.39 → 17.19 | −8.00% | 3/4 | — | — |
+| `checkwireopen` | 64 | One + 4 readers | 3,679 → 3,513 | −6.49% | 1/4 | 16.24 → 22.51 | +35.85% | 0/4 | +0.26% | +11.30% |
+| `checkwireopen` | 64 | Separate | 5,285 → 5,274 | +0.74% | 3/4 | 16.61 → 15.93 | −4.91% | 3/4 | — | — |
+| `waitopen` | 16 | One | 5,208 → 4,755 | −5.60% | 1/4 | 11.21 → 13.30 | +21.00% | 0/4 | — | — |
+| `waitopen` | 16 | One + 4 readers | 3,095 → 3,222 | +4.01% | 3/4 | 23.37 → 19.90 | −10.98% | 4/4 | +3.15% | −6.40% |
+| `waitopen` | 64 | One | 3,607 → 3,763 | −1.40% | 1/4 | 18.47 → 19.93 | −2.24% | 2/4 | — | — |
+| `waitopen` | 64 | One + 4 readers | 3,248 → 3,290 | −3.73% | 1/4 | 23.75 → 22.38 | −3.04% | 3/4 | −4.83% | −0.45% |
+| `waitopen` | 64 | Separate | 5,249 → 5,143 | −1.79% | 1/4 | 15.76 → 18.53 | +7.02% | 2/4 | — | — |
+
+For 64 KiB chunks on one path, `waitframes` reduced the
+median paired PUT p99 by 30.40% without readers and 3.50%
+with four readers. The throughput gain with four readers
+held in all four pairs. On separate files with no readers,
+the rate fell in three of four pairs. Adding early header
+release to the change produced a different result on the
+shared file. With 16 KiB chunks and no readers, `waitopen`
+raised PUT p99 in all four pairs.
+
+#### Rust client on one shared file
+
+The [192 release trials](journal-alloc-hot-uploadwaithot.csv) used the
+same Rust client, 32 writers and 128 KiB per PUT. In eight rounds
+per case, we checked 393,216 PUTs, 596,791 GETs and
+192 files on reopen. The [host samples](journal-alloc-hot-uploadwaithot-host.csv)
+showed a one-minute load average ranging from 16.84 to 36.49.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Chunks | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0 | Open | fullgrace | 3,393 | 16.86 | — | — | 3,393 |
+| 16 KiB | 0 | Open | waitframes | 3,382 | 19.30 | — | — | 3,382 |
+| 16 KiB | 0 | Open | checkwireopen | 3,372 | 16.84 | — | — | 3,372 |
+| 16 KiB | 0 | Open | waitopen | 3,258 | 16.63 | — | — | 3,258 |
+| 16 KiB | 4 | Open | fullgrace | 2,376 | 29.58 | 3,133 | 4.42 | 5,508 |
+| 16 KiB | 4 | Open | waitframes | 2,519 | 21.22 | 3,319 | 3.71 | 5,849 |
+| 16 KiB | 4 | Open | checkwireopen | 2,333 | 27.06 | 3,007 | 4.63 | 5,340 |
+| 16 KiB | 4 | Open | waitopen | 2,447 | 25.25 | 3,209 | 4.44 | 5,657 |
+| 16 KiB | 4 | 2,000 | fullgrace | 1,968 | 21.17 | 3,118 | 4.58 | 5,086 |
+| 16 KiB | 4 | 2,000 | waitframes | 1,971 | 27.75 | 3,181 | 4.80 | 5,106 |
+| 16 KiB | 4 | 2,000 | checkwireopen | 1,980 | 20.44 | 3,361 | 4.39 | 5,349 |
+| 16 KiB | 4 | 2,000 | waitopen | 1,986 | 23.40 | 3,388 | 4.15 | 5,382 |
+| 64 KiB | 0 | Open | fullgrace | 3,937 | 15.85 | — | — | 3,937 |
+| 64 KiB | 0 | Open | waitframes | 4,140 | 13.43 | — | — | 4,140 |
+| 64 KiB | 0 | Open | checkwireopen | 3,962 | 16.36 | — | — | 3,962 |
+| 64 KiB | 0 | Open | waitopen | 3,864 | 15.31 | — | — | 3,864 |
+| 64 KiB | 4 | Open | fullgrace | 2,550 | 29.39 | 6,157 | 3.52 | 8,799 |
+| 64 KiB | 4 | Open | waitframes | 2,811 | 28.82 | 6,254 | 3.40 | 9,064 |
+| 64 KiB | 4 | Open | checkwireopen | 3,228 | 23.36 | 6,524 | 2.83 | 9,810 |
+| 64 KiB | 4 | Open | waitopen | 2,948 | 30.83 | 6,541 | 3.25 | 9,380 |
+| 64 KiB | 4 | 2,000 | fullgrace | 1,820 | 55.82 | 6,442 | 3.80 | 8,252 |
+| 64 KiB | 4 | 2,000 | waitframes | 1,805 | 57.45 | 6,483 | 3.55 | 8,193 |
+| 64 KiB | 4 | 2,000 | checkwireopen | 1,869 | 51.69 | 6,819 | 3.28 | 8,561 |
+| 64 KiB | 4 | 2,000 | waitopen | 1,954 | 40.03 | 6,721 | 2.86 | 8,654 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | waitframes | −0.47% (4/8) | +10.14% (4/8) | — | — |
+| 16 | 0 | Open | checkwireopen | −7.31% (3/8) | +17.86% (3/8) | — | — |
+| 16 | 0 | Open | waitopen | −0.11% (4/8) | −0.95% (4/8) | — | — |
+| 16 | 4 | Open | waitframes | +1.68% (4/8) | +1.96% (4/8) | +0.81% (4/8) | −13.86% (5/8) |
+| 16 | 4 | Open | checkwireopen | −5.29% (2/8) | +12.31% (3/8) | −3.85% (3/8) | +14.79% (2/8) |
+| 16 | 4 | Open | waitopen | +3.17% (5/8) | −11.66% (5/8) | +0.82% (4/8) | −2.93% (4/8) |
+| 16 | 4 | 2000 | waitframes | +1.19% (5/8) | −1.90% (4/8) | +3.88% (5/8) | −19.72% (6/8) |
+| 16 | 4 | 2000 | checkwireopen | +1.22% (7/8) | −16.18% (6/8) | +5.95% (4/8) | −10.97% (6/8) |
+| 16 | 4 | 2000 | waitopen | +1.32% (7/8) | +7.54% (4/8) | +10.65% (5/8) | −17.35% (6/8) |
+| 64 | 0 | Open | waitframes | +2.10% (5/8) | −10.79% (5/8) | — | — |
+| 64 | 0 | Open | checkwireopen | −0.73% (3/8) | −8.57% (5/8) | — | — |
+| 64 | 0 | Open | waitopen | −7.52% (2/8) | +5.19% (3/8) | — | — |
+| 64 | 4 | Open | waitframes | +10.31% (5/8) | −20.94% (4/8) | +5.60% (6/8) | −16.36% (5/8) |
+| 64 | 4 | Open | checkwireopen | +37.01% (5/8) | −37.57% (5/8) | +8.09% (6/8) | −12.90% (5/8) |
+| 64 | 4 | Open | waitopen | +14.65% (6/8) | −21.43% (5/8) | +8.35% (6/8) | −6.45% (5/8) |
+| 64 | 4 | 2000 | waitframes | −0.68% (3/8) | −19.40% (4/8) | +2.84% (5/8) | −3.40% (6/8) |
+| 64 | 4 | 2000 | checkwireopen | +1.11% (5/8) | +28.67% (4/8) | +7.80% (6/8) | −17.75% (6/8) |
+| 64 | 4 | 2000 | waitopen | +5.23% (5/8) | −42.82% (5/8) | +3.05% (6/8) | −26.12% (6/8) |
+
+On the shared file, the least active reader completed
+643 GETs. With 64 KiB chunks and four readers without pacing,
+`waitframes` improved PUT throughput in five pairs and GET
+throughput in six. PUT p99 fell 20.94% in the median pair
+but improved in only four of eight pairs. With no readers,
+`waitopen` lost 7.52% of PUT throughput at 64 KiB. Its
+throughput rose with four readers at the same chunk size.
+
+#### Rust client on separate files
+
+The [128 release trials](journal-alloc-hot-uploadwaitpaths.csv) used the
+same Rust client, 32 writers on separate paths and 128 KiB per PUT. In eight rounds
+per case, we checked 524,288 PUTs, 211,368 GETs and
+4,096 files on reopen. The [host samples](journal-alloc-hot-uploadwaitpaths-host.csv)
+showed a one-minute load average ranging from 15.05 to 35.88.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Chunks | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0 | Open | fullgrace | 5,367 | 16.25 | — | — | 5,367 |
+| 16 KiB | 0 | Open | waitframes | 5,308 | 16.27 | — | — | 5,308 |
+| 16 KiB | 0 | Open | checkwireopen | 5,109 | 16.98 | — | — | 5,109 |
+| 16 KiB | 0 | Open | waitopen | 5,233 | 15.51 | — | — | 5,233 |
+| 16 KiB | 4 | Open | fullgrace | 3,810 | 31.31 | 2,027 | 7.09 | 5,881 |
+| 16 KiB | 4 | Open | waitframes | 3,811 | 34.04 | 2,114 | 6.25 | 5,869 |
+| 16 KiB | 4 | Open | checkwireopen | 3,798 | 34.23 | 2,047 | 6.14 | 5,848 |
+| 16 KiB | 4 | Open | waitopen | 3,864 | 29.63 | 2,051 | 6.13 | 5,896 |
+| 64 KiB | 0 | Open | fullgrace | 6,589 | 14.54 | — | — | 6,589 |
+| 64 KiB | 0 | Open | waitframes | 6,605 | 14.02 | — | — | 6,605 |
+| 64 KiB | 0 | Open | checkwireopen | 7,032 | 13.05 | — | — | 7,032 |
+| 64 KiB | 0 | Open | waitopen | 6,972 | 12.70 | — | — | 6,972 |
+| 64 KiB | 4 | Open | fullgrace | 3,728 | 36.01 | 4,299 | 5.66 | 8,043 |
+| 64 KiB | 4 | Open | waitframes | 4,675 | 23.12 | 4,456 | 3.92 | 9,663 |
+| 64 KiB | 4 | Open | checkwireopen | 4,942 | 25.10 | 4,477 | 4.27 | 9,493 |
+| 64 KiB | 4 | Open | waitopen | 3,962 | 32.92 | 4,131 | 5.34 | 8,215 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | waitframes | −0.24% (4/8) | +9.47% (3/8) | — | — |
+| 16 | 0 | Open | checkwireopen | −4.77% (2/8) | +0.90% (4/8) | — | — |
+| 16 | 0 | Open | waitopen | +0.91% (4/8) | −3.76% (4/8) | — | — |
+| 16 | 4 | Open | waitframes | +2.85% (6/8) | +5.37% (4/8) | +7.54% (5/8) | −11.61% (6/8) |
+| 16 | 4 | Open | checkwireopen | −0.80% (3/8) | +4.00% (2/8) | +5.90% (5/8) | −12.80% (5/8) |
+| 16 | 4 | Open | waitopen | +0.87% (5/8) | −2.43% (5/8) | +5.27% (6/8) | −17.25% (7/8) |
+| 64 | 0 | Open | waitframes | +0.72% (4/8) | +4.04% (3/8) | — | — |
+| 64 | 0 | Open | checkwireopen | +1.23% (5/8) | −10.78% (5/8) | — | — |
+| 64 | 0 | Open | waitopen | +1.65% (4/8) | −4.05% (5/8) | — | — |
+| 64 | 4 | Open | waitframes | +15.68% (5/8) | −21.13% (5/8) | +12.31% (6/8) | −26.58% (6/8) |
+| 64 | 4 | Open | checkwireopen | +16.32% (7/8) | −22.79% (7/8) | +7.73% (7/8) | −23.70% (5/8) |
+| 64 | 4 | Open | waitopen | +4.14% (5/8) | −4.79% (6/8) | −1.66% (3/8) | −13.38% (5/8) |
+
+Here, the least active reader completed 481 GETs. With 64 KiB
+chunks and four readers, waiting only on pending frames
+raised PUT throughput by 15.68% and GET throughput by 12.31%
+in the median pair. PUT p99 fell in five pairs and GET p99
+fell in six. With 16 KiB chunks and four readers, GET p99
+still fell in six pairs but PUT p99 rose 5.37% in the median
+pair. No build improved every workload.
+
+### Rechecking the shutdown queue under sustained load
+
+The [32 release trials](journal-alloc-uploadwaitlong-long.csv) cover
+20,736,000 requests, 32,000 drive reopens and 192,000 cross-drive denials.
+We used the same mix with 216 cycles per drive. Each build
+occupied each position twice. The [client records](journal-alloc-uploadwaitlong-clients.csv)
+show at least 181 replies to each of the 1,000 clients in the first
+12 seconds. The earliest finish was 21.90 seconds. The one-minute
+[host load](journal-alloc-uploadwaitlong-long-host.csv) ranged from 15.54 to 42.78.
+
+The tables show medians and median paired changes from `fullgrace`.
+Parentheses count rounds with higher throughput, lower p99 or
+lower peak RSS.
+
+| Build | Requests/s | First 12 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 12 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 23,641 | 23,876 | 22,721 | 139.77 | 154.01 / 59.62 / 141.64 | 292.16 | 181 |
+| `waitframes` | 22,957 | 23,347 | 22,094 | 158.11 | 181.12 / 56.79 / 156.94 | 292.34 | 196 |
+| `checkwireopen` | 23,093 | 23,498 | 22,210 | 147.41 | 183.45 / 58.00 / 154.50 | 290.16 | 194 |
+| `waitopen` | 23,349 | 23,019 | 22,465 | 137.58 | 160.87 / 58.11 / 141.49 | 287.34 | 188 |
+
+| Candidate | Requests/s | First 12 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `waitframes` | −1.17% (3/8) | +1.35% (5/8) | −1.14% (3/8) | +1.60% (2/8) | +1.51% (2/8) | −0.76% (4/8) | +3.43% (2/8) | +0.60% (4/8) |
+| `checkwireopen` | −0.86% (3/8) | −1.66% (3/8) | −0.37% (3/8) | +1.47% (2/8) | +5.99% (4/8) | −0.15% (4/8) | +2.76% (2/8) | −0.39% (6/8) |
+| `waitopen` | −0.60% (4/8) | +1.44% (6/8) | −0.63% (4/8) | −0.91% (4/8) | +5.04% (4/8) | +2.27% (3/8) | −2.23% (5/8) | −2.11% (6/8) |
+
+Over these longer runs no candidate increased the median
+paired rate. `waitframes` lost 1.17% and `waitopen` lost
+0.60%. The control's p99 was lower than `waitframes` in
+six pairs. The combined change reduced peak RSS in six pairs
+but raised GET p99 in five. The slowest quarter of the 32
+runs had a median host load of 31.17. The fastest quarter
+had a median of 24.27.
+
+We checked that all four server builds and the client had
+the same digests in both sessions. In the following table
+each of the eight short and eight long pairs has equal weight.
+Parentheses count pairs that improved. The active intervals
+lasted two and twelve seconds respectively.
+
+| Build | Pairs | Rate | Active rate | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| waitframes | 16 | +1.57% (10) | +1.35% (9) | +1.28% (6) | +1.49% (6) | +3.17% (6) | +1.64% (7) | +0.08% (8) |
+| checkwireopen | 16 | −0.86% (7) | −1.61% (7) | +0.25% (7) | −0.17% (9) | −0.06% (8) | +2.74% (6) | −1.52% (12) |
+| waitopen | 16 | +1.61% (10) | +2.20% (12) | −3.92% (10) | −3.38% (9) | +1.24% (7) | −2.82% (11) | −1.80% (13) |
+
+The [client counts and finish times](journal-alloc-readyclients.csv)
+follow the [same definitions](#throughput-and-progress-on-individual-drives)
+as the read limit tests. Each row compares 8,000 clients with
+the corresponding drives on the control. The last three
+columns omit ties.
+
+| Cycles | Build | Lowest replies | p1 / median | Last finish above median | Finished earlier | More early replies | Fewer early replies |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 36 | checkwireopen | 27 | 89.0% | 2.1% | 4,407 | 4,202 | 3,265 |
+| 36 | fullgrace | 33 | 88.5% | 1.9% | — | — | — |
+| 36 | waitframes | 29 | 87.4% | 2.2% | 6,109 | 4,012 | 3,192 |
+| 36 | waitopen | 15 | 88.4% | 2.1% | 5,774 | 4,996 | 2,692 |
+| 216 | checkwireopen | 194 | 91.7% | 1.3% | 3,089 | 3,614 | 4,238 |
+| 216 | fullgrace | 181 | 91.5% | 1.3% | — | — | — |
+| 216 | waitframes | 196 | 91.8% | 1.2% | 3,149 | 4,579 | 3,234 |
+| 216 | waitopen | 188 | 92.2% | 1.3% | 3,804 | 4,477 | 3,342 |
+
+In the shorter runs 6,109 of the clients finished earlier with
+`waitframes` but only 3,149 did in the longer runs. With
+`waitopen` the respective counts were 5,774 and 3,804. Across
+both sessions the combined change lowered median paired p99
+by 3.92% and sampled peak RSS by 1.80%. The loss of throughput
+on longer runs limits what we can infer from the short tests.
+
+### Effect on worker waits
+
+We repeated the [stack sampling](#where-the-workers-wait-with-1000-drives)
+on four pairs with 1,000 clients and 216 cycles each. The
+control ran first in pairs one and four. These eight extra
+runs verified 5,184,000 operations, 8,000 reopens and 48,000
+cross-drive denials. We excluded their timings from the tests
+above. The [stack samples](journal-alloc-framequeue.csv) give
+totals for each group. Percentages below are medians over
+the four runs of each build. Timer and Notify are included
+in Lock wait.
+
+| Build | Workers | Observations | Lock wait | Timer | Notify | Sync | File checks | Write | Other waits |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| fullgrace | tokio-rt-worker | 26,740 | 14.07% | 7.47% | 2.69% | 0.00% | 0.01% | 0.00% | 45.52% |
+| fullgrace | journal-meta | 10,696 | 8.28% | 0.00% | 0.00% | 34.13% | 20.72% | 11.87% | 0.29% |
+| fullgrace | journal-pack | 10,696 | 5.01% | 0.00% | 0.00% | 21.55% | 6.37% | 6.96% | 49.84% |
+| fullgrace | journal-read | 10,696 | 0.41% | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% | 95.00% |
+| waitframes | tokio-rt-worker | 26,900 | 13.77% | 8.45% | 1.81% | 0.00% | 0.04% | 0.00% | 45.24% |
+| waitframes | journal-meta | 10,760 | 9.63% | 0.00% | 0.00% | 33.35% | 20.08% | 12.70% | 0.04% |
+| waitframes | journal-pack | 10,760 | 5.33% | 0.00% | 0.00% | 21.93% | 6.64% | 8.37% | 46.23% |
+| waitframes | journal-read | 10,760 | 0.41% | 0.00% | 0.00% | 0.00% | 0.00% | 0.00% | 94.52% |
+
+On runtime workers, notification waits accounted for 801
+of 26,740 observations on the control and 499 of 26,900 with
+`waitframes`. The share fell in every pair, by a median of
+0.71 percentage points. The overall lock wait share fell in
+only two pairs. Timer waits were more common in the aggregate.
+Metadata workers still spent about a third of their sampled
+time syncing files and a fifth checking files. These are
+wall-clock observations, including time blocked or asleep.
+They do not measure CPU cost.
+
+### Releasing request headers and allocation size
+
+Releasing large PUT headers early accounted for most of the
+allocation savings. With both changes, the server requested
+15.68% fewer bytes per HTTP operation in the median pair.
+The allocation count fell just 0.20%. Peak live Rust allocations
+fell 2.33% and peak resident memory fell 3.38%. The queue change
+alone had little effect on allocation counts or bytes.
+
+The [16 instrumented runs](journal-alloc-uploadwaitcounts-mixed.csv) cover 1,728,000 requests,
+16,000 reopens and 96,000 cross-drive denials. Each
+run used 36 cycles with the same 1,000 independent clients
+and eight rotating paths per drive. The [server counters](journal-alloc-uploadwaitcounts-mixed-counts.csv),
+[size classes](journal-alloc-uploadwaitcounts-mixed-sizes.csv) and [live samples](journal-alloc-uploadwaitcounts-mixed-live.csv)
+count 118,107,114 allocation and reallocation calls.
+These are medians by build. Timings include instrumentation.
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativefullgrace` | 68.43 | 48,002 | 246.75 | 296.64 | 29,227 | 95.77 |
+| `nativewaitframes` | 68.42 | 48,022 | 248.98 | 298.31 | 27,146 | 105.72 |
+| `nativecheckwireopen` | 68.28 | 40,119 | 238.10 | 282.88 | 25,378 | 114.53 |
+| `nativewaitopen` | 68.28 | 40,462 | 241.50 | 286.78 | 25,574 | 111.22 |
+
+Median changes within rounds follow, with the count of rounds
+where the value fell in parentheses.
+
+| Build vs nativefullgrace | Calls | Requested B | Peak live | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `nativewaitframes` | -0.04% (3/4) | +0.02% (2/4) | -0.55% (2/4) | +0.85% (2/4) |
+| `nativecheckwireopen` | -0.24% (4/4) | -16.39% (4/4) | -2.77% (4/4) | -5.04% (4/4) |
+| `nativewaitopen` | -0.20% (4/4) | -15.68% (4/4) | -2.33% (3/4) | -3.38% (4/4) |
+
+To see which sizes matter, we summed the bytes requested for
+each allocation size over 432,000 operations per build and
+divided by the operation count. These are means. We checked
+each size range against the counts, requested bytes, releases
+and change in live bytes. Rows with a single size refer to
+allocations of exactly that size.
+
+| Allocation size | `fullgrace` | `waitframes` | `checkwireopen` | `waitopen` |
+| --- | ---: | ---: | ---: | ---: |
+| <8 KiB | 11,852 | 11,852 | 11,850 | 11,849 |
+| 8 KiB | 5,758 | 5,758 | 5,758 | 5,758 |
+| 16 KiB | 1,978 | 1,979 | 1,963 | 1,963 |
+| 32 KiB | 1,412 | 1,412 | 1,412 | 1,412 |
+| 64 KiB | 10,617 | 10,603 | 8,577 | 8,577 |
+| 128 KiB | 13,040 | 13,032 | 8,958 | 9,020 |
+| 256 KiB | 159 | 233 | 286 | 444 |
+| Other 8–256 KiB | 3,180 | 3,168 | 1,196 | 1,197 |
+| Larger | 0 | 0 | 157 | 245 |
+| All | 47,997 | 48,037 | 40,157 | 40,465 |
+
+With both changes, allocations of exactly 64 and 128 KiB
+accounted for 6,061 fewer bytes per operation. There were
+also 269 allocations larger than 256 KiB, compared with
+zero on the control. All 269 were smaller than 512 KiB.
+The net change in live bytes for this range was zero over
+the timed intervals. This still leaves open how much memory
+is needed while a client is sending a large body.
+
+### Header lifetime with 32 writers
+
+For 128 KiB PUTs with 64 KiB chunks, `waitopen` cut peak
+live allocations by 30.01% on one path and 30.71% on
+separate paths. Every pair improved in both cases. With
+4 KiB files, sampled peak live bytes increased by 1.05%
+over four pairs. The small PUTs already released their
+headers on the control.
+
+Each series compared one build with `fullgrace` on a single drive,
+using the same control binary. Across 240 runs we verified
+319,488 PUTs and 3,960 final files after reopening. We
+counted 47,123,145 Rust allocation and reallocation calls.
+
+- [`waitframes`](journal-alloc-writer-meter-uploadwaitwaitframes.csv) and [its size counts](journal-alloc-writer-meter-uploadwaitwaitframes-sizes.csv)
+- [`checkwireopen`](journal-alloc-writer-meter-uploadwaitcheckwireopen.csv) and [its size counts](journal-alloc-writer-meter-uploadwaitcheckwireopen-sizes.csv)
+- [`waitopen`](journal-alloc-writer-meter-uploadwaitwaitopen.csv) and [its size counts](journal-alloc-writer-meter-uploadwaitwaitopen-sizes.csv)
+
+The cache held 12 entries and 768 KiB. The 32-block case used a
+2 MiB reuse interval. All other cases used 64 KiB.
+
+The next three tables show median paired changes. Parentheses
+count pairs where the value fell. Each case used 128 KiB files
+except Small, which used 4 KiB files. One used one writer.
+Shared used 32 writers on one path. The remaining cases used
+32 writers with one path each.
+
+**Calls per PUT**
+
+| Writers, chunk KiB | `waitframes` | `checkwireopen` | `waitopen` |
+| --- | ---: | ---: | ---: |
+| One, 16 | +0.06% (2/4) | −0.78% (4/4) | −0.87% (4/4) |
+| One, 64 | −0.31% (3/4) | −1.46% (4/4) | −1.02% (4/4) |
+| Separate, 16 | +0.17% (2/6) | +0.82% (2/6) | −0.59% (3/6) |
+| Separate, 64 | +0.13% (0/6) | −1.22% (5/6) | −1.00% (5/6) |
+| Shared, 16 | +0.22% (2/6) | −0.39% (4/6) | −0.94% (5/6) |
+| Shared, 64 | +0.25% (3/6) | −1.20% (5/6) | −0.72% (5/6) |
+| Small, 64 | +0.28% (1/4) | +0.58% (1/4) | −1.04% (4/4) |
+| 32 blocks, 4 | +1.97% (1/4) | −0.51% (3/4) | −1.55% (3/4) |
+
+**Requested bytes per PUT**
+
+| Writers, chunk KiB | `waitframes` | `checkwireopen` | `waitopen` |
+| --- | ---: | ---: | ---: |
+| One, 16 | −0.96% (3/4) | −9.64% (4/4) | −9.21% (4/4) |
+| One, 64 | +0.33% (1/4) | −12.45% (4/4) | −13.99% (4/4) |
+| Separate, 16 | +0.29% (2/6) | −4.23% (6/6) | −5.39% (6/6) |
+| Separate, 64 | +0.35% (3/6) | −5.89% (6/6) | −3.38% (6/6) |
+| Shared, 16 | −0.31% (4/6) | −9.22% (6/6) | −7.31% (6/6) |
+| Shared, 64 | +1.28% (2/6) | −11.06% (6/6) | −8.98% (6/6) |
+| Small, 64 | +0.70% (0/4) | +0.02% (2/4) | −1.07% (4/4) |
+| 32 blocks, 4 | +1.73% (1/4) | −3.33% (3/4) | −3.21% (4/4) |
+
+**Sampled peak live bytes**
+
+| Writers, chunk KiB | `waitframes` | `checkwireopen` | `waitopen` |
+| --- | ---: | ---: | ---: |
+| One, 16 | −5.42% (3/4) | −17.65% (3/4) | −21.72% (3/4) |
+| One, 64 | +2.23% (1/4) | −12.22% (4/4) | −11.27% (4/4) |
+| Separate, 16 | +9.98% (2/6) | −30.70% (6/6) | −35.65% (6/6) |
+| Separate, 64 | −3.19% (3/6) | −30.43% (6/6) | −30.71% (6/6) |
+| Shared, 16 | +0.37% (3/6) | −34.03% (6/6) | −36.16% (6/6) |
+| Shared, 64 | −1.95% (4/6) | −31.31% (6/6) | −30.01% (6/6) |
+| Small, 64 | −2.67% (2/4) | −5.83% (3/4) | +1.05% (0/4) |
+| 32 blocks, 4 | +0.92% (2/4) | −39.05% (4/4) | −26.37% (4/4) |
+
+The last table pools all PUTs in each series, including both
+16 and 64 KiB chunks for the 128 KiB cases with two chunk
+sizes. Each cell compares the control with the indicated
+build. The last four columns count calls per PUT at each
+exact allocation size.
+
+| Writers and file KiB | Candidate | PUTs per build | Calls/PUT | KiB/PUT | 32 KiB calls per PUT | 64 KiB | 128 KiB | 256 KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One, 128 | waitframes | 4,096 | 153.28 → 153.22 | 554.76 → 553.07 | 0.00 → 0.00 | 1.14 → 1.16 | 2.35 → 2.28 | 0.32 → 0.34 |
+| 32 separate, 128 | waitframes | 24,576 | 139.20 → 139.66 | 701.03 → 699.08 | 0.02 → 0.02 | 1.50 → 1.49 | 1.68 → 1.66 | 0.92 → 0.92 |
+| 32 shared, 128 | waitframes | 12,288 | 135.52 → 135.76 | 626.60 → 627.33 | 0.00 → 0.00 | 1.03 → 1.03 | 1.92 → 1.92 | 0.70 → 0.70 |
+| 32 separate, 4 | waitframes | 8,192 | 88.83 → 89.18 | 35.06 → 35.56 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| 32 separate, 128 in 32 blocks | waitframes | 4,096 | 345.30 → 350.46 | 766.54 → 775.13 | 0.11 → 0.11 | 0.09 → 0.08 | 2.10 → 1.78 | 0.65 → 0.85 |
+| One, 128 | checkwireopen | 4,096 | 153.09 → 151.46 | 555.15 → 487.13 | 0.00 → 0.00 | 1.10 → 1.00 | 2.34 → 1.81 | 0.35 → 0.30 |
+| 32 separate, 128 | checkwireopen | 24,576 | 139.25 → 138.95 | 691.59 → 653.02 | 0.02 → 0.02 | 1.50 → 1.49 | 1.74 → 1.39 | 0.85 → 0.81 |
+| 32 shared, 128 | checkwireopen | 12,288 | 135.96 → 135.07 | 621.07 → 564.57 | 0.00 → 0.00 | 1.03 → 1.01 | 2.06 → 1.58 | 0.60 → 0.51 |
+| 32 separate, 4 | checkwireopen | 8,192 | 87.00 → 87.43 | 33.47 → 33.68 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| 32 separate, 128 in 32 blocks | checkwireopen | 4,096 | 351.54 → 348.03 | 756.64 → 730.54 | 0.10 → 0.10 | 0.16 → 0.07 | 1.97 → 1.57 | 0.64 → 0.69 |
+| One, 128 | waitopen | 4,096 | 152.67 → 151.32 | 559.17 → 495.99 | 0.00 → 0.00 | 1.06 → 1.01 | 2.25 → 1.73 | 0.43 → 0.37 |
+| 32 separate, 128 | waitopen | 24,576 | 138.82 → 137.59 | 702.28 → 670.85 | 0.02 → 0.02 | 1.49 → 1.48 | 1.62 → 1.34 | 0.96 → 0.91 |
+| 32 shared, 128 | waitopen | 12,288 | 135.42 → 134.29 | 634.71 → 586.12 | 0.00 → 0.00 | 1.02 → 1.00 | 1.79 → 1.43 | 0.80 → 0.68 |
+| 32 separate, 4 | waitopen | 8,192 | 86.48 → 85.42 | 32.93 → 32.28 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| 32 separate, 128 in 32 blocks | waitopen | 4,096 | 356.94 → 351.76 | 792.38 → 765.98 | 0.10 → 0.11 | 0.07 → 0.07 | 1.57 → 1.34 | 1.02 → 0.94 |
+
+### Live memory with 1,000 incomplete requests
+
+To isolate the cost of retaining headers, we compared
+`waitframes` → `waitopen`. In all 24 pairs, live Rust
+allocations fell while waiting for the first byte. The
+median saving was 8.45 MiB for 1,000 connections. At one
+chunk, the saving depended on the body size and whether
+the server had written the first block.
+
+Each PUT was 113 bytes longer than one chunk. We allowed
+the whole body in memory for [buffered uploads](journal-alloc-prefix-readybytesbuffer.csv)
+and only one chunk for [streamed uploads](journal-alloc-prefix-readybytesstream.csv).
+All requests stayed open while the client sent the first
+chunk. On the streaming path we waited for every block file
+to grow. On the buffered path we checked that none grew.
+
+A first attempt stopped after ten runs. A client sending
+256 KiB to each of 1,000 sockets ran out of local socket
+buffer space during the eleventh. We excluded that entire
+attempt, requested a 16 KiB client send buffer, drained
+sends in groups of eight and restarted both series.
+The send pattern can change the server's receive buffers.
+These observations apply to this pattern only.
+
+The table shows medians in MiB. The paired change is the
+median difference in live bytes with the number of smaller
+samples in parentheses. Over 256 KiB is the portion of the
+one-chunk sample held by individual allocations larger than
+256 KiB. After GETs is the last sample before restart.
+
+| Path | Chunk KiB | After 100 | One byte | One chunk | Paired Δ at one chunk | Over 256 KiB | After GETs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Buffered | 64 | 57.77 → 49.32 | 57.99 → 49.51 | 161.53 → 154.00 | −7.42 (4/4) | 1.49 → 1.49 | 68.57 → 68.57 |
+| Buffered | 128 | 57.77 → 49.31 | 57.99 → 49.50 | 228.31 → 227.34 | −0.14 (2/4) | 1.49 → 1.49 | 121.35 → 121.35 |
+| Buffered | 256 | 57.77 → 49.32 | 57.99 → 49.50 | 355.61 → 356.08 | −1.48 (2/4) | 251.59 → 251.59 | 215.10 → 215.10 |
+| Streamed | 64 | 61.30 → 52.85 | 61.52 → 53.03 | 164.82 → 160.53 | −4.70 (3/4) | 1.49 → 1.49 | 84.40 → 84.40 |
+| Streamed | 128 | 61.30 → 52.85 | 61.52 → 53.03 | 250.47 → 220.25 | −24.61 (3/4) | 1.49 → 1.49 | 152.81 → 152.81 |
+| Streamed | 256 | 61.30 → 52.85 | 61.52 → 53.03 | 395.17 → 367.70 | −26.68 (4/4) | 1.49 → 1.49 | 277.81 → 277.81 |
+
+At one chunk both buffered builds held about 250 MiB in
+allocations over 256 KiB for the largest bodies. In this
+case the HTTP buffer alone needs room for 262,257 bytes
+per request. Streaming kept this size class near its starting
+level. Total live memory also includes storage, task and
+socket buffers in the application. Resident memory at one
+chunk fell in 15 pairs. Its paired change ranged from
+−129.31 to +90.39 MiB. We sampled Rust counters and process
+memory separately.
+
+Of 48,000 PUTs that received 100 Continue, we interrupted
+12,000 and finished 36,000. We verified the original bytes
+and tags before completion on every drive. We then checked
+the final bytes and tags before and after restart and tested
+a different drive's token both times. All 144,000 reads,
+96,000 denials and 48,000 reopens passed.
+
+### Repeating the 32-writer tests with both upload changes
+
+We added twelve rounds to the [first eight](#waiting-for-frames-with-32-writers).
+Every case used the same Rust client and identical server
+binaries across sessions. We rotated the three remaining
+builds through all positions in the repeat.
+
+* [One path](journal-alloc-hot-frameverifyhot.csv) added 216 runs,
+  442,368 PUTs, 826,427 GETs and 216 files checked on
+  reopen. The one-minute [load average](journal-alloc-hot-frameverifyhot-host.csv)
+  ranged from 15.76 to 20.14.
+* [Separate paths](journal-alloc-hot-frameverifypaths.csv) added 144 runs,
+  589,824 PUTs, 247,726 GETs and 4,608 files checked on
+  reopen. The [load average](journal-alloc-hot-frameverifypaths-host.csv)
+  ranged from 15.36 to 25.43.
+
+The entries below are median paired changes from `fullgrace`.
+Parentheses count higher rates or lower p99 in 20 pairs for
+each case. Combined counts both PUTs and GETs during writes.
+Open allows the next write as soon as its predecessor
+finishes. The paced tests offer 2,000 PUTs/s in total.
+
+| Paths | Chunks KiB | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 | GET/s | GET p99 | Combined/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 0 | Open | waitframes | −0.47% (10) | −10.63% (13) | — | — | −0.47% (10) |
+| 1 | 16 | 0 | Open | waitopen | +1.12% (12) | −8.57% (11) | — | — | +1.12% (12) |
+| 1 | 16 | 4 | Open | waitframes | +3.54% (11) | +0.25% (10) | +4.32% (12) | −3.20% (11) | +4.01% (11) |
+| 1 | 16 | 4 | Open | waitopen | −0.47% (10) | −6.91% (12) | +0.74% (10) | +4.63% (7) | −1.21% (9) |
+| 1 | 16 | 4 | 2000 | waitframes | −0.22% (9) | +3.31% (8) | −3.22% (9) | +1.96% (10) | −1.63% (9) |
+| 1 | 16 | 4 | 2000 | waitopen | +1.07% (13) | +3.08% (10) | +2.78% (13) | −0.90% (11) | +1.81% (15) |
+| 1 | 64 | 0 | Open | waitframes | +0.17% (11) | −2.26% (11) | — | — | +0.17% (11) |
+| 1 | 64 | 0 | Open | waitopen | −7.67% (7) | +13.61% (6) | — | — | −7.67% (7) |
+| 1 | 64 | 4 | Open | waitframes | +4.12% (10) | +20.35% (9) | +0.30% (10) | +0.91% (10) | +0.19% (10) |
+| 1 | 64 | 4 | Open | waitopen | +4.65% (12) | −17.00% (11) | +0.27% (10) | +4.81% (10) | +1.33% (11) |
+| 1 | 64 | 4 | 2000 | waitframes | −3.94% (6) | +17.36% (8) | +1.42% (11) | −1.47% (11) | +1.76% (11) |
+| 1 | 64 | 4 | 2000 | waitopen | −0.21% (9) | −14.31% (11) | +0.28% (10) | −11.37% (13) | −0.85% (9) |
+| 32 | 16 | 0 | Open | waitframes | +0.42% (10) | +0.14% (10) | — | — | +0.42% (10) |
+| 32 | 16 | 0 | Open | waitopen | +1.13% (11) | −1.26% (11) | — | — | +1.13% (11) |
+| 32 | 16 | 4 | Open | waitframes | +2.27% (12) | −4.29% (11) | +0.83% (11) | +6.78% (10) | +2.68% (12) |
+| 32 | 16 | 4 | Open | waitopen | +3.63% (15) | −8.04% (14) | +2.96% (12) | −5.66% (11) | +5.15% (13) |
+| 32 | 64 | 0 | Open | waitframes | +2.96% (12) | −2.04% (11) | — | — | +2.96% (12) |
+| 32 | 64 | 0 | Open | waitopen | −0.96% (9) | −0.57% (10) | — | — | −0.96% (9) |
+| 32 | 64 | 4 | Open | waitframes | +3.82% (12) | −4.03% (12) | +7.13% (12) | −15.51% (11) | +11.96% (13) |
+| 32 | 64 | 4 | Open | waitopen | +1.20% (10) | +4.05% (9) | −0.95% (9) | +0.87% (10) | +2.03% (11) |
+
+The reductions in PUT p99 with `waitframes` in the first
+eight pairs with four readers and 64 KiB chunks did not
+hold on a shared path. After 20 pairs, p99 was higher by
+20.35%. It still fell by 4.03% on separate paths.
+
+With the same readers on one path, `waitopen` lowered PUT p99
+by 17.00%. Removing the readers reversed the result. With
+64 KiB chunks, PUT p99 rose 13.61% and throughput fell 7.67%.
+With separate paths and no readers, the paired throughput
+change was −0.96% and p99 fell 0.57%.
+
+### Replacing a shared file on the original server and the journal
+
+With 64 KiB chunks, the journal with both HTTP changes
+reached 5,596 PUTs/s at eight writers and 5,622 at 32. The
+extra writers raised p99 from 2.17 to 8.70 ms. The throughput
+change was less than 1%. This is consistent with the
+[limit on concurrent publication](#letting-writers-prepare-replacements-of-the-same-file-together).
+At most four small unconditional replacements of this path
+could be in flight through that part of the journal.
+
+We ran [128 trials](journal-alloc-hot-singlepath.csv) on a
+single path with no concurrent reads. We rotated the order
+over eight rounds per case. Within a round the Rust client
+sent the same 128 KiB payloads to all four profiles. At
+one, eight and 32 writers it sent 256, 1,024 and 2,048 PUTs
+per trial. All 172,032 PUTs completed. We verified the
+winning bytes and ETag before and after 128 restarts. We
+recorded [host samples](journal-alloc-hot-singlepath-host.csv)
+for 121 trials.
+
+* The original uses `d472ed845cce` with its SQLite defaults.
+* WAL uses the `waitopen` executable with SQLite WAL enabled.
+* The two journal profiles used paired checkpoints,
+  reuse after 64 KiB and up to 12 cached blocks or 768 KiB
+  on the drive. Both allowed the pack to grow.
+  [The 1,000-drive comparison](README.md#checking-for-shutdown-during-uploads)
+  uses a different workload with a 2 MiB limit per drive.
+
+The first table shows medians. The second gives paired
+changes for `waitopen` relative to each reference and the
+number of pairs with a better result.
+
+| Chunk KiB | Writers | Server | PUT/s | PUT p50 ms | PUT p99 ms |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 16 | 32 | original | 143 | 217.21 | 292.32 |
+| 16 | 32 | WAL | 724 | 41.52 | 65.27 |
+| 16 | 32 | fullgrace | 3,952 | 7.63 | 12.78 |
+| 16 | 32 | waitopen | 4,125 | 7.18 | 12.78 |
+| 64 | 1 | original | 372 | 2.63 | 4.24 |
+| 64 | 1 | WAL | 677 | 0.95 | 14.41 |
+| 64 | 1 | fullgrace | 1,818 | 0.51 | 0.94 |
+| 64 | 1 | waitopen | 1,787 | 0.53 | 0.84 |
+| 64 | 8 | original | 391 | 19.59 | 30.64 |
+| 64 | 8 | WAL | 834 | 6.22 | 22.57 |
+| 64 | 8 | fullgrace | 5,328 | 1.43 | 2.43 |
+| 64 | 8 | waitopen | 5,596 | 1.41 | 2.17 |
+| 64 | 32 | original | 368 | 83.56 | 122.20 |
+| 64 | 32 | WAL | 800 | 38.00 | 60.62 |
+| 64 | 32 | fullgrace | 5,183 | 5.74 | 8.29 |
+| 64 | 32 | waitopen | 5,622 | 5.49 | 8.70 |
+
+| Chunk KiB | Writers | Reference | PUT/s | PUT p99 |
+| ---: | ---: | --- | ---: | ---: |
+| 16 | 32 | original | +2755.12% (8/8) | −95.59% (8/8) |
+| 16 | 32 | fullgrace | +7.56% (6/8) | −7.41% (5/8) |
+| 64 | 1 | original | +346.14% (8/8) | −78.36% (8/8) |
+| 64 | 1 | fullgrace | −1.44% (4/8) | −6.69% (5/8) |
+| 64 | 8 | original | +1345.88% (8/8) | −92.85% (8/8) |
+| 64 | 8 | fullgrace | −1.21% (4/8) | −6.27% (5/8) |
+| 64 | 32 | original | +1414.90% (8/8) | −93.38% (8/8) |
+| 64 | 32 | fullgrace | +10.04% (6/8) | −5.18% (4/8) |
+
+At 32 writers and 64 KiB chunks, the median PUT rate was
+15.26× the original. This measures the whole change in server
+and storage. Compared with the same journal in `fullgrace`,
+the latest eight pairs showed a gain, reversing the earlier
+slowdown. Across all 28 pairs at this setting the median
+paired rate still fell 6.10% and p99 rose 12.62%. At 16 KiB,
+the rate rose 3.64% and p99 fell 7.69%.
+
+### Checking the two halves of a GET during replacement
+
+The original server returned a body outside the set of
+complete uploads in the first Rust trial with concurrent
+readers. That trial stopped on the error. We excluded its
+timing and repeated the check with a Python client that
+could identify each half of a GET separately.
+
+We confirmed the [original versioning problem](../../request-performance.md#reading-a-file-while-32-writers-replace-it)
+in all eight trials on that build. For example, in the
+first round with 64 KiB chunks, one GET returned the first
+64 KiB from version 28 and the last 64 KiB from version 32.
+All 22,654 concurrent GETs on the three updated profiles
+returned one complete version and its matching ETag. This
+includes the control. The download fix predates the changes
+to the upload handler.
+
+In [32 trials](journal-alloc-hot-versionsplit.csv) we seeded
+one 128 KiB file. Each of 32 writers then replaced it 16
+times while four readers issued GETs. The client used the
+recorded seed with Python's `random.Random.randbytes` to
+generate the initial bytes and 512 distinct bodies. Writer
+one took versions 1, 33 and so on. We indexed each half by
+its exact bytes and checked uniqueness before starting.
+After the writers finished, we compared the ETag on each
+whole GET with the ETag returned by the matching PUT. An
+ETag disagreement alone does not identify which response
+carried the wrong tag.
+
+| Chunk KiB | Server | PUTs | GETs | Mixed GETs | Runs with a mixed GET | ETag mismatches on whole bodies |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | original | 2,048 | 23,119 | 2,768 | 4/4 | 165 |
+| 16 | WAL | 2,048 | 10,431 | 0 | 0/4 | 0 |
+| 16 | fullgrace | 2,048 | 1,309 | 0 | 0/4 | 0 |
+| 16 | waitopen | 2,048 | 1,568 | 0 | 0/4 | 0 |
+| 64 | original | 2,048 | 15,448 | 1,445 | 4/4 | 195 |
+| 64 | WAL | 2,048 | 8,035 | 0 | 0/4 | 0 |
+| 64 | fullgrace | 2,048 | 656 | 0 | 0/4 | 0 |
+| 64 | waitopen | 2,048 | 655 | 0 | 0/4 | 0 |
+
+All 61,221 GETs had the expected length and each half
+matched a known payload. On the original build, 4,213 GETs
+combined different halves. A further 360 had an ETag mismatch.
+Each reader completed at least 29 GETs. On all four profiles
+the final bytes and tag matched before and after every
+restart. The GET counts vary with the time it took the
+writers to finish. We use this check for correctness only.

@@ -1,5 +1,22 @@
 # Request performance and reliability
 
+In [six rounds on 1,000 separate drives](benchmarks/mixed-drives-20261214/README.md#checking-for-shutdown-during-uploads)
+the revised upload handler with the opt-in local journal
+delivered **33,529 HTTP operations/s** on macOS loopback.
+The original defaults reached 1,031/s and SQLite WAL reached
+5,423/s. That gives the journal **32.53×** the original
+rate overall, 26.22× during the first two seconds and
+25.06× with setup included. Median p99 fell from
+4,352 to 76 ms. The journal cleared 25× in
+6 of 6 full runs and in both timing windows in 5 of 6.
+The [comparison on identical storage](benchmarks/mixed-drives-20261214/allocation-checks.md#releasing-request-headers-and-allocation-size)
+separates the effect of the HTTP changes. They reduced the
+median paired bytes requested per operation by 15.68% and
+sampled peak RSS by 3.38%. In ordinary release runs the
+[throughput change](benchmarks/mixed-drives-20261214/allocation-checks.md#waits-and-early-header-release-on-1000-drives)
+was +7.77% over 36 cycles per drive and −0.60% over
+[216 cycles](benchmarks/mixed-drives-20261214/allocation-checks.md#rechecking-the-shutdown-queue-under-sustained-load).
+
 In [six rounds on 1,000 private drives](benchmarks/mixed-drives-20261214/README.md#testing-the-wider-http-receive-window-against-the-original)
 the local journal with an experimental HTTP/1 read limit
 delivered **37,801 HTTP operations/s**, or **36.19×**
@@ -32,8 +49,8 @@ show where the improvement fell short of 25×.
 Each client issued equal numbers of PUTs, verified GETs and
 DELETEs on eight rotating paths. The test checked access denials
 across drives and reopened every drive in a new server process.
-The table includes these two repeats and [four earlier sessions](#local-journals-on-1000-drives).
-All six used the same original executable and the same workload.
+The table includes these three repeats and [four earlier sessions](#local-journals-on-1000-drives).
+All seven used the same original executable and the same workload.
 
 | Updated build | Replies per run | Original defaults | Updated SQLite WAL | Updated local journal | Journal gain | Lowest paired gain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -47,6 +64,7 @@ All six used the same original executable and the same workload.
 | `journalhandover`, C | 648,000 | 1,074/s | 10,748/s | 34,735/s | **32.33×** | 28.24× |
 | `fullgrace`, C | 108,000 | 1,545/s | 6,751/s | 23,246/s | **15.05×** | 14.68× |
 | `checkwiresockwide`, C | 108,000 | 1,045/s | 5,500/s | 37,801/s | **36.19×** | 32.40× |
+| `waitopen`, C | 108,000 | 1,031/s | 5,423/s | 33,529/s | **32.53×** | 28.75× |
 
 **Setting C** requests page reuse after 64 KiB and uses a 768 KiB
 cache per drive. **Setting A** waits for 256 KiB and uses a 1 MiB
@@ -479,6 +497,17 @@ The earlier 32-writer comparisons at 128 KiB without readers reached
 Five of its six pairs improved p99. One rose from 49.32 to 73.43 ms.
 
 #### Reading a file while 32 writers replace it
+
+In a [repeat with four readers](benchmarks/mixed-drives-20261214/allocation-checks.md#checking-the-two-halves-of-a-get-during-replacement)
+the original server returned 4,213 mixed bodies and another
+360 ETag mismatches in 38,567 GETs. All 22,654 GETs on the
+updated SQLite WAL and journal profiles passed. The
+[writer-only comparison](benchmarks/mixed-drives-20261214/allocation-checks.md#replacing-a-shared-file-on-the-original-server-and-the-journal)
+on one path went from 368 to 5,622 PUTs/s with 64 KiB
+chunks and 32 writers. Median p99 fell from 122.20 to
+8.70 ms. Increasing the number of writers from eight to 32
+on this journal raised p99 fourfold with little improvement
+in throughput.
 
 The original server could send **HTTP 200 and the correct length with
 bytes from two different writes**. Each 64 KiB read looked up the live

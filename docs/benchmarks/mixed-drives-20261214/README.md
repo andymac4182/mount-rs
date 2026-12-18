@@ -16,6 +16,96 @@ measure registration, memory and cleanup with 1,000 live TCP clients.
 
 ## Paired checkpoints for small drives
 
+### Checking for shutdown during uploads
+
+The local journal reached **33,529 HTTP operations/s**
+versus **1,031** for the original server defaults and
+**5,423** with SQLite WAL. Dividing median rates gives
+**32.53×** for the journal. The per-round gains ranged from
+28.75× to 36.37×. The journal cleared 25× in both
+timing windows in five of six rounds. The first two seconds
+in round two reached only 20.29×, so the speed check failed.
+All [18 runs](journal-poll-screen.csv) completed. We verified 1,944,000 responses,
+18,000 drive reopens and 108,000 cross-drive denials.
+
+We timed the [revised request body reader](allocation-checks.md#waiting-for-a-request-body-during-shutdown)
+with the usual HTTP/1 socket reads. This is `waitopen`,
+which also releases the headers of large unconditional PUTs
+before the body arrives. Storage is identical to `fullgrace`.
+The release build predates the unrelated NFS changes and
+cluster test changes. We verified the HTTP source and used
+the same client as in the preceding comparisons.
+
+These are macOS loopback results. We rotated the original
+server from `d472ed845cce` and the WAL and journal profiles
+of one new release binary. Each profile started first 2 times.
+The 36 cycles on each of 1,000 drives used the same eight
+paths and a rotating sequence of PUT, GET and DELETE requests.
+There were 700 clients at 4 KiB, 200 at 16 KiB and 100 at
+128 KiB. Setup allowed 32 concurrent clients. We used
+[setting C](#selecting-cache-and-reuse-settings), including
+the 2 MiB block limit, 64 KiB chunks, 64 KiB reuse threshold,
+paired checkpoints, a 128 KiB GET buffer and at most 12
+cached blocks or 768 KiB per drive.
+
+| Server | HTTP ops/s | First 2 s | With setup | Seconds | p99 ms | PUT / GET / DELETE p99 ms | End RSS MiB | Threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 1,031 | 1,271 | 926 | 104.84 | 4,352.39 | 4,972.39 / 593.19 / 4,294.04 | 759.1 | 2,011 |
+| SQLite WAL | 5,423 | 7,370 | 3,830 | 19.91 | 584.95 | 599.54 / 3.94 / 327.37 | 774.2 | 31 |
+| Local journal | 33,529 | 33,336 | 23,211 | 3.22 | 75.70 | 81.58 / 19.72 / 71.78 | 298.7 | 35 |
+
+These are medians. The [setup-inclusive rate](journal-poll-screen-intervals.csv)
+includes startup and work before measurement. The thread and
+RSS readings are single samples taken after each workload.
+The speed check requires every round to reach 25× for both
+the timed workload and its first two seconds, when all
+clients are active. Parentheses count passing pairs.
+
+| Server vs original | Timed | Active | With setup | After active window | Both checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite WAL | 5.26× (0/6) | 5.80× (0/6) | 4.14× (0/6) | 5.05× (0/6) | 0/6 |
+| Local journal | 32.53× (6/6) | 26.22× (5/6) | 25.06× (4/6) | 33.07× (6/6) | 5/6 |
+
+| Trial | Timed gain | First 2 s gain | With setup | Remaining rate gain | Original clients with no reply | Journal clients with no reply |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 35.39× | 26.55× | 28.49× | 36.95× | 21 | 0 |
+| 2 | 28.75× | 20.29× | 23.40× | 28.96× | 20 | 0 |
+| 3 | 36.37× | 26.62× | 29.11× | 35.71× | 17 | 0 |
+| 4 | 33.03× | 31.81× | 24.93× | 33.41× | 55 | 0 |
+| 5 | 33.57× | 29.57× | 25.45× | 32.85× | 41 | 0 |
+| 6 | 35.17× | 29.59× | 26.92× | 35.76× | 48 | 0 |
+
+In the first two seconds, the journal completed at least
+57 requests per client in every round. On the original server
+17 to 55 clients received no reply during that interval.
+Every client eventually finished. The [completion times](journal-poll-screen-client-times.csv)
+pair each drive with its original run in the same round.
+We divided each original
+completion time by the journal completion time to compute
+[completion ratios](journal-poll-screen-completions.csv) and [per-size counts](journal-poll-screen-clients.csv).
+All 1,000 drives had a median ratio of at least 25×. Of
+6,000 individual comparisons, 76 fell short.
+
+| Size | Completed pairs | At least 25× | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 4,200 | 4,137 | 20.35× | 33.29× | 39.30× |
+| 16 KiB | 1,200 | 1,187 | 20.87× | 33.33× | 38.44× |
+| 128 KiB | 600 | 600 | 28.26× | 34.70× | 37.57× |
+| All | 6,000 | 5,924 | 20.35× | 33.40× | 39.30× |
+
+The [host samples](journal-poll-screen-host.csv) include other processes.
+Compressed memory reached 7,362 MiB. Each journal run
+had 1 to 2 host samples. Host conditions varied
+between sessions. We cannot isolate the effect of a code
+change by comparing separate sessions.
+
+| Executable or script | SHA-256 |
+| --- | --- |
+| Original server | `340a5745b34d53da6520d0523a2bbc0a94c66c2d83a799e4dca4214320081c48` |
+| waitopen server | `94e7797836849aa641cbea936aa7d326a462d89f90b5d1cbafe5e1b832a27009` |
+| drive_load | `55984f2ddf1d7854c91559d28148c36da599b4ab3b4bbb429ffb8c905aebe33f` |
+| bench-http-drives.py | `bea27b2b62474dceb95d57b233c98bc2c58c0585e6e0efe51612b7a3a5d913cb` |
+
 ### Testing the wider HTTP receive window against the original
 
 The local journal reached **37,801 HTTP operations/s**

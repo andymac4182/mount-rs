@@ -2419,10 +2419,7 @@ async fn handle_file(
         discard_refused: parts.extensions.get::<ConnectionKill>().is_some()
             && !headers.contains_key(header::EXPECT),
     };
-    if (method != Method::PUT || info.declared.is_some_and(|n| n <= 16 * 1024))
-        && !conditional::is_conditional(&headers)
-        && !headers.contains_key(header::RANGE)
-    {
+    if !conditional::is_conditional(&headers) && !headers.contains_key(header::RANGE) {
         headers = hyper::HeaderMap::new();
     }
     drop(parts.uri);
@@ -4084,18 +4081,23 @@ async fn next_request_frame(
     shutdown: &Notify,
     closing: &AtomicUsize,
 ) -> Result<Option<Frame<Bytes>>, RequestError> {
-    if closing.load(Ordering::Acquire) != 0 {
-        return Err(RequestError::server_closing());
-    }
+    // notify_waiters reaches futures created before shutdown even
+    // when the first poll of the body triggers it. Only join the
+    // shared notification queue if the frame actually needs to wait.
     let notified = shutdown.notified();
     tokio::pin!(notified);
-    notified.as_mut().enable();
-    if closing.load(Ordering::Acquire) != 0 {
-        return Err(RequestError::server_closing());
-    }
-    tokio::select! {
-        _ = notified => Err(RequestError::server_closing()),
-        frame = body.frame() => match frame {
+    std::future::poll_fn(|cx| {
+        if closing.load(Ordering::Acquire) != 0 {
+            return Poll::Ready(Err(RequestError::server_closing()));
+        }
+        let Poll::Ready(frame) = Pin::new(&mut *body).poll_frame(cx) else {
+            return notified
+                .as_mut()
+                .poll(cx)
+                .map(|()| Err(RequestError::server_closing()));
+        };
+        Poll::Ready(match frame {
+            _ if closing.load(Ordering::Acquire) != 0 => Err(RequestError::server_closing()),
             None => Ok(None),
             Some(Ok(frame)) => Ok(Some(frame)),
             Some(Err(_)) => Err(RequestError::Client {
@@ -4107,8 +4109,9 @@ async fn next_request_frame(
                 allow: None,
                 authenticate: false,
             }),
-        },
-    }
+        })
+    })
+    .await
 }
 
 async fn parse_json_body<T: for<'de> Deserialize<'de>>(
@@ -4949,6 +4952,122 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn large_http1_headers_and_body_preserve_a_pipelined_get() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut registry = DriveRegistry::new();
+        registry
+            .register(
+                DriveConfig::new("files", Arc::new(MemoryFs::empty()), "test-secret-value")
+                    .unwrap(),
+            )
+            .unwrap();
+        let server = HttpServer::start(registry, HttpServerOptions::default())
+            .await
+            .unwrap();
+        let payload = "0123abc".repeat(19_003);
+        let route = "/v1/drives/files/fs/stream";
+        let auth = "Host: localhost\r\nAuthorization: Bearer test-secret-value\r\n";
+        // The headers alone span several reads, including on a warm connection.
+        let field = "z".repeat(24 * 1024);
+        for chunked in [false, true] {
+            let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", server.port()))
+                .await
+                .unwrap();
+            let body = if chunked {
+                let (left, right) = payload.split_at(65_537);
+                format!(
+                    "Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{left}\r\n{:x}\r\n{right}\r\n0\r\n\r\n",
+                    left.len(),
+                    right.len()
+                )
+            } else {
+                format!("Content-Length: {}\r\n\r\n{payload}", payload.len())
+            };
+            let requests = format!(
+                "PUT {route} HTTP/1.1\r\n{auth}X-Request-Id: put.id\r\nX-A: {field}\r\nX-B: {field}\r\nX-C: {field}\r\n{body}GET {route} HTTP/1.1\r\n{auth}X-Request-Id: get.id\r\nConnection: close\r\n\r\n"
+            );
+            let mut reply = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                sock.write_all(requests.as_bytes()).await.unwrap();
+                sock.read_to_string(&mut reply).await.unwrap();
+            })
+            .await
+            .unwrap();
+            assert_eq!(reply.matches("HTTP/1.1 200 ").count(), 2);
+            let (put, get) = reply
+                .split_once("HTTP/1.1 200 ")
+                .unwrap()
+                .1
+                .split_once("HTTP/1.1 200 ")
+                .unwrap();
+            assert!(put.contains("x-request-id: put.id\r\n"));
+            assert!(get.contains("x-request-id: get.id\r\n"));
+            assert_eq!(get.split_once("\r\n\r\n").unwrap().1, payload);
+        }
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_the_first_body_poll_stops_ready_and_pending_uploads() {
+        struct Closing {
+            closing: Arc<AtomicUsize>,
+            shutdown: Arc<Notify>,
+            ready: bool,
+        }
+
+        impl HttpBodyTrait for Closing {
+            type Data = Bytes;
+            type Error = BoxError;
+
+            fn poll_frame(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+                assert_eq!(
+                    self.closing.swap(1, Ordering::AcqRel),
+                    0,
+                    "polled after shutdown"
+                );
+                self.shutdown.notify_waiters();
+                if self.ready {
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"last")))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+
+        for ready in [true, false] {
+            let closing = Arc::new(AtomicUsize::new(0));
+            let shutdown = Arc::new(Notify::new());
+            let mut body = Closing {
+                closing: closing.clone(),
+                shutdown: shutdown.clone(),
+                ready,
+            }
+            .boxed_unsync();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                next_request_frame(&mut body, &shutdown, &closing),
+            )
+            .await
+            .expect("shutdown notification lost during first poll");
+            assert!(
+                matches!(
+                    result,
+                    Err(RequestError::Client {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        close: true,
+                        ..
+                    })
+                ),
+                "body frame escaped shutdown"
+            );
+            assert_eq!(closing.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn pinned_body_disconnect_drops_all_unsent_blocks() {
         let first = Arc::new(vec![1u8; 4]);
         let last = Arc::new(vec![2u8; 3]);
@@ -5223,30 +5342,45 @@ mod tests {
         }
         let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
         let drive = DriveConfig::new("private", Arc::new(MemoryFs::empty()), "test-token").unwrap();
-        let mut data = vec![b'x'; 64 * 1024];
-        data[0] = b'/';
-        let data = Bytes::from(data);
-        let uri = hyper::Uri::from_maybe_shared(data.slice(..100)).unwrap();
-        let extra = header::HeaderValue::from_maybe_shared(data.slice(100..200)).unwrap();
-        assert!(!data.is_unique());
-        let (parts, body) = Request::put(uri)
-            .header("x-extra", extra)
-            .header(header::CONTENT_LENGTH, "3")
-            .body(EarlyEof(data).boxed_unsync())
-            .unwrap()
-            .into_parts();
-        let response = handle_file(
-            parts,
-            body,
-            &drive,
-            "/file".into(),
-            &server.state.config,
-            Some(&Publication::default()),
-        )
-        .await;
-        assert!(
-            matches!(response,Err(RequestError::Client { status: StatusCode::BAD_REQUEST,ref message,.. }) if message.contains("Content-Length"))
-        );
+        let config = &server.state.config;
+        for length in [
+            Some(3usize),
+            Some(16 * 1024 + 1),
+            Some(128 * 1024),
+            Some(config.max_request_bytes + 1),
+            None,
+        ] {
+            let mut data = vec![b'x'; 64 * 1024];
+            data[0] = b'/';
+            let data = Bytes::from(data);
+            let uri = hyper::Uri::from_maybe_shared(data.slice(..100)).unwrap();
+            let extra = header::HeaderValue::from_maybe_shared(data.slice(100..200)).unwrap();
+            assert!(!data.is_unique());
+            let mut request = Request::put(uri).header("x-extra", extra);
+            if let Some(n) = length {
+                request = request.header(header::CONTENT_LENGTH, n);
+            }
+            let (parts, body) = request
+                .body(EarlyEof(data).boxed_unsync())
+                .unwrap()
+                .into_parts();
+            let response = handle_file(
+                parts,
+                body,
+                &drive,
+                "/file".into(),
+                config,
+                Some(&Publication::default()),
+            )
+            .await;
+            if length.is_some() {
+                assert!(
+                    matches!(response,Err(RequestError::Client { status: StatusCode::BAD_REQUEST,ref message,.. }) if message.contains("Content-Length"))
+                );
+            } else {
+                assert_eq!(response.unwrap().status(), StatusCode::OK);
+            }
+        }
     }
 
     #[tokio::test]
