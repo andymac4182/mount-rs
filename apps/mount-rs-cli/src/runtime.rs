@@ -2513,10 +2513,12 @@ fn session_stats(mounted: &AutoMount) -> Option<String> {
     match mounted {
         AutoMount::Fuse { mount, .. } => mount.session_stats().map(|stats| {
             format!(
-                "session stats: requests={} reads={} writes={} queued_reads={} peak_pending_reads={} rejected_reads={} interrupted_reads={}",
+                "session stats: requests={} reads={} writes={} grouped_writes={} peak_write_group={} queued_reads={} peak_pending_reads={} rejected_reads={} interrupted_reads={}",
                 stats.requests,
                 stats.reads,
                 stats.writes,
+                stats.grouped_writes,
+                stats.peak_write_group,
                 stats.queued_reads,
                 stats.peak_pending_reads,
                 stats.rejected_reads,

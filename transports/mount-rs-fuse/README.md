@@ -132,6 +132,27 @@ requests. One SQLite operation may involve many of them.
 See the [read verification test](../../docs/benchmark-prism.md#checking-concurrent-reads)
 for a reproducible example.
 
+## Native Linux write grouping
+
+On a driver with stable inode numbers, the receiver can start up to
+eight consecutive writes together. Each must already be available, fit
+in 64 KiB and use a different device and inode pair. The receiver never
+waits for a group to fill. It retains up to 512 KiB of reusable payload
+space per mount. Larger writes use the ordinary receive buffer.
+
+Two handles on one file still write in order, including through hard
+links. A repeated identity, an ineligible write or any other opcode
+ends the group. Each write gets its own result. The receiver finishes
+the group before dispatching the next request, including a flush,
+release or rename. A stop gives writes that require completion up to
+one third of the unmount timeout, capped at one second, to drain.
+
+In the final session statistics, `grouped_writes` counts requests that
+ran alongside at least one other write. `peak_write_group` is the
+largest such group, or zero if there were none. Storage can still
+commit writes separately. Use the [open-file test](../../docs/benchmark-prism.md#writing-through-open-files)
+to check offsets and data after remounting.
+
 ## Native mount-object scope
 
 The root N-API `mount()` facade returns one transport-neutral `Mounted` object.

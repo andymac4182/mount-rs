@@ -113,6 +113,60 @@ impl PreparedRead {
     }
 }
 
+/// Both dispatch paths validate the size field before borrowing the payload.
+async fn write_body(handle: &dyn FileHandle, data: &[u8], offset: u64) -> Result<[u8; 8]> {
+    let count = handle.write(data, Some(offset)).await?;
+    if count > data.len() {
+        return Err(FsError::new(ErrorCode::Eio));
+    }
+    let mut body = [0; 8];
+    body[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    Ok(body)
+}
+
+/// Only the native pump runs independent writes concurrently. It holds
+/// the session stable until every write in the group has finished.
+#[cfg(target_os = "linux")]
+pub(crate) struct PreparedWrite {
+    pub(crate) identity: (u64, u64),
+    unique: u64,
+    handle: Arc<dyn FileHandle>,
+    offset: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedWrite {
+    pub(crate) fn requires_completion(&self) -> bool {
+        self.handle.write_requires_completion()
+    }
+
+    pub(crate) async fn reply<'a>(
+        &self,
+        data: &[u8],
+        buf: &'a mut [u8; crate::OUT_HEADER_SIZE + 8],
+    ) -> &'a [u8] {
+        let (header, body) = buf.split_at_mut(crate::OUT_HEADER_SIZE);
+        let len = match write_body(self.handle.as_ref(), data, self.offset).await {
+            Ok(bytes) => {
+                header.copy_from_slice(&crate::protocol::encode_out_header(
+                    crate::protocol::FuseOutHeader {
+                        len: (crate::OUT_HEADER_SIZE + 8) as u32,
+                        error: 0,
+                        unique: self.unique,
+                    },
+                ));
+                body.copy_from_slice(&bytes);
+                crate::OUT_HEADER_SIZE + 8
+            }
+            Err(error) => {
+                header.copy_from_slice(&error_reply(self.unique, error.code));
+                crate::OUT_HEADER_SIZE
+            }
+        };
+        &buf[..len]
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct HeldLock {
     start: u128,
@@ -810,6 +864,46 @@ impl FuseSession {
             offset,
             size,
         })
+    }
+
+    /// Return only writes for which we can prove the destination identity.
+    /// Fall back to ordinary dispatch on any validation error, unknown
+    /// identity, or a driver that can recycle inode numbers.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_write<'a>(
+        &self,
+        request: &Request<'a>,
+    ) -> Option<(PreparedWrite, &'a [u8])> {
+        if request.header.opcode != crate::FUSE_WRITE
+            || request.header.unique == 0
+            || self.negotiated.is_none()
+            || self.destroyed
+            || !self.driver.stable_inode_ids()
+            || validate_body(
+                crate::FUSE_WRITE,
+                request.body,
+                Some(self.protocol_context()),
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let data = request.body.get(40..)?;
+        if data.len() > self.max_request {
+            return None;
+        }
+        let node = request.header.nodeid;
+        let identity = self.inodes.get(node)?.key?;
+        let handle = self.file_handle(u64_at(request.body, 0).ok()?, node).ok()?;
+        Some((
+            PreparedWrite {
+                identity,
+                unique: request.header.unique,
+                handle: Arc::clone(handle),
+                offset: u64_at(request.body, 8).ok()?,
+            },
+            data,
+        ))
     }
 
     /// Leave malformed interrupts to the regular body validator. The
@@ -1530,13 +1624,9 @@ impl FuseSession {
                         .body
                         .get(40..40 + size)
                         .ok_or_else(|| FsError::new(ErrorCode::Einval))?;
-                    let count = handle.write(data, Some(offset)).await?;
-                    if count > size {
-                        return Err(FsError::new(ErrorCode::Eio));
-                    }
-                    let mut body = vec![0; 8];
-                    body[..4].copy_from_slice(&(count as u32).to_le_bytes());
-                    Ok(body)
+                    write_body(handle.as_ref(), data, offset)
+                        .await
+                        .map(Vec::from)
                 }
             }
             18 => {

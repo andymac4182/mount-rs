@@ -233,6 +233,10 @@ pub struct FuseSessionStats {
     pub requests: u64,
     pub reads: u64,
     pub writes: u64,
+    /// Writes submitted alongside at least one independent write.
+    pub grouped_writes: u64,
+    /// Largest group, counting only multi-write submissions.
+    pub peak_write_group: usize,
     /// Reads that had to wait for a worker, including any later interrupted.
     pub queued_reads: u64,
     /// Maximum number of waiting reads, excluding active workers.
@@ -1014,6 +1018,102 @@ const MAX_PARALLEL_READS: usize = 16;
 // and DESTROY even when a backend has stopped making progress.
 const MAX_PENDING_READS: usize = 1024;
 
+// Bound scratch space separately from the negotiated frame size. Large
+// writes still borrow the original message in the serial dispatcher.
+#[cfg(target_os = "linux")]
+const WRITE_GROUP_LIMIT: usize = 8;
+#[cfg(target_os = "linux")]
+const WRITE_BUFFER_LIMIT: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WriteGroup {
+    jobs: Vec<crate::session::PreparedWrite>,
+    payloads: [Vec<u8>; WRITE_GROUP_LIMIT],
+}
+
+#[cfg(target_os = "linux")]
+impl WriteGroup {
+    fn push(&mut self, session: &FuseSession, request: &crate::Request<'_>) -> bool {
+        let Some((job, data)) = session.prepare_write(request) else {
+            return false;
+        };
+        if data.len() > WRITE_BUFFER_LIMIT
+            || self.jobs.len() == WRITE_GROUP_LIMIT
+            || self.jobs.iter().any(|w| w.identity == job.identity)
+        {
+            return false;
+        }
+        let bytes = &mut self.payloads[self.jobs.len()];
+        bytes.clear();
+        bytes.reserve_exact(data.len());
+        bytes.extend_from_slice(data);
+        self.jobs.push(job);
+        true
+    }
+
+    // Only consume messages already available. Never delay a lone
+    // writer to fill a group. Preserve the first other message (or
+    // device error) for dispatch after all the preceding replies.
+    fn collect_ready(
+        &mut self,
+        device: &FuseDevice,
+        session: &FuseSession,
+        receive: &mut [u8],
+    ) -> Option<io::Result<Option<usize>>> {
+        while self.jobs.len() < WRITE_GROUP_LIMIT {
+            let frame = device.read_frame_into(receive).now_or_never()?;
+            match frame {
+                Ok(Some(bytes)) => {
+                    if bytes.get(4..8) == Some(crate::FUSE_WRITE.to_le_bytes().as_slice())
+                        && let Ok(request) = crate::Request::decode(bytes, session.max_request)
+                        && self.push(session, &request)
+                    {
+                        continue;
+                    }
+                    return Some(Ok(Some(bytes.len())));
+                }
+                Ok(None) => return Some(Ok(None)),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        None
+    }
+
+    async fn reply(
+        &self,
+        device: &FuseDevice,
+        state: &MountState,
+        i: usize,
+    ) -> Result<(), FuseTransportError> {
+        if state.stop.is_set() {
+            return Ok(());
+        }
+        let mut buf = [0; crate::OUT_HEADER_SIZE + 8];
+        let reply = self.jobs[i].reply(&self.payloads[i], &mut buf).await;
+        write_reply_until_stop(device, state, reply).await
+    }
+
+    async fn run(
+        &mut self,
+        device: &FuseDevice,
+        state: &MountState,
+    ) -> Result<(), FuseTransportError> {
+        if self.jobs.len() == 1 {
+            self.reply(device, state, 0).await?;
+        } else {
+            // One backend failure becomes one errno reply. Finish every
+            // job even if writing a different reply to the device fails.
+            let tasks = (0..self.jobs.len()).map(|i| self.reply(device, state, i));
+            for result in futures_util::future::join_all(tasks).await {
+                result?;
+            }
+        }
+        self.jobs.clear();
+        Ok(())
+    }
+}
+
 #[cfg(target_os = "linux")]
 const READ_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -1155,6 +1255,8 @@ async fn run_session_loop(
     // This loop is the sole receiver. Prepared reads own everything they
     // need, so the next kernel request can reuse the same allocation.
     let mut receive = device.frame_buffer();
+    let mut writes = WriteGroup::default();
+    let mut buffered: Option<io::Result<Option<usize>>> = None;
     let mut serving = false;
     loop {
         if state.stop.is_set() {
@@ -1210,7 +1312,14 @@ async fn run_session_loop(
                 }
                 continue;
             }
-            result = device.read_frame_into(&mut receive) => result,
+            // Poll completed read tasks even if a stream of writes
+            // to the same inode keeps filling the lookahead slot.
+            result = async {
+                match buffered.take() {
+                    Some(frame) => frame.map(|message| message.map(|n| &receive[..n])),
+                    None => device.read_frame_into(&mut receive).await,
+                }
+            } => result,
         };
         let frame = match frame {
             Ok(Some(frame)) => frame,
@@ -1259,6 +1368,47 @@ async fn run_session_loop(
             // and preserves any already-recorded transport failure.
             read_tasks.abort_all();
             break;
+        }
+        if request.header.opcode == crate::FUSE_WRITE && writes.push(session, &request) {
+            buffered = writes.collect_ready(&device, session, &mut receive);
+            let count = writes.jobs.len();
+            if count > 1 {
+                stats.requests += count as u64 - 1;
+                stats.writes += count as u64 - 1;
+                stats.grouped_writes += count as u64;
+                stats.peak_write_group = stats.peak_write_group.max(count);
+            }
+            let finish_on_stop = writes.jobs.iter().any(|job| job.requires_completion());
+            let run = writes.run(&device, &state);
+            tokio::pin!(run);
+            let result = tokio::select! {
+                biased;
+                _ = state.stop.wait() => {
+                    if !finish_on_stop {
+                        break;
+                    }
+                    // A publishing backend can lose its lease if a commit is
+                    // cancelled. Keep polling within the teardown budget.
+                    // Stopping still suppresses pending device replies.
+                    let limit = (state.options.unmount_timeout / 3).min(READ_TASK_DRAIN_TIMEOUT);
+                    match tokio::time::timeout(limit, run).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            failure = Some(FuseTransportError::from_message(
+                                FuseTransportErrorKind::Task,
+                                "timed out draining in-flight FUSE writes".to_owned(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                result = &mut run => result,
+            };
+            if let Err(error) = result {
+                failure = Some(error);
+                break;
+            }
+            continue;
         }
         if let Some(prepared) = session.prepare_read(&request) {
             if read_tasks.len() < MAX_PARALLEL_READS {
@@ -3011,7 +3161,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let max_active = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(MAX_PARALLEL_READS + 1));
-        let driver = Arc::new(ReadBarrierDriver {
+        let driver = Arc::new(IoBarrierDriver {
             inner,
             active: Arc::clone(&active),
             max_active: Arc::clone(&max_active),
@@ -3257,7 +3407,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    struct ReadBarrierHandle {
+    struct IoBarrierHandle {
         inner: Arc<dyn mount_rs_core::FileHandle>,
         active: Arc<std::sync::atomic::AtomicUsize>,
         max_active: Arc<std::sync::atomic::AtomicUsize>,
@@ -3266,18 +3416,30 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    struct ActiveReadGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+    struct ActiveIoGuard<'a>(&'a std::sync::atomic::AtomicUsize);
 
     #[cfg(target_os = "linux")]
-    impl Drop for ActiveReadGuard<'_> {
+    impl Drop for ActiveIoGuard<'_> {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
     #[cfg(target_os = "linux")]
+    impl IoBarrierHandle {
+        async fn enter(&self) -> ActiveIoGuard<'_> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            let guard = ActiveIoGuard(self.active.as_ref());
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.entered.notify_one();
+            self.barrier.wait().await;
+            guard
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[async_trait]
-    impl mount_rs_core::FileHandle for ReadBarrierHandle {
+    impl mount_rs_core::FileHandle for IoBarrierHandle {
         fn fd(&self) -> Option<u64> {
             self.inner.fd()
         }
@@ -3287,11 +3449,7 @@ mod tests {
             buffer: &mut [u8],
             position: Option<u64>,
         ) -> mount_rs_core::Result<usize> {
-            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-            let _active_guard = ActiveReadGuard(self.active.as_ref());
-            self.max_active.fetch_max(active, Ordering::SeqCst);
-            self.entered.notify_one();
-            self.barrier.wait().await;
+            let _active = self.enter().await;
             self.inner.read(buffer, position).await
         }
 
@@ -3300,7 +3458,12 @@ mod tests {
             buffer: &[u8],
             position: Option<u64>,
         ) -> mount_rs_core::Result<usize> {
+            let _active = self.enter().await;
             self.inner.write(buffer, position).await
+        }
+
+        fn write_requires_completion(&self) -> bool {
+            true
         }
 
         async fn stat(&self) -> mount_rs_core::Result<mount_rs_core::Stats> {
@@ -3325,7 +3488,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    struct ReadBarrierDriver {
+    struct IoBarrierDriver {
         inner: Arc<mount_rs_memfs::MemoryFs>,
         active: Arc<std::sync::atomic::AtomicUsize>,
         max_active: Arc<std::sync::atomic::AtomicUsize>,
@@ -3335,9 +3498,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[async_trait]
-    impl mount_rs_core::FsDriver for ReadBarrierDriver {
+    impl mount_rs_core::FsDriver for IoBarrierDriver {
         fn capabilities(&self) -> mount_rs_core::Capabilities {
             self.inner.capabilities()
+        }
+
+        fn stable_inode_ids(&self) -> bool {
+            self.inner.stable_inode_ids()
         }
 
         async fn stat(&self, path: &str) -> mount_rs_core::Result<mount_rs_core::Stats> {
@@ -3355,7 +3522,7 @@ mod tests {
             mode: u32,
         ) -> mount_rs_core::Result<Arc<dyn mount_rs_core::FileHandle>> {
             let inner = self.inner.open(path, flags, mode).await?;
-            Ok(Arc::new(ReadBarrierHandle {
+            Ok(Arc::new(IoBarrierHandle {
                 inner,
                 active: Arc::clone(&self.active),
                 max_active: Arc::clone(&self.max_active),
@@ -3442,6 +3609,308 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    async fn write_test_session(
+        driver: Arc<dyn FsDriver>,
+        files: &[(&str, u32)],
+    ) -> (FuseSession, Vec<(u64, u64)>) {
+        let mut session = FuseSession::new(driver);
+        let init: Vec<_> = [7u32, 41, 65536, u32::MAX, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        session
+            .handle(&test_frame(26, 1, 0, &init))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut handles = Vec::new();
+        for (file, flags) in files {
+            let name = format!("{file}\0");
+            let lookup = session
+                .handle(&test_frame(1, 2, 1, name.as_bytes()))
+                .await
+                .unwrap()
+                .unwrap();
+            let node = u64::from_le_bytes(lookup[16..24].try_into().unwrap());
+            let mut body = [0; 8];
+            body[..4].copy_from_slice(&flags.to_le_bytes());
+            let opened = session
+                .handle(&test_frame(14, 3, node, &body))
+                .await
+                .unwrap()
+                .unwrap();
+            let handle = u64::from_le_bytes(opened[16..24].try_into().unwrap());
+            handles.push((node, handle));
+        }
+        (session, handles)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_frame(unique: u64, (node, fh): (u64, u64), data: &[u8]) -> Vec<u8> {
+        let mut body = read_body(fh);
+        body[16..20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(data);
+        test_frame(crate::FUSE_WRITE, unique, node, &body)
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn queued_session(
+        session: FuseSession,
+        frames: &[Vec<u8>],
+    ) -> (
+        tokio::net::UnixStream,
+        Arc<MountState>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let (socket, mut peer) = message_socket_pair();
+        let device =
+            FuseDevice::from_owned_fd(socket.into_std().unwrap().into(), DEFAULT_MAX_FRAME)
+                .unwrap();
+        let state = Arc::new(MountState::new(
+            MountMode::Privileged,
+            PathBuf::from("/tmp/mount-rs-fuse-write-test"),
+            MountOptions::default(),
+            None,
+            FuseMountHooks::default(),
+        ));
+        // Queue all messages before starting the pump so that this
+        // exercises the ready path independently of test scheduling.
+        for frame in frames {
+            peer.write_all(frame).await.unwrap();
+        }
+        let task = tokio::spawn(run_session(session, device, Arc::clone(&state)));
+        (peer, state, task)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn independent_writes_overlap_and_reply_before_the_next_operation() {
+        use std::sync::atomic::AtomicUsize;
+        let inner = Arc::new(mount_rs_memfs::MemoryFs::empty());
+        let names = (0..WRITE_GROUP_LIMIT)
+            .map(|i| format!("file{i}"))
+            .collect::<Vec<_>>();
+        for name in &names {
+            inner
+                .open(&format!("/{name}"), "w", 0o600)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+        }
+        let barrier = Arc::new(tokio::sync::Barrier::new(WRITE_GROUP_LIMIT + 1));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(IoBarrierDriver {
+            inner: Arc::clone(&inner),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::clone(&max_active),
+            barrier: Arc::clone(&barrier),
+            entered: Arc::new(tokio::sync::Notify::new()),
+        });
+        // One read-only handle must fail independently of the others.
+        let files = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), if i == 0 { 0 } else { 2 }))
+            .collect::<Vec<_>>();
+        let (session, handles) = write_test_session(driver, &files).await;
+        let mut frames = handles
+            .iter()
+            .enumerate()
+            .map(|(i, &h)| write_frame(100 + i as u64, h, &[i as u8; 4]))
+            .collect::<Vec<_>>();
+        frames.push(test_frame(3, 200, handles[1].0, &[0; 16]));
+        frames.push(test_frame(crate::FUSE_DESTROY, 201, 0, &[]));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut peer, state, task) = queued_session(session, &frames).await;
+            barrier.wait().await;
+            assert_eq!(max_active.load(Ordering::SeqCst), WRITE_GROUP_LIMIT);
+            let mut seen = std::collections::HashSet::new();
+            for _ in &handles {
+                let reply = read_test_reply(&mut peer).await;
+                let header = crate::protocol::decode_out_header(&reply).unwrap();
+                assert!(seen.insert(header.unique));
+                if header.unique == 100 {
+                    assert_eq!(reply, crate::error_reply(100, ErrorCode::Ebadf));
+                } else {
+                    assert!((101..100 + WRITE_GROUP_LIMIT as u64).contains(&header.unique));
+                    assert_eq!(
+                        reply,
+                        crate::protocol::encode_reply(header.unique, &4u64.to_le_bytes()).unwrap()
+                    );
+                }
+            }
+            let attrs = read_test_reply(&mut peer).await;
+            assert_eq!(
+                crate::protocol::decode_out_header(&attrs).unwrap().unique,
+                200
+            );
+            task.await.unwrap();
+            assert!(state.transport_error.get().is_none());
+            let stats = state.stats.get().unwrap();
+            assert_eq!(stats.writes, WRITE_GROUP_LIMIT as u64);
+            assert_eq!(stats.grouped_writes, stats.writes);
+            assert_eq!(stats.peak_write_group, WRITE_GROUP_LIMIT);
+            assert_eq!(stats.requests, stats.writes + 2);
+            for (i, name) in names.iter().enumerate().skip(1) {
+                assert_eq!(
+                    inner.read_file(&format!("/{name}")).await.unwrap(),
+                    [i as u8; 4]
+                );
+            }
+        })
+        .await
+        .expect("independent writes should enter the backend together");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_finishes_a_started_write_without_replying_or_accepting_more() {
+        use std::sync::atomic::AtomicUsize;
+        let inner = Arc::new(mount_rs_memfs::MemoryFs::empty());
+        inner
+            .open("/file", "w", 0o600)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let driver = Arc::new(IoBarrierDriver {
+            inner: Arc::clone(&inner),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            barrier: Arc::clone(&barrier),
+            entered: Arc::clone(&entered),
+        });
+        let (session, h) = write_test_session(driver, &[("file", 2)]).await;
+        let frames = [
+            write_frame(10, h[0], b"first"),
+            write_frame(11, h[0], b"later"),
+        ];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut peer, state, task) = queued_session(session, &frames).await;
+            entered.notified().await;
+            state.request_stop();
+            tokio::task::yield_now().await;
+            barrier.wait().await;
+            task.await.unwrap();
+            assert!(state.transport_error.get().is_none());
+            assert_eq!(state.stats.get().unwrap().writes, 1);
+            assert_eq!(inner.read_file("/file").await.unwrap(), b"first");
+            assert_eq!(read_test_reply_or_eof(&mut peer).await, None);
+        })
+        .await
+        .expect("a write in progress should finish during teardown");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn large_write_keeps_the_serial_path_between_small_writes() {
+        let fs = Arc::new(mount_rs_memfs::MemoryFs::empty());
+        for name in ["/first", "/large"] {
+            fs.open(name, "w", 0o600)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+        }
+        let (session, h) = write_test_session(fs.clone(), &[("first", 2), ("large", 2)]).await;
+        let large = vec![0x2a; WRITE_BUFFER_LIMIT + 1];
+        let frames = [
+            write_frame(10, h[0], b"first"),
+            write_frame(11, h[1], &large),
+            write_frame(12, h[0], b"final"),
+            test_frame(crate::FUSE_DESTROY, 13, 0, &[]),
+        ];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut peer, state, task) = queued_session(session, &frames).await;
+            for (id, count) in [(10, 5u64), (11, large.len() as u64), (12, 5)] {
+                assert_eq!(
+                    read_test_reply(&mut peer).await,
+                    crate::protocol::encode_reply(id, &count.to_le_bytes()).unwrap()
+                );
+            }
+            task.await.unwrap();
+            assert!(state.transport_error.get().is_none());
+            let stats = state.stats.get().unwrap();
+            assert_eq!((stats.writes, stats.grouped_writes), (3, 0));
+            assert_eq!(fs.read_file("/first").await.unwrap(), b"final");
+            assert_eq!(fs.read_file("/large").await.unwrap(), large);
+        })
+        .await
+        .expect("large writes retain their original frame");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn writes_stop_at_inode_aliases_invalid_frames_and_release() {
+        let fs = Arc::new(mount_rs_memfs::MemoryFs::empty());
+        for name in ["/one", "/two"] {
+            fs.open(name, "w", 0o600)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+        }
+        fs.link("/one", "/alias").await.unwrap();
+        let (session, h) =
+            write_test_session(fs.clone(), &[("one", 1), ("alias", 1), ("two", 1)]).await;
+        assert_eq!(h[0].0, h[1].0);
+        let mut release = vec![0; 24];
+        release[..8].copy_from_slice(&h[1].1.to_le_bytes());
+        let mut invalid = write_frame(14, h[2], b"invalid");
+        invalid[crate::IN_HEADER_SIZE + 16] = 42;
+        let frames = [
+            write_frame(10, h[0], b"first"),
+            write_frame(11, h[1], b"later"),
+            write_frame(12, h[2], b"other"),
+            test_frame(18, 13, h[1].0, &release),
+            invalid,
+            write_frame(15, h[1], b"after close"),
+            write_frame(16, h[2], b"again"),
+            test_frame(crate::FUSE_DESTROY, 17, 0, &[]),
+        ];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut peer, state, task) = queued_session(session, &frames).await;
+            let mut order = vec![];
+            for _ in 10..=16 {
+                let reply = read_test_reply(&mut peer).await;
+                let header = crate::protocol::decode_out_header(&reply).unwrap();
+                order.push(header.unique);
+                match header.unique {
+                    14 => assert_eq!(reply, crate::error_reply(14, ErrorCode::Einval)),
+                    15 => assert_eq!(reply, crate::error_reply(15, ErrorCode::Ebadf)),
+                    _ => assert_eq!(header.error, 0),
+                }
+            }
+            order[1..3].sort_unstable();
+            assert_eq!(order, [10, 11, 12, 13, 14, 15, 16]);
+            task.await.unwrap();
+            assert!(state.transport_error.get().is_none());
+            let stats = state.stats.get().unwrap();
+            assert_eq!(
+                (
+                    stats.requests,
+                    stats.writes,
+                    stats.grouped_writes,
+                    stats.peak_write_group
+                ),
+                (8, 6, 2, 2)
+            );
+            assert_eq!(fs.read_file("/one").await.unwrap(), b"later");
+            assert_eq!(fs.read_file("/two").await.unwrap(), b"again");
+        })
+        .await
+        .expect("buffered requests must be dispatched exactly once");
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn positional_reads_run_in_parallel_with_bounded_session_state() {
         use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -3455,7 +3924,7 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
-        let driver = Arc::new(ReadBarrierDriver {
+        let driver = Arc::new(IoBarrierDriver {
             inner,
             active,
             max_active: Arc::clone(&max_active),
@@ -3566,7 +4035,7 @@ mod tests {
         let file = inner.open("/file", "w", 0o644).await.expect("create file");
         file.write(b"data", Some(0)).await.expect("seed file");
         file.close().await.expect("close seed file");
-        let driver = Arc::new(ReadBarrierDriver {
+        let driver = Arc::new(IoBarrierDriver {
             inner,
             active: Arc::new(AtomicUsize::new(0)),
             max_active: Arc::new(AtomicUsize::new(0)),
@@ -3711,7 +4180,7 @@ mod tests {
         let file = inner.open("/file", "w", 0o644).await.expect("create file");
         file.write(b"data", Some(0)).await.expect("seed file");
         file.close().await.expect("close seed file");
-        let driver = Arc::new(ReadBarrierDriver {
+        let driver = Arc::new(IoBarrierDriver {
             inner,
             active: Arc::new(AtomicUsize::new(0)),
             max_active: Arc::new(AtomicUsize::new(0)),
@@ -3820,7 +4289,7 @@ mod tests {
         file.write(b"data", Some(0)).await.expect("seed file");
         file.close().await.expect("close seed file");
         let entered = Arc::new(tokio::sync::Notify::new());
-        let driver = Arc::new(ReadBarrierDriver {
+        let driver = Arc::new(IoBarrierDriver {
             inner,
             active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             max_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

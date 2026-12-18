@@ -12,6 +12,16 @@ runs below are directories on one shared mount. A step can make thousands
 of filesystem calls. Count it once and keep its rate separate from HTTP
 requests/s, FUSE requests/s and physical disk IOPS.
 
+Choose a workload by the question you need to answer.
+
+| Question | Start here |
+| --- | --- |
+| How many agents can share a workspace volume? | [Coding steps and tool calls](#measuring-work-on-a-mount) |
+| How long does a checkout or status take? | [Git worktrees and status](#checking-git-worktrees-and-status) |
+| Are database writers waiting on each other? | [SQLite and WAL](#sqlite-databases-stored-on-a-mount) |
+| Where does the delay come from at 32 writers? | [Open files](#writing-through-open-files) and [atomic replacement](#locating-the-delay-with-32-writers) |
+| Did a new build help? | [Compare matched reports](#compare-two-release-builds) and [measure allocation costs](#repeating-the-allocation-checks) |
+
 ## Quick start on Linux
 
 Use a Linux host or guest with Python 3.10 or newer, Git, a working Rust
@@ -1399,6 +1409,106 @@ The output includes `alloc.csv`, per-operation size buckets and both
 binary hashes when comparing. The `smoke` window includes the full
 PRISM run with preparation, verification and teardown. For throughput
 and latency use the ordinary release binaries in the timing commands.
+
+## Writing through open files
+
+A database issues many writes between open and close. To isolate those
+writes, [the positional write probe](../scripts/bench-fuse-writes.py)
+opens one descriptor per writer and starts the threads at a barrier.
+Each `pwrite` adds a distinct 4 KiB page containing the writer and step
+numbers. Each trial ends with `fsync` and close on every descriptor.
+The probe checks all the bytes and file lengths. For journal and SQLite
+it then starts a new mount process on the same storage and checks again.
+An error in either pass invalidates the trial.
+
+Set `old_binary` to a saved release build. Omit `--baseline` to check
+one build. Use a new output directory for each command.
+
+```sh
+"$py" scripts/bench-fuse-writes.py --binary "$binary" --baseline "$old_binary" \
+    --drivers local memory journal --writers 1 8 32 --steps 128 --repeat 6 \
+    --out "$lab/open-writes"
+cat "$lab/open-writes/writes.csv"
+```
+
+`writes_s` covers barrier release through the last write. Per-call
+latency excludes data generation. `through_close_ns` also includes worker
+shutdown, final syncs and closes. Add `--sync-each` to time a write and
+a sync as one operation. With `--shared`, the writers interleave
+non-overlapping pages on the same inode. These are application calls
+in a separate diagnostic. Use [PRISM's SQLite scenario](#sqlite-databases-stored-on-a-mount)
+for transaction latency, locking and verification.
+
+### Grouping writes on separate files
+
+The Linux receiver used to wait for each write to finish before reading
+the next request. Now it can [run up to eight ready writes together](../transports/mount-rs-fuse/README.md#native-linux-write-grouping).
+An exclusive journal owner can also publish overlapping file edits
+together. Each write prepares immutable blocks and completes its block
+barrier first. Under the publication lock, the filesystem checks that
+each inode still has the same length and block layout. A conflict or
+full queue sends that write through the serial path, which recalculates
+append offsets. A publication error reaches the caller without a retry.
+
+[Six alternating pairs](benchmarks/prism-open-writes.csv) per cell ran
+on a Linux 6.12 arm64 guest with three CPUs, 3 GiB of RAM and ext4.
+The release builds have SHA-256 prefixes `0c34d885f491` (before) and
+`776a64768119` (after). The table shows medians of the individual trials.
+The last columns count the pairs in which the new build won. The CSV
+adds kernel write counts from the first mount's log to `writes.csv`.
+Zeroes for local disk mean there was no FUSE mount. The old receiver
+ran writes serially and had no group counters.
+
+| Target | Writers | Writes/s before → after | p99 ms before → after | Higher rate | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| journal | 1 | 1,005 → 1,270 | 3.096 → 1.653 | 4/6 | 4/6 |
+| journal | 8 | 1,382 → 2,993 | 11.381 → 6.148 | 6/6 | 6/6 |
+| journal | 32 | 1,156 → 4,173 | 57.332 → 16.128 | 6/6 | 6/6 |
+| memory | 32 | 145,178 → 140,531 | 0.536 → 0.652 | 3/6 | 3/6 |
+| ext4 | 32 | 170,557 → 141,199 | 1.319 → 1.500 | 3/6 | 2/6 |
+
+On the journal with 32 writers, 24,575 of 24,576 writes on the new
+build ran in groups. The median time through the last close fell from
+3.55 s to 0.99 s. All 62,976 journal pages across both builds and all
+writer counts passed both checks. One writer never formed a group.
+The local control used the same ext4 path for both labels and varied
+between trials. This test shows the clearest gains with several open
+files on the journal. [Replacing one name](#racing-writers-on-a-single-name)
+also needs directory operations that still run in order.
+
+In [eight longer single-writer pairs](benchmarks/prism-write-one.csv)
+with 512 writes per trial, the median rate was 922 before and 908 after.
+The new build was faster in four pairs and had a lower p99 in three.
+Median p99 went from 3.50 to 3.57 ms. The median of each pair's change
+in p99 was +18%, with large swings in both directions. Treat the
+single-writer result in the shorter test with caution.
+
+### Syncing each write and sharing an inode
+
+We repeated the journal test with the same binaries and two changes
+tested separately. The first adds a barrier to every timed operation.
+The second gives each writer a descriptor on one file. We used six
+alternating pairs per row and verified all 33,792 pages after remount.
+
+```sh
+"$py" scripts/bench-fuse-writes.py --binary "$binary" --baseline "$old_binary" \
+    --drivers journal --writers 8 32 --steps 32 --repeat 6 --sync-each \
+    --out "$lab/write-sync"
+"$py" scripts/bench-fuse-writes.py --binary "$binary" --baseline "$old_binary" \
+    --drivers journal --writers 32 --steps 48 --repeat 6 --shared \
+    --out "$lab/write-shared"
+```
+
+| Operation | Writers | Operations/s before → after | p99 ms before → after | Higher rate | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Write and fsync](benchmarks/prism-write-sync.csv) | 8 | 1,162 → 2,008 | 12.97 → 7.65 | 6/6 | 5/6 |
+| Write and fsync | 32 | 736 → 1,998 | 82.77 → 39.38 | 6/6 | 6/6 |
+| [Shared file write](benchmarks/prism-write-shared.csv) | 32 | 873 → 910 | 118.10 → 96.24 | 3/6 | 3/6 |
+
+In the 32-writer sync test the receiver grouped 6,092 of 6,144 writes.
+On the shared file it grouped zero of 9,216. The shared-file medians
+moved in a favorable direction, but the pair counts show no consistent
+improvement.
 
 ## Testing a shared filesystem
 

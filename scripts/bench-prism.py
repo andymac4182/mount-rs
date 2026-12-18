@@ -114,7 +114,11 @@ def stop(proc):
 
 
 @contextmanager
-def mounted(binary, driver, scratch, output, *, env=None):
+def mounted(binary, driver, scratch, output, *, env=None, backing=None):
+    # A caller checking a restart can retain storage separately from
+    # the mountpoint. Cleanup below only owns the fresh work directory.
+    if backing is not None and driver not in ("journal", "sqlite"):
+        raise ValueError("only journal and sqlite support a retained store")
     # Never recursively clean across a live mount or reuse a user path as one.
     work = Path(tempfile.mkdtemp(prefix="mrs-prism-", dir=scratch))
     target = work / "mnt"
@@ -123,7 +127,8 @@ def mounted(binary, driver, scratch, output, *, env=None):
     try:
         if driver != "local":
             path = output / "mount.json"
-            path.write_text(json.dumps(config(driver, work, target), indent=2) + "\n")
+            root = work if backing is None else backing
+            path.write_text(json.dumps(config(driver, root, target), indent=2) + "\n")
             with (output / "mount.log").open("xb") as log:
                 proc = subprocess.Popen(
                     [binary, "mount", "--config", path], stdout=log, stderr=log,

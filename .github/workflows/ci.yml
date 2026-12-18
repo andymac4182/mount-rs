@@ -868,7 +868,7 @@ jobs:
         run: |
           python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'
           timeout 240s cargo test --locked -p mount-rs-cli --test native_lifecycle -- --ignored --nocapture
-      - name: Verify readers racing atomic replacements on FUSE
+      - name: Verify concurrent writes, replacements and remounts on FUSE
         run: |
           # Reuse the CLI built for native_lifecycle. No PRISM installation
           # or machine-dependent rate threshold is needed for this check.
@@ -878,6 +878,9 @@ jobs:
           timeout 120s python3 scripts/bench-fuse-replace.py \
             --binary "$build/debug/mount-rs" --out "$RUNNER_TEMP/fuse-replace" \
             --drivers memory host journal --writers 32 --steps 8 --readers 4 --repeat 1
+          timeout 120s python3 scripts/bench-fuse-writes.py \
+            --binary "$build/debug/mount-rs" --out "$RUNNER_TEMP/fuse-writes" \
+            --drivers memory journal --writers 8 --steps 8 --repeat 1
       - name: Verify mounted memory and persisted backend operations
         env:
           MOUNT_RS_RUN_NATIVE_FUSE: '1'

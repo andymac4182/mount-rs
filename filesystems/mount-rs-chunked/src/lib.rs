@@ -1363,6 +1363,9 @@ fn retain_open_detached(state: &mut StateGuard<'_>, next: &Namespace) {
 
 enum MutationResult {
     WholeFile(WholeFileMutationResult),
+    // A positional write prepared from a stale layout must repeat the
+    // block work under the operation gate, including any append offset.
+    RetryWrite,
     Unit,
 }
 
@@ -1518,7 +1521,42 @@ fn layout_for_attempt(layout: &mut FileLayout, concurrent: bool) -> FileLayout {
     }
 }
 
+struct PreparedHandleWrite {
+    inode: InodeId,
+    original: NodeSnapshot,
+    layout: FileLayout,
+    size: u64,
+}
+
+impl PreparedHandleWrite {
+    // For non-delegated exclusive owners only. Another edit may have
+    // changed attributes or moved the file. Keep the current attributes,
+    // follow the inode, and never install bytes based on a stale version.
+    fn apply(&mut self, namespace: &mut Namespace) -> Result<MutationResult> {
+        let Some(current) = namespace
+            .nodes
+            .get(&self.inode)
+            .filter(|node| write_base_unchanged(node, &self.original))
+        else {
+            return Ok(MutationResult::RetryWrite);
+        };
+        let replacement = file_after_write(
+            current.stats.clone(),
+            layout_for_attempt(&mut self.layout, false),
+            self.size,
+            false,
+        )?;
+        namespace.nodes.insert_snapshot(self.inode, replacement);
+        Ok(MutationResult::Unit)
+    }
+}
+
 enum MutationRequest {
+    WriteAt {
+        mutation: Box<PreparedHandleWrite>,
+        reply: tokio::sync::oneshot::Sender<Result<MutationResult>>,
+        committed: Arc<AtomicBool>,
+    },
     WholeFile {
         mutation: Box<WholeFileMutation>,
         retry_busy: bool,
@@ -1536,13 +1574,15 @@ impl MutationRequest {
     fn cancelled(&self) -> bool {
         match self {
             Self::WholeFile { reply, .. } => reply.is_closed(),
-            Self::Unlink { reply, .. } => reply.is_closed(),
+            Self::WriteAt { reply, .. } | Self::Unlink { reply, .. } => reply.is_closed(),
         }
     }
 
     fn mark_committed(&self) {
         match self {
-            Self::WholeFile { committed, .. } | Self::Unlink { committed, .. } => {
+            Self::WholeFile { committed, .. }
+            | Self::WriteAt { committed, .. }
+            | Self::Unlink { committed, .. } => {
                 committed.store(true, Ordering::Release);
             }
         }
@@ -1691,7 +1731,7 @@ impl Drop for MutationAcknowledgementGuard<'_> {
     }
 }
 
-/// Marks a whole-file operation whose immutable block work is still being
+/// Marks a file mutation whose immutable block work is still being
 /// prepared. The mutation runner uses this as a scheduling hint only: the
 /// fenced metadata publication remains the sole commit boundary, and the
 /// guard is released before the prepared request waits for its response.
@@ -4798,28 +4838,40 @@ where
         Ok(result)
     }
 
-    async fn submit_unlink_mutation(&self, path: String) -> Result<()> {
+    async fn submit_edit(
+        &self,
+        edit: impl FnOnce(
+            tokio::sync::oneshot::Sender<Result<MutationResult>>,
+            Arc<AtomicBool>,
+        ) -> MutationRequest,
+    ) -> Result<MutationResult> {
         let (reply, response) = tokio::sync::oneshot::channel();
         let committed = Arc::new(AtomicBool::new(false));
         let mut acknowledgement =
             MutationAcknowledgementGuard::new(&self.inner.state, Arc::clone(&committed));
-        self.enqueue_mutation(MutationRequest::Unlink {
-            path,
-            reply,
-            committed,
-        })
-        .await;
-        match response
+        self.enqueue_mutation(edit(reply, committed)).await;
+        let result = response
             .await
-            .map_err(|_| FsError::new(ErrorCode::Eio).with_message("mutation batch stopped"))??
+            .map_err(|_| FsError::new(ErrorCode::Eio).with_message("mutation batch stopped"))??;
+        acknowledgement.disarm();
+        Ok(result)
+    }
+
+    async fn submit_unlink_mutation(&self, path: String) -> Result<()> {
+        match self
+            .submit_edit(|reply, committed| MutationRequest::Unlink {
+                path,
+                reply,
+                committed,
+            })
+            .await?
         {
-            MutationResult::Unit => {
-                acknowledgement.disarm();
-                Ok(())
+            MutationResult::Unit => Ok(()),
+            MutationResult::RetryWrite | MutationResult::WholeFile(_) => {
+                Err(FsError::new(ErrorCode::Eio)
+                    .with_syscall("unlink")
+                    .with_message("mutation batch returned the wrong result type"))
             }
-            MutationResult::WholeFile(_) => Err(FsError::new(ErrorCode::Eio)
-                .with_syscall("unlink")
-                .with_message("mutation batch returned the wrong result type")),
         }
     }
 
@@ -4837,6 +4889,11 @@ where
         match self.inner.mutations.push(request) {
             Ok(true) => self.run_mutation_batches(false).await,
             Ok(false) => {}
+            Err(request @ MutationRequest::WriteAt { .. }) => {
+                // No publication was attempted. Do not turn a saturated
+                // queue into an application-visible failure on a handle.
+                mutation_reply(request, Ok(MutationResult::RetryWrite));
+            }
             Err(request) => {
                 // Return the original layout on a full queue as well.
                 mutation_reply(
@@ -4961,6 +5018,10 @@ where
                     continue;
                 }
                 let result = match request {
+                    MutationRequest::WriteAt { mutation, .. } => {
+                        debug_assert!(self.lock_free_reads() && !self.inner.options.writeback);
+                        mutation.apply(&mut namespace)
+                    }
                     MutationRequest::WholeFile { mutation, .. } => apply_whole_file_mutation(
                         &mut namespace,
                         revision,
@@ -5363,6 +5424,11 @@ where
         // metadata commit remains serialized below. The captured node is
         // checked again before publication so an intervening truncate,
         // replacement or unlink cannot be lost.
+        let preparation = (!orphan
+            && self.lock_free_reads()
+            && !self.inner.options.writeback
+            && self.inner.blocks.put_includes_flush_barrier())
+        .then(|| self.begin_mutation_preparation());
         let new_layout = rewrite_layout(
             &self.inner.blocks,
             layout,
@@ -5377,6 +5443,39 @@ where
             .await
             .map_err(|error| with_context(error, "block-flush", Some(path)))?;
 
+        // A lone writer keeps the direct publication path. Only share
+        // a snapshot and durable commit when other work overlaps. The
+        // counter is a scheduling hint, never a revision or lease check.
+        if preparation.is_some_and(|guard| {
+            let others = guard.counter.load(Ordering::Acquire) > 1;
+            guard.release();
+            others || self.inner.mutations.running.load(Ordering::Acquire)
+        }) {
+            let mutation = Box::new(PreparedHandleWrite {
+                inode,
+                original,
+                layout: new_layout,
+                size: new_size,
+            });
+            let result = Box::pin(
+                self.submit_edit(|reply, committed| MutationRequest::WriteAt {
+                    mutation,
+                    reply,
+                    committed,
+                }),
+            )
+            .await?;
+            return match result {
+                MutationResult::Unit => Ok((buffer.len(), end)),
+                MutationResult::RetryWrite => {
+                    self.write_at_serial(inode, path, buffer, position, append)
+                        .await
+                }
+                MutationResult::WholeFile(_) => Err(FsError::new(ErrorCode::Eio)
+                    .with_syscall("write")
+                    .with_message("mutation batch returned the wrong result type")),
+            };
+        }
         let fast_commit = {
             let gate_profile = Span::new(Event::GateWait);
             let _gate = self.inner.gate.lock().await;
@@ -8607,13 +8706,17 @@ fn mutation_reply(request: MutationRequest, result: Result<MutationResult>) -> b
                     Ok(WholeFileReply::Replay(mutation.layout))
                 }
                 Err(error) => Err(error),
-                Ok(MutationResult::Unit) => Err(FsError::new(ErrorCode::Eio)
-                    .with_syscall("write")
-                    .with_message("mutation batch returned the wrong result type")),
+                Ok(MutationResult::Unit | MutationResult::RetryWrite) => {
+                    Err(FsError::new(ErrorCode::Eio)
+                        .with_syscall("write")
+                        .with_message("mutation batch returned the wrong result type"))
+                }
             };
             reply.send(answer).is_ok()
         }
-        MutationRequest::Unlink { reply, .. } => reply.send(result).is_ok(),
+        MutationRequest::WriteAt { reply, .. } | MutationRequest::Unlink { reply, .. } => {
+            reply.send(result).is_ok()
+        }
     }
 }
 
@@ -12956,6 +13059,230 @@ mod tests {
         assert_eq!(&buffer, b"atomic bytes");
         block_on(file.close()).unwrap();
         block_on(reopened.shutdown()).unwrap();
+    }
+
+    fn handle_batch_fs() -> (
+        ChunkedFs<CountingMetadataStore, FaultBlockStore>,
+        Arc<AtomicUsize>,
+    ) {
+        let publishes = Arc::new(AtomicUsize::new(0));
+        let metadata = CountingMetadataStore {
+            inner: MemoryMetadataStore::new(),
+            publishes: Arc::clone(&publishes),
+        };
+        let blocks = FaultBlockStore {
+            put_includes_flush_barrier: true,
+            ..FaultBlockStore::new()
+        };
+        let fs = block_on(ChunkedFs::open(metadata, blocks, options("handle-batch"))).unwrap();
+        (fs, publishes)
+    }
+
+    #[test]
+    fn overlapping_handle_writes_share_one_publication_and_keep_individual_offsets() {
+        let (fs, publishes) = handle_batch_fs();
+        let files: Vec<_> = (0..32)
+            .map(|i| block_on(fs.open(&format!("/f{i}"), "w+", 0o600)).unwrap())
+            .collect();
+        let before = publishes.load(Ordering::SeqCst);
+        let bytes: Vec<_> = (1..=32u8).map(|i| [i; 4]).collect();
+        // The test block store completes synchronously. Hold one other
+        // preparation open while the first handle submits its layout.
+        let preparing = fs.begin_mutation_preparation();
+        let mut writes: Vec<_> = files
+            .iter()
+            .zip(&bytes)
+            .enumerate()
+            .map(|(i, (file, data))| file.write(data, Some(i as u64)))
+            .collect();
+        let mut cx = Context::from_waker(Waker::noop());
+        for write in &mut writes {
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+        }
+        preparing.release();
+        assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), files.len());
+        assert_eq!(publishes.load(Ordering::SeqCst), before);
+        for write in writes {
+            assert_eq!(block_on(write).unwrap(), 4);
+        }
+        assert_eq!(publishes.load(Ordering::SeqCst), before + 1);
+        for (i, file) in files.iter().enumerate() {
+            let mut data = vec![0; i + 4];
+            assert_eq!(block_on(file.read(&mut data, None)).unwrap(), i + 4);
+            assert_eq!(&data[..i], vec![0; i]);
+            assert_eq!(&data[i..], &bytes[i]);
+            block_on(file.close()).unwrap();
+        }
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn queued_handle_conflict_recomputes_offset_and_append_through_an_alias() {
+        for append in [false, true] {
+            let (fs, publishes) = handle_batch_fs();
+            block_on(fs.write_file("/file", b"abc")).unwrap();
+            block_on(fs.link("/file", "/alias")).unwrap();
+            let a = block_on(fs.open("/file", "r+", 0)).unwrap();
+            let b = block_on(fs.open("/alias", if append { "a" } else { "r+" }, 0)).unwrap();
+            let before = publishes.load(Ordering::SeqCst);
+            let preparing = fs.begin_mutation_preparation();
+            let mut first = a.write(b"XY", Some(2));
+            let mut second = b.write(b"Z", Some(0));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            preparing.release();
+            assert!(second.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 2);
+            assert_eq!(block_on(first).unwrap(), 2);
+            assert_eq!(block_on(second).unwrap(), 1);
+            assert_eq!(publishes.load(Ordering::SeqCst), before + 2);
+            let expected = if append { &b"abXYZ"[..] } else { &b"ZbXY"[..] };
+            assert_eq!(block_on(fs.read_file("/alias")).unwrap(), expected);
+            block_on(a.close()).unwrap();
+            block_on(b.close()).unwrap();
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_batched_handle_tracks_its_inode_across_unlink_and_recreate() {
+        for unlink_first in [true, false] {
+            let (fs, _) = handle_batch_fs();
+            block_on(fs.write_file("/path", b"old")).unwrap();
+            let file = block_on(fs.open("/path", "r+", 0)).unwrap();
+            let mut write = file.write(b"X", Some(1));
+            let mut unlink = Box::pin(fs.unlink("/path"));
+            let mut cx = Context::from_waker(Waker::noop());
+            let preparing = fs.begin_mutation_preparation();
+            if unlink_first {
+                assert!(unlink.as_mut().poll(&mut cx).is_pending());
+                assert!(write.as_mut().poll(&mut cx).is_pending());
+                preparing.release();
+                block_on(unlink).unwrap();
+                block_on(fs.write_file("/path", b"new")).unwrap();
+                assert_eq!(block_on(write).unwrap(), 1);
+            } else {
+                assert!(write.as_mut().poll(&mut cx).is_pending());
+                assert!(unlink.as_mut().poll(&mut cx).is_pending());
+                preparing.release();
+                assert_eq!(block_on(write).unwrap(), 1);
+                block_on(unlink).unwrap();
+                block_on(fs.write_file("/path", b"new")).unwrap();
+            }
+            let mut data = [0; 8];
+            assert_eq!(block_on(file.read(&mut data, Some(0))).unwrap(), 3);
+            assert_eq!(&data[..3], b"oXd");
+            assert_eq!(block_on(file.stat()).unwrap().nlink, 0);
+            assert_eq!(block_on(fs.read_file("/path")).unwrap(), b"new");
+            block_on(file.close()).unwrap();
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn cancellation_before_or_after_a_handle_commit_preserves_the_outcome() {
+        for before in [true, false] {
+            let (fs, _) = handle_batch_fs();
+            block_on(fs.write_file("/keep", b"old")).unwrap();
+            block_on(fs.write_file("/drop", b"old")).unwrap();
+            let file = block_on(fs.open("/keep", "r+", 0)).unwrap();
+            let mut first = Box::pin(fs.unlink("/drop"));
+            let mut write = file.write(b"new", Some(0));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 2);
+            if before {
+                drop(write);
+                block_on(first).unwrap();
+                assert_eq!(block_on(fs.read_file("/keep")).unwrap(), b"old");
+                fs.health().unwrap();
+            } else {
+                block_on(first).unwrap();
+                drop(write);
+                assert_eq!(fs.health().unwrap_err().code, ErrorCode::Eio);
+            }
+            let _ = block_on(file.close());
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_handle_does_not_report_success_when_the_shared_commit_fails() {
+        for fail_flush in [false, true] {
+            let metadata = TestMetadataStore {
+                fault_code: ErrorCode::Eio,
+                inner: MemoryMetadataStore::new(),
+                loaded: None,
+                fail_publish: Arc::new(AtomicBool::new(false)),
+                fail_flush: Arc::new(AtomicBool::new(false)),
+                publish_includes_flush_barrier: false,
+            };
+            let blocks = FaultBlockStore {
+                put_includes_flush_barrier: true,
+                ..FaultBlockStore::new()
+            };
+            let fs = block_on(ChunkedFs::open(
+                metadata.clone(),
+                blocks,
+                options("fail-handles"),
+            ))
+            .unwrap();
+            let first = block_on(fs.open("/a", "w", 0o600)).unwrap();
+            let second = block_on(fs.open("/b", "w", 0o600)).unwrap();
+            let revision = block_on(metadata.load()).unwrap().revision;
+            if fail_flush {
+                metadata.fail_flush.store(true, Ordering::SeqCst);
+            } else {
+                metadata.fail_publish.store(true, Ordering::SeqCst);
+            }
+            let peer = fs.begin_mutation_preparation();
+            let mut a = first.write(b"abc", Some(0));
+            let mut b = second.write(b"def", Some(0));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(a.as_mut().poll(&mut cx).is_pending());
+            peer.release();
+            assert!(b.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 2);
+            assert_eq!(block_on(a).unwrap_err().code, ErrorCode::Eio);
+            assert_eq!(block_on(b).unwrap_err().code, ErrorCode::Eio);
+            assert_eq!(
+                block_on(metadata.inner.load()).unwrap().revision,
+                revision + u64::from(fail_flush)
+            );
+            if fail_flush {
+                assert_eq!(fs.health().unwrap_err().code, ErrorCode::Eio);
+            }
+            metadata.fail_flush.store(false, Ordering::SeqCst);
+            metadata.fail_publish.store(false, Ordering::SeqCst);
+            let _ = block_on(first.close());
+            let _ = block_on(second.close());
+            block_on(fs.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_full_mutation_queue_keeps_positional_writes_on_the_serial_path() {
+        let (fs, publishes) = handle_batch_fs();
+        block_on(fs.write_file("/file", b"abc")).unwrap();
+        let file = block_on(fs.open("/file", "r+", 0)).unwrap();
+        let before = publishes.load(Ordering::SeqCst);
+        let queue = &fs.inner.mutations;
+        for i in 0..MAX_PENDING_MUTATIONS {
+            let request = MutationRequest::Unlink {
+                path: i.to_string(),
+                reply: tokio::sync::oneshot::channel().0,
+                committed: Arc::new(AtomicBool::new(false)),
+            };
+            assert_eq!(queue.push(request).ok(), Some(i == 0));
+        }
+        assert_eq!(block_on(file.write(b"X", Some(1))).unwrap(), 1);
+        assert_eq!(publishes.load(Ordering::SeqCst), before + 1);
+        assert_eq!(queue.drain().count(), MAX_PENDING_MUTATIONS);
+        assert!(!queue.release());
+        assert_eq!(block_on(fs.read_file("/file")).unwrap(), b"aXc");
+        block_on(file.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
     }
 
     #[test]

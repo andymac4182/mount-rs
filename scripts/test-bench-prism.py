@@ -18,6 +18,75 @@ COMPARE = runpy.run_path(str(Path(__file__).with_name("compare-prism.py")))
 WRITERS = runpy.run_path(str(Path(__file__).with_name("bench-fuse-replace.py")))
 SYNC = runpy.run_path(str(Path(__file__).with_name("bench-fuse-sync.py")))
 READS = runpy.run_path(str(Path(__file__).with_name("bench-fuse-reads.py")))
+WRITES = runpy.run_path(str(Path(__file__).with_name("bench-fuse-writes.py")))
+
+
+@unittest.skipUnless(hasattr(os, "pwrite"), "requires positional writes")
+class PositionalWriteTests(unittest.TestCase):
+    def test_private_and_interleaved_pages_survive_close(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                r = WRITES["exercise"](root, 4, 5, shared, False)
+                self.assertEqual(r["writes"], 20)
+                self.assertTrue(0 < r["first_done_ns"] <= r["elapsed_ns"] <= r["through_close_ns"])
+                self.assertTrue(0 <= r["p50_ns"] <= r["p99_ns"] <= r["max_ns"])
+                self.assertEqual(len(list(root.iterdir())), 1 if shared else 4)
+                with (root / "file-0").open("r+b") as f:
+                    f.seek(4096)
+                    f.write(b"wrong page")
+                with self.assertRaisesRegex(ValueError, "wrong page"):
+                    WRITES["verify"](root, 4, 5, shared)
+
+    def test_reject_short_write_sync_error_and_existing_files(self):
+        for name, options in [
+            ("pwrite", dict(return_value=4095)),
+            ("fsync", dict(side_effect=OSError("failed barrier"))),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp, patch.object(os, name, **options):
+                with self.assertRaises(OSError):
+                    WRITES["exercise"](Path(tmp), 2, 3, False, True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "file-0"
+            path.write_bytes(b"keep")
+            with self.assertRaises(FileExistsError):
+                WRITES["exercise"](Path(tmp), 2, 3, True, False)
+            self.assertEqual(path.read_bytes(), b"keep")
+
+    def test_every_write_can_have_a_barrier(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os, "fsync") as sync:
+            WRITES["exercise"](Path(tmp), 3, 4, False, True)
+            self.assertEqual(sync.call_count, 3 * 4 + 3)
+
+    def test_reopen_verification_uses_fresh_mount_and_owned_backing(self):
+        from contextlib import contextmanager
+
+        for damage in (False, True):
+            calls = []
+
+            @contextmanager
+            def fake_mount(binary, driver, scratch, output, *, backing):
+                self.assertEqual(driver, "journal")
+                self.assertNotEqual(backing, output)
+                self.assertTrue(backing.is_dir())
+                if calls and damage:
+                    with (backing / "file-1").open("ab") as f:
+                        f.write(b"!")
+                calls.append((output, backing))
+                yield backing
+
+            with tempfile.TemporaryDirectory() as tmp, patch.dict(WRITES["MOUNT"], mounted=fake_mount):
+                root = Path(tmp)
+                if damage:
+                    with self.assertRaisesRegex(ValueError, "trailing bytes"):
+                        WRITES["measure"](None, "journal", root, 2, 4, False, False)
+                else:
+                    result = WRITES["measure"](None, "journal", root, 2, 4, False, False)
+                    self.assertEqual(result["reopened_pages"], 8)
+                self.assertEqual([output for output, _ in calls], [root, root / "reopen"])
+                self.assertEqual(calls[0][1], calls[1][1])
+                self.assertEqual(calls[0][1].exists(), damage)
+
 
 
 @unittest.skipUnless(hasattr(os, "pread"), "requires positional reads")
