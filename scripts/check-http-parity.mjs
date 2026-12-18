@@ -20,13 +20,10 @@
  * stopped by closing stdin in the `finally` block.
  */
 
-import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { once } from "node:events";
+import { pathToFileURL } from "node:url";
+import { startRust, stopRust } from "./http-oracle.mjs";
 import assert from "node:assert/strict";
 
-const repo = fileURLToPath(new URL("..", import.meta.url));
 const source = process.env.MOUNTX_SOURCE;
 if (!source) {
   throw new Error("MOUNTX_SOURCE must point to the pinned mountx checkout");
@@ -579,53 +576,6 @@ async function fetchS3(base, method, pathAndQuery, options = {}) {
     ...(options.fragmented ? { duplex: "half" } : {}),
   };
   return fetch(signed.url, request);
-}
-
-async function startRust() {
-  const child = spawn(
-    process.env.CARGO ?? "cargo",
-    ["run", "--quiet", "--example", "http_oracle", "--"],
-    {
-      cwd: repo,
-      env: { ...process.env, CARGO_TERM_COLOR: "never", RUST_BACKTRACE: "1" },
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  );
-  const lines = createInterface({ input: child.stdout });
-  const errors = [];
-  child.stderr.on("data", (chunk) => errors.push(String(chunk)));
-  const ready = await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error(`Rust fixture did not start\n${errors.join("")}`)), 120_000);
-    const onExit = (code, signal) => {
-      clearTimeout(timeout);
-      reject(new Error(`Rust fixture exited ${code ?? signal}\n${errors.join("")}`));
-    };
-    child.once("exit", onExit);
-    lines.on("line", (line) => {
-      const prefix = "MOUNT_RS_HTTP_ORACLE_READY ";
-      if (!line.startsWith(prefix)) return;
-      clearTimeout(timeout);
-      child.off("exit", onExit);
-      resolve(JSON.parse(line.slice(prefix.length)));
-    });
-  });
-  return { child, ready, errors, lines };
-}
-
-async function stopRust(fixture) {
-  if (!fixture) return;
-  fixture.lines.close();
-  if (fixture.child.exitCode !== null) {
-    if (fixture.child.exitCode !== 0) {
-      throw new Error(`Rust fixture stopped with ${fixture.child.exitCode}\n${fixture.errors.join("")}`);
-    }
-    return;
-  }
-  fixture.child.stdin.end();
-  const [code, signal] = await once(fixture.child, "exit");
-  if (code !== 0) {
-    throw new Error(`Rust fixture stopped with ${code ?? signal}\n${fixture.errors.join("")}`);
-  }
 }
 
 async function runWebdavPair(tsBase, rustBase) {
