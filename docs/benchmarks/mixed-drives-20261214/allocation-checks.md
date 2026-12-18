@@ -22,6 +22,23 @@ of the same round.
 
 ## Replacement costs at a glance
 
+- [Tracing the large requests](#where-the-large-allocations-come-from)
+  attributed 38,108 of 38,147 allocations of exactly 256 KiB to
+  HTTP reads. Limiting a single HTTP/1 read to 65,535 bytes cut
+  [bytes requested per operation](#memory-with-all-1000-drives-active)
+  by 6.61% across six pairs on 1,000 drives. Peak live Rust
+  memory fell in every pair. Peak RSS fell in three. The
+  [release tests](#rechecking-http1-uploads-in-release-builds)
+  covered large headers, pipelined requests and interrupted uploads.
+- [With 32 writers sharing a file](#shared-file-replacements-from-the-rust-client),
+  the effect on latency depended on the number of readers and
+  the write rate. On [1,000 separate drives](#mixed-requests-with-the-receive-limits),
+  the 65,535-byte limit improved throughput in seven of eight
+  pairs over the first two seconds and four over the full run.
+- [Grouping syncs across drives](#sharing-syncs-across-drives)
+  cut the number of metadata syncs from 72,000 to 1,140 in
+  a storage experiment. Throughput fell by 15.99% and p99
+  cycle time rose from 463 to 820 ms.
 - [With 32 writers and 16 KiB chunks](#checking-the-queue-in-release-builds-with-32-writers),
   a smaller block record lost all twelve throughput comparisons
   without readers. We kept the current queue. For a shared file
@@ -6647,3 +6664,472 @@ We kept the current representation. Shorter block records saved
 space in the pending queue, but the reduction was small compared
 with the largest allocations. The longer mixed test did not
 resolve the regression under 32 writers.
+
+## Where the large allocations come from
+
+We repeated the single-drive test with a diagnostic build of
+`fullgrace` and a second build, `sockbase`, that limited each
+HTTP/1 socket read to 32,767 bytes. Both used the same upload,
+header and memory limits. Each had a 768 KiB cache with room
+for 12 blocks. The [80 trials](journal-alloc-writer-meter-framebytes.csv)
+covered 106,496 PUTs and 1,320 files verified on reopen.
+
+The allocator counted 16,032,502 Rust allocation and
+reallocation calls. For five exact sizes it recorded the call
+stack of every such request during measurement. The
+[call site counts](journal-alloc-writer-meter-framebytes-stacks.csv) agree with the
+[size counters](journal-alloc-writer-meter-framebytes-sizes.csv) in every trial.
+There were 947,793 stacks and no dropped samples. We counted
+a Hyper read only when both the buffer reservation and Hyper's
+socket read appeared on the stack. Unresolved sites stay in
+the overall totals.
+
+| Allocation | Control, all sites | Control, Hyper reads | Limited, all sites | Limited, Hyper reads |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 293,170 | 143 | 293,074 | 222 |
+| 32 KiB | 867 | 27 | 89,748 | 88,919 |
+| 64 KiB | 55,136 | 1,400 | 53,708 | 0 |
+| 128 KiB | 78,672 | 33,453 | 45,227 | 0 |
+| 256 KiB | 38,147 | 38,108 | 44 | 0 |
+
+Of the 38,147 requests for exactly 256 KiB in the control,
+38,108 came from Hyper reads. The corresponding count fell
+to zero with the read limit. Across all five sizes, requests
+from this path dropped from 13.48 to 2.72 GiB.
+
+Each column below reports medians, with the control first.
+Percentage changes are medians of changes within pairs. All
+files were 128 KiB except Small, which used 4 KiB. One had a
+single writer. Shared put all 32 writers on one path. Other
+rows used 32 writers on separate paths.
+
+| Paths, chunk KiB | Pairs | Hyper read B/PUT in these sizes | All requested B/PUT | Change in all bytes | Calls/PUT | Peak Rust live MiB | Paired peak change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One, 16 | 4 | 287,248 → 65,424 | 584,401 → 359,666 | −38.45% | 186.68 → 192.90 | 1.03 → 0.72 | −29.34% |
+| One, 64 | 4 | 289,440 → 65,424 | 574,692 → 347,995 | −39.45% | 118.58 → 124.97 | 1.65 → 1.28 | −22.54% |
+| Separate, 16 | 6 | 332,872 → 64,600 | 754,453 → 480,405 | −36.40% | 172.75 → 182.81 | 20.37 → 7.62 | −62.55% |
+| Separate, 64 | 6 | 339,984 → 64,532 | 695,464 → 412,285 | −40.04% | 104.64 → 111.97 | 18.81 → 7.51 | −59.13% |
+| Shared, 16 | 6 | 321,856 → 65,536 | 711,342 → 454,405 | −36.12% | 169.73 → 177.27 | 19.05 → 7.47 | −61.06% |
+| Shared, 64 | 6 | 312,016 → 65,464 | 593,971 → 346,098 | −41.72% | 101.04 → 107.89 | 17.82 → 7.61 | −57.91% |
+| 32 blocks, 4 | 4 | 287,720 → 63,152 | 772,841 → 528,184 | −31.40% | 349.11 → 355.97 | 19.74 → 11.62 | −44.57% |
+| Small, 64 | 4 | 0 → 0 | 33,787 → 33,516 | −0.40% | 86.32 → 85.97 | 1.22 → 1.23 | −1.26% |
+
+For 128 KiB files the limited build requested fewer bytes and
+had a lower sampled live peak in all 36 pairs. It made fewer
+allocation calls in only one. Replacing a large read with several
+smaller reads increased the call count by 6.89% in the median
+pair for 32 writers sharing one path with 64 KiB chunks.
+
+These counters measure allocation traffic and the sampled live
+Rust heap. They exclude memory the allocator held for reuse and
+kernel socket buffers. Walking the call stack changes request
+timings. We evaluated release latency separately.
+
+## Sharing syncs across drives
+
+We tested a change to the file layout separately from the HTTP
+server. It trades independent files for fewer calls to fsync.
+On macOS, grouping up to 64 ready writes let one fsync cover a
+median of 63 metadata updates in the two-worker experiment. The
+updates took longer to finish. Counting sync calls alone would
+have overstated the benefit.
+
+In these local simulations each of 1,000 tasks owned a separate
+region for data and another for metadata. The control used two
+private files per task. Shared layouts used one file per worker
+in each selected pool. Ten Tokio workers ran the clients. Four
+workers read. The number in the table applies to each of two
+additional pools, one writing data and one writing metadata.
+A shared file had one writer. It took up to the group limit from
+the ready queue without waiting for more jobs, wrote each one
+at its own offset and called fsync before acknowledging any of
+them. The limit for a private file was always one.
+
+Each task ran this sequence, waiting for each step to finish.
+
+1. Write to the next of eight slots, in pieces of at most 64 KiB.
+   Of every ten tasks, seven wrote 4 KiB, two wrote 16 KiB and
+   one wrote 128 KiB.
+2. Write a metadata record. Every fourth record occupied 8 KiB.
+   The others occupied 4 KiB. The offsets followed the eight
+   positions of the paired journal.
+3. Read and compare the data from four cycles earlier, using
+   the first generation for the first four cycles.
+4. Write the next metadata record.
+
+Each record included a SHA-256 digest and deterministic bytes
+specific to the task and generation. After closing the workers
+we reopened all files and verified the latest contents of every
+data and metadata slot. Across 68 runs we checked
+2,832,000 reads during the timed cycles and 1,088,000
+slots on reopen. This experiment had no HTTP handling, access
+control, namespace operations or crash recovery. Its unit is a
+complete synthetic cycle per second. It cannot establish the
+speedup against the original server.
+
+The tables show medians, including the median of each run's p99.
+Change is the median percentage difference within a round from
+the first row. Faster counts the rounds with a higher rate.
+`onepage` and `halfsync` used shared files with one fsync per job.
+`metaonly` and `packonly` shared just the metadata and data
+files respectively. `usual` and `private` used private files.
+The remaining layouts shared both.
+
+### Starting with empty files
+
+The [first 16 runs](journal-alloc-stripeprobe.csv) took 24
+cycles per task, once in each order. These include growing
+the files. The two-worker result also changed the number of
+workers relative to the four-worker control.
+
+| Layout | Workers per pool | Max group | Data jobs/sync | Metadata jobs/sync | Cycles/s | Change | Faster | Data + edit p99 ms | Read p99 ms | Second edit p99 ms | Cycle p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `private` | 4 | 1 | 1.00 | 1.00 | 3,955 | — | — | 628.00 | 0.62 | 622.22 | 979.22 |
+| `onepage` | 4 | 1 | 1.00 | 1.00 | 7,202 | +79.39% | 2/2 | 382.24 | 1.86 | 353.81 | 474.18 |
+| `metaonly` | 4 | 64 | 1.00 | 32.15 | 4,582 | +15.61% | 2/2 | 595.57 | 4.33 | 541.94 | 784.89 |
+| `packonly` | 4 | 64 | 1.93 | 1.00 | 4,219 | +5.87% | 1/2 | 491.66 | 8.19 | 485.15 | 729.34 |
+| `grouped` | 4 | 64 | 17.29 | 47.11 | 5,668 | +45.79% | 1/2 | 437.40 | 8.61 | 411.75 | 601.66 |
+| `half` | 2 | 64 | 15.78 | 52.46 | 8,355 | +115.96% | 2/2 | 328.95 | 5.30 | 308.44 | 501.86 |
+| `spread` | 8 | 64 | 18.36 | 36.81 | 5,468 | +38.82% | 2/2 | 347.20 | 13.48 | 312.81 | 505.96 |
+| `single` | 1 | 64 | 15.07 | 56.35 | 4,246 | +8.47% | 1/2 | 1015.16 | 4.71 | 878.24 | 1284.36 |
+
+### Reusing the same positions
+
+In the [next 36 runs](journal-alloc-hotstripe.csv) we filled
+all slots with different bytes and synced each file before
+starting the timer. Every layout ran once in each position over
+six rounds of 36 cycles. Comparing two workers in both cases
+changes the interpretation of the first experiment.
+
+| Layout | Workers per pool | Max group | Data jobs/sync | Metadata jobs/sync | Cycles/s | Change | Faster | Data + edit p99 ms | Read p99 ms | Second edit p99 ms | Cycle p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `usual` | 2 | 1 | 1.00 | 1.00 | 7,604 | — | — | 292.20 | 0.77 | 297.85 | 463.01 |
+| `halfsync` | 2 | 1 | 1.00 | 1.00 | 8,182 | +5.27% | 4/6 | 352.14 | 0.88 | 331.88 | 577.92 |
+| `half` | 2 | 64 | 14.47 | 63.16 | 6,301 | -15.99% | 2/6 | 575.69 | 2.66 | 474.19 | 819.71 |
+| `private` | 4 | 1 | 1.00 | 1.00 | 5,372 | -26.02% | 1/6 | 449.05 | 0.96 | 404.25 | 605.91 |
+| `onepage` | 4 | 1 | 1.00 | 1.00 | 6,542 | -13.68% | 2/6 | 548.60 | 1.20 | 517.41 | 753.04 |
+| `grouped` | 4 | 64 | 16.64 | 61.54 | 6,401 | -13.70% | 2/6 | 347.41 | 4.08 | 317.70 | 512.48 |
+
+With two workers the shared layout without grouping was 5.27%
+faster in the median pair, with changes from −10.52% to +31.00%.
+Its median cycle p99 rose from 463 to 578 ms. Grouping dropped
+the rate by 15.99% and pushed the median p99 to 820 ms. Summed
+across the two metadata workers, median time spent in fsync rose
+from 6.63 to 10.61 seconds even as calls fell from 72,000 to
+1,140. Those sums include time spent concurrently.
+
+We repeated the two-worker comparison with [72 cycles in
+each of four rounds](journal-alloc-warmendure.csv), including
+a smaller limit of eight jobs.
+
+| Layout | Workers per pool | Max group | Data jobs/sync | Metadata jobs/sync | Cycles/s | Change | Faster | Data + edit p99 ms | Read p99 ms | Second edit p99 ms | Cycle p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `usual` | 2 | 1 | 1.00 | 1.00 | 6,719 | — | — | 455.07 | 0.46 | 440.62 | 604.89 |
+| `halfsync` | 2 | 1 | 1.00 | 1.00 | 7,863 | +5.06% | 4/4 | 356.16 | 0.37 | 350.14 | 529.17 |
+| `half` | 2 | 64 | 14.44 | 63.17 | 5,250 | -27.99% | 0/4 | 564.35 | 0.85 | 525.44 | 735.71 |
+| `halfsmall` | 2 | 8 | 3.10 | 8.00 | 4,951 | -24.29% | 1/4 | 473.74 | 0.40 | 476.98 | 809.71 |
+
+The layout that kept a separate sync per job won all four
+pairs, by 5.06% at the median. The 64-job limit lost all
+four. The eight-job limit lost three. These results do not
+justify moving private drives into shared files. That would
+also require a design for independent movement, recovery
+and isolation of failures across drives. We kept the current
+layout. Worker counts can be varied independently.
+
+## Memory with all 1,000 drives active
+
+The [large allocations](#where-the-large-allocations-come-from)
+suggested a change to the HTTP/1 receive path. Hyper grows the
+next buffer reservation when a socket read fills the current
+target. We limited each read to one byte below a power of two.
+Large headers can arrive over more than one read. The request
+and upload budgets, timeout policy and HTTP/2 handling stayed
+the same.
+
+All six builds used the paired journal with a 2 MiB block
+limit, 64 KiB storage chunks, a 64 KiB reuse threshold and a
+maximum of 12 cached blocks or 768 KiB per drive. The GET
+buffer was 128 KiB. Every client issued 216 cycles, each with
+a PUT, GET and DELETE on its own drive.
+
+- `fullgrace` is the control with the retry for pinned readers.
+- `statehold` and `trimwrites` repeat two of the
+  [queue experiments](#combining-the-queue-namespace-and-journal-changes).
+- `sockbase` and `sockwide` keep the control's storage code
+  and limit each HTTP/1 read to 32,767 or 65,535 bytes.
+- `sockboth` uses the 32,767-byte limit and allows headers of
+  larger unconditional PUTs to be released earlier.
+
+We repeated the [allocator sampling](#buffer-allocation-and-resident-memory)
+with [36 runs](journal-alloc-heaptrim-long.csv). Each of 1,000 clients owned
+one drive. We verified 23,328,000 operations, 36,000 drive
+reopens and 216,000 cross-drive denials. Each build ran in
+each position once. The names below omit the `nativepeakzone`
+prefix in the data. All timings include instrumentation.
+
+The [allocation counters](journal-alloc-heaptrim-long-counts.csv) and
+[size distribution](journal-alloc-heaptrim-long-sizes.csv) cover 1,680,395,557 calls. We
+recorded 68,310 live samples. The [per-second summaries](journal-alloc-heaptrim-long-live-seconds.csv)
+keep the first, last, lowest and highest live byte counts in
+each second and the time of each peak. The call and byte
+totals cover the interval since the previous group's last
+sample. For every run, the sums and peak live bytes match
+the original samples. This reduces the table to 803 rows.
+We also recorded [totals by size](journal-alloc-heaptrim-long-peaks.csv)
+and [live memory ranges](journal-alloc-heaptrim-long-ranges.csv).
+Collecting [6,878 heap samples](journal-alloc-heaptrim-long-allocator.csv)
+took 478 µs at p50 and 862 µs at p95. We matched the
+[allocator summaries](journal-alloc-heaptrim-long-allocator-summary.csv) to the trial
+number, run order and build before comparing medians.
+
+| Median | `fullgrace` | `statehold` | `trimwrites` | `sockbase` | `sockwide` | `sockboth` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Allocation calls/op | 72.83 | 72.84 | 67.76 | 73.04 | 72.90 | 72.86 |
+| Requested bytes/op | 48,260 | 48,215 | 47,640 | 42,168 | 45,070 | 39,271 |
+| Peak Rust live MiB at 10 ms | 251.00 | 252.50 | 254.49 | 234.02 | 241.05 | 234.64 |
+| Peak Rust live MiB at heap samples | 246.94 | 249.17 | 253.68 | 231.72 | 238.35 | 233.08 |
+| Peak allocator in use MiB | 253.74 | 255.88 | 260.41 | 238.34 | 244.86 | 240.60 |
+| Peak allocator reserved MiB | 342.27 | 396.27 | 366.27 | 364.27 | 342.27 | 348.27 |
+| Peak resident MiB at heap samples | 303.39 | 349.55 | 328.20 | 321.30 | 307.03 | 310.20 |
+| Peak resident MiB from client sampler | 303.08 | 350.63 | 331.06 | 322.52 | 304.63 | 309.80 |
+| Rust live MiB at resident peak | 226.37 | 218.47 | 222.42 | 212.05 | 222.52 | 215.62 |
+| Allocator in use MiB at resident peak | 232.58 | 224.29 | 228.46 | 217.74 | 228.70 | 222.10 |
+| Final Rust live MiB | 218.07 | 218.38 | 218.42 | 210.56 | 213.59 | 212.87 |
+| Final allocator in use MiB | 223.88 | 224.19 | 224.23 | 216.25 | 219.28 | 219.34 |
+| Final resident MiB | 300.02 | 349.55 | 313.47 | 318.82 | 302.64 | 308.60 |
+| Instrumented operations/s | 31,795 | 31,135 | 31,628 | 28,916 | 27,758 | 27,249 |
+| Instrumented p99 ms | 108.71 | 113.43 | 116.02 | 110.04 | 121.28 | 115.48 |
+
+Median paired changes follow. Parentheses count rounds in which
+the value fell.
+
+| Change from `fullgrace` | Calls | Bytes | Peak Rust live | Peak allocator in use | Peak RSS | End RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `statehold` | 0.00% (3/6) | −0.09% (6/6) | −0.23% (3/6) | −0.34% (4/6) | +3.42% (3/6) | +6.06% (2/6) |
+| `trimwrites` | −6.94% (6/6) | −1.23% (6/6) | +0.04% (3/6) | +1.25% (3/6) | +3.80% (2/6) | −2.91% (4/6) |
+| `sockbase` | +0.28% (0/6) | −12.62% (6/6) | −6.22% (6/6) | −5.76% (5/6) | +0.99% (3/6) | +0.93% (3/6) |
+| `sockwide` | +0.05% (0/6) | −6.61% (6/6) | −2.96% (6/6) | −3.02% (5/6) | −3.30% (3/6) | −5.24% (4/6) |
+| `sockboth` | +0.04% (0/6) | −18.63% (6/6) | −6.28% (6/6) | −5.57% (6/6) | −4.96% (4/6) | −3.17% (4/6) |
+
+The 32,767-byte limit reduced both requested bytes and peak live
+Rust bytes in every matched round. The allocator reserved more
+memory at the median peak, 364.27 MiB against 342.27 MiB. The
+process reached a lower peak RSS in only three pairs. The
+difference matters when sizing a host for 1,000 connections.
+
+The 65,535-byte limit lost all six throughput comparisons. With
+the smaller limit and earlier header release, requested bytes
+fell 18.63%, but throughput fell 7.87% and p99 rose 10.12% in
+the median pair. Keeping the original header lifetime with that
+smaller limit put paired throughput within 0.42% of the control.
+The difference between the two throughput medians in the table
+is larger because each median can come from different rounds.
+All of these rates include the allocation and heap samplers.
+
+We also checked the 34 size ranges in each run against the
+corresponding call and byte counts at both endpoints and over
+the interval. All 1,224 rows satisfied those bounds. Reading
+independent atomic counters can still split a call from its
+bytes during active writes, so individual live samples are
+estimates. The measurements of peak memory can occur at
+different times.
+
+### Rechecking HTTP/1 uploads in release builds
+
+For the [eight end-to-end checks](journal-alloc-httpframecheck.csv)
+we used the control and the three socket variants above. In
+the data, `checkwire` marks builds with an extra test. It
+pipelines a GET behind a PUT with 72 KiB of header values,
+checks both request IDs and compares all bytes. The HTTP
+suite passed 264 tests for the control and 266 for each of the
+variants, including reads that returned Pending. The transport
+code of each candidate matched its tested source byte for byte.
+
+Each server used a fresh journal with a 4 MiB upload limit.
+We repeated the checks with 64 KiB and 1 MiB thresholds for
+streaming to storage. Each run used 23 lengths from empty
+to 4 MiB, including one byte either side of 8, 16, 32, 64,
+128 and 1,024 KiB. Every length was tested with both
+Content-Length and chunked transfer. Some requests had
+twelve 24 KiB header values. We issued each GET immediately
+after its PUT on the same connection.
+
+All 368 responses to PUT and all 368 responses to GET had
+the expected IDs and status 200. In 112 of these exchanges
+the client waited for 100 Continue before sending the body.
+After each of 128 interrupted uploads we checked that the
+previous 4 MiB file was unchanged. All 16 oversized requests
+returned HTTP 413. We verified all 368 files again from the
+running servers and after restarting each one.
+
+### Replacing files from 32 Python clients
+
+The Python client ran 120 trials with 32 writers and 128 KiB
+PUTs. For each comparison we alternated the order of the
+servers and used identical payloads within each pair. Each
+trial made 4,096 PUTs. Each pair used a
+new drive for each build. In total we checked 491,520 PUTs,
+102,547 GETs and 864 final files on reopen. The three
+comparisons repeated the same control binary at different
+times, so its medians can differ.
+
+The table uses the names from the memory tests, omitting
+the `checkwire` prefix in the files. The data for
+[sockbase](journal-alloc-writers-httpframecheckwiresockbase.csv),
+[sockwide](journal-alloc-writers-httpframecheckwiresockwide.csv) and
+[sockboth](journal-alloc-writers-httpframecheckwiresockboth.csv)
+include both positions in each pair. We show medians for
+each build and the median change within matched pairs.
+For the reader cases, all clients used the same path.
+
+| Candidate | Chunk KiB | Paths | Median PUT/s | Throughput change | Faster | PUT p99 ms | p99 change | Lower | GET/s change | GET p99 change |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sockbase` | 16 | One | 4,427 → 4,982 | +3.40% | 4/4 | 11.68 → 9.90 | −14.44% | 3/4 | — | — |
+| `sockbase` | 16 | One + 4 readers | 3,352 → 3,589 | +4.68% | 4/4 | 15.72 → 13.41 | −18.22% | 3/4 | +2.54% | −0.68% |
+| `sockbase` | 64 | One | 5,232 → 5,581 | +9.01% | 3/4 | 9.16 → 7.70 | −12.29% | 4/4 | — | — |
+| `sockbase` | 64 | One + 4 readers | 4,613 → 4,664 | +3.07% | 3/4 | 14.34 → 12.79 | −14.65% | 3/4 | −0.46% | +5.86% |
+| `sockbase` | 64 | Separate | 6,543 → 6,254 | −2.59% | 1/4 | 12.81 → 13.98 | +9.23% | 1/4 | — | — |
+| `sockwide` | 16 | One | 4,100 → 4,333 | +3.02% | 3/4 | 12.46 → 12.32 | −8.08% | 2/4 | — | — |
+| `sockwide` | 16 | One + 4 readers | 3,479 → 3,462 | +0.36% | 2/4 | 15.39 → 13.44 | −10.89% | 3/4 | −2.04% | +11.03% |
+| `sockwide` | 64 | One | 5,332 → 5,921 | +1.67% | 2/4 | 10.06 → 8.80 | −8.88% | 3/4 | — | — |
+| `sockwide` | 64 | One + 4 readers | 5,791 → 6,347 | +5.97% | 4/4 | 13.10 → 10.13 | −18.75% | 4/4 | +10.43% | −14.20% |
+| `sockwide` | 64 | Separate | 7,015 → 7,637 | +8.36% | 2/4 | 10.76 → 10.95 | +4.27% | 2/4 | — | — |
+| `sockboth` | 16 | One | 4,156 → 4,355 | +2.33% | 2/4 | 15.12 → 12.92 | −0.95% | 2/4 | — | — |
+| `sockboth` | 16 | One + 4 readers | 3,409 → 3,456 | +3.36% | 3/4 | 17.16 → 21.04 | +12.61% | 1/4 | −2.41% | +5.34% |
+| `sockboth` | 64 | One | 5,268 → 5,363 | +3.85% | 3/4 | 11.13 → 9.58 | −18.96% | 3/4 | — | — |
+| `sockboth` | 64 | One + 4 readers | 4,732 → 4,997 | +11.66% | 4/4 | 13.03 → 10.10 | −23.33% | 3/4 | +0.90% | −4.77% |
+| `sockboth` | 64 | Separate | 6,361 → 6,802 | +1.72% | 2/4 | 13.46 → 13.48 | +1.30% | 2/4 | — | — |
+
+The smaller read window by itself improved the rate in all
+eight comparisons on one file with 16 KiB chunks, counting
+four with and four without readers. With 64 KiB chunks and
+separate files, that same build lost three of four pairs and
+the median paired PUT p99 rose 9.23%. Four readers sharing
+one file also changed the result. With 64 KiB chunks, the
+larger read window increased GET throughput by 10.43% and
+reduced GET p99 by 14.20% in the median pair.
+
+### Shared-file replacements from the Rust client
+
+All builds used the same uncapped journal configuration with
+paired checkpoints, a 64 KiB reuse threshold and a 12-entry
+cache of up to 768 KiB. Each run used 2,048 replacements of
+one file. We checked the payload seed, client digest and
+settings within each round, and checked the server digests
+against the Python runs. Each build appeared in each position
+twice. The paced cases target 2,000 PUTs/s across 32 writers.
+
+The [192 release trials](journal-alloc-hot-httpframehot.csv) used the
+same Rust client, 32 writers and 128 KiB per PUT. In 8 rounds
+per case, we checked 393,216 PUTs, 1,015,157 GETs and
+192 files on reopen. The [host samples](journal-alloc-hot-httpframehot-host.csv)
+showed a one-minute load average ranging from 8.67 to 13.83.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Chunks | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0 | Open | fullgrace | 5,418 | 8.89 | — | — | 5,418 |
+| 16 KiB | 0 | Open | sockbase | 5,832 | 7.75 | — | — | 5,832 |
+| 16 KiB | 0 | Open | sockwide | 5,570 | 8.27 | — | — | 5,570 |
+| 16 KiB | 0 | Open | sockboth | 5,787 | 9.47 | — | — | 5,787 |
+| 16 KiB | 4 | Open | fullgrace | 3,933 | 11.61 | 6,002 | 1.55 | 9,934 |
+| 16 KiB | 4 | Open | sockbase | 4,312 | 11.20 | 6,643 | 1.38 | 10,782 |
+| 16 KiB | 4 | Open | sockwide | 3,909 | 12.13 | 6,060 | 1.66 | 9,934 |
+| 16 KiB | 4 | Open | sockboth | 3,954 | 14.08 | 6,090 | 1.56 | 9,922 |
+| 16 KiB | 4 | 2,000 | fullgrace | 1,999 | 3.47 | 5,393 | 2.01 | 7,391 |
+| 16 KiB | 4 | 2,000 | sockbase | 1,997 | 3.62 | 5,346 | 2.16 | 7,342 |
+| 16 KiB | 4 | 2,000 | sockwide | 1,999 | 3.30 | 5,438 | 2.03 | 7,436 |
+| 16 KiB | 4 | 2,000 | sockboth | 1,998 | 3.95 | 5,349 | 1.83 | 7,346 |
+| 64 KiB | 0 | Open | fullgrace | 6,360 | 7.02 | — | — | 6,360 |
+| 64 KiB | 0 | Open | sockbase | 6,142 | 6.38 | — | — | 6,142 |
+| 64 KiB | 0 | Open | sockwide | 6,728 | 6.15 | — | — | 6,728 |
+| 64 KiB | 0 | Open | sockboth | 6,154 | 7.41 | — | — | 6,154 |
+| 64 KiB | 4 | Open | fullgrace | 5,252 | 10.93 | 12,691 | 1.14 | 17,848 |
+| 64 KiB | 4 | Open | sockbase | 5,458 | 8.93 | 14,644 | 0.63 | 20,280 |
+| 64 KiB | 4 | Open | sockwide | 5,443 | 11.00 | 11,654 | 1.17 | 16,990 |
+| 64 KiB | 4 | Open | sockboth | 5,291 | 11.67 | 11,653 | 1.33 | 17,433 |
+| 64 KiB | 4 | 2,000 | fullgrace | 1,997 | 10.16 | 14,509 | 1.44 | 16,371 |
+| 64 KiB | 4 | 2,000 | sockbase | 1,997 | 3.32 | 15,718 | 1.22 | 17,663 |
+| 64 KiB | 4 | 2,000 | sockwide | 1,994 | 7.48 | 11,392 | 1.37 | 13,130 |
+| 64 KiB | 4 | 2,000 | sockboth | 1,895 | 42.28 | 14,982 | 1.32 | 16,643 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | sockbase | +7.26% (7/8) | −14.57% (6/8) | — | — |
+| 16 | 0 | Open | sockwide | +2.63% (6/8) | +6.72% (3/8) | — | — |
+| 16 | 0 | Open | sockboth | +2.61% (5/8) | −5.47% (5/8) | — | — |
+| 16 | 4 | Open | sockbase | +3.59% (6/8) | +9.08% (2/8) | +4.29% (5/8) | −3.28% (5/8) |
+| 16 | 4 | Open | sockwide | −0.89% (3/8) | +2.19% (1/8) | −1.37% (3/8) | +2.32% (3/8) |
+| 16 | 4 | Open | sockboth | −0.01% (4/8) | −0.76% (4/8) | +1.08% (5/8) | −2.12% (5/8) |
+| 16 | 4 | 2000 | sockbase | −0.05% (2/8) | +3.78% (3/8) | −0.67% (4/8) | +2.39% (1/8) |
+| 16 | 4 | 2000 | sockwide | +0.01% (6/8) | −7.01% (5/8) | +0.02% (4/8) | −0.47% (4/8) |
+| 16 | 4 | 2000 | sockboth | 0.00% (4/8) | −0.35% (4/8) | −1.97% (3/8) | −0.96% (4/8) |
+| 64 | 0 | Open | sockbase | +4.47% (5/8) | −9.01% (6/8) | — | — |
+| 64 | 0 | Open | sockwide | +3.92% (5/8) | −7.79% (5/8) | — | — |
+| 64 | 0 | Open | sockboth | +0.60% (5/8) | +3.83% (4/8) | — | — |
+| 64 | 4 | Open | sockbase | +4.15% (6/8) | −9.46% (6/8) | −3.19% (3/8) | +3.58% (3/8) |
+| 64 | 4 | Open | sockwide | +0.98% (6/8) | −1.94% (5/8) | +0.04% (4/8) | +0.60% (4/8) |
+| 64 | 4 | Open | sockboth | −3.21% (4/8) | +5.46% (3/8) | −2.43% (3/8) | −1.09% (5/8) |
+| 64 | 4 | 2000 | sockbase | +0.01% (4/8) | −15.18% (6/8) | +0.59% (6/8) | −12.76% (5/8) |
+| 64 | 4 | 2000 | sockwide | −0.21% (1/8) | +52.14% (3/8) | −7.48% (1/8) | +6.28% (2/8) |
+| 64 | 4 | 2000 | sockboth | −2.47% (2/8) | +31.21% (4/8) | −1.37% (3/8) | +6.16% (4/8) |
+
+With no readers, the 32,767-byte limit reduced PUT p99 in
+six of eight pairs at each chunk size. With four readers
+and no pacing, the result depended on chunk size. At 64 KiB
+the median paired PUT p99 fell 9.46% while GET p99 rose
+3.58%. At 16 KiB PUT p99 rose 9.08%, unlike the Python runs.
+Only two of eight pairs had a lower PUT p99 at 16 KiB even
+though the two unpaired medians were 11.61 and 11.20 ms.
+The wider limit fared worse with pacing at 64 KiB. Its
+median paired PUT p99 rose 52.14%.
+
+### Mixed requests with the receive limits
+
+The 32-writer tests used just one drive per run. To measure
+the same binaries with independent clients, we restored the
+2 MiB journal limit and ran a fresh fleet for every trial.
+All clients used the same load generator. The three candidate
+names below include the test prefix.
+
+The [32 release trials](journal-alloc-httpframe-mixed.csv) and
+[client checks](journal-alloc-httpframe-clients.csv) covered 3,456,000 requests,
+32,000 drive reopens and 192,000 cross-drive denials.
+Each of 1,000 clients issued 36 cycles on its own drive with
+eight rotating paths and the 70/20/10 mix of 4, 16 and 128 KiB
+payloads. The slowest client completed at least 28 requests
+in the first two seconds. The one-minute [host load](journal-alloc-httpframe-mixed-host.csv)
+ranged from 3.77 to 17.39. We also recorded
+[pre-run counters](journal-alloc-httpframe-mixed-pre.csv) for 31 trials.
+
+Rows in the first table are medians. The second reports
+median paired changes from `fullgrace`. Counts in parentheses
+show faster rates, lower p99 or lower sampled peak RSS.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 34,349 | 33,118 | 27,560 | 84.95 | 92.41 / 22.91 / 74.18 | 305.25 | 31 |
+| `checkwiresockbase` | 31,716 | 32,928 | 25,449 | 101.24 | 108.75 / 24.80 / 99.73 | 289.96 | 30 |
+| `checkwiresockwide` | 34,911 | 35,848 | 27,613 | 82.88 | 88.49 / 25.79 / 79.01 | 299.33 | 28 |
+| `checkwiresockboth` | 30,409 | 30,054 | 23,644 | 92.18 | 104.03 / 21.57 / 90.09 | 286.29 | 31 |
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `checkwiresockbase` | +2.77% (5/8) | +4.04% (5/8) | +0.90% (4/8) | +5.71% (3/8) | +3.51% (3/8) | −2.25% (4/8) | −1.69% (4/8) | −5.12% (7/8) |
+| `checkwiresockwide` | +3.86% (4/8) | +10.59% (7/8) | +3.11% (4/8) | −2.51% (5/8) | +0.61% (4/8) | −3.20% (5/8) | −8.64% (5/8) | −1.21% (5/8) |
+| `checkwiresockboth` | −1.40% (2/8) | −1.52% (3/8) | −1.78% (2/8) | −4.61% (5/8) | −5.85% (5/8) | −7.62% (7/8) | −3.15% (5/8) | −4.80% (7/8) |
+
+The 32,767-byte limit alone lowered sampled peak RSS in seven
+of eight pairs. It increased paired p99 by 5.71%. Releasing
+headers earlier as well reduced throughput in six pairs. The
+65,535-byte limit had the highest median rate. It also gained
+10.59% over the first two seconds in the median pair. Across
+whole runs it won just four pairs, with changes ranging from
+−23.52% to +37.18%. We kept this variation in the results
+and compared the wider limit directly to the original server.

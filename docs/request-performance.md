@@ -1,5 +1,16 @@
 # Request performance and reliability
 
+In [six rounds on 1,000 private drives](benchmarks/mixed-drives-20261214/README.md#testing-the-wider-http-receive-window-against-the-original)
+the local journal with an experimental HTTP/1 read limit
+delivered **37,801 HTTP operations/s**, or **36.19×**
+the original defaults. It cleared 25× in both the full test
+and the first two seconds in five of six rounds. All 6,000
+matched drive completions cleared 25×. Median p99
+fell from 4,280 to 64 ms. The
+[comparison with the same storage code](benchmarks/mixed-drives-20261214/allocation-checks.md#mixed-requests-with-the-receive-limits)
+found a much smaller change from the read limit itself.
+It improved throughput in four of eight pairs.
+
 In a [36-cycle repeat](benchmarks/mixed-drives-20261214/README.md#repeating-the-36-cycle-test-after-the-reader-retry)
 with the HTTP and storage changes through `8c494ffa`, the local
 journal delivered **23,246 HTTP operations/s**, or **15.05×**
@@ -17,8 +28,8 @@ show where the improvement fell short of 25×.
 Each client issued equal numbers of PUTs, verified GETs and
 DELETEs on eight rotating paths. The test checked access denials
 across drives and reopened every drive in a new server process.
-The table includes the repeat and [four earlier sessions](#local-journals-on-1000-drives).
-All five used the same original executable and the same workload.
+The table includes these two repeats and [four earlier sessions](#local-journals-on-1000-drives).
+All six used the same original executable and the same workload.
 
 | Updated build | Replies per run | Original defaults | Updated SQLite WAL | Updated local journal | Journal gain | Lowest paired gain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -31,6 +42,7 @@ All five used the same original executable and the same workload.
 | `journalhandover`, C | 108,000 | 1,006/s | 14,238/s | 34,555/s | **34.36×** | 22.57× |
 | `journalhandover`, C | 648,000 | 1,074/s | 10,748/s | 34,735/s | **32.33×** | 28.24× |
 | `fullgrace`, C | 108,000 | 1,545/s | 6,751/s | 23,246/s | **15.05×** | 14.68× |
+| `checkwiresockwide`, C | 108,000 | 1,045/s | 5,500/s | 37,801/s | **36.19×** | 32.40× |
 
 **Setting C** requests page reuse after 64 KiB and uses a 768 KiB
 cache per drive. **Setting A** waits for 256 KiB and uses a 1 MiB
