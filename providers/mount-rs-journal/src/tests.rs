@@ -275,7 +275,7 @@ async fn content_validation_cannot_skip_structural_errors_or_reject_a_chmod() {
         assert_eq!(m.load().await.unwrap().revision, 1);
     }
     m.publish(1, &lease, ns.clone()).await.unwrap();
-    // A valid permission change needs the full validator.
+    // A valid permission change must still publish.
     ns.nodes.get_mut(&2).unwrap().stats.mode ^= 0o200;
     m.publish(2, &lease, ns.clone()).await.unwrap();
     m.release_writer(&lease).await.unwrap();

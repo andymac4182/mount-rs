@@ -371,6 +371,98 @@ operations. This changes the work, and the two sets also ran at
 different times. Do not subtract their latency values to estimate
 the cost of a single read.
 
+### Locating the delay with 32 writers
+
+Use `--breakdown` to split each replacement into open, write, close
+and rename. This uses three additional clock reads and collects samples
+in the client. Keep a separate run without it for throughput. For
+example, hold total replacements at 256 on each fresh mount while
+changing writer count. Set `baseline` to the previous release executable
+or omit the two `--baseline` arguments for a single build.
+
+```sh
+for n in 1 8 32
+do
+    "$py" scripts/bench-fuse-replace.py --binary "$binary" \
+        --baseline "$baseline" --drivers local memory journal --readers 0 --repeat 6 \
+        --writers "$n" --steps "$((256 / n))" --breakdown \
+        --out "$lab/stages-$n"
+done
+for layout in files directories
+do
+    "$py" scripts/bench-fuse-replace.py --binary "$binary" \
+        --baseline "$baseline" --drivers local memory journal --readers 0 --repeat 6 \
+        --writers 32 --steps 8 --layout "$layout" --breakdown \
+        --out "$lab/stages-$layout"
+done
+```
+
+The default `shared` layout replaces one destination. `files` replaces a
+different destination per writer in the same directory. `directories`
+puts each writer's temporary and destination in its own directory.
+For the last two layouts use `--readers 0`. The probe checks the exact
+last payload of every writer and the resulting directory contents.
+Each test uses a single filesystem. Separate directories share the
+mount's session and storage.
+
+Each run directory contains `stages.csv` when requested. `start_ns` is
+relative to the release of the start barrier. Each row's four durations
+sum to `total_ns`. For a slow replacement, inspect that row's durations.
+Adding four independent p99s would mix different writes. All durations
+include scheduling and queueing visible to the client. Writeback can
+move work from one call to another, including close.
+
+The [180 trial summaries](benchmarks/prism-stages.csv) compare
+`77c9b19b` with the build containing the journal validation change
+on the same Debian guest. The table shows the newer build. Both
+builds passed final contents and listing checks in all trials.
+Each cell is the median of six runs. In flight is the sum of the
+replacement durations divided by wall time between barriers. For each
+run, divide the sum of a stage's durations by the sum of replacement
+durations to get its share. These separate medians need not add to 100%.
+The `tail_*` columns give means for the **same rows** at or above that
+run's p99, just three rows per run here.
+
+| Target | Writers | Layout | Replacements/s | p99 (ms) | In flight | Open | Write | Close | Rename |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| journal | 1 | shared | 888.4 | 2.03 | 1.0 | 18.6% | 48.8% | 12.6% | 20.2% |
+| journal | 8 | shared | 860.4 | 14.89 | 7.9 | 45.6% | 6.4% | 1.9% | 46.1% |
+| journal | 32 | shared | 556.2 | 80.29 | 31.4 | 48.0% | 1.4% | 0.4% | 50.2% |
+| journal | 32 | files | 569.2 | 71.36 | 31.5 | 48.7% | 1.4% | 0.4% | 49.6% |
+| journal | 32 | directories | 625.4 | 59.32 | 31.5 | 30.9% | 23.0% | 19.5% | 26.4% |
+| memory | 1 | shared | 3,253 | 0.44 | 1.0 | 36.8% | 12.5% | 12.7% | 37.9% |
+| memory | 8 | shared | 3,945 | 2.68 | 7.9 | 49.0% | 2.3% | 2.3% | 46.3% |
+| memory | 32 | shared | 4,016 | 9.50 | 30.3 | 47.8% | 0.7% | 0.6% | 50.9% |
+| memory | 32 | files | 4,066 | 9.16 | 30.1 | 47.7% | 0.6% | 0.6% | 51.0% |
+| memory | 32 | directories | 20,109 | 3.91 | 26.5 | 37.4% | 14.3% | 13.3% | 34.9% |
+| ext4 | 1 | shared | 17,671 | 0.19 | 1.0 | 31.8% | 5.5% | 2.0% | 58.9% |
+| ext4 | 8 | shared | 18,516 | 1.83 | 7.0 | 54.6% | 2.8% | 1.4% | 41.7% |
+| ext4 | 32 | shared | 14,011 | 6.44 | 24.2 | 52.7% | 3.1% | 2.1% | 41.0% |
+| ext4 | 32 | files | 20,295 | 4.49 | 24.9 | 43.3% | 6.8% | 4.2% | 43.9% |
+| ext4 | 32 | directories | 21,786 | 3.68 | 26.6 | 38.7% | 20.9% | 15.9% | 24.3% |
+
+For the shared journal destination with 32 writers, throughput went
+from 400.7 to 556.2 replacements/s and p99 from 100.36 to 80.29 ms
+across the two builds. This includes all the intervening FUSE and
+journal changes. On the newer build the mean time spent on the write
+rose from 0.55 to 0.79 ms between one and 32 writers. Opening the
+temporary file and renaming it each rose from about 0.2 ms to over
+27 ms. Most of the extra time was in these two calls, including on the
+slowest replacements.
+
+Changing only the destination name helped little on either FUSE mount.
+Giving each writer its own parent directory improved the median rate by
+5.0× in memory and 1.12× on the journal, relative to the shared name.
+[Linux 6.12 takes an exclusive parent directory lock](https://docs.kernel.org/6.12/filesystems/directory-locking.html)
+for creation and same-directory rename. The
+[mount loop](../transports/mount-rs-fuse/src/mount.rs) can run positional
+reads concurrently but awaits each of these mutations in order. Each
+journal mount also shares one writer and its sync costs. The directory
+experiment changes both the tree shape and which parent locks contend.
+It localizes the delay without measuring time held or waiting on any
+individual lock. For independent drives, measure separate mounts or
+use the HTTP test.
+
 ## Isolating FUSE rename costs
 
 Repeated edits to a temporary file exercise the FUSE session's path index.
@@ -600,6 +692,93 @@ Allocation and reallocation calls fell from about 90,247 to 82,750.
 The sampled live peak stayed near 1.44 MB. The memory drive requested
 3.56 → 3.43 MB, with a peak near 1.25 MB on both builds. The total
 requested over a trial includes buffers that have already been freed.
+
+## Validating a journal edit
+
+On a previously validated volume, changing a name in one directory
+used to validate the other directories too. The journal can now
+[check a small file edit](../providers/mount-rs-journal/src/metadata/validation.rs)
+by inspecting the changed nodes, verifying the affected directory
+entries and balancing the change in each file's link count. This
+includes open files whose last name has been removed. A changed directory
+hierarchy, an edit outside the supported shape or an uncertain result
+triggers a full check. Initial publication, recovery and the block
+reference checks retain their previous validation rules.
+
+Run the validation measurement separately from PRISM on a quiet machine.
+
+```sh
+./scripts/cargo-shared test --release --locked -p mount-rs-journal --lib \
+    measure_file_edits -- --ignored --nocapture
+```
+
+The [four alternating pairs](benchmarks/prism-validation.csv) time just
+the validation of a namespace after adding one regular file. The number
+of files is the count on the volume before the edit. The wide parent
+(inode 1) contains all but one file and a subdirectory. The small parent
+(inode 3) is that subdirectory, containing one file. Each cell is the
+median time per validation across four batches, in microseconds.
+The benchmark excludes tree construction, encoding, disk sync, scheduling
+of the mount and client calls.
+
+| Files | Full check, wide parent | Updated, wide parent | Full check, small parent | Updated, small parent |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 0.663 | 0.089 | 0.629 | 0.067 |
+| 1,000 | 200.107 | 5.573 | 198.045 | 0.325 |
+| 8,192 | 2,014.510 | 27.365 | 2,121.391 | 0.385 |
+| 32,000 | 10,378.788 | 204.463 | 10,968.321 | 0.519 |
+
+A wide directory still costs more to validate. The journal checks the
+surviving names in order and checks that any appended name is unique.
+This table cannot establish an end-to-end speedup.
+
+### What changed on a mounted drive
+
+The [allocation trials](benchmarks/prism-validation-allocations.csv)
+compare the quiet build `346db8c0` and the validation change with the
+same instrumentation. Across four pairs, the median requested for
+256 journal replacements fell from 12.706 to 11.870 MB. The sampled
+live peak stayed near 1.44 MB. PRISM smoke fell from 11.926 to
+11.192 MB. Journal reads and overwrites used the same requested bytes
+on both builds.
+
+On the new build, 75 two-process and 15 four-process PRISM coordination
+tests passed. Across the four FUSE drivers we observed 3,354 one-reader
+and 49,281 three-reader checks of complete file versions with zero
+violations. Twelve phases had degraded timing. A separate syscall
+trace matched every count in the updated column of the
+[create probe](benchmarks/prism-create-sync.csv).
+
+The following 32-writer timings are from six alternating pairs with
+the same two revisions, without allocation counters or tracing. Each
+trial ran 1,024 replacements [with four readers](benchmarks/prism-vld-busy.csv)
+or [without readers](benchmarks/prism-vld-solo.csv). Each build and
+reader count used a new mount. Ext4 is the unchanged local control.
+
+| Target | Readers | Replacements/s | p99 (ms) | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| journal | 4 | 383.3 → 391.4 | 114.9 → 108.0 | 3/6 |
+| ext4 | 4 | 14,684 → 14,591 | 6.3 → 6.3 | 2/6 |
+| journal | 0 | 581.1 → 535.5 | 79.2 → 92.6 | 1/6 |
+| ext4 | 0 | 15,724 → 15,860 | 8.5 → 8.9 | 3/6 |
+
+With readers, all 36,740 journal reads before and 36,282 after
+returned complete files. The journal's median rate rose slightly
+with readers, but fell in five of six pairs without readers. Even
+with 32 writers this test has only one live name, one temporary per
+writer and any previously opened versions still being read.
+
+
+In a [longer test](benchmarks/prism-vld-more.csv) without readers we
+ran ten alternating pairs with 128 steps per writer. Both builds passed
+40,960 replacements on each target. On the journal the median rate rose
+from 554.2 to 569.5 replacements/s, p99 fell from 117.2 to 110.9 ms and
+six pairs got faster. The two slowest runs on the new build fell to
+351.6 and 433.2 replacements/s. Dividing **all** replacements by total
+elapsed time across the ten runs gives 554.6 before and 525.5 after.
+Ext4's median moved from 14,708 to 14,586 replacements/s. These tests
+support lower validation cost and fewer requested bytes. They leave
+throughput on a small, busy directory unresolved.
 
 ## Testing a shared filesystem
 

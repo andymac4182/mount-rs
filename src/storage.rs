@@ -716,7 +716,8 @@ mod verification {
     }
 }
 
-fn validate_entry_name(name: &str) -> Result<()> {
+/// Check one component using the namespace validator's naming rules.
+pub fn validate_entry_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
         return Err(invalid_namespace("invalid directory entry name"));
     }

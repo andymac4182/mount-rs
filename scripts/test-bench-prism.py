@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -332,6 +333,74 @@ class ParallelReplaceTests(unittest.TestCase):
             self.assertEqual(metrics["whole_reads"], 0)
             self.assertEqual(metrics["violations"], 0, events)
             self.assertIn((Path(tmp) / "live").read_bytes(), [WRITERS["payload"](i) for i in (8, 16)])
+
+    def test_breakdown_reconstructs_the_same_writer_latencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spans = []
+            metrics, events = WRITERS["exercise"](Path(tmp), 3, 40, 0, spans=spans)
+        self.assertEqual(metrics["violations"], 0, events)
+        self.assertEqual(len(spans), 120)
+        self.assertEqual(len(spans), metrics["writes"])
+        last = [0, 0, 0]
+        totals = []
+        for i, (writer, step, start, opened, written, closed, renamed, total) in enumerate(spans):
+            self.assertEqual((writer, step), divmod(i, 40))
+            self.assertGreaterEqual(start, last[writer])
+            self.assertGreaterEqual(min(opened, written, closed, renamed), 0)
+            self.assertEqual(opened + written + closed + renamed, total)
+            last[writer] = start + total
+            self.assertLessEqual(last[writer], metrics["elapsed_ns"])
+            totals.append(total)
+        totals.sort()
+        self.assertEqual(metrics["p50_ns"], (totals[59] + totals[60]) / 2)
+        self.assertEqual(metrics["p99_ns"], totals[118])
+        self.assertEqual(metrics["max_ns"], totals[-1])
+
+    def test_each_separate_destination_has_its_own_final_payload(self):
+        for layout in ("files", "directories"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp)
+                existing = target / "live"
+                existing.write_bytes(b"keep")
+                metrics, events = WRITERS["exercise"](target, 4, 8, 0, layout=layout)
+                self.assertEqual(metrics["violations"], 0, events)
+                self.assertEqual(metrics["writes"], 32)
+                self.assertEqual(existing.read_bytes(), b"keep")
+                for i in range(4):
+                    dest = target / f"live-{i}" if layout == "files" else target / f"dir-{i}" / "live"
+                    self.assertEqual(dest.read_bytes(), WRITERS["payload"]((i + 1) * 8))
+
+    def test_separate_destinations_reject_unrelated_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "shared layout"):
+                WRITERS["exercise"](Path(tmp), 3, 8, 1, layout="directories")
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_writer_csv_layout_and_opt_in_breakdown(self):
+        for layout in ("shared", "files", "directories"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "test"
+                args = ["bench-fuse-replace.py", "--binary", __file__, "--drivers", "local",
+                        "--writers", "2", "--readers", "0", "--steps", "4",
+                        "--repeat", "1", "--out", str(out)]
+                if layout != "shared":
+                    args.extend(["--layout", layout, "--breakdown"])
+                with patch.object(sys, "argv", args), patch.object(sys, "platform", "linux"):
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(WRITERS["main"](), 0)
+                with (out / "writes.csv").open(newline="") as f:
+                    row, = csv.DictReader(f)
+                self.assertEqual(row["layout"], layout)
+                self.assertEqual(row["violations"], "0")
+                path = out / "1-local-current" / "stages.csv"
+                if layout == "shared":
+                    self.assertFalse(path.exists())
+                else:
+                    with path.open(newline="") as f:
+                        spans = list(csv.DictReader(f))
+                    self.assertEqual(len(spans), 8)
+                    self.assertEqual(tuple(spans[0]), WRITERS["STAGES"])
+                    self.assertEqual(max(int(s["total_ns"]) for s in spans), int(row["max_ns"]))
 
     def test_seed_does_not_overwrite_a_file(self):
         with tempfile.TemporaryDirectory() as tmp:

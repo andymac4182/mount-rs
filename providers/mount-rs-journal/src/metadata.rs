@@ -8,7 +8,7 @@ use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{
         BlockId, FencedMetadataFlush, LoadedMetadata, MetadataStore, Namespace, NodeData,
-        WriterLease, records::VolumeRecord, validate_inode_publication,
+        WriterLease,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
+
+mod validation;
 
 fn now() -> Result<u64> {
     let d = SystemTime::now()
@@ -212,22 +214,6 @@ impl JournalMetadata {
     }
 }
 
-/// A content-only commit cannot change name resolution, reachability
-/// or link counts in the already validated revision. Check each changed
-/// file's layout and identity. For every other kind of change use the
-/// full namespace validator, including its directory walks.
-fn validate_update(base: &State, next: &Namespace) -> Result<()> {
-    if let Some(previous) = &base.namespace
-        && VolumeRecord::borrowed(previous) == VolumeRecord::borrowed(next)
-        && previous.nodes.differences(&next.nodes, |inode, old, new| {
-            matches!((old, new), (Some(a), Some(b)) if validate_inode_publication(inode, a, b).is_ok())
-        })
-    {
-        return Ok(());
-    }
-    next.validate()
-}
-
 #[async_trait]
 impl FencedMetadataFlush for JournalMetadata {
     async fn flush_if_current(&self, lease: Arc<WriterLease>) -> Result<bool> {
@@ -344,7 +330,7 @@ impl MetadataStore for JournalMetadata {
                 return Err(FsError::new(ErrorCode::Eagain));
             }
             let revision = expected_revision.checked_add(1).ok_or_else(overflow)?;
-            validate_update(&log.state, &namespace)?;
+            validation::validate_update(log.state.namespace.as_ref(), &namespace)?;
             pack.check_update(log.state.namespace.as_ref(), &namespace)?;
             auth.revision = revision;
             let next = State {
