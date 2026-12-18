@@ -366,8 +366,16 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
             locks.get("contenders") != ranks or locks.get("acquisitions") != count
         ):
             raise ValueError(f"missing SQLite lock measurements in {record['run_id']}")
-        for field in ("wait_p99_ns", "wait_max_ns", "waits_over_1s", "waits_over_10s",
-                      "hold_p99_ns", "hold_max_ns"):
+        if params["share"] == "host":
+            share, fairness, starved = (locks.get(k) for k in ("wait_share", "jain_fairness", "starved"))
+            if (
+                type(starved) is not int or not 0 <= starved <= ranks
+                or type(share) not in (int, float) or not 0 <= share <= 1
+                or (ranks > 1 and (type(fairness) not in (int, float) or not 0 < fairness <= 1 + 1e-12))
+            ):
+                raise ValueError(f"invalid SQLite lock fairness in {record['run_id']}")
+        for field in ("wait_p50_ns", "wait_p99_ns", "wait_max_ns", "waits_over_1s", "waits_over_10s",
+                      "hold_p50_ns", "hold_p99_ns", "hold_max_ns", "wait_share", "jain_fairness", "starved"):
             extra["sqlite_" + field] = locks.get(field)
         sqlite = hazards.get("sqlite") or {}
         if params["share"] == "host" and (
@@ -377,7 +385,7 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
         extra["sqlite_mode"] = f"{params['share']}-{params['journal']}"
         # PRISM omits aggregate reader and retry statistics for private
         # databases with one writer per rank. Preserve missing values.
-        for field in ("busy_retries", "reads", "reader_busy_retries", "read_p99_ns", "wal_bytes_max"):
+        for field in ("busy_retries", "reads", "reader_busy_retries", "read_p99_ns", "read_max_ns", "wal_bytes_max"):
             extra["sqlite_" + field] = sqlite.get(field)
     for p in phases:
         latency = p["latency"] or {}

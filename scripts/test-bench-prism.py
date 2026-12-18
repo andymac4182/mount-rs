@@ -13,8 +13,131 @@ from unittest.mock import patch
 
 
 BENCH = runpy.run_path(str(Path(__file__).with_name("bench-prism.py")))
+COMPARE = runpy.run_path(str(Path(__file__).with_name("compare-prism.py")))
 WRITERS = runpy.run_path(str(Path(__file__).with_name("bench-fuse-replace.py")))
 SYNC = runpy.run_path(str(Path(__file__).with_name("bench-fuse-sync.py")))
+
+
+class ComparisonTests(unittest.TestCase):
+    def report(self, rates=(8, 10, 20, 30)):
+        result = dict(schema="prism.summary/v5", verdict="pass", missing_jobs=[], failed_phases=[],
+                      writeback=[], runs=[], phases=[], cells=[])
+        labels = dict(cell="c", target="$MOUNT_RS_PRISM_JOURNAL", scenario="agent.session",
+                      world_size=1, fs_type="fuse")
+        phase = dict(labels, agents=4, phase="steady", rate_kind="steps")
+        phase["pass"] = None
+        for i, rate in enumerate(rates):
+            run = dict.fromkeys(COMPARE["IDENTITY"])
+            run.update(labels)
+            run.update(job_id=f"j{i}", run_id=f"r{i}", status="ok", wrong_work=False, unsettled=False,
+                       teardown="done", selected=True, source_digest="abc",
+                       params={"agents_per_rank": 4, "duration_s": 60})
+            result["runs"].append(run)
+            result["phases"].append(dict(
+                phase, job_id=f"j{i}", run_id=f"r{i}", repeat=i, ops=1000,
+                ops_per_s=rate, latency_p50_ns=1000, latency_p99_ns=None, latency_max_ns=3_000_000,
+                exhausted_ranks=0, errno_counts={}, timing_quality="good", caveats=[],
+            ))
+        result["cells"].append(dict(
+            phase, repeats=len(rates), defects=[], caveats=[],
+            ops_per_s={"median": sorted(rates)[(len(rates)-1)//2]}, latency_p50_ns={"median": 1000},
+            latency_p99_ns=None, latency_max_ns={"median": 3_000_000},
+        ))
+        return result
+
+    def test_lower_median_and_missing_percentile(self):
+        row, = COMPARE["compare"](self.report(), self.report((15, 90, 1, 70)))
+        self.assertEqual(row["rate_ratio"], 1.5)
+        self.assertEqual(row["before_p50_ms"], 0.001)
+        self.assertEqual(row["after_max_ms"], 3.0)
+        self.assertIsNone(row["after_p99_ms"])
+
+    def test_checked_csv_must_match_the_native_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "report").mkdir()
+            report = self.report((10,))
+            report["phases"][0]["wall_ns"] = 100_000_000_000
+            (root / "report" / "summary.json").write_text(json.dumps(report))
+            row = dict(run_id="r0", phase="steady", driver="journal", source_digest="abc",
+                       fs_type="fuse", scenario="agent.session", ranks=1, trial=1, quality="good",
+                       ops=1000, wall_ns=100_000_000_000, ops_per_s=10,
+                       p50_ns=1000, p99_ns=None, max_ns=3_000_000)
+
+            def read(*rows):
+                with (root / "phases.csv").open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, list(row))
+                    writer.writeheader()
+                    writer.writerows(rows)
+                return COMPARE["read_plan"](root)
+
+            self.assertEqual(read(row), report)
+            for rows in ([], [row, row], [dict(row, ops=1)], [dict(row, p99_ns=10)],
+                         [dict(row, driver="memory")], [dict(row, source_digest="other")]):
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    read(*rows)
+
+    def test_short_trials_have_measurements_but_no_ratio(self):
+        row, = COMPARE["compare"](self.report((1, 2)), self.report((2, 4)))
+        self.assertEqual(row["before_ops_s"], 1)
+        self.assertEqual(row["after_ops_s"], 2)
+        self.assertIsNone(row["rate_ratio"])
+        self.assertEqual(row["before_caveats"], "fewer than 3 repeats")
+
+    def test_caveats_and_degraded_timing_suppress_ratios(self):
+        old, new = self.report(), self.report()
+        old["cells"][0]["caveats"] = ["imbalanced"]
+        new["phases"][0]["timing_quality"] = "degraded"
+        row, = COMPARE["compare"](old, new)
+        self.assertIsNone(row["rate_ratio"])
+        self.assertEqual(row["before_caveats"], "imbalanced")
+        self.assertEqual(row["after_caveats"], "degraded timing")
+        new = self.report()
+        new["phases"][1]["caveats"] = ["imbalanced"]
+        row, = COMPARE["compare"](self.report(), new)
+        self.assertIsNone(row["rate_ratio"])
+        self.assertEqual(row["after_caveats"], "imbalanced")
+
+    def test_partial_percentiles_and_startup(self):
+        old, new = self.report(), self.report()
+        for report in (old, new):
+            for row in report["cells"] + report["phases"]:
+                row["phase"] = "startup"
+        new["phases"][0]["latency_p99_ns"] = 2000
+        new["cells"][0]["latency_p99_ns"] = {"median": 2000}
+        row, = COMPARE["compare"](old, new)
+        self.assertIsNone(row["after_p99_ms"])
+        self.assertIsNone(row["rate_ratio"])
+        self.assertEqual(row["after_max_ms"], 3)
+
+    def test_unmatched_jobs_or_workloads_are_rejected(self):
+        for key, change in (("params", {"agents_per_rank": 8, "duration_s": 60}),
+                            ("source_digest", "different"), ("mount_options", {"ro": ""})):
+            new = self.report()
+            new["runs"][1][key] = change
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                COMPARE["compare"](self.report(), new)
+        with self.assertRaises(ValueError):
+            COMPARE["compare"](self.report(), self.report((10,)))
+
+    def test_incomplete_or_inconsistent_evidence_is_rejected(self):
+        for group, key, value in (
+            ("runs", "run_id", ""), ("runs", "job_id", "j0"), ("runs", "status", "error"), ("runs", "wrong_work", True),
+            ("phases", "ops_per_s", 0), ("phases", "ops", True), ("phases", "pass", False),
+            ("phases", "fs_type", "ext4"), ("phases", "rate_kind", "different"),
+            ("phases", "repeat", 0), ("phases", "exhausted_ranks", 1),
+            ("phases", "errno_counts", {"EIO": 1}), ("phases", "ops_per_s", float("nan")),
+            ("cells", "pass", False), ("cells", "ops_per_s", {"median": 20}), ("cells", "defects", ["incomplete"]),
+        ):
+            new = self.report()
+            new[group][-1][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                COMPARE["compare"](self.report(), new)
+        for group in ("runs", "phases", "cells"):
+            new = self.report()
+            new[group].pop()
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                COMPARE["compare"](self.report(), new)
 
 
 class PrismTests(unittest.TestCase):
@@ -243,7 +366,7 @@ class PrismTests(unittest.TestCase):
         phase = self.record["phases"][0]
         expected = dict(writers=2, readers=2, reads=4, busy_retries=0)
         locks = dict(contenders=2, acquisitions=8, wait_max_ns=1000, hold_max_ns=87,
-                     waits_over_1s=0, waits_over_10s=0)
+                     waits_over_1s=0, waits_over_10s=0, wait_share=0.875, jain_fairness=0.8, starved=1)
         writers = [dict(rank=i, ops=4) for i in range(2)]
         first = dict(n=2, p50_ns=23, max_ns=1027)
         phase.update(name="txn", hazards=dict(sqlite=expected, lock_wait=locks),
@@ -259,6 +382,9 @@ class PrismTests(unittest.TestCase):
         self.assertEqual((row["sqlite_first_p50_ns"], row["sqlite_first_max_ns"]), (23, 1027))
         self.assertEqual((row["sqlite_wait_max_ns"], row["sqlite_hold_max_ns"]), (1000, 87))
         self.assertEqual(row["sqlite_waits_over_1s"], 0)
+        self.assertEqual(row["sqlite_wait_share"], 0.875)
+        self.assertEqual(row["sqlite_jain_fairness"], 0.8)
+        self.assertEqual(row["sqlite_starved"], 1)
         for change in [
             dict(ops=7), dict(ops=9), dict(name="different"), dict(hazards=None),
             dict(per_rank=None), dict(per_rank=writers[:1]), dict(per_rank=writers[:1] * 2),
@@ -267,6 +393,9 @@ class PrismTests(unittest.TestCase):
             dict(hazards={"sqlite": expected}),
             dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, acquisitions=7))),
             dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, contenders=1))),
+            dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, starved=3))),
+            dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, jain_fairness=None))),
+            dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, wait_share=float("nan")))),
             dict(hazards=dict(lock_wait=locks, sqlite=dict(expected, reads=0))),
             dict(hazards=dict(lock_wait=locks, sqlite=dict(expected, readers=1))),
             dict(hazards=dict(lock_wait=locks, sqlite=dict(expected, writers=1))),
@@ -282,6 +411,9 @@ class PrismTests(unittest.TestCase):
         self.assertEqual((row["sqlite_min_commits"], row["sqlite_max_commits"]), (2, 4))
         self.assertIsNone(row["sqlite_wait_max_ns"])
         self.assertIsNone(row["sqlite_hold_max_ns"])
+        self.assertIsNone(row["sqlite_starved"])
+        self.assertIsNone(row["sqlite_wait_share"])
+        self.assertIsNone(row["sqlite_jain_fairness"])
         self.assertIsNone(row["sqlite_busy_retries"])
         self.assertIsNone(row["sqlite_reads"])
         self.record["phases"][0]["exhausted_ranks"] = 1

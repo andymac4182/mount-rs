@@ -236,9 +236,19 @@ handler before it returns control to the benchmark.
 | --- | --- |
 | `sqlite_min_commits`, `sqlite_max_commits` | Fewest and most commits by a single writer. For fixed work both must equal the requested transaction count. |
 | `sqlite_first_p50_ns`, `sqlite_first_max_ns` | Median and slowest first transaction across ranks. Compare with the whole run's p99. |
-| `sqlite_wait_p99_ns`, `sqlite_wait_max_ns` | Time from transaction start through successful `BEGIN IMMEDIATE`, including any retries. |
-| `sqlite_hold_p99_ns`, `sqlite_hold_max_ns` | Time after acquiring the lock through the update, insert and commit. |
+| `sqlite_wait_p50_ns`, `sqlite_wait_p99_ns`, `sqlite_wait_max_ns` | Time from transaction start through successful `BEGIN IMMEDIATE`, including any retries. |
+| `sqlite_hold_p50_ns`, `sqlite_hold_p99_ns`, `sqlite_hold_max_ns` | Time after acquiring the lock through the update, insert and commit. |
 | `sqlite_waits_over_1s`, `sqlite_waits_over_10s` | Counts of long acquisitions, even when the overall p99 is short. |
+| `sqlite_wait_share` | Sum of lock wait times divided by the sum of wait and hold times. Concurrent writers can wait at the same time. |
+| `sqlite_starved` | Number of writers whose longest single wait took at least half their own measurement window. Even a writer that finishes all its commits can count here. |
+| `sqlite_jain_fairness` | Jain's index of acquisitions per second across writers. One means equal rates. Blank for a single writer. |
+
+[PRISM calculates these statistics](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/coord.py#L3273-L3330)
+from each writer's time through its last transaction. On fixed work,
+compare the first transaction and the longest wait with the lock hold
+time. In a timed run, also compare the minimum and maximum commits.
+An individual writer can spend most of a run waiting even if the
+aggregate rate is high and the typical transaction is quick.
 
 With one session per rank, PRISM reports the lock breakdown only for
 the shared database. The wait and hold maxima can come from different
@@ -283,6 +293,47 @@ allocations. Without evidence that the CPU allocation held for the
 entire phase, the sweep cannot establish a scaling limit.
 
 ## Reading the results
+
+### Compare two release builds
+
+Save the first release binary before building the second. Set
+`old_binary` to that saved executable and `binary` to the new one.
+Use the same guest, mount configuration, disks and cache conditions.
+Record the Git revisions and keep each launcher's `manifest.json` for
+the binary hash. For example, from the checkout containing both scripts
+run the following after the Linux setup above.
+
+```sh
+for variant in before after; do
+    exe="$old_binary"
+    if [ "$variant" = after ]; then exe="$binary"; fi
+    "$py" scripts/bench-prism.py --binary "$exe" --out "$lab/$variant" \
+        --native-plan --profile pages --drivers local memory journal --repeat 5
+done
+"$py" scripts/compare-prism.py "$lab/before" "$lab/after" > "$lab/comparison.csv"
+cat "$lab/comparison.csv"
+```
+
+The [comparison script](../scripts/compare-prism.py) checks each
+`report/summary.json` against the launcher's `phases.csv`. A PRISM
+record can exist even if the mount-rs checks failed after it was
+written. The script also checks workload parameters, job coverage,
+mount options and PRISM source, then checks the lower medians against
+the individual phase records. A missing p99 in any repetition leaves
+that column blank. Match `cell` to the native report for the exact workload.
+Rates count completed operations per second, including agent steps or
+commits as appropriate, even if PRISM also displays bytes per second.
+`rate_kind` identifies the unit and latencies are in milliseconds. `rate_ratio` divides the new median rate by the earlier one.
+A ratio needs at least three repeats with no timing or workload caveat.
+Startup always has a blank ratio. Use the time to the last ready agent in the
+`max_ms` columns.
+
+The summaries alone cannot check the identities of the machines, the
+physical disks, or which builds were run. Check those separately.
+Inspect the full reports for variation and run the builds in reverse
+order as well before attributing a small difference to code.
+
+### Inspect one report
 
 The launcher keeps the same PRISM target template for each backend while
 creating a different storage directory and mount for each repetition. This
