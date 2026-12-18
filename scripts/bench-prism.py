@@ -21,7 +21,7 @@ SQLITE_MODES = ("private-wal", "private-delete", "host-wal")
 
 
 def jobs(profile, agents, seconds, iterations, think_scale=0.1, *,
-         ranks=(1,), sqlite_mode="private-wal", transactions=200):
+         ranks=(1,), sqlite_mode="private-wal", transactions=200, git=None):
     """Only translate parameters. PRISM does the IO, timing and verification."""
     if profile == "selfcheck":
         yield "selfcheck", 1, {}
@@ -55,8 +55,9 @@ def jobs(profile, agents, seconds, iterations, think_scale=0.1, *,
         for n in ranks:
             yield "swarm.sqlite", n, params
     elif profile == "git":
-        # The one-rank case of examples/plans/git-clone.yaml.
-        yield "workflow.git_clone", 1, dict(num_files=10000, cache="cold")
+        # Default to the one-rank case of examples/plans/git-clone.yaml.
+        for n in ranks:
+            yield "workflow.git_clone", n, {"num_files": 10000, "cache": "cold", **(git or {})}
     elif profile == "pages":
         # Exercise directory replies and file data separately. A cold
         # buffered read makes one pass so no second pass can hit page cache.
@@ -220,7 +221,7 @@ def native_plan(groups, drivers, repeat, profile):
         # A single matrix keeps all levels of the same sweep together.
         matrix = {}
         fixed = {"ranks": ranks}
-        if scenario == "swarm.sqlite":
+        if scenario in ("swarm.sqlite", "workflow.git_clone"):
             if tasks:
                 continue
             matrix["ranks"] = [n for _, n, _ in groups]
@@ -337,6 +338,22 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
         ):
             raise ValueError(f"incomplete dataset read in {record['run_id']}")
     extra = {}
+    if scenario == "workflow.git_clone":
+        mode = params.get("mode", "clone")
+        events = params.get("events", 5)
+        size = 0 if mode == "status" else params.get("total_bytes", 64 * 1024 * 1024)
+        if len(phases) != 1 or phases[0]["name"] != mode:
+            raise ValueError(f"missing Git {mode} phase in {record['run_id']}")
+        phase = phases[0]
+        child = phase.get("child") or {}
+        if (
+            phase["ops"] != ranks * events or phase["bytes"] != ranks * events * size
+            or child.get("children") != ranks * events or child.get("groups_live") != 0
+        ):
+            raise ValueError(f"incomplete Git {mode} in {record['run_id']}")
+        extra.update(git_files=params.get("num_files", 10000), git_events=events,
+                     git_cache=params["cache"], git_index=params.get("index", "fresh") if mode == "status" else "",
+                     git_tree_bytes=params.get("total_bytes", 64 * 1024 * 1024))
     if scenario == "swarm.sqlite":
         if len(phases) != 1 or phases[0]["name"] != "txn":
             raise ValueError(f"missing SQLite transactions in {record['run_id']}")
@@ -436,7 +453,13 @@ def main():
     parser.add_argument("--agents", type=positive, nargs="+", default=[1], help="agents per rank in session and tools")
     parser.add_argument("--seconds", type=positive,
                         help="steady phase duration. Defaults to 60 for session and tools, fixed work for sqlite")
-    parser.add_argument("--ranks", type=positive, nargs="+", help="writer ranks in sqlite (default 1)")
+    parser.add_argument("--ranks", type=positive, nargs="+", help="processes in sqlite or git (default 1)")
+    parser.add_argument("--git-mode", choices=("clone", "worktree", "status"), help="default clone")
+    parser.add_argument("--git-index", choices=("fresh", "stale"), help="status only (default fresh)")
+    parser.add_argument("--git-files", type=positive, help="files per checkout (default 10000)")
+    parser.add_argument("--git-bytes", type=positive, help="bytes in the Git tree (default 67108864)")
+    parser.add_argument("--git-events", type=positive, help="commands per rank (default 5)")
+    parser.add_argument("--git-cache", choices=("cold", "warm", "as-is"), help="client cache (default cold)")
     parser.add_argument("--sqlite-mode", choices=SQLITE_MODES,
                         help="client database sharing and journal mode (default private-wal)")
     parser.add_argument("--transactions", type=positive, help="commits per sqlite rank (default 200)")
@@ -450,12 +473,21 @@ def main():
         parser.error("PRISM requires Linux mount information")
     if len(set(args.drivers)) != len(args.drivers) or len(set(args.agents)) != len(args.agents):
         parser.error("specify each driver and agent count only once")
-    if args.profile != "sqlite" and any((args.ranks, args.sqlite_mode, args.transactions)):
-        parser.error("--ranks, --sqlite-mode and --transactions apply only to sqlite")
+    if args.profile != "sqlite" and (args.sqlite_mode or args.transactions):
+        parser.error("--sqlite-mode and --transactions apply only to sqlite")
+    git = dict(mode=args.git_mode, index=args.git_index, cache=args.git_cache,
+               events=args.git_events, num_files=args.git_files, total_bytes=args.git_bytes)
+    git = {k: v for k, v in git.items() if v is not None}
+    if git and args.profile != "git":
+        parser.error("Git options apply only to git")
+    if args.git_index and args.git_mode != "status":
+        parser.error("--git-index requires --git-mode status")
+    if args.ranks and args.profile not in ("sqlite", "git"):
+        parser.error("--ranks applies only to sqlite and git")
     if args.ranks and len(set(args.ranks)) != len(args.ranks):
         parser.error("specify each rank count only once")
-    if args.profile == "sqlite" and args.agents != [1]:
-        parser.error("use --ranks for sqlite")
+    if args.profile in ("sqlite", "git") and args.agents != [1]:
+        parser.error(f"use --ranks for {args.profile}")
     if args.native_plan and args.profile == "selfcheck":
         parser.error("run selfcheck separately before the plan")
     if args.think_scale is not None and args.profile != "tools":
@@ -478,7 +510,7 @@ def main():
     groups = list(jobs(args.profile, args.agents, seconds, args.iterations,
                        args.think_scale if args.think_scale is not None else 0.1,
                        ranks=args.ranks or [1], sqlite_mode=args.sqlite_mode or "private-wal",
-                       transactions=args.transactions or 200))
+                       transactions=args.transactions or 200, git=git))
     if args.native_plan:
         trials = planned_trials(groups, args.drivers, args.repeat, args.profile, out, args.timeout)
     else:

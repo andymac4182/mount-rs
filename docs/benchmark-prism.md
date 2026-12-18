@@ -154,7 +154,7 @@ caching. Mount startup and shutdown are outside PRISM's timers.
 | [session](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/agent.session.md) | One rank starts private workspaces on a 1,000-file, 16 MiB tree. Each step looks up the tree, reads 20 files, replaces two via rename and appends 256 bytes. No think time or peer reads. | Slowest startup, aggregate steady steps/s, p50 and p99 per step |
 | [tools](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/agent.tools.md) | Agents clone a seeded `repo-small@1` repository. Each turn runs a real program from `bash-only@1` with `public-openhands@1` pauses scaled by 0.1. | Slowest clone and p50 and p99 per turn. Rates include think time. Turn latency excludes it. |
 | sqlite | One SQLite writer per rank using private databases or one database shared on a host | Committed transactions/s, p99 per transaction, read progress, retries and integrity |
-| git | Five clones of a 10,000-file repository under the cold cache policy | Median clone time per trial |
+| git | Five cold clones of a 10,000-file repository by default. Also supports status and worktree checkouts. | Median command time per trial |
 | metadata | Separate create, stat, rename and delete scenarios with 1,000 names each | Operations/s and p99 for each call type |
 | pages | List 256 names repeatedly and read 128 separate 1 MiB files once | Scans/s, whole-file reads/s and p99 |
 | replace | One writer replaces a 4 KiB file 500 times while three readers verify it | Whole versions, no missing names or stale handles |
@@ -167,6 +167,55 @@ and teardown outside measured phases. In the session profile a step
 includes closing writes. The default PRISM close policy does not add
 an explicit fsync to each operation. Different storage drivers can do
 different work at that boundary.
+
+### Checking Git worktrees and status
+
+Use [PRISM's Git workflow](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/workflow.git_clone.md)
+to separate a checkout from a status scan. These examples keep the
+seed and tree size the same and generate an upstream report per mode.
+Use a new output directory for each run.
+
+```sh
+for mode in clone worktree
+do
+    "$py" scripts/bench-prism.py --binary "$binary" --out "$lab/git-$mode" \
+        --native-plan --profile git --drivers local memory journal --ranks 1 \
+        --git-mode "$mode" --git-files 1000 --git-bytes 16777216 \
+        --git-cache cold --git-events 5 --repeat 3
+done
+for index in fresh stale
+do
+    "$py" scripts/bench-prism.py --binary "$binary" --out "$lab/status-$index" \
+        --native-plan --profile git --drivers local memory journal --ranks 1 \
+        --git-mode status --git-index "$index" --git-files 1000 \
+        --git-bytes 16777216 --git-cache cold --git-events 5 --repeat 3
+done
+```
+
+* `clone` copies the Git objects and checks out the files.
+* `worktree` checks out files from a shared object store. PRISM adds
+  the empty worktrees in setup. Its timer covers `git reset --hard`.
+* `status` runs `git status --porcelain` on an existing checkout. With
+  a fresh index Git can match files using metadata. With a stale index
+  Git must read the contents. PRISM checks the initial index state,
+  disables optional index writes, requires clean output and verifies
+  the worktree afterward.
+
+One operation is one full Git command. Use the median command time
+(`p50_ns`) for the relevant phase. Five commands per process are too
+few for p99 at one rank. A status operation reports zero payload bytes
+even when Git rereads files. For those reads, inspect the Git processes'
+`child.io` fields in the raw phase. The launcher checks the command
+count, bytes and child exits and records the tree size in `phases.csv`.
+
+For more concurrent checkouts, use `--ranks 1 8` and start with a
+smaller tree. All ranks use one mount. With `--git-cache cold`, setup
+can build a separate repository or worktree per event. Check free
+space, setup time and residency in each record before scaling up. Cache
+preparation can leave names and attributes warm even when the file data
+is cold. Use `--git-cache warm` in a separate set to time repeat visits.
+The `--seconds` flag controls timed scenarios. A Git trial always uses
+a fixed number of events.
 
 ### Directory scans and buffered reads
 

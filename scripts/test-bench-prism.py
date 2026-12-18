@@ -582,6 +582,62 @@ class PrismTests(unittest.TestCase):
         self.assertEqual((scenario, ranks), ("workflow.git_clone", 1))
         self.assertEqual(params, {"num_files": 10000, "cache": "cold"})
 
+    def test_git_modes_share_a_rank_matrix_per_driver(self):
+        for mode in ("clone", "worktree", "status"):
+            git = dict(mode=mode, num_files=80, total_bytes=1048576, cache="warm", events=2)
+            if mode == "status":
+                git["index"] = "stale"
+            groups = list(BENCH["jobs"]("git", [1], 60, 30000, ranks=[1, 8], git=git))
+            self.assertEqual(groups, [("workflow.git_clone", n, git) for n in (1, 8)])
+            plan = BENCH["native_plan"](groups, ["local", "journal"], 3, "git")
+            self.assertEqual(len(plan["jobs"]), 2)
+            for job in plan["jobs"]:
+                self.assertEqual(job["params"], git)
+                self.assertEqual(job["matrix"], {"ranks": [1, 8]})
+                self.assertNotIn("ranks", job)
+
+    def test_git_cli_rejects_ignored_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "results"
+            base = ["bench", "--out", str(out), "--drivers", "local"]
+            for args in [
+                ["--git-events", "8"], ["--profile", "sqlite", "--git-files", "1"],
+                ["--profile", "git", "--git-index", "stale"],
+                ["--profile", "git", "--git-mode", "worktree", "--git-index", "fresh"],
+                ["--profile", "git", "--agents", "8"], ["--profile", "git", "--git-bytes", "0"],
+                ["--profile", "git", "--ranks", "1", "1"], ["--profile", "git", "--transactions", "2"],
+            ]:
+                with (
+                    self.subTest(args=args), patch("sys.platform", "linux"), patch("sys.argv", base + args),
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc,
+                ):
+                    BENCH["main"]()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertFalse(out.exists())
+
+    def test_git_checks_commands_bytes_and_child_exit(self):
+        scenario = "workflow.git_clone"
+        for mode in ("clone", "worktree", "status"):
+            params = dict(cache="cold", mode=mode, events=4, num_files=100, total_bytes=4096)
+            if mode == "status":
+                params["index"] = "stale"
+            self.record.update(scenario=scenario, params=params, ranks={"world_size": 2})
+            phase = self.record["phases"][0]
+            phase.update(name=mode, ops=8, bytes=0 if mode == "status" else 32768,
+                         child=dict(children=8, groups_live=0))
+
+            def rows():
+                return list(BENCH["measurements"](self.record, self.target, "memory", 1, scenario, 2, params))
+
+            row, = rows()
+            self.assertEqual(row["git_tree_bytes"], 4096)
+            self.assertEqual(row["git_index"], params.get("index", ""))
+            for update in [dict(name="other"), dict(ops=7), dict(bytes=4096), dict(child=None),
+                           dict(child=dict(children=7, groups_live=0)), dict(child=dict(children=8, groups_live=1))]:
+                with self.subTest(mode=mode, update=update), patch.dict(phase, update):
+                    with self.assertRaisesRegex(ValueError, "Git"):
+                        rows()
+
     def test_session_plan_has_one_rank_and_private_workspaces(self):
         jobs = list(BENCH["jobs"]("session", [1, 8, 32], 60, 30000))
         self.assertEqual([p["agents_per_rank"] for _, _, p in jobs], [1, 8, 32])
