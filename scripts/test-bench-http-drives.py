@@ -34,6 +34,85 @@ class DriveBenchmarkTests(unittest.TestCase):
             self.run_data[name] = dict(count=count, min_us=1_500_000, p50_us=1_500_000,
                                       p95_us=2_000_000, p99_us=2_000_000, max_us=2_000_000)
 
+    def test_allocation_counts_include_only_one_report_and_all_the_writers(self):
+        bucket = dict(calls=0, zeroed=0, reallocations=0, requested_bytes=0, released_bytes=0,
+                      initial_live_bytes=0, final_live_bytes=0, live_at_peak_bytes=0)
+        sizes = [dict(bucket, max_bytes=n) for power in range(4, 21)
+                 for n in (2**power - 1, 2**power)] + [dict(bucket, max_bytes=None)]
+        sizes[1].update(calls=40, zeroed=20, reallocations=10, requested_bytes=640,
+                        initial_live_bytes=32, released_bytes=80, final_live_bytes=592, live_at_peak_bytes=640)
+        report = dict(sizes[1], sizes=sizes, samples=3, peak_live_bytes=640,
+                      peak_elapsed_us=50_000, observed_us=2_000_005)
+        report.pop("live_at_peak_bytes")
+        report.pop("max_bytes")
+        result = dict(self.run_data, server_allocations=report)
+        BENCH["check_allocations"](result, 10)
+        self.assertEqual(report["operations"], 40)
+        self.assertEqual(report["calls_per_op"], 1.0)
+        self.assertEqual(report["bytes_per_op"], 16.0)
+        for key, value in [("calls", 15), ("sizes", sizes[1:]), ("reallocations", -1),
+                           ("requested_bytes", 642), ("peak_live_bytes", 24), ("peak_live_bytes", 700), ("samples", 1),
+                           ("observed_us", 400_000), ("peak_elapsed_us", -1),
+                           ("peak_elapsed_us", 2_000_006)]:
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                BENCH["check_allocations"](dict(result, server_allocations={**report, key: value}), 0)
+        with self.assertRaises(RuntimeError):
+            BENCH["check_allocations"](self.run_data, 0)
+        with self.assertRaises(RuntimeError):
+            BENCH["check_allocations"](dict(result, hot_drive={"seconds": 2.1}), 10)
+        for amount in [639, 641]:
+            invalid = copy.deepcopy(result)
+            bad = invalid["server_allocations"]
+            # The bins still add up and the net change is correct. The
+            # exact 16-byte class cannot have this many requested bytes.
+            for row in [bad, bad["sizes"][1]]:
+                row.update(requested_bytes=amount, final_live_bytes=amount - 48)
+            with self.assertRaisesRegex(RuntimeError, "outside allocation bucket"):
+                BENCH["check_allocations"](invalid, 0)
+        sizes[0]["live_at_peak_bytes"] = False
+        with self.assertRaises(RuntimeError):
+            BENCH["check_allocations"](result, 0)
+        sizes[0]["live_at_peak_bytes"] = 0
+        sizes[0]["zeroed"] = 1
+        with self.assertRaises(RuntimeError):
+            BENCH["check_allocations"](result, 0)
+
+    def test_idle_allocation_window_can_have_no_calls(self):
+        empty = dict(calls=0, zeroed=0, reallocations=0, requested_bytes=0, released_bytes=0,
+                     initial_live_bytes=0, final_live_bytes=0, live_at_peak_bytes=0)
+        sizes = [dict(empty, max_bytes=n) for power in range(4, 21)
+                 for n in (2**power - 1, 2**power)] + [dict(empty, max_bytes=None)]
+        idle = dict(empty, sizes=sizes, observed_us=1_000_000, samples=2,
+                    peak_elapsed_us=0, peak_live_bytes=0)
+        BENCH["check_allocation_window"](idle, 1)
+        with self.assertRaises(RuntimeError):
+            BENCH["check_allocation_window"](idle, 2)
+        with self.assertRaises(RuntimeError):
+            BENCH["check_allocations"]({"server_allocations": idle, "seconds": 1, "operations": 1}, 0)
+
+    def test_idle_cache_timeout_follows_the_cache_in_comparisons(self):
+        argv = ["benchmark", "--client", "client", "--binary", "new", "--baseline", "old",
+                "--clients", "2", "--cycles", "5", "--block-cache", "786432", "12",
+                "--block-cache-idle-seconds", "2"]
+        configs = {}
+        def run(args):
+            http = BENCH["config"](args)["http"]
+            configs[(str(args.binary), bool(args.block_cache))] = http.get("block_cache_idle_seconds")
+            return self.run_data
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", io.StringIO()), \
+                patch.dict(BENCH["compare"].__globals__, measure=run):
+            BENCH["main"]()
+        self.assertEqual(configs, {("old", False): None, ("new", False): None, ("new", True): 2})
+
+    def test_idle_arguments_require_a_cache_or_the_profiler(self):
+        argv = ["benchmark", "--client", "client", "--binary", "new", "--clients", "2"]
+        for extra in (["--block-cache-idle-seconds", "1"],
+                      ["--block-cache", "12", "1", "--block-cache-idle-seconds", "0"],
+                      ["--profile-idle-seconds", "1"], ["--profile-allocations", "--profile-idle-seconds", "0"]):
+            with self.subTest(extra=extra), patch.object(sys, "argv", argv + extra), \
+                    patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit):
+                BENCH["main"]()
+
     def test_each_drive_has_a_private_token_file(self):
         options = SimpleNamespace(clients=2, chunk_size=65536, read_chunk_bytes=None, token_files=True,
                                   require_distinct_tokens=True,

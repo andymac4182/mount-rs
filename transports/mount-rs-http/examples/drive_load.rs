@@ -273,6 +273,37 @@ fn summary(mut samples: Vec<u64>) -> Value {
            "p99_us": at(99), "max_us": at(100)})
 }
 
+#[cfg(unix)]
+struct AllocationProbe(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl AllocationProbe {
+    fn start(path: &str) -> Result<Self> {
+        use std::io::{Read, Write};
+        let mut io = std::os::unix::net::UnixStream::connect(path)?;
+        io.set_read_timeout(Some(Duration::from_secs(15)))?;
+        io.set_write_timeout(Some(Duration::from_secs(15)))?;
+        io.write_all(b"S")?;
+        let mut reply = [0];
+        io.read_exact(&mut reply)?;
+        if reply != *b"G" {
+            return Err("allocation counter did not start".into());
+        }
+        Ok(Self(io))
+    }
+
+    fn finish(mut self) -> Result<Value> {
+        use std::io::{Read, Write};
+        self.0.write_all(b"F")?;
+        let mut bytes = Vec::new();
+        self.0.take(64 * 1024).read_to_end(&mut bytes)?;
+        if bytes.len() >= 64 * 1024 {
+            return Err("allocation report too large".into());
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -321,6 +352,14 @@ async fn main() -> Result<()> {
         let seconds = args.next().ok_or("missing window length")?.parse()?;
         option = args.next();
         Some(seconds)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let allocation_socket = if option.as_deref() == Some("--allocation-socket") {
+        let path = args.next().ok_or("missing allocation socket")?;
+        option = args.next();
+        Some(path)
     } else {
         None
     };
@@ -522,6 +561,13 @@ async fn main() -> Result<()> {
             Ok::<_, Box<dyn Error + Send + Sync>>((Instant::now(), drive, samples))
         });
     }
+    // Start after all setup and isolation checks. The extra socket
+    // exists only with the allocation-counter example server.
+    #[cfg(unix)]
+    let probe = allocation_socket
+        .as_deref()
+        .map(AllocationProbe::start)
+        .transpose()?;
     let begin = Instant::now();
     if let Some(seconds) = active_seconds {
         let until = begin
@@ -561,6 +607,8 @@ async fn main() -> Result<()> {
         hot_end = hot_end.max(finished);
         hot_times.extend(samples);
     }
+    #[cfg(unix)]
+    let allocations = probe.map(AllocationProbe::finish).transpose()?;
     verify_writers(port, writers, cycles).await?;
     let mut checks = JoinSet::<Result<()>>::new();
     if fresh_checks {
@@ -625,6 +673,10 @@ async fn main() -> Result<()> {
             "puts_per_second": hot_times.len() as f64 / hot_seconds, "put": summary(hot_times),
             "mixed_client_us": completions[0],
         });
+    }
+    #[cfg(unix)]
+    if let Some(profile) = allocations {
+        report["server_allocations"] = profile;
     }
     println!("{report}");
     Ok(())

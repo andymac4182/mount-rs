@@ -2961,6 +2961,104 @@ mix ran 36. No trial used SQLite or checked persistence.
 The benefit was lower memory use and faster shutdown. In the equal
 mix the change in throughput varied from −6.9% to +13.4% by pair.
 
+#### Reproduce the server allocation counts
+
+On Unix, build the opt-in profiler and the load generator. Run
+`. ./scripts/cargo-shared-env.sh` from the repository root first
+to select this checkout's target directory. The example uses the
+CLI entry point and the system allocator. Only the example links
+the counters. The following command uses the local journal,
+64 KiB blocks, eight paths per drive, a 768 KiB cache and the
+same mixed sizes as the throughput comparison.
+
+```sh
+. ./scripts/cargo-shared-env.sh
+./scripts/cargo-shared build --release --locked -p mount-rs-cli --example http_allocations
+./scripts/cargo-shared build --release --locked -p mount-rs-http --example drive_load
+ulimit -Sn 16384
+unset TOKIO_WORKER_THREADS
+python3 -I scripts/bench-http-drives.py --profile-allocations \
+  --binary "$CARGO_TARGET_DIR/release/examples/http_allocations" \
+  --client "$CARGO_TARGET_DIR/release/examples/drive_load" \
+  --clients 1000 --cycles 36 --setup 32 --active-seconds 2 \
+  --size 4096,4096,4096,4096,4096,4096,4096,16384,16384,131072 \
+  --files 8 --chunk-size 65536 --reads-per-cycle 1 \
+  --local-journal --paired-checkpoints --reuse-after-bytes 65536 \
+  --journal-max-bytes 2097152 --block-cache 786432 12 \
+  --runtime-workers 10 --read-chunk-bytes 131072 \
+  --token-files --require-distinct-tokens --require-distinct-sqlite-files \
+  --sample-resources --client-times --fresh-checks --timeout 1800
+```
+
+For a smaller check use 32 clients and omit `--active-seconds`.
+Add `--hot-writers 32` and raise `--journal-max-bytes` to
+`67108864` to put extra writers on the first drive.
+The result under `server_allocations` covers all timed requests,
+including those writers. The mixed throughput calculation stays
+separate. The client signals the server over a private Unix socket
+after setup, before releasing the clients. It requests the final
+sample after both groups finish and before final reads and restart.
+
+- `calls_per_op` includes successful allocations, zeroed allocations
+  and reallocations. Each successful reallocation releases its old
+  size and requests its new size even if the pointer stays in place.
+- `bytes_per_op` measures requested bytes over the interval. The
+  initial live count includes allocations still held from setup.
+- `peak_live_bytes` is the highest sample including both endpoints.
+  The counter requests a sample about every 10 ms. A short spike
+  between samples can be missed. Each size bucket's
+  `live_at_peak_bytes` comes from that same sample. The sampler
+  retries a counter if a writer is still updating its call and
+  byte totals. It fails the measurement if it cannot finish a
+  snapshot within two seconds of contention. A snapshot still
+  reads different threads, sizes and frees at different instants.
+  A bucket's live count can briefly go negative.
+- `--sample-resources` separately samples process RSS. It includes
+  allocator overhead and memory outside Rust. Use the ordinary CLI
+  for throughput comparisons because counting changes timing.
+
+To check idle memory, add `--profile-idle-seconds 5` to that
+command. Repeat with `--block-cache-idle-seconds 2` as well.
+The second measurement starts after the client finishes its
+verification and disconnects. `idle_allocations` reports the
+start, peak and end of that separate window and process RSS
+at the end. It excludes the later server restart. A cache can
+free blocks even if resident memory stays high. Leave both
+profiling options off for throughput tests.
+
+#### Pause HTTP uploads before committing
+
+The same example can measure the server between upload frames.
+From the root, after building `http_allocations` and setting the
+descriptor limit as above, run the following command.
+
+```sh
+python3 -I scripts/bench-http-uploads.py \
+  --binary "$CARGO_TARGET_DIR/release/examples/http_allocations" \
+  --clients 1000 --chunk-size 65536
+```
+
+Each client has its own temporary journal, token file and connection.
+The load generator requests 100 Continue, pauses at 1 byte, 4 KiB,
+8 KiB and a full chunk. Every upload stays open while the generator sends
+in groups of eight. It checks that the seed file and its tag remain
+visible, abandons one upload in four, then sends the last 113 bytes
+on the others. It verifies every tag and file and checks cross-drive
+denials before and after restart. Use `--buffered` to keep each
+replacement in the HTTP buffer until the entire body arrives, or
+`--no-cache` to omit the drive's block cache. The default is 32
+clients. Use a multiple of four.
+
+The script raises the connection and upload budgets to fit the
+cohort. At eight points it reports live requested bytes, including a
+breakdown by allocation size, and resident memory in KiB. The
+`max_bytes` of each class is inclusive. The final class takes all
+allocations above 1 MiB. Counts for a single class can briefly be
+negative if the sample sees a free on one thread before it sees the
+allocation on another. RSS comes from a separate process sample.
+The server can do more work between the two measurements. Compare the same number of
+clients, chunk size, cache and upload mode on the same host.
+
 ### Storage after deletes
 
 #### In-memory and snapshot drives

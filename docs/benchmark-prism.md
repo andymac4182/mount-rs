@@ -1330,6 +1330,27 @@ varied between runs. These results support the reduction in allocations
 and the read reliability fix. They give no clear evidence of faster
 file replacement.
 
+### Repeating the allocation checks
+
+To measure allocations separately, compile the
+[CLI counter](../apps/mount-rs-cli/examples/http_allocations.rs)
+and use the [FUSE allocation probe](../scripts/bench-fuse-allocations.py)
+on Linux. Use the same example source in both builds and set
+`old_meter` to the previously saved executable to compare two builds.
+Omit `--baseline "$old_meter"` for a single build.
+
+```sh
+./scripts/cargo-shared build --release --locked -p mount-rs-cli --example http_allocations
+"$py" scripts/bench-fuse-allocations.py --binary "$build/release/examples/http_allocations" \
+    --baseline "$old_meter" --drivers memory journal --repeat 6 --pages \
+    --stream-passes 24 --prism --out "$lab/allocations"
+```
+
+The output includes `alloc.csv`, per-operation size buckets and both
+binary hashes when comparing. The `smoke` window includes the full
+PRISM run with preparation, verification and teardown. For throughput
+and latency use the ordinary release binaries in the timing commands.
+
 ## Testing a shared filesystem
 
 To exercise an existing shared mount, run upstream directly from the

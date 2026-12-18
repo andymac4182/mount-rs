@@ -78,6 +78,8 @@ def config(options):
         http["read_chunk_bytes"] = options.read_chunk_bytes
     if options.crash:
         http.update(max_request_bytes=16384, max_buffered_upload_bytes=32 * 1024 * 1024)
+    if getattr(options, "block_cache_idle_seconds", None) is not None:
+        http["block_cache_idle_seconds"] = options.block_cache_idle_seconds
     return {"version": 1, "http": http}
 
 
@@ -553,14 +555,92 @@ def server_environment(options, client_env):
     return env
 
 
+def check_allocation_window(report, duration):
+    """Check that size buckets, byte deltas and the sampled peak agree."""
+    if not isinstance(report, dict):
+        raise RuntimeError("missing allocation report")
+    expected = [n for power in range(4, 21) for n in (2**power - 1, 2**power)] + [None]
+    sizes = report.get("sizes")
+    if (not isinstance(sizes, list) or not all(isinstance(row, dict) and
+            (row.get("max_bytes") is None or type(row.get("max_bytes")) is int) for row in sizes)
+            or [row.get("max_bytes", -1) for row in sizes] != expected):
+        raise RuntimeError("incorrect allocation size buckets")
+    keys = ("calls", "zeroed", "reallocations", "requested_bytes", "released_bytes",
+            "initial_live_bytes", "final_live_bytes")
+    for row in [report, *sizes]:
+        if (not all(type(row.get(k)) is int for k in keys)
+                or min(row[k] for k in keys[:5]) < 0
+                or row["calls"] < row["zeroed"] + row["reallocations"]
+                or row["final_live_bytes"] - row["initial_live_bytes"]
+                != row["requested_bytes"] - row["released_bytes"]):
+            raise RuntimeError("inconsistent allocation counters")
+    minimum = 1
+    for row in sizes:
+        calls, upper = row["calls"], row["max_bytes"]
+        amount = row["requested_bytes"]
+        if (amount < minimum * calls or (not calls and amount)
+                or (upper is not None and amount > upper * calls)):
+            raise RuntimeError("byte total outside allocation bucket")
+        if upper is not None:
+            minimum = upper + 1
+    if (not all(report[k] == sum(row[k] for row in sizes) for k in keys)
+            or type(report.get("samples")) is not int or report["samples"] < 2
+            or type(report.get("peak_elapsed_us")) is not int
+            or type(report.get("observed_us")) is not int
+            or not 0 <= report["peak_elapsed_us"] <= report["observed_us"]
+            or report["observed_us"] < int(duration * 1_000_000)
+            or type(report.get("peak_live_bytes")) is not int
+            or any(type(row.get("live_at_peak_bytes")) is not int for row in sizes)
+            or report["peak_live_bytes"] != sum(row["live_at_peak_bytes"] for row in sizes)
+            or report["peak_live_bytes"] < max(report["initial_live_bytes"], report["final_live_bytes"])):
+        raise RuntimeError("inconsistent allocation totals")
+
+
+def check_allocations(result, writes):
+    report = result.get("server_allocations")
+    # Clients and writers start together. Both must finish before the final sample.
+    duration = max(result["seconds"], result.get("hot_drive", {}).get("seconds", 0))
+    check_allocation_window(report, duration)
+    if not report["calls"]:
+        raise RuntimeError("empty server allocation counters")
+    # Counters cover the whole server, including extra writers if requested.
+    report["operations"] = result["operations"] + writes
+    report["calls_per_op"] = report["calls"] / report["operations"]
+    report["bytes_per_op"] = report["requested_bytes"] / report["operations"]
+
+
+def idle_allocations(gate, seconds, pid):
+    """A separate sample after the load client exits. No work is added to the timed mix."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as control:
+        control.settimeout(15)
+        control.connect(str(gate))
+        control.sendall(b"S")
+        if control.recv(1) != b"G":
+            raise RuntimeError("could not start idle allocation measurement")
+        time.sleep(seconds)
+        control.sendall(b"F")
+        with control.makefile("rb") as stream:
+            report = json.load(stream)
+    check_allocation_window(report, seconds)
+    return {"seconds": seconds, **server_resources(pid), **report}
+
+
 def run(options, path, env, verify=False, burst=None):
     local_journal = getattr(options, "local_journal", False)
     started = time.monotonic()
     expected_exit = 0
-    with tempfile.TemporaryFile("w+") as log:
+    with tempfile.TemporaryFile("w+") as log, ExitStack() as resources:
+        server_env = server_environment(options, env)
+        gate = None
+        if getattr(options, "profile_allocations", False) and not verify:
+            # Keep the socket path short even on hosts with a long TMPDIR.
+            private = resources.enter_context(tempfile.TemporaryDirectory(prefix="mrs-", dir="/tmp"))
+            gate = Path(private) / "counts.sock"
+            server_env = dict(os.environ if server_env is None else server_env,
+                              MOUNT_RS_BENCH_ALLOCATIONS=str(gate))
         proc = subprocess.Popen([options.binary, "serve-http", "--config", str(path)],
                                 stdout=subprocess.PIPE, stderr=log, text=True,
-                                env=server_environment(options, env))
+                                env=server_env)
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
@@ -585,6 +665,10 @@ def run(options, path, env, verify=False, burst=None):
                 command.extend(["--reads-per-cycle", str(options.reads_per_cycle)])
             if options.active_seconds and not verify:
                 command.extend(["--active-seconds", str(options.active_seconds)])
+            if gate:
+                if not gate.is_socket():
+                    raise RuntimeError("--profile-allocations needs --binary pointing to http_allocations")
+                command.extend(["--allocation-socket", str(gate)])
             if options.all_pairs:
                 command.append("--all-pairs")
             if verify:
@@ -595,6 +679,8 @@ def run(options, path, env, verify=False, burst=None):
             if observe_leases:
                 initial = lease_state(path.parent, options.clients, local_journal)
             result = drive_workload(options, command, env, proc.pid)
+            if gate:
+                check_allocations(result, options.hot_writers * options.cycles)
             check_denials(options.clients, result, options.all_pairs)
             if not options.client_times:
                 result.pop("client_elapsed_us", None)
@@ -610,6 +696,8 @@ def run(options, path, env, verify=False, burst=None):
                     renewed += later > expires
                 result["renewed_leases"] = renewed
             result.update(startup_s=startup, **server_resources(proc.pid), **storage_sizes(path.parent))
+            if gate and options.profile_idle_seconds:
+                result["idle_allocations"] = idle_allocations(gate, options.profile_idle_seconds, proc.pid)
             if local_journal:
                 result.update(journal_sizes(path.parent, options.clients))
             if options.crash and not verify:
@@ -789,6 +877,7 @@ def measure(args):
             "sqlite_open_parallelism": getattr(args, "sqlite_open_parallelism", None),
             "read_chunk_bytes": args.read_chunk_bytes, "runtime_workers": args.runtime_workers,
             "block_cache": args.block_cache,
+            "block_cache_idle_seconds": getattr(args, "block_cache_idle_seconds", None),
             "token_files": args.token_files,
             "require_distinct_tokens": args.require_distinct_tokens,
             "require_distinct_sqlite_files": getattr(args, "require_distinct_sqlite_files", False),
@@ -829,7 +918,8 @@ def compare(args, run_log=None):
             "local_journal": False, "reuse_after_bytes": None, "journal_max_bytes": None,
             "paired_checkpoints": False,
             "read_chunk_bytes": None, "runtime_workers": None,
-            "block_cache": None, "require_distinct_tokens": False, "require_distinct_sqlite_files": False,
+            "block_cache": None, "block_cache_idle_seconds": None,
+            "require_distinct_tokens": False, "require_distinct_sqlite_files": False,
             "hot_block_page_bytes": None, "sqlite_open_parallelism": None,
         })
         profiles = {"before": before, "after": args}
@@ -841,7 +931,7 @@ def compare(args, run_log=None):
             profiles = {"before": before, "wal": wal, "journal": args}
         elif args.block_cache:
             # Hold the journal setting fixed between the two updated profiles.
-            plain = argparse.Namespace(**{**vars(args), "block_cache": None})
+            plain = argparse.Namespace(**{**vars(args), "block_cache": None, "block_cache_idle_seconds": None})
             name = "wal" if args.wal or args.existing_wal else "after"
             profiles = {"before": before, name: plain, "cache": args}
         elif args.hot_block_page_bytes is not None:
@@ -906,6 +996,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--client", required=True, type=Path)
+    parser.add_argument("--profile-allocations", action="store_true",
+                        help="measure Rust allocations in the timed workload. Requires Unix and the "
+                             "http_allocations example as --binary. Counters affect throughput")
     parser.add_argument("--baseline", type=Path,
                         help="compare an earlier server, alternating the order of new and old builds")
     parser.add_argument("--require-speedup", type=float,
@@ -993,6 +1086,10 @@ def main():
                         help="per-drive immutable block cache. With --baseline compare the original "
                              "to the updated build without and with the cache, using the selected "
                              "journal mode for both updated profiles")
+    parser.add_argument("--block-cache-idle-seconds", type=int,
+                        help="expire idle RAM block caches on the updated server")
+    parser.add_argument("--profile-idle-seconds", type=int,
+                        help="also sample allocation changes for this many seconds after the client exits")
     parser.add_argument("--snapshot", action="store_true", help="use snapshot SQLite drives")
     recovery = parser.add_mutually_exclusive_group()
     recovery.add_argument("--crash", action="store_true",
@@ -1000,6 +1097,8 @@ def main():
     recovery.add_argument("--crash-burst", action="store_true",
                           help="kill the temporary server during concurrent PUTs and verify recovery")
     args = parser.parse_args()
+    if args.profile_allocations and os.name != "posix":
+        parser.error("--profile-allocations requires Unix sockets")
     if args.paired_checkpoints and not args.local_journal:
         parser.error("--paired-checkpoints requires --local-journal")
     for flag, value, minimum in (("--reuse-after-bytes", args.reuse_after_bytes, 4096),
@@ -1028,6 +1127,12 @@ def main():
         if args.snapshot or min(args.block_cache) < 1:
             parser.error("--block-cache requires positive limits and split stores")
         args.block_cache = dict(zip(("max_bytes", "max_entries"), args.block_cache))
+    if args.block_cache_idle_seconds is not None and (
+            not args.block_cache or not 1 <= args.block_cache_idle_seconds < 2**64):
+        parser.error("--block-cache-idle-seconds requires --block-cache and a positive u64")
+    if args.profile_idle_seconds is not None and (
+            not args.profile_allocations or args.profile_idle_seconds < 1):
+        parser.error("--profile-idle-seconds requires --profile-allocations and a positive duration")
     if args.require_speedup is not None:
         if not args.baseline or not 0 < args.require_speedup < math.inf:
             parser.error("--require-speedup needs --baseline and a positive finite multiple")
