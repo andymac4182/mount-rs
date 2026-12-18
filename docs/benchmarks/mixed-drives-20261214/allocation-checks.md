@@ -20,6 +20,12 @@ include the binary digests. Tables report medians across runs.
 Paired percentages use the median of the changes within runs
 of the same round.
 
+In the mixed journal comparisons on this page, **With setup**
+adds the client's preparation time to the timed workload.
+The [original server comparison](README.md#testing-the-wider-http-receive-window-against-the-original)
+also includes server startup in that column. Each comparison
+uses the same timing definition for all builds in its table.
+
 ## Replacement costs at a glance
 
 - [Tracing the large requests](#where-the-large-allocations-come-from)
@@ -7133,3 +7139,445 @@ headers earlier as well reduced throughput in six pairs. The
 whole runs it won just four pairs, with changes ranging from
 −23.52% to +37.18%. We kept this variation in the results
 and compared the wider limit directly to the original server.
+
+### Giving each writer a separate path
+
+We repeated the [Rust client test](#shared-file-replacements-from-the-rust-client)
+with 32 files in one drive and 4,096 PUTs per trial. Each
+writer replaced its own file. In the cases with reads, the
+four readers each followed one of the first four paths.
+We checked each overlapping GET against the payload and
+ETag of a version of that path. The least active reader
+completed 792 GETs. The four builds each ran twice in every
+position per case.
+
+The [128 release trials](journal-alloc-hot-httpframepaths.csv) used the
+same Rust client and 128 KiB per PUT. Across eight rounds
+per case, we checked 524,288 PUTs, 301,069 GETs and
+4,096 files on reopen. The [host samples](journal-alloc-hot-httpframepaths-host.csv)
+showed a one-minute load average ranging from 8.84 to 17.00.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Chunks | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0 | Open | fullgrace | 8,720 | 8.69 | — | — | 8,720 |
+| 16 KiB | 0 | Open | sockbase | 8,611 | 8.55 | — | — | 8,611 |
+| 16 KiB | 0 | Open | sockwide | 8,614 | 8.62 | — | — | 8,614 |
+| 16 KiB | 0 | Open | sockboth | 8,515 | 9.31 | — | — | 8,515 |
+| 16 KiB | 4 | Open | fullgrace | 6,251 | 15.58 | 5,060 | 1.80 | 11,356 |
+| 16 KiB | 4 | Open | sockbase | 6,273 | 13.71 | 5,128 | 1.68 | 11,467 |
+| 16 KiB | 4 | Open | sockwide | 5,903 | 14.66 | 5,175 | 1.85 | 10,893 |
+| 16 KiB | 4 | Open | sockboth | 6,289 | 13.42 | 5,288 | 1.57 | 11,599 |
+| 64 KiB | 0 | Open | fullgrace | 11,056 | 6.62 | — | — | 11,056 |
+| 64 KiB | 0 | Open | sockbase | 10,867 | 6.77 | — | — | 10,867 |
+| 64 KiB | 0 | Open | sockwide | 11,062 | 6.56 | — | — | 11,062 |
+| 64 KiB | 0 | Open | sockboth | 11,118 | 6.59 | — | — | 11,118 |
+| 64 KiB | 4 | Open | fullgrace | 8,300 | 11.02 | 11,091 | 1.21 | 19,036 |
+| 64 KiB | 4 | Open | sockbase | 7,619 | 12.85 | 10,324 | 1.45 | 17,687 |
+| 64 KiB | 4 | Open | sockwide | 9,015 | 8.57 | 10,656 | 1.13 | 19,300 |
+| 64 KiB | 4 | Open | sockboth | 8,599 | 8.73 | 10,848 | 1.07 | 19,662 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | sockbase | −0.29% (4/8) | −0.49% (4/8) | — | — |
+| 16 | 0 | Open | sockwide | +0.52% (5/8) | +2.48% (3/8) | — | — |
+| 16 | 0 | Open | sockboth | −1.98% (1/8) | +7.23% (2/8) | — | — |
+| 16 | 4 | Open | sockbase | +2.08% (4/8) | +0.21% (4/8) | −2.70% (2/8) | −3.64% (5/8) |
+| 16 | 4 | Open | sockwide | +1.04% (5/8) | +2.24% (3/8) | −2.12% (3/8) | +3.06% (3/8) |
+| 16 | 4 | Open | sockboth | +3.69% (5/8) | −12.56% (6/8) | +3.37% (5/8) | −10.58% (6/8) |
+| 64 | 0 | Open | sockbase | −2.27% (2/8) | +2.95% (3/8) | — | — |
+| 64 | 0 | Open | sockwide | −1.27% (3/8) | −2.04% (4/8) | — | — |
+| 64 | 0 | Open | sockboth | +0.43% (4/8) | −3.11% (5/8) | — | — |
+| 64 | 4 | Open | sockbase | −13.27% (3/8) | +19.10% (3/8) | −7.33% (1/8) | +22.22% (3/8) |
+| 64 | 4 | Open | sockwide | +2.33% (5/8) | −14.17% (6/8) | −1.68% (1/8) | −1.33% (5/8) |
+| 64 | 4 | Open | sockboth | +2.73% (5/8) | −20.54% (5/8) | −3.02% (2/8) | −7.67% (5/8) |
+
+With 64 KiB chunks and four readers, the 65,535-byte limit
+reduced PUT p99 in six pairs, by 14.17% in the median pair.
+GET throughput fell in seven pairs. The 32,767-byte limit
+alone slowed both reads and writes in this case. With 16 KiB
+chunks and four readers, releasing headers earlier alongside
+the smaller limit reduced both PUT and GET p99 in six pairs
+each. With no readers and 16 KiB chunks it lost seven of
+eight throughput comparisons.
+
+### Streaming and buffering uploads to one path
+
+Each candidate below has its own set of control runs. Both
+servers used 64 KiB chunks, paired checkpoints, page reuse
+after 64 KiB and up to 12 cache entries or 768 KiB. We alternated
+the order of the two builds over six pairs per case. The Python
+clients wrote a single file without concurrent readers. Every
+trial with a 4 KiB payload included 2,048 PUTs. The 128 KiB and
+1 MiB cases used 1,024 and 128 PUTs respectively. We checked
+460,800 PUTs and verified the file on reopen in all 432 trials.
+
+The buffer column gives the threshold for streaming to storage.
+At 1,024 KiB the whole upload fit. At 2 or 64 KiB it streamed.
+Arrows show the control and candidate medians. Percentages are
+medians of the within-pair changes. The same control binary can
+have different medians across the three sets of measurements.
+
+**[sockbase](journal-alloc-writers-largecheckwiresockbase.csv)**
+
+| PUT KiB | Writers | Buffer KiB | Median PUT/s | Paired rate change | Faster | Median p99 ms | Paired p99 change | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 1024 | 4,623 → 4,757 | +1.75% | 6/6 | 0.37 → 0.34 | -4.29% | 4/6 |
+| 4 | 1 | 2 | 4,535 → 4,607 | +0.95% | 3/6 | 0.49 → 0.45 | -17.09% | 4/6 |
+| 128 | 1 | 1024 | 2,427 → 2,322 | -4.33% | 1/6 | 0.66 → 0.81 | +49.53% | 1/6 |
+| 128 | 1 | 64 | 2,304 → 2,446 | +5.36% | 3/6 | 0.69 → 0.61 | -2.30% | 3/6 |
+| 1024 | 1 | 1024 | 596 → 579 | -3.39% | 1/6 | 2.24 → 2.60 | +12.96% | 2/6 |
+| 1024 | 1 | 64 | 439 → 439 | -0.27% | 3/6 | 3.46 → 4.04 | +18.65% | 2/6 |
+| 4 | 32 | 1024 | 9,320 → 9,271 | +0.11% | 3/6 | 7.99 → 8.28 | -3.19% | 4/6 |
+| 4 | 32 | 2 | 6,289 → 6,360 | +0.74% | 4/6 | 7.65 → 5.92 | -12.85% | 3/6 |
+| 128 | 32 | 1024 | 6,992 → 7,087 | +1.29% | 4/6 | 6.44 → 5.30 | -17.64% | 4/6 |
+| 128 | 32 | 64 | 5,145 → 5,000 | -2.33% | 0/6 | 7.64 → 7.52 | +3.47% | 2/6 |
+| 1024 | 32 | 1024 | 954 → 975 | +1.24% | 4/6 | 37.66 → 35.59 | -6.37% | 4/6 |
+| 1024 | 32 | 64 | 740 → 774 | +4.37% | 5/6 | 47.16 → 43.48 | -7.29% | 5/6 |
+
+**[sockwide](journal-alloc-writers-largecheckwiresockwide.csv)**
+
+| PUT KiB | Writers | Buffer KiB | Median PUT/s | Paired rate change | Faster | Median p99 ms | Paired p99 change | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 1024 | 4,907 → 4,929 | +0.18% | 3/6 | 0.35 → 0.35 | +5.72% | 2/6 |
+| 4 | 1 | 2 | 4,907 → 4,932 | -1.04% | 2/6 | 0.34 → 0.34 | +2.78% | 2/6 |
+| 128 | 1 | 1024 | 2,332 → 2,342 | -1.41% | 2/6 | 0.68 → 0.79 | +4.56% | 3/6 |
+| 128 | 1 | 64 | 2,178 → 2,211 | +1.61% | 5/6 | 0.66 → 0.62 | -3.23% | 4/6 |
+| 1024 | 1 | 1024 | 592 → 604 | +3.10% | 5/6 | 2.76 → 2.40 | -18.86% | 5/6 |
+| 1024 | 1 | 64 | 445 → 432 | -0.12% | 3/6 | 3.60 → 3.88 | +7.03% | 3/6 |
+| 4 | 32 | 1024 | 9,520 → 9,565 | -0.13% | 3/6 | 7.54 → 7.29 | -3.79% | 4/6 |
+| 4 | 32 | 2 | 6,268 → 6,165 | +0.90% | 3/6 | 7.03 → 8.50 | +7.28% | 1/6 |
+| 128 | 32 | 1024 | 6,989 → 7,116 | +2.19% | 6/6 | 6.58 → 5.52 | -21.13% | 6/6 |
+| 128 | 32 | 64 | 5,070 → 5,059 | -0.71% | 2/6 | 7.95 → 8.07 | -4.91% | 3/6 |
+| 1024 | 32 | 1024 | 970 → 998 | +2.83% | 6/6 | 36.29 → 34.42 | -6.66% | 4/6 |
+| 1024 | 32 | 64 | 751 → 750 | -2.00% | 2/6 | 45.52 → 46.11 | +3.77% | 2/6 |
+
+**[sockboth](journal-alloc-writers-largecheckwiresockboth.csv)**
+
+| PUT KiB | Writers | Buffer KiB | Median PUT/s | Paired rate change | Faster | Median p99 ms | Paired p99 change | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 1 | 1024 | 4,885 → 4,786 | -1.45% | 2/6 | 0.36 → 0.38 | +0.00% | 3/6 |
+| 4 | 1 | 2 | 4,773 → 4,908 | +2.30% | 4/6 | 0.40 → 0.34 | -11.51% | 4/6 |
+| 128 | 1 | 1024 | 2,327 → 2,310 | +1.84% | 4/6 | 0.73 → 0.66 | -11.73% | 5/6 |
+| 128 | 1 | 64 | 2,200 → 2,437 | +9.61% | 5/6 | 0.70 → 0.70 | -1.10% | 3/6 |
+| 1024 | 1 | 1024 | 597 → 588 | -0.76% | 2/6 | 2.46 → 2.51 | -2.88% | 3/6 |
+| 1024 | 1 | 64 | 440 → 443 | -0.90% | 3/6 | 3.37 → 3.48 | -1.51% | 3/6 |
+| 4 | 32 | 1024 | 10,237 → 10,128 | -1.98% | 2/6 | 6.80 → 6.97 | +3.81% | 1/6 |
+| 4 | 32 | 2 | 6,903 → 6,926 | +1.12% | 4/6 | 6.35 → 6.73 | +5.98% | 1/6 |
+| 128 | 32 | 1024 | 7,539 → 7,886 | +3.39% | 6/6 | 6.70 → 4.78 | -29.92% | 6/6 |
+| 128 | 32 | 64 | 5,530 → 5,549 | +0.82% | 4/6 | 7.74 → 6.27 | -14.63% | 5/6 |
+| 1024 | 32 | 1024 | 969 → 991 | +3.50% | 6/6 | 41.52 → 39.77 | -5.40% | 4/6 |
+| 1024 | 32 | 64 | 749 → 795 | +2.76% | 5/6 | 50.95 → 44.11 | -11.32% | 5/6 |
+
+At 32 writers with 128 KiB buffered uploads, `sockwide`
+improved throughput and reduced p99 in all six pairs. It
+also improved throughput in all six buffered 1 MiB pairs.
+It lost four of six comparisons with streamed uploads at
+each of those sizes. With 4 KiB streamed uploads PUT p99
+rose in five of six pairs.
+
+`sockboth` gave the largest p99 reduction for buffered
+128 KiB uploads at 32 writers. It also raised p99 for 4 KiB
+uploads at this concurrency in five of six pairs with both
+buffer sizes. The smaller limit alone had different costs
+with just one writer. The paired p99 for buffered 128 KiB
+uploads rose 49.53% and throughput fell in five of six pairs.
+These tests give no single best limit for all upload sizes.
+
+### HTTP read limits and allocations with 32 writers
+
+All three builds reduced requested bytes in every matched
+trial with a 128 KiB payload. The 4 KiB writes showed little
+change. On one path with 32 writers and 64 KiB chunks,
+`sockwide` cut the median paired peak live bytes by 34.74%.
+The medians across trials were 14.52 and 9.46 MiB. It also
+increased calls per PUT by 1.00%. These figures measure
+Rust heap activity. They exclude the kernel socket buffers.
+
+Each series compared one build with `fullgrace` on a single drive,
+using the same control binary. Across 240 runs we verified
+319,488 PUTs and 3,960 final files after reopening. We
+counted 47,077,264 Rust allocation and reallocation calls.
+
+- [`checkwiresockbase`](journal-alloc-writer-meter-httpframecheckwiresockbase.csv) and [its size counts](journal-alloc-writer-meter-httpframecheckwiresockbase-sizes.csv)
+- [`checkwiresockwide`](journal-alloc-writer-meter-httpframecheckwiresockwide.csv) and [its size counts](journal-alloc-writer-meter-httpframecheckwiresockwide-sizes.csv)
+- [`checkwiresockboth`](journal-alloc-writer-meter-httpframecheckwiresockboth.csv) and [its size counts](journal-alloc-writer-meter-httpframecheckwiresockboth-sizes.csv)
+
+The cache held 12 entries and 768 KiB. The 32-block case used a
+2 MiB reuse interval. All other cases used 64 KiB.
+We counted calls and requested bytes between the client start
+and finish signals. We used the [earlier counters](#memory-with-all-1000-drives-active)
+and rechecked the byte bounds of all 8,160 size ranges.
+Samples can miss short peaks in live memory.
+
+The following tables show median paired changes. Parentheses
+count pairs where the value fell. Each case used 128 KiB files
+except Small, which used 4 KiB files. One used one writer.
+Shared used 32 writers on one path. The remaining cases used
+32 writers with one path each.
+
+**Calls per PUT**
+
+| Writers, chunk KiB | `checkwiresockbase` | `checkwiresockwide` | `checkwiresockboth` |
+| --- | ---: | ---: | ---: |
+| One, 16 | +2.07% (0/4) | −0.02% (3/4) | +0.27% (2/4) |
+| One, 64 | +3.20% (0/4) | −0.01% (2/4) | +0.84% (1/4) |
+| Separate, 16 | +2.79% (0/6) | +0.72% (2/6) | +0.58% (2/6) |
+| Separate, 64 | +5.25% (0/6) | +1.44% (0/6) | +2.00% (0/6) |
+| Shared, 16 | +3.17% (0/6) | +0.88% (0/6) | +0.81% (0/6) |
+| Shared, 64 | +5.13% (0/6) | +1.00% (0/6) | +1.52% (0/6) |
+| Small, 64 | −0.05% (2/4) | −0.15% (2/4) | −0.22% (2/4) |
+| 32 blocks, 4 | +0.88% (0/4) | +0.05% (1/4) | +0.35% (2/4) |
+
+**Requested bytes per PUT**
+
+| Writers, chunk KiB | `checkwiresockbase` | `checkwiresockwide` | `checkwiresockboth` |
+| --- | ---: | ---: | ---: |
+| One, 16 | −33.85% (4/4) | −21.90% (4/4) | −43.89% (4/4) |
+| One, 64 | −34.73% (4/4) | −21.98% (4/4) | −43.07% (4/4) |
+| Separate, 16 | −31.57% (6/6) | −21.93% (6/6) | −40.00% (6/6) |
+| Separate, 64 | −34.93% (6/6) | −24.19% (6/6) | −44.81% (6/6) |
+| Shared, 16 | −31.74% (6/6) | −21.54% (6/6) | −40.93% (6/6) |
+| Shared, 64 | −37.42% (6/6) | −25.28% (6/6) | −48.57% (6/6) |
+| Small, 64 | +0.04% (1/4) | +0.07% (2/4) | +0.01% (2/4) |
+| 32 blocks, 4 | −26.42% (4/4) | −16.54% (4/4) | −33.42% (4/4) |
+
+**Sampled peak live bytes**
+
+| Writers, chunk KiB | `checkwiresockbase` | `checkwiresockwide` | `checkwiresockboth` |
+| --- | ---: | ---: | ---: |
+| One, 16 | −15.29% (3/4) | −27.22% (3/4) | −38.83% (3/4) |
+| One, 64 | −17.81% (3/4) | −9.15% (4/4) | −18.65% (4/4) |
+| Separate, 16 | −56.59% (6/6) | −36.23% (6/6) | −46.00% (6/6) |
+| Separate, 64 | −37.89% (6/6) | −39.96% (6/6) | −47.52% (6/6) |
+| Shared, 16 | −49.31% (6/6) | −36.51% (6/6) | −52.22% (6/6) |
+| Shared, 64 | −45.31% (6/6) | −34.74% (6/6) | −47.22% (6/6) |
+| Small, 64 | +0.38% (2/4) | +1.78% (1/4) | +2.21% (1/4) |
+| 32 blocks, 4 | −34.69% (4/4) | −30.58% (4/4) | −38.70% (3/4) |
+
+**How the mix of allocation sizes changed**
+
+Each row below compares that series' control and candidate.
+We added up the totals across trials and divided by PUTs.
+For the 128 KiB payloads, the first three rows for each build
+combine 16 and 64 KiB storage chunks. The last row uses 4 KiB
+chunks. The last four columns count calls requesting exactly
+those sizes, from all call sites. Small counts can round to zero.
+
+| Writers and file KiB | Candidate | PUTs per build | Calls/PUT | KiB/PUT | 32 KiB calls/PUT | 64 KiB | 128 KiB | 256 KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One, 128 | sockbase | 4,096 | 155.02 → 158.91 | 526.24 → 345.34 | 0.00 → 2.00 | 1.69 → 1.00 | 2.29 → 1.00 | 0.00 → 0.00 |
+| 32 separate, 128 | sockbase | 24,576 | 135.26 → 140.21 | 654.57 → 438.70 | 0.03 → 1.99 | 1.61 → 1.55 | 2.49 → 1.00 | 0.29 → 0.00 |
+| 32 shared, 128 | sockbase | 12,288 | 138.21 → 143.64 | 595.51 → 390.88 | 0.01 → 2.00 | 1.09 → 1.00 | 2.64 → 1.00 | 0.18 → 0.00 |
+| 32 separate, 4 | sockbase | 8,192 | 88.76 → 88.76 | 35.42 → 35.47 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| 32 separate, 128 in 32 blocks | sockbase | 4,096 | 340.94 → 343.91 | 701.63 → 514.69 | 0.12 → 1.99 | 0.65 → 0.07 | 2.24 → 1.04 | 0.09 → 0.01 |
+| One, 128 | sockwide | 4,096 | 155.01 → 155.11 | 524.73 → 409.13 | 0.00 → 0.03 | 1.71 → 2.96 | 2.28 → 1.00 | 0.00 → 0.00 |
+| 32 separate, 128 | sockwide | 24,576 | 135.52 → 137.22 | 653.41 → 502.80 | 0.03 → 0.03 | 1.60 → 3.49 | 2.51 → 1.00 | 0.29 → 0.00 |
+| 32 shared, 128 | sockwide | 12,288 | 138.27 → 139.66 | 592.78 → 455.07 | 0.01 → 0.01 | 1.09 → 2.98 | 2.69 → 1.00 | 0.15 → 0.00 |
+| 32 separate, 4 | sockwide | 8,192 | 89.33 → 89.15 | 35.48 → 35.50 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| 32 separate, 128 in 32 blocks | sockwide | 4,096 | 341.11 → 340.94 | 698.78 → 582.72 | 0.13 → 0.17 | 0.73 → 1.94 | 2.20 → 1.05 | 0.07 → 0.01 |
+| One, 128 | sockboth | 4,096 | 155.15 → 155.87 | 516.69 → 296.77 | 0.01 → 0.48 | 1.83 → 1.00 | 2.15 → 1.00 | 0.00 → 0.00 |
+| 32 separate, 128 | sockboth | 24,576 | 135.70 → 137.44 | 654.39 → 377.45 | 0.03 → 0.14 | 1.59 → 1.52 | 2.49 → 1.00 | 0.30 → 0.00 |
+| 32 shared, 128 | sockboth | 12,288 | 138.42 → 139.92 | 593.39 → 330.87 | 0.01 → 0.13 | 1.10 → 1.00 | 2.67 → 1.00 | 0.15 → 0.00 |
+| 32 separate, 4 | sockboth | 8,192 | 88.90 → 89.02 | 35.53 → 35.55 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 | 0.00 → 0.00 |
+| 32 separate, 128 in 32 blocks | sockboth | 4,096 | 340.11 → 341.08 | 701.60 → 466.08 | 0.12 → 0.52 | 0.66 → 0.07 | 2.25 → 1.05 | 0.08 → 0.01 |
+
+On separate paths, `sockwide` reduced the average number of
+128 KiB requests from 2.51 to 1.00 and raised the number at
+64 KiB from 1.60 to 3.49. With one shared path, the largest
+reduction in requested bytes came from `sockboth`, which
+also releases headers earlier. Its peak fell in all six
+pairs at each of the two chunk sizes. The benefit under
+concurrent writes is larger than the change on [1,000 drives
+with smaller payloads](#memory-with-all-1000-drives-active).
+
+### Longer runs with 1,000 independent drives
+
+The [32 release trials](journal-alloc-httpframelong-long.csv) cover
+20,736,000 requests, 32,000 drive reopens and 192,000 cross-drive denials.
+We used the same mix with 216 cycles per drive. Each build
+occupied each position twice. The [client records](journal-alloc-httpframelong-clients.csv)
+show at least 225 replies to each of the 1,000 clients in the first
+12 seconds. The earliest finish was 17.07 seconds. The one-minute
+[host load](journal-alloc-httpframelong-long-host.csv) ranged from 7.05 to 22.74.
+
+The tables show medians and median paired changes from `fullgrace`.
+Parentheses count rounds with higher throughput, lower p99 or
+lower peak RSS.
+
+| Build | Requests/s | First 12 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 12 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 30,568 | 29,624 | 29,490 | 100.33 | 111.73 / 33.95 / 101.01 | 309.82 | 225 |
+| `checkwiresockbase` | 31,258 | 29,380 | 29,958 | 93.15 | 103.03 / 33.03 / 95.75 | 285.25 | 302 |
+| `checkwiresockwide` | 30,938 | 29,350 | 29,877 | 96.47 | 110.46 / 34.37 / 98.36 | 296.17 | 269 |
+| `checkwiresockboth` | 30,715 | 30,002 | 29,645 | 99.34 | 109.83 / 34.87 / 98.40 | 287.34 | 303 |
+
+| Candidate | Requests/s | First 12 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `checkwiresockbase` | +0.85% (4/8) | −2.26% (3/8) | +1.12% (4/8) | −6.74% (5/8) | −6.19% (5/8) | +1.44% (4/8) | −3.39% (5/8) | −7.33% (7/8) |
+| `checkwiresockwide` | −0.63% (3/8) | +0.08% (4/8) | −0.67% (3/8) | −1.65% (4/8) | −3.27% (4/8) | +2.29% (3/8) | +1.74% (3/8) | −4.49% (8/8) |
+| `checkwiresockboth` | +0.59% (4/8) | +0.58% (4/8) | +0.74% (4/8) | +0.61% (3/8) | +1.50% (3/8) | +5.87% (2/8) | +0.38% (4/8) | −7.86% (8/8) |
+
+### Throughput and progress on individual drives
+
+We matched the server and client hashes in the
+[short runs](#mixed-requests-with-the-receive-limits) and the
+[long runs](#longer-runs-with-1000-independent-drives). The
+64 trials covered 24,192,000 requests. Giving each round the same
+weight gives the following median changes. Counts in parentheses
+give the number of pairs that improved. The first two seconds
+of a short test and the first twelve of a long one make up the
+active intervals. No client finished during these intervals.
+
+| Build | Pairs | Rate | Active rate | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| sockbase | 16 | +1.76% (9) | +0.27% (8) | −2.06% (8) | −0.12% (8) | −1.25% (8) | −3.39% (9) | −7.03% (14) |
+| sockwide | 16 | −0.34% (7) | +3.69% (11) | −2.51% (9) | −2.00% (8) | +0.70% (8) | −2.20% (8) | −3.10% (13) |
+| sockboth | 16 | −0.27% (6) | −0.69% (7) | −0.09% (8) | −0.53% (8) | −1.60% (9) | −0.42% (9) | −6.53% (15) |
+
+We kept [one row per trial](journal-alloc-wireclients.csv)
+for the distribution of client progress. Each drive had one
+client. The lowest reply count is the minimum over all eight
+trials. The next two columns report the median across trials
+of the tenth lowest count divided by the median count and
+the last finish time relative to the median finish time.
+The last three columns count drives that finished earlier
+or had more or fewer replies during the active interval than
+the same drive on `fullgrace` in that round. Each comparison
+has 8,000 matched clients. Ties contribute to neither count.
+
+| Cycles | Build | Lowest replies | p1 / median | Last finish above median | Finished earlier | More early replies | Fewer early replies |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 36 | sockbase | 30 | 90.7% | 1.8% | 5,226 | 4,643 | 2,774 |
+| 36 | sockboth | 31 | 90.7% | 1.9% | 3,108 | 3,116 | 4,208 |
+| 36 | sockwide | 28 | 90.2% | 2.6% | 5,319 | 6,075 | 1,597 |
+| 36 | fullgrace | 31 | 91.2% | 1.5% | — | — | — |
+| 216 | sockbase | 302 | 92.3% | 1.3% | 5,371 | 2,987 | 4,861 |
+| 216 | sockboth | 303 | 92.0% | 1.3% | 4,874 | 3,890 | 3,922 |
+| 216 | sockwide | 269 | 93.6% | 1.1% | 3,628 | 4,008 | 3,835 |
+| 216 | fullgrace | 225 | 94.5% | 0.9% | — | — | — |
+
+With `sockwide`, 5,319 drives finished sooner in the short
+rounds, compared with 3,628 in the long rounds. Running order
+mattered. When the build ran before its control, the median
+paired rate fell 0.61%. When it ran after the control, the
+rate rose 4.73%. The median paired reduction in peak RSS was
+3.10% and 3.11% respectively. All eight sustained pairs had
+lower peak RSS. The memory savings are more consistent than
+the throughput differences.
+
+### Repeating the writer cases that slowed down
+
+We kept both read limits out of the server for this checkpoint.
+In the first eight rounds, one limit delayed paced writes to a
+shared file and the other slowed replacements on separate paths.
+We ran twelve more rounds with the control and both limits,
+rotating positions. All three kept the same header policy.
+
+- [One path](journal-alloc-hot-reconfirmhot.csv) with 32 writers and
+  four readers. We checked 294,912 PUTs, 1,386,264 GETs and 144
+  files on reopen. The [host samples](journal-alloc-hot-reconfirmhot-host.csv)
+  showed a one-minute load average between 5.88 and 9.06.
+- [Separate paths](journal-alloc-hot-reconfirmpaths.csv) for all 32 writers
+  with zero or four readers. We checked 589,824 PUTs, 335,337
+  GETs and 4,608 files on reopen. The [host samples](journal-alloc-hot-reconfirmpaths-host.csv)
+  showed a load average between 6.75 and 8.94.
+
+The table combines the twelve repeats with the first eight
+rounds on [one path](#shared-file-replacements-from-the-rust-client)
+and [32 paths](#giving-each-writer-a-separate-path). We checked
+that server, script and Rust client hashes matched between
+sessions for each workload. Each PUT replaced 128 KiB. The
+percentage in each cell is the median of 20 changes relative
+to `fullgrace` in the same round. Parentheses count pairs with a
+higher rate or a lower p99. Combined throughput adds PUT and
+GET rates before computing the change.
+
+| Paths | Chunks KiB | Readers | Offered PUTs/s | Limit (bytes) | PUT/s | PUT p99 | GET/s | GET p99 | Combined/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 4 | Open | 32,767 | +0.95% (13) | +1.92% (8) | +0.18% (10) | −0.19% (10) | +0.99% (13) |
+| 1 | 16 | 4 | Open | 65,535 | −0.31% (8) | +2.19% (6) | −0.35% (8) | +1.47% (8) | −0.50% (7) |
+| 1 | 16 | 4 | 2000 | 32,767 | −0.01% (9) | +3.88% (8) | −0.67% (10) | +1.99% (6) | −0.49% (10) |
+| 1 | 16 | 4 | 2000 | 65,535 | +0.01% (14) | −7.53% (12) | −0.75% (8) | +0.62% (9) | −0.64% (8) |
+| 1 | 64 | 4 | Open | 32,767 | +1.48% (15) | −5.22% (14) | −1.07% (7) | +1.58% (6) | −0.79% (9) |
+| 1 | 64 | 4 | Open | 65,535 | +0.98% (14) | −1.98% (12) | +0.39% (12) | +0.11% (9) | +0.03% (10) |
+| 1 | 64 | 4 | 2000 | 32,767 | 0.00% (10) | −17.28% (13) | +1.08% (13) | −5.45% (10) | +0.51% (13) |
+| 1 | 64 | 4 | 2000 | 65,535 | −0.40% (5) | +43.08% (9) | −3.17% (7) | +14.81% (6) | −2.74% (7) |
+| 32 | 16 | 0 | Open | 32,767 | −0.22% (10) | +2.39% (9) | — | — | −0.22% (10) |
+| 32 | 16 | 0 | Open | 65,535 | −1.93% (9) | +2.55% (7) | — | — | −1.93% (9) |
+| 32 | 16 | 4 | Open | 32,767 | −0.25% (10) | +0.67% (10) | −0.13% (8) | −6.64% (13) | +2.48% (12) |
+| 32 | 16 | 4 | Open | 65,535 | +1.04% (11) | +2.24% (9) | +1.15% (11) | +0.71% (10) | +2.12% (11) |
+| 32 | 64 | 0 | Open | 32,767 | −1.57% (8) | +4.71% (7) | — | — | −1.57% (8) |
+| 32 | 64 | 0 | Open | 65,535 | −0.27% (8) | −2.05% (12) | — | — | −0.27% (8) |
+| 32 | 64 | 4 | Open | 32,767 | −9.91% (7) | +16.23% (7) | −5.02% (4) | +7.95% (9) | −6.94% (7) |
+| 32 | 64 | 4 | Open | 65,535 | −1.35% (10) | −3.04% (11) | +0.22% (10) | +7.06% (10) | −3.61% (8) |
+
+With 64 KiB chunks, four readers and a 2,000 PUT/s limit on
+one path, the 65,535-byte window raised PUT p99 by 52.14% in
+the first session and 29.45% in the second. With those same
+chunks and readers but unrestricted writers on separate paths,
+the 32,767-byte window cost 13.27% of PUT throughput in the
+first session and 5.57% in the second. GET throughput also
+fell in 16 of 20 pairs on separate paths.
+
+The smaller window saved [37.42% of requested bytes and 45.31%
+of sampled peak live bytes](#http-read-limits-and-allocations-with-32-writers)
+in a separate measured case with one path, 64 KiB chunks and
+no readers. Allocation calls rose 5.13%. We found a memory
+saving in the 1,000-drive mix too, but neither limit alone
+consistently sped up requests under contention.
+
+## Where the workers wait with 1,000 drives
+
+Three more runs used 216 cycles per client. The third also
+sent 6,912 extra 128 KiB PUTs from 32 writers to drive zero.
+All three completed their 648,000 mixed requests, reopened every
+drive and verified 6,000 cross-drive denials. The third also
+verified all 32 extra files on reopen.
+
+We asked macOS `sample` for a six-second trace at a 2 ms
+interval, starting three seconds after launching the client.
+[Counts by thread group](journal-alloc-walltap.csv) cover every
+leaf observation in the call trees. We reconciled them with
+the per-thread totals and the sampler's list of top symbols.
+These observations include time asleep or blocked in the
+kernel. They cannot estimate CPU usage or the speedup from
+removing work. We exclude these runs from comparisons of
+throughput and latency.
+
+| Build | Extra writers | Worker group | Observations | Waits | Sync | File checks | Writes | Lock waits |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fullgrace | 0 | tokio-rt-worker | 6,610 | 55.8% | 0.0% | 0.0% | 0.0% | 10.3% |
+| fullgrace | 0 | journal-pack | 2,644 | 50.0% | 23.7% | 5.9% | 5.9% | 3.9% |
+| fullgrace | 0 | journal-meta | 2,644 | 0.1% | 35.2% | 22.7% | 9.6% | 4.5% |
+| sockwide | 0 | tokio-rt-worker | 6,680 | 54.9% | 0.0% | 0.1% | 0.0% | 11.2% |
+| sockwide | 0 | journal-pack | 2,672 | 49.1% | 23.2% | 6.5% | 7.3% | 3.1% |
+| sockwide | 0 | journal-meta | 2,672 | 0.0% | 36.4% | 23.0% | 10.4% | 5.0% |
+| fullgrace | 32 | tokio-rt-worker | 6,810 | 56.6% | 0.0% | 0.0% | 0.0% | 10.0% |
+| fullgrace | 32 | journal-pack | 2,724 | 47.1% | 24.5% | 6.5% | 9.0% | 1.7% |
+| fullgrace | 32 | journal-meta | 2,724 | 0.3% | 36.2% | 22.5% | 10.8% | 2.6% |
+
+Waits include parked threads, condition waits and sleeps.
+Lock waits count named mutex and read/write lock waits.
+The four metadata workers rarely slept. On the control
+without the extra writers, we saw 932 fsync samples, 254
+writes and 599 file checks. Of the latter, 247 were in
+lstat, 178 in fstatat, 131 in fstat and 42 in geteuid.
+These checks catch accidental replacement, permission
+changes and truncation. [Caching the open file's identity](README.md#effects-of-individual-changes)
+had no consistent benefit in an earlier comparison.
+
+The columns named `leaf_*` and `lock_*` break down selected file checks and
+lock waits already included in the totals. For lock waits we
+found the nearest named runtime, channel or application frame
+on the sampled stack. Among 684 runtime worker lock waits on the
+control, 373 were associated with Tokio timers and 164 with
+Tokio notifications. On `sockwide` these counts were 408
+and 180 out of 745. This suggests looking at how often an
+upload joins the shutdown queue, especially when the body
+frame is already available.

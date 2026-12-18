@@ -7,9 +7,13 @@ the original defaults. It cleared 25× in both the full test
 and the first two seconds in five of six rounds. All 6,000
 matched drive completions cleared 25×. Median p99
 fell from 4,280 to 64 ms. The
-[comparison with the same storage code](benchmarks/mixed-drives-20261214/allocation-checks.md#mixed-requests-with-the-receive-limits)
-found a much smaller change from the read limit itself.
-It improved throughput in four of eight pairs.
+[comparison with the same storage code](benchmarks/mixed-drives-20261214/allocation-checks.md#throughput-and-progress-on-individual-drives)
+isolates the effect of that read limit. Over 16 pairs, it
+lowered sampled peak RSS by 3.10% and throughput by 0.34%
+in the median pair. We held back both read limits after
+[repeating the 32-writer tests](benchmarks/mixed-drives-20261214/allocation-checks.md#repeating-the-writer-cases-that-slowed-down).
+The wider limit delayed paced writes to one path, and the
+smaller one slowed writes to separate paths with four readers.
 
 In a [36-cycle repeat](benchmarks/mixed-drives-20261214/README.md#repeating-the-36-cycle-test-after-the-reader-retry)
 with the HTTP and storage changes through `8c494ffa`, the local
