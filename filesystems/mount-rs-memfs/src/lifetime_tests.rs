@@ -15,6 +15,42 @@ fn run<F: Future>(future: F) -> F::Output {
 }
 
 #[test]
+fn walks_borrow_canonical_paths_and_preserve_rewritten_errors() {
+    let fs = MemoryFs::empty();
+    run(fs.mkdir("/β", MkdirOptions::default())).unwrap();
+    run(fs.mkdir("/β/dir", MkdirOptions::default())).unwrap();
+    run(fs.write_file("/β/dir/é", b"file")).unwrap();
+    run(fs.symlink("β", "/root-link")).unwrap();
+    run(fs.symlink("../β/dir/", "/β/🦀")).unwrap();
+    run(fs.symlink("/β/🦀", "/β/absolute")).unwrap();
+    run(fs.symlink("cycle", "/β/cycle")).unwrap();
+    run(fs.symlink("bad\0target", "/nul")).unwrap();
+    let id = run(fs.stat("/β/dir/é")).unwrap().ino;
+    for path in ["/root-link/🦀/é", "//β/absolute/./é", "/β/🦀/é"] {
+        assert_eq!(run(fs.stat(path)).unwrap().ino, id, "{path}");
+    }
+    assert!(run(fs.lstat("/β/🦀")).unwrap().is_symbolic_link());
+    run(fs.write_file("/root-link/absolute/new", b"new")).unwrap();
+    assert!(run(fs.stat("/β/dir/new")).unwrap().is_file());
+    for (query, code, path) in [
+        ("/β/cycle/é", ErrorCode::Eloop, "/β/cycle/é"),
+        ("/root-link/🦀/absent", ErrorCode::Enoent, "/β/dir/absent"),
+        ("/β/absolute/é/x", ErrorCode::Enotdir, "/β/dir/é/x"),
+        ("/nul/x", ErrorCode::Einval, "//bad\0target/x"),
+    ] {
+        let err = run(fs.stat(query)).unwrap_err();
+        assert_eq!(err.code, code, "{query}");
+        assert_eq!(err.path.as_deref(), Some(path), "{query}");
+    }
+    let state = fs.lock().unwrap();
+    for (path, name) in [("/", ""), ("/β/dir/é", "é"), ("/β/missing", "missing")] {
+        let result = MemoryFs::walk(&state, path, true, "stat", 0).unwrap();
+        assert_eq!(result.name(), name);
+        assert!(matches!(result.path, Cow::Borrowed(_)));
+    }
+}
+
+#[test]
 fn repeatedly_replacing_and_deleting_files_keeps_only_live_nodes() {
     let fs = MemoryFs::empty();
     for i in 0..1_000 {

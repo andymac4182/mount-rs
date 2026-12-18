@@ -23,7 +23,7 @@ use mount_rs_core::driver::{
 use mount_rs_core::error::{ErrorCode, FsError, Result};
 use mount_rs_core::handle::OpenFlags;
 use mount_rs_core::node_map::NodeSnapshot;
-use mount_rs_core::path::{is_path_inside, normalize_path, split_path};
+use mount_rs_core::path::{is_path_inside, normalize_path, normalize_path_cow, split_path};
 use mount_rs_core::storage::{
     BlockExtent, BlockFlushTarget, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest,
     ConcurrentBackingId, ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DirectoryGrant,
@@ -34,6 +34,7 @@ use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, StatsFs,
     now_ms,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -1502,18 +1503,16 @@ struct WholeFileMutation {
     data_length: u64,
 }
 
-impl WholeFileMutation {
-    // An exclusive owner's batch has just one publication attempt.
-    // Hand it the prepared extents and block IDs. A multi-writer
-    // batch can lose its CAS and must keep them for another attempt.
-    fn layout_for_attempt(&mut self, concurrent: bool) -> FileLayout {
-        if concurrent {
-            self.layout.clone()
-        } else {
-            FileLayout {
-                chunker: self.layout.chunker.clone(),
-                extents: std::mem::take(&mut self.layout.extents),
-            }
+// An exclusive owner's batch has just one publication attempt.
+// Hand it the prepared extents and block IDs. A multi-writer
+// batch can lose its CAS and must keep them for another attempt.
+fn layout_for_attempt(layout: &mut FileLayout, concurrent: bool) -> FileLayout {
+    if concurrent {
+        layout.clone()
+    } else {
+        FileLayout {
+            chunker: layout.chunker.clone(),
+            extents: std::mem::take(&mut layout.extents),
         }
     }
 }
@@ -5816,7 +5815,7 @@ where
                 add_entry(
                     &mut namespace,
                     entry.parent,
-                    entry.name,
+                    entry.name().to_owned(),
                     inode,
                     "open",
                     &entry.path,
@@ -6098,7 +6097,7 @@ where
     fn remove_entry(
         &self,
         namespace: &mut Namespace,
-        entry: &Entry,
+        entry: &Entry<'_>,
         syscall: &str,
         removed: &mut RemovedNodes,
     ) -> Result<()> {
@@ -6112,7 +6111,7 @@ where
         let inode = detach_entry(
             namespace,
             entry.parent,
-            &entry.name,
+            entry.name(),
             !retire,
             syscall,
             &entry.path,
@@ -6454,7 +6453,7 @@ where
                 add_entry(
                     &mut namespace,
                     entry.parent,
-                    entry.name,
+                    entry.name().to_owned(),
                     inode,
                     "open",
                     &entry.path,
@@ -8064,7 +8063,7 @@ where
                         add_entry(
                             namespace,
                             entry.parent,
-                            entry.name,
+                            entry.name().to_owned(),
                             inode,
                             "mkdir",
                             &current,
@@ -8358,7 +8357,7 @@ where
     detach_entry(
         namespace,
         from.parent,
-        &from.name,
+        from.name(),
         false,
         "rename",
         &from.path,
@@ -8367,7 +8366,7 @@ where
     add_entry(
         namespace,
         to.parent,
-        to.name,
+        to.name().to_owned(),
         source,
         "rename",
         &to.path,
@@ -8414,7 +8413,13 @@ fn apply_link_mutation(
         touch_changed(&mut node.stats, concurrent)?;
     }
     add_entry(
-        namespace, to.parent, to.name, inode, "link", &to.path, concurrent,
+        namespace,
+        to.parent,
+        to.name().to_owned(),
+        inode,
+        "link",
+        &to.path,
+        concurrent,
     )
 }
 
@@ -8442,7 +8447,7 @@ fn apply_mkdir_mutation(
     add_entry(
         namespace,
         entry.parent,
-        entry.name,
+        entry.name().to_owned(),
         inode,
         "mkdir",
         &entry.path,
@@ -8504,7 +8509,7 @@ fn apply_symlink_mutation(
     add_entry(
         namespace,
         entry.parent,
-        entry.name,
+        entry.name().to_owned(),
         inode,
         "symlink",
         &entry.path,
@@ -8573,7 +8578,7 @@ fn apply_mknod_mutation(
     add_entry(
         namespace,
         entry.parent,
-        entry.name,
+        entry.name().to_owned(),
         inode,
         "mknod",
         &entry.path,
@@ -8643,7 +8648,7 @@ fn apply_whole_file_mutation(
             S_IFREG | (0o666 & !namespace.umask & 0o7777),
             namespace.default_uid,
             namespace.default_gid,
-            mutation.layout_for_attempt(concurrent),
+            layout_for_attempt(&mut mutation.layout, concurrent),
         );
         set_file_size(&mut node.stats, mutation.data_length);
         touch_modified(&mut node.stats, concurrent)?;
@@ -8654,7 +8659,7 @@ fn apply_whole_file_mutation(
         if let Err(error) = add_entry(
             namespace,
             entry.parent,
-            entry.name,
+            entry.name().to_owned(),
             inode,
             "open",
             &entry.path,
@@ -8706,7 +8711,7 @@ fn apply_whole_file_mutation(
     set_file_size(&mut stats, mutation.data_length);
     let replacement = NodeMetadata {
         stats,
-        data: NodeData::File(mutation.layout_for_attempt(concurrent)),
+        data: NodeData::File(layout_for_attempt(&mut mutation.layout, concurrent)),
     };
     namespace.nodes.insert_snapshot(mutation.inode, replacement);
     Ok(WholeFileMutationResult::Committed)
@@ -8989,7 +8994,7 @@ fn guarded_child_entry(
     name: &str,
     observed: ObservedEntry,
     syscall: &str,
-) -> Result<Entry> {
+) -> Result<Entry<'static>> {
     let parent_inode = check_path_guard(namespace, parent, syscall)?;
     let parent_node = namespace
         .nodes
@@ -9004,7 +9009,7 @@ fn guarded_child_entry(
         return Err(stale_guard(&parent.path, syscall));
     }
     check_observed_entry(namespace, entry.node, observed, &path, syscall)?;
-    Ok(entry)
+    Ok(entry.into_owned())
 }
 
 fn apply_guarded_setattr(
@@ -9081,20 +9086,34 @@ fn apply_guarded_setattr(
 }
 
 #[derive(Debug, Clone)]
-struct Entry {
+struct Entry<'a> {
     parent: InodeId,
-    name: String,
     node: Option<InodeId>,
-    path: String,
+    path: Cow<'a, str>,
 }
 
-fn walk(
+impl Entry<'_> {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or_default()
+    }
+
+    // A symlink rewrite or a guarded child lookup can outlive its local path.
+    fn into_owned(self) -> Entry<'static> {
+        Entry {
+            parent: self.parent,
+            node: self.node,
+            path: Cow::Owned(self.path.into_owned()),
+        }
+    }
+}
+
+fn walk<'a>(
     namespace: &Namespace,
-    path: &str,
+    path: &'a str,
     follow_final: bool,
     syscall: &str,
     depth: usize,
-) -> Result<Entry> {
+) -> Result<Entry<'a>> {
     if depth > MAX_SYMLINK_DEPTH {
         return Err(error_with_path(
             ErrorCode::Eloop,
@@ -9102,17 +9121,14 @@ fn walk(
             &normalize_path(path),
         ));
     }
-    let normalized = normalize_path(path);
+    let normalized = normalize_path_cow(path);
     if normalized == "/" {
         return Ok(Entry {
             parent: namespace.root,
-            name: String::new(),
             node: Some(namespace.root),
             path: normalized,
         });
     }
-    // The path is canonical here. Borrow component names and copy
-    // only the final one that escapes in the returned entry.
     let mut current = namespace.root;
     let mut offset = 0;
     for name in normalized[1..].split('/') {
@@ -9135,7 +9151,6 @@ fn walk(
             if last {
                 return Ok(Entry {
                     parent: current,
-                    name: name.to_owned(),
                     node: None,
                     path: normalized,
                 });
@@ -9162,12 +9177,12 @@ fn walk(
             };
             let rest = &normalized[offset..];
             let rewritten = format!("{parent}{target}{rest}");
-            return walk(namespace, &rewritten, follow_final, syscall, depth + 1);
+            return walk(namespace, &rewritten, follow_final, syscall, depth + 1)
+                .map(Entry::into_owned);
         }
         if last {
             return Ok(Entry {
                 parent: current,
-                name: name.to_owned(),
                 node: Some(child),
                 path: normalized,
             });
@@ -15209,6 +15224,17 @@ mod tests {
         fs.symlink("../β/dir/", "/β/🦀").await.unwrap();
         fs.symlink("/β/🦀", "/β/absolute").await.unwrap();
         let inode = fs.stat("/β/dir/é").await.unwrap().ino;
+        let (namespace, _) = fs.snapshot().unwrap();
+        for (path, name) in [("/", ""), ("/β/dir/é", "é"), ("/β/missing", "missing")] {
+            let entry = walk(&namespace, path, true, "stat", 0).unwrap();
+            assert_eq!(entry.name(), name);
+            assert!(matches!(entry.path, Cow::Borrowed(_)));
+        }
+        let entry = walk(&namespace, "/root-link/🦀/é", true, "stat", 0).unwrap();
+        assert_eq!(entry.node, Some(inode));
+        assert_eq!(entry.path, "/β/dir/é");
+        assert_eq!(entry.name(), "é");
+        assert!(matches!(entry.path, Cow::Owned(_)));
         for path in ["/root-link/🦀/é", "//β/absolute/./é", "/β/🦀/é"] {
             assert_eq!(fs.stat(path).await.unwrap().ino, inode, "{path}");
         }

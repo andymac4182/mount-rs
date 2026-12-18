@@ -1028,6 +1028,99 @@ trials it moved from 14,234 to 13,831/s for writers alone and 12,683
 to 13,057/s with readers. These results support the allocation savings
 more clearly than a general claim about write throughput.
 
+## Borrowing paths during lookup
+
+The memory and chunked drivers now borrow an absolute path when it
+is already normalized. They can look up the last name in that string
+and copy it only when a directory needs to keep it. A path rewritten
+to follow a symlink remains owned. Tests cover the root, missing names,
+multibyte characters, symlink chains and errors after following a link.
+
+In [six pairs per driver](benchmarks/prism-paths-allocations.csv), we
+compared `3dddd2c0` with this change. The builds traded places in each
+successive trial. These medians cover 128 checked directory listings
+of 256 names, 256 file reads or 256 replacements by 32 writers.
+
+| Driver and work | Allocator calls before → after | Requested MB before → after |
+| --- | ---: | ---: |
+| Journal scans | 201,856 → 135,808 | 29.04 → 27.13 |
+| Memory scans | 333,696 → 135,808 | 25.97 → 18.74 |
+| Journal reads | 4,622 → 4,108 | 1.813 → 1.805 |
+| Memory reads | 3,845 → 2,560 | 0.169 → 0.140 |
+| Journal writers | 64,693 → 58,668 | 11.59 → 11.57 |
+| Memory writers | 34,794 → 21,611 | 2.83 → 2.54 |
+
+Journal scans saved two calls per entry on average, and memory scans
+saved six. The median sampled peaks stayed within 1 KB of the earlier
+values for both scans. Streaming 384 MiB on the journal still requested
+about 817 MB. The effect of fewer path copies depends on the share of
+time and memory spent handling names.
+
+### Checking listings and reads with PRISM
+
+The [90 runs](benchmarks/prism-pages.csv) used ordinary release builds
+on the same Linux guest, without the allocation counters. We first
+ran five repetitions on `25c3ffb9`, then five on `3dddd2c0` with buffer
+reuse, then five with borrowed paths as well. All records passed.
+This order can pick up changes in machine load. The controls also
+varied, especially on reads. Treat the figures as local diagnostics.
+
+`metadata.list` lists the same directory containing 256 files 256 times
+without requesting a stat for each name. `data.read` uses the cold
+buffered profile and reads 128 files of 1 MiB once each, with 128 KiB
+requests. PRISM counts one read operation per file. Each column shows
+the median rate and the median of the individual run p99s.
+
+| Work | Initial rate/s | Buffers rate/s | Paths rate/s | Initial p99 ms | Buffers p99 ms | Paths p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ext4 listings | 12,343 | 12,399 | 12,423 | 0.104 | 0.106 | 0.115 |
+| Memory listings | 1,999 | 2,106 | 2,435 | 0.715 | 0.778 | 0.606 |
+| Journal listings | 2,020 | 2,192 | 2,108 | 0.677 | 0.802 | 0.812 |
+| ext4 files | 905 | 1,282 | 1,397 | 3.507 | 1.730 | 1.373 |
+| Memory files | 942 | 1,043 | 689 | 4.570 | 4.004 | 7.478 |
+| Journal files | 424 | 429 | 421 | 6.234 | 5.318 | 4.253 |
+
+The memory driver listed directories faster in all five runs with
+borrowed paths than in any of the five buffer-only runs. On the
+journal the listing rates overlapped. Median file throughput changed
+little on the journal, while memory ranged from 129 to 1,464 files/s
+with borrowed paths. The memory file result needs a steadier host.
+
+### Checking replacement latency after path reuse
+
+In eight alternating pairs, 32 writers replaced a common name with
+4 KiB files. We measured with and without four concurrent readers.
+Both series used 4,096 replacements per trial. To investigate a higher
+p99, we ran eight pairs per reader count with 8,192 replacements per trial
+and collected separate timings for open, write, close and rename.
+The two builds used the same ext4 control code.
+
+| Target | Readers | Writes | Median replacements/s before → after | Median p99 ms before → after | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Journal | 0 | [4,096](benchmarks/prism-paths-more.csv) | 520 → 500 | 114.9 → 139.6 | 4/8 |
+| Journal | 4 | [4,096](benchmarks/prism-paths-many.csv) | 393 → 380 | 128.2 → 154.7 | 2/8 |
+| Journal | 0 | [8,192](benchmarks/prism-paths-wide.csv) | 495 → 505 | 130 → 134.6 | 6/8 |
+| Journal | 4 | [8,192](benchmarks/prism-paths-wider.csv) | 396 → 395 | 131.9 → 132.1 | 5/8 |
+| ext4 | 0 | [4,096](benchmarks/prism-paths-more.csv) | 10,743 → 11,442 | 12.1 → 9.9 | 5/8 |
+| ext4 | 4 | [4,096](benchmarks/prism-paths-many.csv) | 11,596 → 11,869 | 7.7 → 8.6 | 5/8 |
+| ext4 | 0 | [8,192](benchmarks/prism-paths-wide.csv) | 11,025 → 10,510 | 11.9 → 11.2 | 2/8 |
+| ext4 | 4 | [8,192](benchmarks/prism-paths-wider.csv) | 11,504 → 11,123 | 9.7 → 10.2 | 3/8 |
+
+All 1,136,675 journal reads returned complete versions. In the shorter
+writer-only runs the new build had a higher p99 in seven pairs. In the
+longer runs it had a lower p99 in five. The percentage change within
+each pair varied widely. In the longer writer-only runs p99 changed by
+−40.7% to +121.7%, with a median change of −16.4%. Comparing the two
+columns of medians can give a different answer from comparing each
+pair in turn.
+
+Open and rename accounted for about 98% of total replacement time
+in the two long series on both journal builds. With four readers the
+median p99 was about 132 ms on each build, and the new build was
+faster in five of the eight pairs. The shorter series showed a higher
+p99. These runs support keeping the allocation reduction. They leave
+the effect on journal write latency uncertain.
+
 ## Testing a shared filesystem
 
 To exercise an existing shared mount, run upstream directly from the

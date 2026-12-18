@@ -6,6 +6,7 @@ mod snapshot_json;
 
 use mount_rs_core::park_cell::{ParkCell, ParkCellGuard};
 use mount_rs_core::turn_cell::TurnCell;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -21,7 +22,7 @@ use mount_rs_core::driver::{
 };
 use mount_rs_core::error::{ErrorCode, FsError, Result};
 use mount_rs_core::handle::{OpenFlags, checked_position};
-use mount_rs_core::path::{is_path_inside, normalize_path, split_path};
+use mount_rs_core::path::{is_path_inside, normalize_path, normalize_path_cow, split_path};
 use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, StatsFs,
     now_ms,
@@ -220,11 +221,25 @@ struct MemoryState {
 }
 
 #[derive(Debug, Clone)]
-struct Entry {
+struct Entry<'a> {
     parent: u64,
-    name: String,
     node: Option<u64>,
-    path: String,
+    path: Cow<'a, str>,
+}
+
+impl Entry<'_> {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or_default()
+    }
+
+    // A symlink rewrite or a guarded child lookup can outlive its local path.
+    fn into_owned(self) -> Entry<'static> {
+        Entry {
+            parent: self.parent,
+            node: self.node,
+            path: Cow::Owned(self.path.into_owned()),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -521,13 +536,13 @@ impl MemoryFs {
         Ok(ino)
     }
 
-    fn walk(
+    fn walk<'a>(
         state: &MemoryState,
-        path: &str,
+        path: &'a str,
         follow_final: bool,
         syscall: &str,
         depth: usize,
-    ) -> Result<Entry> {
+    ) -> Result<Entry<'a>> {
         if path.contains('\0') {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_syscall(syscall)
@@ -538,74 +553,73 @@ impl MemoryFs {
                 .with_syscall(syscall)
                 .with_path(normalize_path(path)));
         }
-        let normalized = normalize_path(path);
+        let normalized = normalize_path_cow(path);
         if normalized == "/" {
             return Ok(Entry {
                 parent: state.root,
-                name: String::new(),
                 node: Some(state.root),
                 path: normalized,
             });
         }
-        let segments = split_path(&normalized);
         let mut current = state.root;
-        for (index, name) in segments.iter().enumerate() {
+        let mut offset = 0;
+        for name in normalized[1..].split('/') {
+            let start = offset + 1;
+            offset = start + name.len();
+            let last = offset == normalized.len();
             let current_node = state.nodes.get(&current).ok_or_else(|| {
                 FsError::new(ErrorCode::Estale)
                     .with_syscall(syscall)
-                    .with_path(&normalized)
+                    .with_path(normalized.as_ref())
             })?;
             if !current_node.is_directory() {
                 return Err(FsError::new(ErrorCode::Enotdir)
                     .with_syscall(syscall)
-                    .with_path(&normalized));
+                    .with_path(normalized.as_ref()));
             }
             let Some(child) = current_node.children.get(name).copied() else {
-                if index + 1 == segments.len() {
+                if last {
                     return Ok(Entry {
                         parent: current,
-                        name: name.clone(),
                         node: None,
                         path: normalized,
                     });
                 }
                 return Err(FsError::new(ErrorCode::Enoent)
                     .with_syscall(syscall)
-                    .with_path(&normalized));
+                    .with_path(normalized.as_ref()));
             };
             let child_node = state.nodes.get(&child).ok_or_else(|| {
                 FsError::new(ErrorCode::Estale)
                     .with_syscall(syscall)
-                    .with_path(&normalized)
+                    .with_path(normalized.as_ref())
             })?;
-            let last = index + 1 == segments.len();
             if child_node.is_symlink() && (!last || follow_final) {
-                let target = child_node.target.clone().unwrap_or_default();
+                let target = child_node.target.as_deref().unwrap_or_default();
                 if target.is_empty() {
                     return Err(FsError::new(ErrorCode::Enoent)
                         .with_syscall(syscall)
-                        .with_path(&normalized));
+                        .with_path(normalized.as_ref()));
                 }
-                let parent_path = if index == 0 {
-                    "/".to_owned()
+                // Both offsets come from whole UTF-8 components. Keep the
+                // original spelling passed to the NUL check before normalization.
+                let rest = &normalized[offset..];
+                let rewritten = if target.starts_with('/') {
+                    format!("{target}{rest}")
                 } else {
-                    format!("/{}", segments[..index].join("/"))
+                    let parent = if start == 1 {
+                        "/"
+                    } else {
+                        &normalized[..start - 1]
+                    };
+                    format!("{parent}/{target}{rest}")
                 };
-                let mut rewritten = if target.starts_with('/') {
-                    target
-                } else {
-                    format!("{parent_path}/{target}")
-                };
-                if index + 1 < segments.len() {
-                    rewritten.push('/');
-                    rewritten.push_str(&segments[index + 1..].join("/"));
-                }
-                return Self::walk(state, &rewritten, follow_final, syscall, depth + 1);
+                return Self::walk(state, &rewritten, follow_final, syscall, depth + 1)
+                    .map(Entry::into_owned);
             }
             if last {
                 return Ok(Entry {
                     parent: current,
-                    name: name.clone(),
                     node: Some(child),
                     path: normalized,
                 });
@@ -624,7 +638,7 @@ impl MemoryFs {
         })
     }
 
-    fn link_entry(state: &mut MemoryState, entry: &Entry, node: u64) -> Result<()> {
+    fn link_entry(state: &mut MemoryState, entry: &Entry<'_>, node: u64) -> Result<()> {
         let child_is_dir = state
             .nodes
             .get(&node)
@@ -637,9 +651,9 @@ impl MemoryFs {
         if !parent.is_directory() {
             return Err(FsError::new(ErrorCode::Enotdir)
                 .with_syscall("link")
-                .with_path(&entry.path));
+                .with_path(entry.path.as_ref()));
         }
-        parent.children.insert(entry.name.clone(), node);
+        parent.children.insert(entry.name().to_owned(), node);
         if child_is_dir {
             parent.subdirs += 1;
         }
@@ -648,7 +662,7 @@ impl MemoryFs {
         Ok(())
     }
 
-    fn unlink_entry(state: &mut MemoryState, entry: &Entry, node: u64) -> Result<()> {
+    fn unlink_entry(state: &mut MemoryState, entry: &Entry<'_>, node: u64) -> Result<()> {
         let child_is_dir = state
             .nodes
             .get(&node)
@@ -658,7 +672,7 @@ impl MemoryFs {
             .nodes
             .get_mut(&entry.parent)
             .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-        parent.children.remove(&entry.name);
+        parent.children.remove(entry.name());
         if child_is_dir {
             parent.subdirs = parent.subdirs.saturating_sub(1);
         }
@@ -783,7 +797,7 @@ impl MemoryFs {
         name: &str,
         observed: ObservedEntry,
         syscall: &str,
-    ) -> Result<Entry> {
+    ) -> Result<Entry<'static>> {
         if name.is_empty() || name.contains(['/', '\0']) || matches!(name, "." | "..") {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_syscall(syscall)
@@ -814,7 +828,7 @@ impl MemoryFs {
         if !matches_observed {
             return Err(Self::stale_guard(&entry.path, syscall));
         }
-        Ok(entry)
+        Ok(entry.into_owned())
     }
 
     /// Resolve or create the inode without constructing a handle. In
@@ -1016,14 +1030,14 @@ impl MemoryFs {
         Ok(())
     }
 
-    fn rename_entries(state: &mut MemoryState, from: Entry, to: Entry) -> Result<()> {
-        let old_path = from.path.clone();
-        let new_path = to.path.clone();
+    fn rename_entries(state: &mut MemoryState, from: Entry<'_>, to: Entry<'_>) -> Result<()> {
+        let old_path = from.path.as_ref();
+        let new_path = to.path.as_ref();
         let from_node = from.node.ok_or_else(|| {
             FsError::new(ErrorCode::Enoent)
                 .with_syscall("rename")
-                .with_path(old_path.clone())
-                .with_dest(new_path.clone())
+                .with_path(old_path)
+                .with_dest(new_path)
         })?;
         if from_node == to.node.unwrap_or(0) {
             return Ok(());
@@ -1074,7 +1088,7 @@ impl MemoryFs {
             .nodes
             .get_mut(&from.parent)
             .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-        source_parent.children.remove(&from.name);
+        source_parent.children.remove(from.name());
         if is_directory {
             source_parent.subdirs = source_parent.subdirs.saturating_sub(1);
         }

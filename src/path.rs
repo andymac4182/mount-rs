@@ -1,12 +1,19 @@
+use std::borrow::Cow;
+
 /// Normalize an absolute POSIX-style path and clamp `..` at the virtual root.
 pub fn normalize_path(path: &str) -> String {
-    // Most callers already have an absolute canonical path. Copy it
-    // once without building a component list and joining it again.
-    if path
-        .strip_prefix('/')
-        .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
+    normalize_path_cow(path).into_owned()
+}
+
+/// Normalize like [`normalize_path`], borrowing paths that are already canonical.
+/// A driver can resolve an inode without allocating a second copy of its path.
+pub fn normalize_path_cow(path: &str) -> Cow<'_, str> {
+    if path == "/"
+        || path
+            .strip_prefix('/')
+            .is_some_and(|rest| rest.split('/').all(|part| !matches!(part, "" | "." | "..")))
     {
-        return path.to_owned();
+        return Cow::Borrowed(path);
     }
     let mut segments: Vec<&str> = Vec::new();
     for segment in path.split('/') {
@@ -19,14 +26,19 @@ pub fn normalize_path(path: &str) -> String {
         }
     }
     if segments.is_empty() {
-        "/".to_owned()
+        Cow::Borrowed("/")
     } else {
-        format!("/{}", segments.join("/"))
+        let mut normalized = String::with_capacity(segments.iter().map(|s| s.len() + 1).sum());
+        for name in segments {
+            normalized.push('/');
+            normalized.push_str(name);
+        }
+        Cow::Owned(normalized)
     }
 }
 
 pub fn split_path(path: &str) -> Vec<String> {
-    normalize_path(path)
+    normalize_path_cow(path)
         .split('/')
         .filter(|segment| !segment.is_empty())
         .map(ToOwned::to_owned)
@@ -38,7 +50,7 @@ pub fn join_path(parts: &[&str]) -> String {
 }
 
 pub fn dirname(path: &str) -> String {
-    let normalized = normalize_path(path);
+    let normalized = normalize_path_cow(path);
     match normalized.rfind('/') {
         Some(0) | None => "/".to_owned(),
         Some(index) => normalized[..index].to_owned(),
@@ -46,7 +58,7 @@ pub fn dirname(path: &str) -> String {
 }
 
 pub fn basename(path: &str) -> String {
-    let normalized = normalize_path(path);
+    let normalized = normalize_path_cow(path);
     normalized
         .rsplit('/')
         .next()
@@ -56,8 +68,8 @@ pub fn basename(path: &str) -> String {
 }
 
 pub fn is_path_inside(path: &str, parent: &str) -> bool {
-    let path = normalize_path(path);
-    let parent = normalize_path(parent);
+    let path = normalize_path_cow(path);
+    let parent = normalize_path_cow(parent);
     has_component_prefix(&path, &parent)
 }
 
@@ -87,6 +99,16 @@ mod verification {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_paths_can_be_borrowed() {
+        for path in ["/", "/file", "/β/🦀", "/.cache/..tmp", "/a/..."] {
+            assert!(matches!(normalize_path_cow(path), Cow::Borrowed(p) if p == path));
+        }
+        for (path, expected) in [("x/é", "/x/é"), ("//β/./x//", "/β/x"), ("/file/..", "/")] {
+            assert_eq!(normalize_path_cow(path), expected);
+        }
+    }
 
     #[test]
     fn normalizes_and_clamps() {
