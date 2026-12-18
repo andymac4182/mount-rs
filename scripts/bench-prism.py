@@ -167,22 +167,94 @@ def selfcheck(driver, target, output, timeout, trial):
     ]
 
 
-def run_prism(driver, target, output, scenario, ranks, params, timeout):
+def target_variable(driver):
+    return f"MOUNT_RS_PRISM_{driver.upper()}"
+
+
+def rotations(groups, drivers, repeat):
+    """Balance the order of short comparisons without a qualification plan."""
+    for group, (scenario, ranks, params) in enumerate(groups):
+        for trial in range(1, repeat + 1):
+            offset = (trial - 1 + group) % len(drivers)
+            for driver in drivers[offset:] + drivers[:offset]:
+                yield scenario, ranks, params, trial, driver, None
+
+
+def native_plan(groups, drivers, repeat, profile):
+    """JSON is valid YAML. Let upstream validate the plan and assign job IDs."""
+    tasks = []
+    for scenario, ranks, params in groups:
+        # A single matrix keeps all levels of the same sweep together.
+        matrix = {}
+        if "agents_per_rank" in params:
+            if tasks:
+                continue
+            matrix["agents_per_rank"] = [p["agents_per_rank"] for _, _, p in groups]
+            params = {k: v for k, v in params.items() if k != "agents_per_rank"}
+        for driver in drivers:
+            tasks.append(dict(name=f"{scenario}-{driver}".replace(".", "-"), scenario=scenario,
+                              ranks=ranks, params=params, matrix=matrix, target=driver))
+    return {
+        "schema": "prism.plan/v1", "name": f"mount-rs-{profile}",
+        "intent": f"Measure {profile} on fresh mounts in one Linux environment.",
+        "targets": {d: "$" + target_variable(d) for d in drivers},
+        "defaults": {"repeat": repeat}, "jobs": tasks,
+    }
+
+
+def planned_trials(groups, drivers, repeat, profile, out, timeout):
+    plan = native_plan(groups, drivers, repeat, profile)
+    path = out / "plan.yaml"
+    path.write_text(json.dumps(plan, indent=2) + "\n")
+    logs = out / "expansion"
+    logs.mkdir()
+    command = [sys.executable, "-m", "prism_bench", "plan", "expand", str(path),
+               "--out", str(out), "--json"]
+    if run_command(command, logs, timeout):
+        raise RuntimeError(f"PRISM plan expansion failed. See {logs}")
+    expanded = json.loads((logs / "stdout.log").read_text())
+    # Check the full schedule before starting the first mount. Keep the
+    # upstream order, including the zero-based repeat index in each job.
+    pending = {(s, r, p.get("agents_per_rank"), t, "$" + target_variable(d)): (s, r, p, t, d)
+               for s, r, p, t, d, _ in rotations(groups, drivers, repeat)}
+    trials = []
+    for entry in expanded["jobs"]:
+        job = Path(entry["path"])
+        spec = json.loads(job.read_text())
+        key = (spec["scenario"], spec["ranks"], spec["params"].get("agents_per_rank"),
+               spec["repeat_index"] + 1, spec["target"])
+        if (entry["job_id"] != spec["job_id"] or job != out / "jobs" / spec["job_id"] / "job.json"
+                or key not in pending or spec["params"] != pending[key][2]):
+            raise ValueError(f"unexpected or duplicate PRISM job {job}")
+        trials.append((*pending.pop(key), job))
+    if pending:
+        raise ValueError(f"missing {len(pending)} PRISM jobs")
+    return trials
+
+
+def run_prism(driver, target, output, scenario, ranks, params, timeout, job=None):
     # PRISM groups by path_template. The env var names a stable target
     # across trials, while its value points at a fresh disposable mount.
-    target_key = f"MOUNT_RS_PRISM_{driver.upper()}"
+    target_key = target_variable(driver)
     prism = [sys.executable, "-m", "prism_bench"]
-    command = prism + ["run", scenario, "--target", f"${target_key}", "--out", str(output), "--json"]
-    for key, value in params.items():
-        arg = value if isinstance(value, str) else json.dumps(value)
-        command.extend(["--set", f"{key}={arg}"])
+    command = prism + ["run", scenario, "--out", str(output), "--json"]
+    if job:
+        command.extend(["--job", str(job)])
+    else:
+        command.extend(["--target", f"${target_key}"])
+        for key, value in params.items():
+            arg = value if isinstance(value, str) else json.dumps(value)
+            command.extend(["--set", f"{key}={arg}"])
     if ranks > 1:
         command = prism + ["launch", "--ranks", str(ranks), "--"] + command
     result = run_command(command, output, timeout, env={**os.environ, target_key: str(target)})
     records = list(output.glob(f"{scenario}-*.json"))
     if result or len(records) != 1:
         raise RuntimeError(f"PRISM exit {result}, {len(records)} records. See {output}")
-    return json.loads(records[0].read_text())
+    record = json.loads(records[0].read_text())
+    if job and record.get("job_id") != job.parent.name:
+        raise ValueError(f"PRISM record does not match {job}")
+    return record
 
 
 def measurements(record, target, driver, trial, scenario, ranks, params):
@@ -228,6 +300,20 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
         }
 
 
+def complete_report(directory, jobs):
+    """Require one matching successful record per requested job."""
+    if not all((directory / name).is_file() for name in ("index.html", "disclosure.json", "summary.json")):
+        return False
+    summary = json.loads((directory / "summary.json").read_text())
+    runs = summary["runs"]
+    return (
+        summary["verdict"] == "pass" and not summary["missing_jobs"] and not summary["failed_phases"]
+        and not summary["writeback"] and len(runs) == len(jobs)
+        and {run["job_id"] for run in runs} == {job.parent.name for job in jobs}
+        and all(run["status"] == "ok" and not run["wrong_work"] for run in runs)
+    )
+
+
 def positive(value):
     number = int(value)
     if number <= 0:
@@ -242,6 +328,8 @@ def main():
     parser.add_argument("--scratch", type=Path, help="existing parent for temporary stores (default: output directory)")
     parser.add_argument("--drivers", choices=DRIVERS, nargs="+", default=["local", "journal"])
     parser.add_argument("--profile", choices=PROFILES, default="smoke")
+    parser.add_argument("--native-plan", action="store_true",
+                        help="expand a PRISM plan, run its jobs in order and generate the upstream report")
     parser.add_argument("--agents", type=positive, nargs="+", default=[1], help="agents per rank in session and tools")
     parser.add_argument("--seconds", type=positive, default=60, help="steady phase duration in session and tools")
     parser.add_argument("--iterations", type=positive, default=30000, help="step limit per agent in session")
@@ -254,6 +342,8 @@ def main():
         parser.error("PRISM requires Linux mount information")
     if len(set(args.drivers)) != len(args.drivers) or len(set(args.agents)) != len(args.agents):
         parser.error("specify each driver and agent count only once")
+    if args.native_plan and args.profile == "selfcheck":
+        parser.error("run selfcheck separately before the plan")
     if args.think_scale is not None and args.profile != "tools":
         parser.error("--think-scale applies only to tools")
     if args.drivers != ["local"] and not (args.binary and args.binary.is_file()):
@@ -270,42 +360,59 @@ def main():
                 h.update(chunk)
             manifest["binary_sha256"] = h.hexdigest()
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    groups = list(jobs(args.profile, args.agents, args.seconds, args.iterations,
+                       args.think_scale if args.think_scale is not None else 0.1))
+    if args.native_plan:
+        trials = planned_trials(groups, args.drivers, args.repeat, args.profile, out, args.timeout)
+    else:
+        trials = rotations(groups, args.drivers, args.repeat)
+    records = []
     failures = 0
     summary = "selfcheck.csv" if args.profile == "selfcheck" else "phases.csv"
     with (out / summary).open("x", newline="") as stream:
         writer = None
-        for group, (scenario, ranks, params) in enumerate(
-            jobs(args.profile, args.agents, args.seconds, args.iterations,
-                 args.think_scale if args.think_scale is not None else 0.1)
-        ):
-            for trial in range(1, args.repeat + 1):
-                offset = (trial - 1 + group) % len(args.drivers)
-                for driver in args.drivers[offset:] + args.drivers[:offset]:
-                    label = f"{scenario}-{params.get('agents_per_rank', ranks)}-{trial}-{driver}"
-                    output = out / label
-                    output.mkdir()
-                    print(f"Running {label}", flush=True)
-                    try:
-                        with mounted(binary, driver, scratch, output) as target:
-                            if scenario == "selfcheck":
-                                rows = selfcheck(driver, target, output, args.timeout, trial)
-                            else:
-                                record = run_prism(driver, target, output, scenario, ranks, params, args.timeout)
-                                rows = list(measurements(record, target, driver, trial, scenario, ranks, params))
-                    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
-                        print(f"FAILED {label} {exc}", file=sys.stderr, flush=True)
-                        failures += 1
-                        continue
-                    for row in rows:
-                        if writer is None:
-                            writer = csv.DictWriter(stream, fieldnames=list(row))
-                            writer.writeheader()
-                        writer.writerow(row)
-                        if scenario == "selfcheck":
-                            print(row["operation"], row["verdict"], row["rel_diff_fio"], flush=True)
-                        else:
-                            print(row["phase"], row["ops"], row["ops_per_s"], row["quality"], flush=True)
-                    stream.flush()
+        for scenario, ranks, params, trial, driver, job in trials:
+            label = f"{scenario}-{params.get('agents_per_rank', ranks)}-{trial}-{driver}"
+            output = out / label
+            output.mkdir()
+            print(f"Running {label}", flush=True)
+            try:
+                with mounted(binary, driver, scratch, output) as target:
+                    if scenario == "selfcheck":
+                        rows = selfcheck(driver, target, output, args.timeout, trial)
+                    else:
+                        record = run_prism(driver, target, output, scenario, ranks, params, args.timeout, job)
+                        rows = list(measurements(record, target, driver, trial, scenario, ranks, params))
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                print(f"FAILED {label} {exc}", file=sys.stderr, flush=True)
+                failures += 1
+                continue
+            finally:
+                if job:
+                    records.extend(output.glob(f"{scenario}-*.json"))
+            for row in rows:
+                if writer is None:
+                    writer = csv.DictWriter(stream, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+                if scenario == "selfcheck":
+                    print(row["operation"], row["verdict"], row["rel_diff_fio"], flush=True)
+                else:
+                    print(row["phase"], row["ops"], row["ops_per_s"], row["quality"], flush=True)
+            stream.flush()
+    if args.native_plan:
+        logs = out / "report-log"
+        logs.mkdir()
+        if records:
+            command = [sys.executable, "-m", "prism_bench", "report", "--plan", str(out / "plan.yaml"),
+                       "--out", str(out / "report"), *map(str, records)]
+            jobs_run = [trial[-1] for trial in trials]
+            if run_command(command, logs, args.timeout) or not complete_report(out / "report", jobs_run):
+                print(f"Failed or incomplete PRISM report. See {logs}", file=sys.stderr)
+                failures += 1
+        else:
+            print("No PRISM records to report", file=sys.stderr)
+            failures += 1
     return int(failures > 0)
 
 

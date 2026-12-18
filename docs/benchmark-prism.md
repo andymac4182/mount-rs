@@ -131,7 +131,7 @@ page cache. A backend's own caches can still be warm. The seed is random
 binary data, so the Git pack can be larger than a source tree's pack.
 The upstream plan also includes 8 and 64 ranks on shared storage.
 
-The order rotates across repetitions. `local` runs on the scratch filesystem
+By default the order rotates across repetitions. `local` runs on the scratch filesystem
 directly. `memory` includes the kernel, FUSE and the mount-rs memory driver
 and loses state on exit. `journal` uses a [private local journal](local-journal.md)
 with paired checkpoints, page reuse starting at 64 MiB, 64 KiB chunks and
@@ -157,13 +157,42 @@ includes closing writes. The default PRISM close policy does not add
 an explicit fsync to each operation. Different storage drivers can do
 different work at that boundary.
 
+### Running a native plan
+
+Add `--native-plan` to a profile other than `selfcheck` to have PRISM
+expand and report the selected jobs. For a small end-to-end test, run
+
+```sh
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/planned" \
+    --native-plan --profile smoke --drivers local memory journal --repeat 3
+```
+
+Use the same flag with the calibrated `session` command above in a fresh
+directory. Keep `plan.yaml`, `jobs/`, the per-run records and
+`report/disclosure.json` with `report/index.html`. The launcher generates a
+[PRISM plan](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/qualification.md)
+for the selected drivers and parameters. It checks every expanded job
+before mounting the first driver, runs the jobs in PRISM's order using
+`--job`, then checks that each record carries the expected job ID. The
+report uses `--plan` so it can show gaps and mismatched work. Review
+`expansion/`, `report-log/` and the individual trial logs if the command
+exits nonzero. A report can include unsuccessful trials. These plans
+set no pass threshold for speed.
+
+For a session sweep, the upstream report pairs each FUSE target with
+the local control at the same agents per node. Check `agent_cost` for
+the difference in median and p99 step time. Check `agent_scaling` for
+work exhaustion, slow agents, degraded timing and unverified CPU
+allocations. Without evidence that the CPU allocation held for the
+entire phase, the sweep cannot establish a scaling limit.
+
 ## Reading the results
 
 The launcher keeps the same PRISM target template for each backend while
 creating a different storage directory and mount for each repetition. This
 lets upstream group repeated measurements. Give its report command only the
-upstream record files from a single experiment. For example, after the
-session sweep succeeds, use
+upstream record files from a single experiment. After the session sweep
+without `--native-plan`, use
 
 ```sh
 "$py" -m prism_bench report --out "$lab/session-report" \
@@ -355,6 +384,110 @@ for the exact source and destination and visits descendants in prefix
 order. Single path queries took longer in the larger tables. Revalidating
 an unchanged name can now reuse its existing entry. This benchmark does
 not measure the extra backend work of retaining a displaced inode.
+
+## Allocation cost of a FUSE request
+
+The kernel can send large frames even when most requests are small.
+Allocating a full frame on every receive cost over 1 MiB for a read of a
+4 KiB file. One open, read and close can involve several kernel requests.
+The session now reserves one receive buffer. It processes only the bytes
+returned by the kernel and gives queued reads their own request data
+before reusing the buffer.
+
+The [allocation counters](benchmarks/prism-fuse-allocations.csv)
+compare two builds with the journal sync change below. Only the receive
+loop differs. `fresh` uses `transports/mount-rs-fuse/src/mount.rs` from
+`77c9b19b` and `reuse` uses the loop from `1084e1d5`. Both builds used
+the same Rust allocator counters. Each row gives the medians over four
+paired trials in alternating order. MB means 1,000,000 bytes.
+
+| Work per trial | Driver | Requested MB, fresh → reuse | Reduction | Sampled peak live MB, fresh → reuse |
+| --- | --- | ---: | ---: | ---: |
+| 256 reads | memory | 806.62 → 0.27 | 99.97% | 1.144 → 1.144 |
+| 256 reads | journal | 808.43 → 2.08 | 99.74% | 1.191 → 1.191 |
+| 256 overwrites | memory | 1,341.69 → 0.56 | 99.96% | 1.144 → 1.145 |
+| 256 overwrites | journal | 1,346.75 → 5.62 | 99.58% | 1.270 → 1.268 |
+| 32 writers, 256 replacements | memory | 2,899.72 → 3.55 | 99.88% | 1.273 → 1.288 |
+| 32 writers, 256 replacements | journal | 2,870.46 → 14.70 | 99.49% | 1.441 → 1.443 |
+| PRISM smoke | memory | 2,329.67 → 5.41 | 99.77% | 2.282 → 2.282 |
+| PRISM smoke | journal | 2,337.91 → 13.22 | 99.43% | 1.893 → 1.894 |
+
+Each fresh mount starts with a 4 KiB file. Each read or overwrite opens
+the file, transfers 4 KiB and closes it. The writers use eight steps
+each and no competing readers. The smoke sample covers the whole
+upstream process, including setup, four steps, verification and teardown.
+Counters cover only the server. Reallocations count the entire requested
+new size, even if the allocation stays in place. The sampler counts live
+requested bytes at the endpoints and approximately every 10 ms. It can
+miss short spikes and excludes allocator overhead, the kernel and the
+client. RSS can differ.
+
+For example, in the journal read trials the earlier loop typically
+made 769 allocations above 1 MiB. The updated loop made none in the
+measurement window. It had already allocated the receive buffer at
+startup. The live memory needed by that buffer stayed roughly the same.
+Use an uninstrumented build for latency and throughput.
+
+## Disk syncs on a journal mount
+
+The [server syscall counts](benchmarks/prism-journal-sync.csv) compare
+`1084e1d5` with the same code after the [journal lease check](local-journal.md)
+changed. A read-only close used to sync blocks, persist a lease renewal
+and sync the log. A live, trusted lease now needs only the first and last
+of those calls. Explicit fsync still adds its own barrier.
+
+| Work, repeated 20 times | Earlier syncs | Updated syncs |
+| --- | ---: | ---: |
+| Open, read 4 KiB and close | 60 | 40 |
+| Open, read 4 KiB, fsync and close | 120 | 80 |
+| Open, overwrite 4 KiB and close | 100 | 80 |
+| Create a temporary file, write 4 KiB, close and rename over the destination | 160 | 140 |
+| Rename an existing file | 20 | 20 |
+| Delete an existing file | 20 | 20 |
+
+These are calls to fsync or fdatasync by the server. One call can
+result in zero, one or many physical I/Os. The counts cover a fresh
+mount, one client, no competing writers and no scheduled heartbeat
+during measurement. The probe seeded the live file and 20 files to
+delete, then ran each row of the CSV in order. It used unbuffered file
+handles, verified the read data and checked every write length. The
+create group created empty files. The rename group moved the same file
+back and forth. A checkpoint can also sync a temporary file and its
+directory. To inspect the calls on a disposable test server, run
+`strace -ff -ttt -T -yy -e trace=fsync,fdatasync -p "$server_pid" -o "$lab/sync"`
+on Linux. Measure elapsed time separately with tracing disabled.
+
+### Repeating the 32-writer test after the lease change
+
+We ran six alternating pairs on the same Linux guest for each target,
+with 32 writers and 32 steps per writer. Each build completed 6,144
+replacements per target in [the four-reader test](benchmarks/prism-journal-busy.csv)
+and another 6,144 [without readers](benchmarks/prism-journal-solo.csv).
+These runs used release binaries without tracing or allocation counters.
+The baseline is `1084e1d5`. The candidate includes the lease change and
+removes an unused namespace snapshot during sync. Ext4 bypasses both
+binaries. The table gives the median rate and the median of per-trial
+p99 latencies. The last column counts pairs with a higher rate on the
+candidate side.
+
+| Target | Readers | Replacements/s | p99 (ms) | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| ext4 | 4 | 6,067 → 3,799 | 33.2 → 54.0 | 2/6 |
+| journal | 4 | 66.0 → 100.4 | 1,116.4 → 611.6 | 5/6 |
+| ext4 | 0 | 6,195 → 7,696 | 42.2 → 28.1 | 1/6 |
+| journal | 0 | 113.4 → 139.8 | 514.6 → 494.3 | 3/6 |
+
+Readers on the journal returned 36,089 complete versions with the
+baseline and 37,081 with the candidate. There were no failed reads.
+The journal p99 with readers fell in five of six pairs. Even the
+unchanged ext4 control varied widely. Without readers only half the
+journal pairs improved throughput. The syscall reduction is reproducible
+independently of timing. The speedup on another host remains uncertain.
+
+The new journal build also passed the 75 two-process and 15 four-process
+coordination trials across all five targets. It had no violations in
+3,264 one-reader and 57,937 three-reader replacement checks on the four
+FUSE drivers. These counts include the final read by each reader.
 
 ## Testing a shared filesystem
 

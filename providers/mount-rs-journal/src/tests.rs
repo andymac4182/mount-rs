@@ -407,6 +407,87 @@ async fn fragmented_reuse_never_overwrites_a_live_page() {
 }
 
 #[tokio::test]
+async fn fenced_flush_persists_without_rewriting_a_live_lease() {
+    for paired in [false, true] {
+        let temp = tempdir().unwrap();
+        let dir = temp.path().join("volume");
+        let (mut metadata, blocks) = open(&dir, None).await.unwrap();
+        if paired {
+            metadata.enable_paired_checkpoints().await;
+        }
+        let held = metadata.acquire_writer("owner", TTL).await.unwrap();
+        let id = blocks.put(b"abc").await.unwrap();
+        let expected = namespace(Some(&id));
+        metadata.publish(0, &held, expected.clone()).await.unwrap();
+        let before = fs::read(dir.join(disk::METADATA)).unwrap();
+        let barrier = metadata.fenced_flush().unwrap();
+        for field in 0..3 {
+            let mut wrong = held.clone();
+            match field {
+                0 => wrong.owner = "other".to_string(),
+                1 => wrong.fence += 1,
+                _ => wrong.expires_at_ms += 1,
+            }
+            assert!(!barrier.flush_if_current(Arc::new(wrong)).await.unwrap());
+        }
+        blocks.flush().await.unwrap();
+        for _ in 0..3 {
+            assert!(
+                barrier
+                    .flush_if_current(Arc::new(held.clone()))
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(fs::read(dir.join(disk::METADATA)).unwrap(), before);
+        let next = metadata.renew_writer(&held, TTL * 2).await.unwrap();
+        assert!(!barrier.flush_if_current(Arc::new(held)).await.unwrap());
+        assert!(
+            barrier
+                .flush_if_current(Arc::new(next.clone()))
+                .await
+                .unwrap()
+        );
+        metadata.release_writer(&next).await.unwrap();
+        assert!(!barrier.flush_if_current(Arc::new(next)).await.unwrap());
+        drop(metadata);
+        drop(blocks);
+        let (metadata, blocks) = open(&dir, None).await.unwrap();
+        let loaded = metadata.load().await.unwrap();
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(
+            serde_json::to_value(loaded.namespace.unwrap()).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(blocks.get(&id).await.unwrap(), b"abc");
+    }
+}
+
+#[tokio::test]
+async fn fenced_flush_rejects_replaced_files_even_with_a_valid_lease() {
+    for component in [disk::BLOCKS, disk::METADATA] {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("drive");
+        let (metadata, _) = open(&dir, None).await.unwrap();
+        let lease = metadata.acquire_writer("owner", TTL).await.unwrap();
+        let path = dir.join(component);
+        let moved = dir.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        fs::copy(&moved, &path).unwrap();
+        let barrier = metadata.fenced_flush().unwrap();
+        assert_eq!(
+            barrier
+                .flush_if_current(Arc::new(lease))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Eio,
+        );
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&moved).unwrap());
+    }
+}
+
+#[tokio::test]
 async fn lock_covers_both_halves_and_owner_survives_reopen() {
     let temp = tempdir().unwrap();
     let dir = temp.path().join("volume");
@@ -482,6 +563,13 @@ async fn expired_writer_cannot_publish_renew_or_release() {
     drop(m);
     tokio::time::sleep(Duration::from_millis(260)).await;
     let (m, _) = open(&dir, None).await.unwrap();
+    assert!(
+        !m.fenced_flush()
+            .unwrap()
+            .flush_if_current(Arc::new(first.clone()))
+            .await
+            .unwrap()
+    );
     assert_eq!(
         m.publish(0, &first, namespace(None))
             .await

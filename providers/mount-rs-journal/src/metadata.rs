@@ -7,8 +7,8 @@ use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{
-        BlockId, LoadedMetadata, MetadataStore, Namespace, NodeData, WriterLease,
-        records::VolumeRecord, validate_inode_publication,
+        BlockId, FencedMetadataFlush, LoadedMetadata, MetadataStore, Namespace, NodeData,
+        WriterLease, records::VolumeRecord, validate_inode_publication,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -79,15 +79,19 @@ impl Authority {
             && self.revision.checked_add(1) == Some(next.revision)
     }
 
-    fn check(&self, lease: &WriterLease) -> Result<()> {
-        if self.fence != lease.fence
-            || !self.holder.as_ref().is_some_and(|(owner, expiry)| {
+    fn is_current(&self, lease: &WriterLease) -> Result<bool> {
+        Ok(self.fence == lease.fence
+            && self.holder.as_ref().is_some_and(|(owner, expiry)| {
                 *owner == lease.owner && *expiry == lease.expires_at_ms
             })
-        {
+            && lease.expires_at_ms > now()?)
+    }
+
+    fn check(&self, lease: &WriterLease) -> Result<()> {
+        if !self.is_current(lease)? {
             return Err(FsError::new(ErrorCode::Estale));
         }
-        require_live(lease.expires_at_ms)
+        Ok(())
     }
 }
 
@@ -225,7 +229,28 @@ fn validate_update(base: &State, next: &Namespace) -> Result<()> {
 }
 
 #[async_trait]
+impl FencedMetadataFlush for JournalMetadata {
+    async fn flush_if_current(&self, lease: Arc<WriterLease>) -> Result<bool> {
+        // The volume lock and metadata turn protect this authority until
+        // the barrier returns. A slow sync can still run past expiry.
+        self.run(move |log, pack| {
+            if !log.state.auth.is_current(&lease)? {
+                return Ok(false);
+            }
+            pack.check_prefix()?;
+            log.flush()?;
+            Ok(lease.expires_at_ms > now()?)
+        })
+        .await
+    }
+}
+
+#[async_trait]
 impl MetadataStore for JournalMetadata {
+    fn fenced_flush(&self) -> Option<&dyn FencedMetadataFlush> {
+        Some(self)
+    }
+
     fn durable(&self) -> bool {
         true
     }

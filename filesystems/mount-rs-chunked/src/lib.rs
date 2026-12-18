@@ -6160,7 +6160,9 @@ where
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
         self.ensure_operation_lease().await?;
-        self.snapshot()?;
+        // No edit needs a namespace clone here. The two drains below
+        // take their own snapshots only when they have changes to publish.
+        self.check_inode_runtime()?;
         let mut barrier = self
             .inner
             .options
@@ -6181,6 +6183,27 @@ where
                 error
             }
         })?;
+        // File closes can arrive much more often than the lease needs
+        // renewal. The provider must still validate the exact token and
+        // perform its normal flush after the block barrier. Never skip
+        // completing an interrupted renewal or the stale-token recovery.
+        if self.lock_free_reads()
+            && !self.inner.options.writeback
+            && let Some(flush) = self.inner.metadata.fenced_flush()
+        {
+            let pending = self.inner.lease_gate.lock().await;
+            self.check_inode_runtime()?;
+            if pending.is_none()
+                && self.lease_is_cached()
+                && let Some(lease) = self.current_lease()
+                && flush
+                    .flush_if_current(lease)
+                    .await
+                    .map_err(|error| self.fail_closed(with_context(error, syscall, None)))?
+            {
+                return Ok(());
+            }
+        }
         self.validate_lease().await?;
         self.inner
             .metadata

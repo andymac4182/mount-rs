@@ -427,6 +427,16 @@ update can take the log past this threshold. The 128 MiB hard limit
 still applies. A clean shutdown can checkpoint sooner to shorten
 the next restart. Each publication still waits for its storage barrier.
 
+FUSE flushes a durable file on close, even for a read-only handle. When
+the journal has a trusted exclusive lease, the server can check that
+lease during the metadata flush without appending a renewal. It flushes
+blocks first, verifies the holder, fence and exact expiry under the
+metadata lock, checks the volume files, syncs the log and checks expiry
+again. This leaves the renewal deadline unchanged. A stale token or an
+unfinished renewal goes through normal lease recovery. A failed metadata
+barrier stops service on that volume. SDK storage telemetry keeps the
+separate renewal and flush events when enabled.
+
 The owner heartbeat checks the configured directory and both open files
 even on an idle drive. It detects removal, replacement, extra hard links
 and loss of required privacy. It checks file lengths and identities.

@@ -13,8 +13,8 @@ use mount_rs_core::storage::InodeId;
 use mount_rs_core::storage::{
     BlockId, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
     ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState,
-    DirectoryGrant, InodeMetadataSnapshot, InodeModeState, InodeVersion, LoadedInode,
-    LoadedMetadata, MetadataStore, Namespace, NodeMetadata, WriterLease,
+    DirectoryGrant, FencedMetadataFlush, InodeMetadataSnapshot, InodeModeState, InodeVersion,
+    LoadedInode, LoadedMetadata, MetadataStore, Namespace, NodeMetadata, WriterLease,
 };
 use mount_rs_core::versioning::VolumeId;
 
@@ -39,6 +39,15 @@ impl ErasedMetadataStore {
 
 #[async_trait]
 impl MetadataStore for ErasedMetadataStore {
+    fn fenced_flush(&self) -> Option<&dyn FencedMetadataFlush> {
+        // Keep lease and flush events on the instrumented path.
+        #[cfg(feature = "observability")]
+        if self.telemetry.is_enabled() {
+            return None;
+        }
+        self.inner.fenced_flush()
+    }
+
     async fn inode_mode_state(&self) -> Result<Option<InodeModeState>> {
         let _profile = Span::new(Event::MetadataConditional);
         #[cfg(feature = "observability")]

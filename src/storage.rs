@@ -979,8 +979,25 @@ pub struct WriterLease {
     pub expires_at_ms: u64,
 }
 
+/// A metadata store that can check the exact live writer token and flush
+/// the underlying file in one transaction without extending the lease.
+#[async_trait]
+pub trait FencedMetadataFlush: Send + Sync {
+    /// Return true only after the same durability checks and barrier as
+    /// `MetadataStore::flush`, with the owner, fence and expiry still valid.
+    /// Return false for a stale token so the coordinator can renew or
+    /// recover it. Report any storage or barrier failure as an error.
+    async fn flush_if_current(&self, lease: std::sync::Arc<WriterLease>) -> Result<bool>;
+}
+
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
+    /// Optional alternative to a forced lease renewal followed by flush.
+    /// Blocks must still be flushed first.
+    fn fenced_flush(&self) -> Option<&dyn FencedMetadataFlush> {
+        None
+    }
+
     /// Whether computing record deltas is useful for this provider.
     fn prefers_incremental_publication(&self) -> bool {
         false

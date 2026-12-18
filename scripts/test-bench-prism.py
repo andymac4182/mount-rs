@@ -136,6 +136,110 @@ class PrismTests(unittest.TestCase):
                     self.assertEqual(command[command.index("--target") + 1], f"${key}")
                     self.assertEqual(call.kwargs["env"][key], str(target))
 
+    def test_native_sweep_preserves_each_driver_and_agent_count(self):
+        groups = list(BENCH["jobs"]("session", [1, 8], 60, 60000))
+        drivers = ["local", "journal"]
+        plan = BENCH["native_plan"](groups, drivers, 3, "session")
+        self.assertEqual(plan["defaults"]["repeat"], 3)
+        self.assertEqual(plan["targets"], {
+            "journal": "$MOUNT_RS_PRISM_JOURNAL", "local": "$MOUNT_RS_PRISM_LOCAL",
+        })
+        self.assertEqual([job["target"] for job in plan["jobs"]], drivers)
+        for job in plan["jobs"]:
+            self.assertEqual(job["matrix"], {"agents_per_rank": [1, 8]})
+            for agents, group in zip(job["matrix"]["agents_per_rank"], groups):
+                self.assertEqual(dict(job["params"], agents_per_rank=agents), group[2])
+        cases = list(BENCH["jobs"]("checks", [1], 60, 60000))
+        plan = BENCH["native_plan"](cases, drivers, 3, "checks")
+        self.assertEqual(len(plan["jobs"]), 2 * len(cases))
+        self.assertTrue(all(job["ranks"] == 2 for job in plan["jobs"]))
+
+    def test_plan_expansion_rejects_missing_duplicate_or_changed_jobs(self):
+        groups = list(BENCH["jobs"]("session", [1], 60, 60000))
+        scenario, ranks, params = groups[0]
+        for variant in ("ok", "missing", "duplicate", "params", "target", "id"):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                entries = []
+                for i in [1, 0]:
+                    job_id = f"abc{i}"
+                    job = out / "jobs" / job_id / "job.json"
+                    job.parent.mkdir(parents=True)
+                    # PRISM canonicalizes duration parameters as floating point.
+                    spec = dict(scenario=scenario, ranks=ranks, repeat_index=i,
+                                params=dict(params, duration_s=60.0, think_ms=0.0),
+                                job_id=job_id, target="$MOUNT_RS_PRISM_MEMORY")
+                    if variant == "params":
+                        spec["params"] = dict(params, iterations=3)
+                    elif variant == "target":
+                        spec["target"] = "$MOUNT_RS_PRISM_LOCAL"
+                    elif variant == "id":
+                        spec["job_id"] = "mismatch"
+                    job.write_text(json.dumps(spec))
+                    entries.append(dict(path=str(job), job_id=job_id))
+                if variant == "missing":
+                    entries.pop()
+                if variant == "duplicate":
+                    entries.append(entries[0])
+
+                def fake_expand(command, logs, timeout):
+                    self.assertEqual(command[3:5], ["plan", "expand"])
+                    (logs / "stdout.log").write_text(json.dumps({"jobs": entries}))
+                    return 0
+
+                with patch.dict(BENCH["planned_trials"].__globals__, run_command=fake_expand):
+                    args = (groups, ["memory"], 2, "session", out, 10)
+                    if variant == "ok":
+                        results = BENCH["planned_trials"](*args)
+                        self.assertEqual([t[3] for t in results], [2, 1])
+                    else:
+                        with self.assertRaises(ValueError):
+                            BENCH["planned_trials"](*args)
+
+    def test_job_invocation_and_record_must_agree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            job = out / "jobs" / "uid" / "job.json"
+            for returned in ["uid", "different", None]:
+                run = out / str(returned)
+                run.mkdir()
+                record = run / "agent.session-example.json"
+                record.write_text(json.dumps({"job_id": returned}))
+                with patch("subprocess.Popen") as popen:
+                    popen.return_value.wait.return_value = 0
+                    args = ("memory", self.target, run, "agent.session", 1, {}, 30, job)
+                    if returned == "uid":
+                        BENCH["run_prism"](*args)
+                        cmd = popen.call_args.args[0]
+                        self.assertEqual(cmd[-2:], ["--job", str(job)])
+                        self.assertNotIn("--set", cmd)
+                        self.assertNotIn("--target", cmd)
+                    else:
+                        with self.assertRaises(ValueError):
+                            BENCH["run_prism"](*args)
+
+    def test_report_requires_one_success_per_job_and_its_disclosure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            summary = directory / "summary.json"
+            jobs = [directory / name / "job.json" for name in ["one", "two"]]
+            runs = [dict(job_id=job.parent.name, status="ok", wrong_work=None) for job in jobs]
+            report = dict(verdict="pass", missing_jobs=[], failed_phases=[], writeback=[], runs=runs)
+            summary.write_text(json.dumps(report))
+            (directory / "index.html").touch()
+            self.assertFalse(BENCH["complete_report"](directory, jobs))
+            (directory / "disclosure.json").touch()
+            self.assertTrue(BENCH["complete_report"](directory, jobs))
+            for bad in [
+                dict(verdict="inconclusive"), dict(missing_jobs=["one"]), dict(writeback=["EIO"]),
+                dict(failed_phases=["steady"]), dict(runs=[runs[0], runs[0]]),
+                dict(runs=[runs[0], dict(runs[1], wrong_work="rank count")]),
+                dict(runs=[runs[0], dict(runs[1], status="failed")]),
+            ]:
+                with self.subTest(bad=bad):
+                    summary.write_text(json.dumps({**report, **bad}))
+                    self.assertFalse(BENCH["complete_report"](directory, jobs))
+
     def test_tools_only_change_pauses_when_requested(self):
         _, _, faster = next(BENCH["jobs"]("tools", [1], 60, 30000, 0.0))
         _, _, standard = next(BENCH["jobs"]("tools", [1], 60, 30000))

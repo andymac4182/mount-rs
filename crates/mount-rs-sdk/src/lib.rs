@@ -237,6 +237,72 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
+    async fn explicit_journal_sync_checks_the_lease_without_appending_a_renewal() {
+        for paired in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("volume");
+            let mut options = SplitOptions::local_journal(&path, "owner", 4096, None);
+            if paired {
+                options = options.with_paired_checkpoints().unwrap();
+            }
+            let runtime = SplitRuntimeOptions::default();
+            let fs = Filesystem::split_with_runtime(options.clone(), runtime)
+                .await
+                .unwrap();
+            let driver = fs.driver();
+            driver.write_file("/doc", b"value").await.unwrap();
+            driver.syncfs().await.unwrap();
+            let log = path.join("metadata.log");
+            let before = std::fs::read(&log).unwrap();
+            let reader = driver.open("/doc", "r", 0).await.unwrap();
+            let mut bytes = [0; 5];
+            assert_eq!(reader.read(&mut bytes, Some(0)).await.unwrap(), 5);
+            assert_eq!(&bytes, b"value");
+            reader.sync().await.unwrap();
+            reader.datasync().await.unwrap();
+            reader.close().await.unwrap();
+            drop(reader);
+            driver.syncfs().await.unwrap();
+            assert_eq!(std::fs::read(&log).unwrap(), before);
+            drop(driver);
+            fs.shutdown().await.unwrap();
+            drop(fs);
+            let reopened = Filesystem::split_with_runtime(options, runtime)
+                .await
+                .unwrap();
+            assert_eq!(reopened.driver().read_file("/doc").await.unwrap(), b"value");
+            reopened.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn journal_sync_failure_closes_the_live_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let options = SplitOptions::local_journal(&path, "owner", 4096, None);
+        let fs = Filesystem::split_with_runtime(options, SplitRuntimeOptions::default())
+            .await
+            .unwrap();
+        let driver = fs.driver();
+        driver.write_file("/doc", b"value").await.unwrap();
+        driver.syncfs().await.unwrap();
+        let log = path.join("metadata.log");
+        let moved = path.join("old.log");
+        std::fs::rename(&log, &moved).unwrap();
+        std::fs::copy(&moved, &log).unwrap();
+        assert_eq!(driver.syncfs().await.unwrap_err().code, ErrorCode::Eio);
+        // Restoring the file must not silently revive a failed filesystem.
+        std::fs::rename(&moved, &log).unwrap();
+        assert_eq!(
+            driver.read_file("/doc").await.unwrap_err().code,
+            ErrorCode::Eio
+        );
+        assert_eq!(driver.syncfs().await.unwrap_err().code, ErrorCode::Eio);
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
     async fn local_journal_can_reopen_with_a_cold_cache() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("volume");
