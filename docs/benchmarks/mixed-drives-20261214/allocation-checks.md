@@ -22,6 +22,13 @@ of the same round.
 
 ## Replacement costs at a glance
 
+- [With 32 writers and 16 KiB chunks](#checking-the-queue-in-release-builds-with-32-writers),
+  a smaller block record lost all twelve throughput comparisons
+  without readers. We kept the current queue. For a shared file
+  with 64 KiB chunks, [two sizes of allocation](#where-the-bytes-go-with-32-concurrent-writers)
+  accounted for 74.85% of the requested bytes in the control.
+  On [1,000 separate drives](#longer-release-runs-with-the-smaller-queue),
+  the sign of the throughput change depended on run length.
 - [With space for two versions of one file](#when-an-old-reader-holds-the-last-free-pages),
   `1c910a7f` returned 1,086 HTTP 507 responses in
   65,536 ordinary PUTs with 32 writers. A 1 ms grace period
@@ -6068,3 +6075,575 @@ test, versus 11.87 for the four fastest. This does not establish
 what slowed them down. We kept the 1 ms timer because it reduced
 refusals on a nearly full drive. This comparison does not establish
 a throughput gain on separate drives.
+
+## Memory in the journal write queue
+
+The blocking worker takes the entire waiting list for one turn.
+The next turn starts with an empty list. A drive with one active
+client often queues just one submission at a time. The default
+vector then allocates room for four entries on every turn.
+
+We paused one worker, polled each submission to pending, and
+inspected [the actual list and its capacity](journal-alloc-pack-slot-cost.csv).
+Each PUT owned one 4 KiB page and consumed one permit in both the
+local and shared budgets. We checked that the counts matched queue
+length, released the worker, verified every block, checked both
+budgets and repeated on the same drive. All capacities and element
+sizes matched in both turns.
+
+The table gives bytes in the writer object (including the queue),
+bytes for one entry, and heap capacity in bytes at three queue
+lengths. The last column sums the sizes requested on all changes
+in capacity through 32 submissions. These counts exclude data,
+reply channels, allocator size rounding and any reuse in place.
+The writer size excludes the reference count and allocation
+headers.
+
+| Version | Writer B | Entry B | Heap at 1 | Heap at 2 | Heap at 32 | Total requested through 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fastproof` | 88 | 128 | 512 | 512 | 4,096 | 7,680 |
+| `drivepeak` | 88 | 136 | 544 | 544 | 4,352 | 8,160 |
+| `compactparts` | 88 | 128 | 512 | 512 | 4,096 | 7,680 |
+| `singleline` | 88 | 128 | 128 | 512 | 4,096 | 7,808 |
+| `oneput` | 208 | 128 | 0 | 256 | 4,096 | 7,936 |
+
+The [16-permit experiment](#choosing-the-limit-for-a-busy-path)
+added a byte range to the shared payload. Its two machine-sized
+offsets grew each entry by eight bytes on this host. Two 32-bit
+offsets in `compactparts` restored the original size. The maximum
+number of chunks and maximum chunk length bound both offsets.
+
+On top of `compactparts`, `singleline` reserves exactly one entry
+for the first submission on a quiet drive. An overlapping second
+submission grows that allocation. The other candidate, `oneput`,
+holds the first submission inside the writer. It grows the writer
+by 120 bytes even on idle drives, about 117 KiB for 1,000 drives.
+It also needs one extra allocation or resize when the queue grows
+to 32.
+
+### Storing the result in place of the queued data
+
+We returned to the four-permit build with the bounded wait for
+downloads, `8c494ffa` (`fullgrace`). The journal used to keep space
+for a pending block's payload, optional digest and final ID
+simultaneously. The worker needs the payload for the write and
+checksum and the ID after that. In `statehold` it replaces the
+pending data with the ID and the page charge, or a marker that
+the block did not fit. It keeps the page permits until the sync
+barrier finishes and still withholds the whole reply on error.
+
+We used the [same two turns with 32 writes](journal-alloc-pack-state-cost.csv)
+to test all six combinations. Block B counts one block record in
+the submission. A group can have several. The `single` and `one`
+variants reserve one slot. The `inline` and `slot` variants put
+one slot inside the writer. `directslot` and `directone` retain
+the published block representation.
+
+| Variant | Block B | Entry B | Writer B | Heap at 1 | Heap at 2 | Heap at 32 | Allocations through 32 | Requested B through 32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 88 | 128 | 88 | 512 | 512 | 4,096 | 4 | 7,680 |
+| `statehold` | 64 | 104 | 88 | 416 | 416 | 3,328 | 4 | 6,240 |
+| `statesingle` | 64 | 104 | 88 | 104 | 416 | 3,328 | 5 | 6,344 |
+| `stateinline` | 64 | 104 | 184 | 0 | 208 | 3,328 | 5 | 6,448 |
+| `directslot` | 88 | 128 | 208 | 0 | 256 | 4,096 | 5 | 7,936 |
+| `directone` | 88 | 128 | 88 | 128 | 512 | 4,096 | 5 | 7,808 |
+
+Changing the block representation alone saved 24 bytes per
+block record and 24 bytes in the single-block queue entry.
+It reduced the space for 32 entries by 768 bytes. With an
+inline entry, a writer grew by 96 bytes per drive, about 94 KiB
+across 1,000 drives. This charge applies even while idle.
+
+A separate test held back a reply for an already written group
+containing 4,097 bytes and an empty block. The worker released its
+reference to the data but kept all three permits in both budgets.
+The test read back both blocks and checked that the next one-byte
+write triggered the 16 KiB reuse threshold.
+
+## Traversing inodes and checking links
+
+A drive can stay small while the inode numbers keep increasing.
+On the original iterator, crossing a level in the inode tree
+could allocate even if there were no more siblings to visit.
+The namespace validator also built trees for directory entry
+names, reference counts and counts of child directories.
+
+In `walkprim`, the iterator skips exhausted parents and stores
+one unfinished parent inline. More ancestors go into a vector.
+In `walkfull`, all possible ancestors fit inside the iterator.
+`footnames` compares each name with earlier entries when there
+are at most 12. `foottree` also puts the first 12 reference counts
+and the first directory count inline. `footflat` uses the name
+change and counts links directly for a root with at most 12
+entries, at most 13 total nodes and no other directory. The
+last condition includes directories with no incoming links.
+Larger namespaces still use the general link checker.
+
+`walktree` combines `walkprim` with `foottree`. `walkflat` and
+`stackflat` combine `footflat` with `walkprim` and `walkfull`,
+respectively. `fullgrace` is the control.
+
+In each build we compared the complete validation result,
+including errors, to the unchanged validator on 50,737 inputs.
+All matched. These included the 512 possible directed graphs
+on three directories and 0 to 34 files at seven inode offsets.
+We varied link counts, hard links, missing entries, duplicate
+and invalid names, node types and allocator state. The core
+test suites reported 821 passes across the nine builds, counting
+repeated tests once per build. Clippy passed on the eight
+candidates.
+
+Each of [nine timing rounds](journal-alloc-validation.csv)
+ran all nine test executables in a different order. Each
+measured 14 layouts twice, once for iteration and once for
+validation. The counter recorded allocations and resizes in a
+separate loop. We warmed up each operation and used the middle
+of five timings per round. The table gives medians across rounds
+and the median percentage change against the control within
+a round. These tests exclude HTTP, persistence and request queues.
+
+| Files | First inode | Measurement | Build | Iterator B | Calls | Requested B | Time ns | Paired time | Faster pairs |
+| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 64 | validate | `fullgrace` | 48 | 7 | 640 | 921.7 | — | — |
+| 8 | 64 | validate | `walkprim` | 64 | 3 | 576 | 1,014.36 | −7.15% | 7/9 |
+| 8 | 64 | validate | `walkfull` | 192 | 3 | 576 | 670.31 | −15.67% | 8/9 |
+| 8 | 64 | validate | `footnames` | 48 | 6 | 448 | 958.27 | −12.28% | 5/9 |
+| 8 | 64 | validate | `foottree` | 48 | 4 | 64 | 811.13 | −27.07% | 7/9 |
+| 8 | 64 | validate | `footflat` | 48 | 3 | 48 | 774.32 | −21.16% | 6/9 |
+| 8 | 64 | validate | `walktree` | 64 | 0 | 0 | 520.41 | −27.94% | 9/9 |
+| 8 | 64 | validate | `walkflat` | 64 | 0 | 0 | 488.9 | −45.67% | 9/9 |
+| 8 | 64 | validate | `stackflat` | 192 | 0 | 0 | 423.65 | −53.71% | 9/9 |
+
+`walkflat` took less time in 223 of 252 comparisons across all
+layouts and operations. Its iterator grew by 16 bytes, compared
+with 144 for `stackflat`. A 16-file validation was slower in five
+of nine rounds. At 64 files the difference was small. Both cases
+exceed the limit on direct link counting.
+
+| Files | First inode | Measurement | Build | Iterator B | Calls | Requested B | Time ns | Paired time | Faster pairs |
+| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 64 | iter | `fullgrace` | 48 | 1 | 16 | 58.64 | — | — |
+| 8 | 64 | iter | `walkflat` | 64 | 0 | 0 | 19.37 | −67.14% | 9/9 |
+| 1 | 2 | validate | `fullgrace` | 48 | 3 | 576 | 150.51 | — | — |
+| 1 | 2 | validate | `walkflat` | 64 | 0 | 0 | 63.25 | −57.30% | 9/9 |
+| 7 | 2 | validate | `fullgrace` | 48 | 3 | 576 | 715.67 | — | — |
+| 7 | 2 | validate | `walkflat` | 64 | 0 | 0 | 329.22 | −53.73% | 9/9 |
+| 8 | 4,096 | validate | `fullgrace` | 48 | 7 | 704 | 1,111.49 | — | — |
+| 8 | 4,096 | validate | `walkflat` | 64 | 0 | 0 | 591.25 | −47.25% | 8/9 |
+| 12 | 65 | validate | `fullgrace` | 48 | 11 | 1,600 | 1,324.64 | — | — |
+| 12 | 65 | validate | `walkflat` | 64 | 0 | 0 | 668.34 | −38.86% | 9/9 |
+| 13 | 65 | validate | `fullgrace` | 48 | 11 | 1,600 | 1,315.32 | — | — |
+| 13 | 65 | validate | `walkflat` | 64 | 7 | 1,536 | 1,217.26 | −2.01% | 5/9 |
+| 16 | 4,096 | validate | `fullgrace` | 48 | 11 | 1,664 | 1,511.58 | — | — |
+| 16 | 4,096 | validate | `walkflat` | 64 | 7 | 1,536 | 1,517.58 | +9.33% | 4/9 |
+| 64 | 4,096 | validate | `fullgrace` | 48 | 25 | 4,352 | 7,951.88 | — | — |
+| 64 | 4,096 | validate | `walkflat` | 64 | 21 | 4,224 | 7,891.3 | −0.07% | 5/9 |
+| 2,048 | 4,096 | validate | `fullgrace` | 48 | 685 | 140,096 | 387,900.86 | — | — |
+| 2,048 | 4,096 | validate | `walkflat` | 64 | 681 | 139,968 | 284,308.9 | −23.05% | 6/9 |
+
+## Writing journal edits and checking open files
+
+Before a publication the provider checks both files in the
+volume. `filepin` keeps the device and inode numbers already read
+when opening each file with that file descriptor. A checkpoint
+installs a new descriptor and its own identity together. Each
+check still looks up the configured directory, device and inode
+at the live path, link count, owner, permissions and file length.
+Only the repeated lookup on the already open descriptor goes away.
+
+For a journal delta, `editseries` writes the sorted inode changes
+straight into the bounded JSON frame. The old code first built a
+vector containing every changed inode and a second lookup of its
+new value. The array in the journal stays the same. The encoder
+can stop walking changes when it reaches the slot limit.
+`shortlog` includes both changes.
+
+In [eight rotated rounds](journal-alloc-logcost.csv) we measured
+the two checks on a temporary volume and encoded updates in memory.
+Each row reports the median of the middle of five measurements per
+round after warm-up. The last two columns compare `shortlog` with
+`fullgrace` within rounds. Durations exclude the actual file write
+and sync. The four test builds passed 190 ordinary journal tests
+counting repeats, including changed permissions, truncation, a
+same-size replacement and recovery after a short write. All three
+new builds passed Clippy.
+
+| Operation | Files | Edits | `fullgrace` ns | `editseries` ns | `filepin` ns | `shortlog` ns | Paired change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Block check | — | — | 5,496.12 | 5,460.55 | 5,047.10 | 5,050.74 | −8.21% | 8/8 |
+| Both checks | — | — | 10,918.42 | 11,012.02 | 10,167.35 | 10,152.74 | −7.37% | 8/8 |
+| Log | 8 | 1 | 2,763.33 | 2,742.53 | 2,767.80 | 2,759.21 | −0.12% | 6/8 |
+| Slot | 8 | 1 | 2,770.57 | 2,743.59 | 2,761.74 | 2,758.07 | −0.26% | 6/8 |
+| Log | 64 | 64 | 46,972.05 | 46,410.77 | 47,020.83 | 46,904.51 | −0.09% | 6/8 |
+| Slot | 64 | 64 | 4,902.83 | 4,095.71 | 4,906.55 | 4,192.47 | −14.63% | 8/8 |
+| Log | 1,024 | 1,024 | 721,455.75 | 708,385.44 | 720,158.88 | 717,171.88 | −1.20% | 8/8 |
+| Slot | 1,024 | 1,024 | 14,993.33 | 4,092.93 | 14,975.10 | 4,173.34 | −72.27% | 8/8 |
+
+The single edit in an eight-file volume fit in the slot.
+The 64- and 1,024-edit examples exceeded one page. Those slot
+times cover only the detection of insufficient space. The ordinary
+log rows include encoding the complete update. Recovery still
+deserializes the array of edits. We compared the serialized bytes
+with the old array format, including additions, changes, deletions
+and gaps in the inode numbers.
+
+## Combining the queue, namespace and journal changes
+
+We ran six orders with an allocation observer, using a fresh
+drive for each client. The prefix `native` identifies these
+instrumented builds. The control `fullgrace` uses the HTTP and
+storage code from `8c494ffa`.
+
+- `statehold` replaces the block bytes and digest with the
+  result after the write. The byte and queue limits still apply
+  until the sync finishes.
+- `stateinline` adds space for one submission inside the writer.
+- `shortlog` serializes edits directly and remembers each open
+  file's device and inode until that descriptor is replaced.
+- `walkflat` keeps the first pending branch of the inode iterator
+  inline and scans short directories directly. It counts links
+  from the root only after ruling out every other directory.
+- `trimwrites` combines `stateinline`, `shortlog` and `walkflat`.
+
+The [36 instrumented runs](journal-alloc-compactdrivescounts-mixed.csv) cover 3,888,000 requests,
+36,000 reopens and 216,000 cross-drive denials. Each
+run used 36 cycles with the same 1,000 independent clients
+and eight rotating paths per drive. The [server counters](journal-alloc-compactdrivescounts-mixed-counts.csv),
+[size classes](journal-alloc-compactdrivescounts-mixed-sizes.csv) and [live samples](journal-alloc-compactdrivescounts-mixed-live.csv)
+count 262,304,794 allocation and reallocation calls.
+These are medians by build. Timings include instrumentation.
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativefullgrace` | 68.40 | 48,022 | 252.57 | 309.63 | 28,986 | 89.31 |
+| `nativestatehold` | 68.40 | 47,951 | 245.31 | 298.93 | 29,484 | 99.28 |
+| `nativestateinline` | 68.07 | 47,829 | 248.82 | 309.34 | 30,697 | 92.48 |
+| `nativeshortlog` | 67.91 | 47,952 | 253.12 | 297.71 | 28,393 | 99.88 |
+| `nativewalkflat` | 66.43 | 47,613 | 254.50 | 304.45 | 29,957 | 105.04 |
+| `nativetrimwrites` | 65.58 | 47,398 | 256.13 | 303.68 | 28,227 | 107.76 |
+
+Median changes within rounds follow, with the count of rounds
+where the value fell in parentheses.
+
+| Build vs nativefullgrace | Calls | Requested B | Peak live | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `nativestatehold` | 0.00% (3/6) | -0.23% (5/6) | -2.79% (6/6) | -2.38% (5/6) |
+| `nativestateinline` | -0.49% (6/6) | -0.46% (6/6) | -2.63% (5/6) | +1.70% (1/6) |
+| `nativeshortlog` | -0.71% (6/6) | -0.14% (4/6) | -1.51% (4/6) | -2.79% (5/6) |
+| `nativewalkflat` | -2.88% (6/6) | -0.79% (6/6) | -0.26% (3/6) | -1.52% (4/6) |
+| `nativetrimwrites` | -4.12% (6/6) | -1.37% (6/6) | -1.17% (4/6) | -1.77% (3/6) |
+
+The combined changes cut both calls and requested bytes in
+all six pairs. Allocations of 129 to 256 bytes accounted for
+about two of the 2.82 calls saved per request. Requests above
+32 KiB still accounted for about 27,000 bytes per operation.
+In the size CSV a zero upper bound represents the unbounded
+bucket, which is included in the last row below.
+
+Peak live memory fell in four pairs. Comparing the two unpaired
+medians gives the opposite result, a 3.56 MiB increase. Only
+the smaller block record by itself lowered the sampled live peak
+in every pair. The combined build had higher median p99 with
+the observer running. We measure release latency separately.
+
+The next table groups allocations by requested size. It compares
+the control with the combined build. Each cell reports two
+medians. Initial and final live bytes use the endpoints of the
+measurement interval. Adding these rows need not reproduce the
+median of a complete run.
+
+| Requested B | Calls/op | B/op | Initial live MiB | Final live MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 1–16 | 25.706 → 25.705 | 214.5 → 214.5 | 0.328 → 0.328 | 0.328 → 0.328 |
+| 17–128 | 22.508 → 22.088 | 1,382 → 1,359 | 7.795 → 7.696 | 9.758 → 9.659 |
+| 129–256 | 10.515 → 8.448 | 1,870.1 → 1,474.7 | 3.152 → 3.367 | 3.426 → 3.649 |
+| 257–512 | 4.698 → 4.365 | 1,736 → 1,565.4 | 7.463 → 7.487 | 9.242 → 9.284 |
+| 513–4,095 | 3.585 → 3.585 | 5,685.4 → 5,685 | 8.466 → 8.466 | 8.939 → 8.939 |
+| 4,096–8,192 | 0.937 → 0.937 | 6,721.9 → 6,721.6 | 51.729 → 51.741 | 57.745 → 57.725 |
+| 8,193–32,768 | 0.166 → 0.166 | 3,436.7 → 3,436.2 | 28.229 → 28.229 | 41.761 → 41.761 |
+| 32,769–65,536 | 0.178 → 0.178 | 11,384.8 → 11,392 | 75.033 → 75.033 | 76.939 → 76.971 |
+| Over 65,536 | 0.112 → 0.112 | 15,591 → 15,546.6 | 1.64 → 1.64 | 10.453 → 10.453 |
+
+### Extending the allocation comparison to 216 cycles
+
+The [8 instrumented runs](journal-alloc-treelive-long.csv) cover 5,184,000 requests,
+8,000 reopens and 48,000 cross-drive denials. Each
+run used 216 cycles with the same 1,000 independent clients
+and eight rotating paths per drive. The [server counters](journal-alloc-treelive-long-counts.csv),
+[size classes](journal-alloc-treelive-long-sizes.csv) and [live samples](journal-alloc-treelive-long-live.csv)
+count 364,214,965 allocation and reallocation calls.
+These are medians by build. Timings include instrumentation.
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativefullgrace` | 72.79 | 48,242 | 249.14 | 306.96 | 29,082 | 109.75 |
+| `nativetrimwrites` | 67.72 | 47,695 | 253.00 | 353.46 | 28,120 | 128.50 |
+
+Median changes within rounds follow, with the count of rounds
+where the value fell in parentheses.
+
+| Build vs nativefullgrace | Calls | Requested B | Peak live | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `nativetrimwrites` | -6.97% (4/4) | -1.20% (4/4) | +2.60% (1/4) | +10.22% (0/4) |
+
+The longer workload increased the gap in calls per request
+from 2.82 to 5.07. Requests for at most 16 bytes fell from
+27.94 to 25.71 calls per operation. The change in allocation
+count held across all four pairs.
+
+Sampled peak RSS rose in all four pairs, by 6.64% to 24.53%.
+End-of-test live allocations in the two processes were similar,
+218.42 and 218.35 MiB at the median. The observer counts
+requested bytes on the Rust heap. It cannot tell us which pages
+the allocator or OS retains. This experiment establishes a
+reduction in calls, with no demonstrated reduction in process
+memory.
+
+### Measuring the same changes without the allocator observer
+
+Each build occupied each position once. All six used paired
+checkpoints, a 2 MiB pack limit, a 64 KiB reuse interval,
+64 KiB chunks and a 12-entry cache limited to 768 KiB. Only
+the server binary changed. These comparisons use the current
+journal as the control. The 25× target uses the original
+SQLite defaults.
+
+The [36 release trials](journal-alloc-compactdrives-mixed.csv) and
+[client checks](journal-alloc-compactdrives-clients.csv) covered 3,888,000 requests,
+36,000 drive reopens and 216,000 cross-drive denials.
+Each of 1,000 clients issued 36 cycles on its own drive with
+eight rotating paths and the 70/20/10 mix of 4, 16 and 128 KiB
+payloads. The slowest client completed at least 22 requests
+in the first two seconds. The one-minute [host load](journal-alloc-compactdrives-mixed-host.csv)
+ranged from 5.88 to 22.28. We also recorded
+[pre-run counters](journal-alloc-compactdrives-mixed-pre.csv) for 35 trials.
+
+Rows in the first table are medians. The second reports
+median paired changes from `fullgrace`. Counts in parentheses
+show faster rates, lower p99 or lower sampled peak RSS.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 30,227 | 29,542 | 23,844 | 90.00 | 98.89 / 22.01 / 89.08 | 303.18 | 43 |
+| `statehold` | 26,290 | 26,979 | 21,147 | 116.47 | 147.39 / 29.08 / 116.84 | 301.88 | 33 |
+| `stateinline` | 27,451 | 28,426 | 22,321 | 98.89 | 108.61 / 34.92 / 94.55 | 309.58 | 27 |
+| `shortlog` | 24,997 | 25,485 | 20,818 | 114.73 | 126.09 / 36.16 / 112.19 | 301.65 | 22 |
+| `walkflat` | 25,935 | 27,334 | 21,193 | 117.98 | 134.75 / 35.88 / 117.30 | 303.34 | 27 |
+| `trimwrites` | 27,279 | 26,592 | 22,672 | 105.45 | 113.22 / 32.90 / 101.78 | 307.86 | 26 |
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `statehold` | −13.21% (3/6) | −7.03% (3/6) | −16.20% (2/6) | +43.73% (3/6) | +57.82% (2/6) | +21.28% (3/6) | +45.75% (3/6) | +0.27% (3/6) |
+| `stateinline` | −9.04% (1/6) | −4.99% (1/6) | −5.77% (1/6) | +12.90% (2/6) | +12.47% (2/6) | +72.68% (2/6) | +6.72% (2/6) | +1.58% (1/6) |
+| `shortlog` | −16.80% (0/6) | −16.66% (2/6) | −15.55% (0/6) | +26.03% (1/6) | +30.68% (1/6) | +90.72% (1/6) | +27.88% (1/6) | −0.29% (3/6) |
+| `walkflat` | −15.15% (1/6) | −13.08% (2/6) | −15.72% (1/6) | +15.65% (2/6) | +21.75% (1/6) | +37.12% (1/6) | +8.77% (1/6) | −0.25% (3/6) |
+| `trimwrites` | −10.15% (2/6) | −9.99% (2/6) | −11.29% (2/6) | +7.83% (3/6) | +11.07% (3/6) | +15.66% (2/6) | −3.70% (3/6) | +2.84% (2/6) |
+
+Every candidate had a lower median rate than the control.
+The reduced block record, `statehold`, led in three pairs.
+Those were exactly the rounds where it ran before the control.
+In that order its rate rose by 9.33% to 17.19%. In the other
+order it fell by 35.75% to 39.29%. With this much variation
+the smaller queue alone is insufficient evidence for a speedup.
+
+The quicker isolated checks in `shortlog` did not transfer to
+the mixed requests. Its rate fell in all six rounds. The combined
+build `trimwrites` had a higher sampled peak RSS in four rounds.
+Its slowest trial reached 421 ms p99.
+
+### Longer release runs with the smaller queue
+
+The [18 release trials](journal-alloc-retainqueue-long.csv) cover
+11,664,000 requests, 18,000 drive reopens and 108,000 cross-drive denials.
+We used the same mix with 216 cycles per drive. Each build
+occupied each position twice. The [client records](journal-alloc-retainqueue-clients.csv)
+show at least 206 replies to each of the 1,000 clients in the first
+12 seconds. The earliest finish was 18.31 seconds. The one-minute
+[host load](journal-alloc-retainqueue-long-host.csv) ranged from 16.73 to 27.57.
+
+The tables show medians and median paired changes from `fullgrace`.
+Parentheses count rounds with higher throughput, lower p99 or
+lower peak RSS.
+
+| Build | Requests/s | First 12 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 12 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | 23,346 | 23,300 | 22,382 | 133.75 | 157.54 / 46.11 / 136.12 | 305.86 | 208 |
+| `statehold` | 28,037 | 27,696 | 26,991 | 119.83 | 132.14 / 27.72 / 123.02 | 303.11 | 206 |
+| `trimwrites` | 27,962 | 25,381 | 26,914 | 118.94 | 147.06 / 30.99 / 136.59 | 304.52 | 220 |
+
+| Candidate | Requests/s | First 12 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `statehold` | +2.79% (4/6) | +2.12% (3/6) | +3.04% (4/6) | −5.61% (4/6) | −5.88% (4/6) | −5.94% (3/6) | −5.04% (4/6) | −0.10% (3/6) |
+| `trimwrites` | +7.97% (4/6) | +2.22% (4/6) | +7.92% (4/6) | −2.42% (3/6) | −2.80% (3/6) | +1.61% (3/6) | +2.61% (3/6) | +0.91% (3/6) |
+
+The same three server binaries ran at both lengths. In the
+longer test `statehold` led in two of the three rounds in each
+order relative to `fullgrace`. Its median paired gain of 2.79%
+was much smaller than the 20.1% obtained by comparing the two
+build medians. Matching runs by round keeps a slow control
+together with its own comparison.
+
+Dividing all completed requests by all timed seconds per build
+also gives different results at the two lengths.
+
+| Cycles per drive | `fullgrace` | `statehold` | `trimwrites` |
+| --- | ---: | ---: | ---: |
+| 36 | 30,561/s | 25,181/s | 26,164/s |
+| 216 | 24,138/s | 26,668/s | 26,752/s |
+
+Over all twelve pairs `statehold` was faster in seven, with
+changes from −39.29% to +47.62%. It used less peak RSS in six.
+The combined changes in `trimwrites` won six pairs on rate and
+five on peak RSS. The reduced queue size is repeatable. The
+1,000-drive tests do not establish a consistent gain in
+throughput or process memory.
+
+### Where the bytes go with 32 concurrent writers
+
+Each series compared one build with `fullgrace` on a single drive,
+using the same control binary. Across 240 runs we verified
+319,488 PUTs and 3,960 final files after reopening. We
+counted 47,141,716 Rust allocation and reallocation calls.
+
+- [`statehold`](journal-alloc-writer-meter-queuestatehold.csv) and [its size counts](journal-alloc-writer-meter-queuestatehold-sizes.csv)
+- [`stateinline`](journal-alloc-writer-meter-queuestateinline.csv) and [its size counts](journal-alloc-writer-meter-queuestateinline-sizes.csv)
+- [`trimwrites`](journal-alloc-writer-meter-queuetrimwrites.csv) and [its size counts](journal-alloc-writer-meter-queuetrimwrites-sizes.csv)
+
+The cache held 12 entries and 768 KiB. The 32-block case used a
+2 MiB reuse interval. All other cases used 64 KiB.
+The first table shows medians for `fullgrace` → `statehold`.
+The p99 timings include the cost of counting allocations.
+Samples can miss short peaks in live memory.
+
+| Writers and paths | Chunk | Pairs | Calls/PUT | Allocated B/PUT | Peak live MiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| One | 16 KiB | 4 | 187.86 → 188.10 | 560,712 → 560,367 | 0.97 → 0.91 | 1.66 → 1.19 |
+| One | 64 KiB | 4 | 118.08 → 118.87 | 589,269 → 569,456 | 1.72 → 1.53 | 3.80 → 2.41 |
+| 32 separate | 16 KiB | 6 | 171.40 → 170.45 | 762,384 → 770,349 | 21.24 → 19.63 | 18.12 → 19.51 |
+| 32 separate | 64 KiB | 6 | 105.27 → 104.58 | 687,872 → 689,566 | 20.16 → 20.58 | 18.77 → 17.74 |
+| 32 shared | 16 KiB | 6 | 169.46 → 169.34 | 704,925 → 709,632 | 18.98 → 19.59 | 19.79 → 18.70 |
+| 32 shared | 64 KiB | 6 | 101.13 → 100.86 | 608,253 → 608,491 | 20.46 → 20.89 | 20.64 → 19.77 |
+| 32 separate, 4 KiB files | 64 KiB | 4 | 86.35 → 85.78 | 34,028 → 33,114 | 1.19 → 1.28 | 13.31 → 14.27 |
+| 32 separate, 32 blocks | 4 KiB | 4 | 354.51 → 352.84 | 782,351 → 760,333 | 17.57 → 17.91 | 20.18 → 21.98 |
+
+The following tables show median paired changes. Parentheses
+count pairs where the value fell. Each case used 128 KiB files
+except Small, which used 4 KiB files. One used one writer.
+Shared used 32 writers on one path. The remaining cases used
+32 writers with one path each.
+
+**Calls per PUT**
+
+| Writers, chunk KiB | `statehold` | `stateinline` | `trimwrites` |
+| --- | ---: | ---: | ---: |
+| One, 16 | +0.03% (2/4) | −0.35% (4/4) | −1.05% (4/4) |
+| One, 64 | +0.67% (0/4) | −1.28% (4/4) | −1.70% (4/4) |
+| Separate, 16 | −1.06% (3/6) | −1.78% (5/6) | −0.22% (4/6) |
+| Separate, 64 | −0.37% (3/6) | +0.15% (3/6) | −1.16% (5/6) |
+| Shared, 16 | −0.17% (4/6) | +0.36% (2/6) | −0.74% (5/6) |
+| Shared, 64 | −0.51% (4/6) | −1.26% (5/6) | −0.72% (5/6) |
+| Small, 64 | −0.66% (3/4) | +1.89% (1/4) | −0.27% (3/4) |
+| 32 blocks, 4 | −0.31% (2/4) | −0.24% (3/4) | −0.28% (3/4) |
+
+**Requested bytes per PUT**
+
+| Writers, chunk KiB | `statehold` | `stateinline` | `trimwrites` |
+| --- | ---: | ---: | ---: |
+| One, 16 | +0.16% (2/4) | −0.75% (3/4) | +1.41% (1/4) |
+| One, 64 | −2.57% (4/4) | +2.92% (1/4) | +0.72% (1/4) |
+| Separate, 16 | +0.60% (3/6) | +0.94% (1/6) | −0.32% (4/6) |
+| Separate, 64 | +0.39% (2/6) | −1.79% (6/6) | −0.02% (3/6) |
+| Shared, 16 | +0.67% (2/6) | −0.65% (3/6) | +0.75% (2/6) |
+| Shared, 64 | −0.02% (3/6) | +1.24% (2/6) | +0.93% (2/6) |
+| Small, 64 | −1.29% (4/4) | +3.16% (0/4) | −0.77% (3/4) |
+| 32 blocks, 4 | −0.60% (2/4) | +0.75% (2/4) | −0.34% (2/4) |
+
+**Sampled peak live bytes**
+
+| Writers, chunk KiB | `statehold` | `stateinline` | `trimwrites` |
+| --- | ---: | ---: | ---: |
+| One, 16 | −6.16% (4/4) | +11.84% (1/4) | +2.93% (2/4) |
+| One, 64 | −7.54% (3/4) | +6.17% (2/4) | +3.93% (0/4) |
+| Separate, 16 | −6.42% (4/6) | −1.07% (3/6) | −5.47% (5/6) |
+| Separate, 64 | −2.80% (3/6) | +6.54% (2/6) | −1.01% (3/6) |
+| Shared, 16 | +3.91% (2/6) | −2.38% (5/6) | +1.85% (2/6) |
+| Shared, 64 | +3.92% (2/6) | +6.55% (1/6) | −1.77% (4/6) |
+| Small, 64 | +4.75% (0/4) | +0.68% (0/4) | +2.24% (2/4) |
+| 32 blocks, 4 | −3.39% (2/4) | −6.96% (3/4) | −13.63% (3/4) |
+
+With one writer, the smaller block record reduced peak live bytes
+in seven of eight pairs. With 32 writers on one path, peak live
+bytes rose in eight of twelve. Holding a submission inline also
+raised the live peak in five of six pairs on that path using
+64 KiB chunks.
+
+We pooled the `fullgrace` control runs from the three
+series to see how much of each PUT went to two allocation sizes.
+Each column shows the median across runs. The share is a median
+of percentages computed separately for each run. Every allocation
+in the two named buckets requested exactly that many bytes.
+
+| Writers, chunk KiB | Control runs | Total B/PUT | From 128 KiB | From 256 KiB | Share from both |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One, 16 | 12 | 572,964 | 299,648 | 87,040 | 69.39% |
+| One, 64 | 12 | 569,979 | 281,984 | 122,624 | 72.20% |
+| Separate, 16 | 18 | 763,158 | 195,072 | 283,904 | 61.90% |
+| Separate, 64 | 18 | 692,416 | 193,216 | 279,168 | 68.31% |
+| Shared, 16 | 18 | 704,087 | 220,992 | 223,488 | 63.09% |
+| Shared, 64 | 18 | 601,061 | 222,656 | 225,408 | 74.85% |
+| 32 blocks, 4 | 12 | 803,083 | 213,056 | 254,464 | 57.89% |
+| Small, 64 | 12 | 33,607 | 0 | 0 | 0.00% |
+
+On the shared path with 64 KiB chunks, three quarters of the
+requested bytes came from allocations of 128 or 256 KiB. The
+queue changes could save hundreds of bytes per write. These
+two larger size classes accounted for hundreds of thousands.
+The size counters alone cannot identify the caller.
+
+### Checking the queue in release builds with 32 writers
+
+The [40 Python client trials](journal-alloc-writers-afterstatehold.csv)
+compared `fullgrace` → `statehold`. Each of the 32 writers replaced
+128 KiB at a time on a reusable journal without a block file
+limit. We checked 163,840 PUTs, 39,944 concurrent GETs and
+288 final files on restart. Four readers shared one file in
+the runs with readers.
+
+| Chunk and paths | Pairs | Median PUTs/s | Median paired change | Faster pairs | Median p99 ms | Median paired p99 change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, one | 4 | 3,595 → 3,405 | −4.89% | 0 | 19.70 → 24.26 | +20.77% |
+| 16 KiB, one with readers | 4 | 2,556 → 2,817 | +6.27% | 2 | 41.20 → 28.56 | −26.52% |
+| 64 KiB, one | 4 | 3,959 → 3,933 | +0.10% | 2 | 20.02 → 20.27 | −3.09% |
+| 64 KiB, one with readers | 4 | 4,002 → 3,822 | −4.13% | 1 | 18.16 → 21.77 | +19.67% |
+| 64 KiB, separate | 4 | 5,642 → 5,286 | −6.10% | 1 | 17.20 → 17.04 | −4.01% |
+
+We repeated the shared-file test with the
+[Rust client](journal-alloc-hot-holdqueue.csv) for 96 trials. We
+checked 196,608 PUTs, 345,741 GETs and 96 reopens. The one-minute
+[host load](journal-alloc-hot-holdqueue-host.csv) ranged from
+24.07 to 29.65. Each pair used the same payload seed. Unlimited
+writers sent another PUT after each reply. The paced rows
+shared a limit of 2,000 PUTs/s across all writers. Medians of
+within-run sums give the combined rate.
+
+| Chunks, readers, offered PUTs/s | Median PUTs/s | PUT p99 ms | Median paired p99 change (lower) | Median GETs/s | GET p99 ms | Combined/s | Median paired total change (faster) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB, 0, unlimited | 3,763 → 3,419 | 18.91 → 24.29 | +37.83% (1/8) | — | — | 3,763 → 3,419 | −8.28% (0/8) |
+| 16 KiB, 4, unlimited | 2,293 → 2,482 | 40.51 → 27.99 | −48.22% (7/8) | 3,441 → 3,380 | 5.66 → 5.01 | 5,714 → 5,866 | −0.37% (4/8) |
+| 16 KiB, 4, 2,000 | 1,969 → 1,993 | 52.37 → 28.07 | −33.94% (6/8) | 3,197 → 3,636 | 6.15 → 4.08 | 5,163 → 5,629 | +7.69% (6/8) |
+| 64 KiB, 0, unlimited | 4,363 → 4,286 | 17.84 → 19.12 | +28.05% (2/8) | — | — | 4,363 → 4,286 | −0.70% (4/8) |
+| 64 KiB, 4, unlimited | 3,316 → 3,235 | 30.79 → 25.13 | −25.25% (4/8) | 7,584 → 7,439 | 2.92 → 2.58 | 11,169 → 11,264 | +4.55% (5/8) |
+| 64 KiB, 4, 2,000 | 1,994 → 1,903 | 34.14 → 47.31 | −15.60% (5/8) | 7,614 → 7,689 | 2.50 → 2.79 | 9,585 → 9,665 | −2.65% (3/8) |
+
+With 16 KiB chunks and no readers, `statehold` lost all twelve
+pairs across the two clients. In the Rust runs, PUT p99 rose
+in seven of eight pairs. Adding four readers lowered the median
+paired PUT p99 by 48.22% at full rate, but the combined rate was
+lower by 0.37%. At 64 KiB, adding readers had different effects
+on the two clients. The measurements do not identify which part
+of the queue change caused the slower writes.
+
+We kept the current representation. Shorter block records saved
+space in the pending queue, but the reduction was small compared
+with the largest allocations. The longer mixed test did not
+resolve the regression under 32 writers.
