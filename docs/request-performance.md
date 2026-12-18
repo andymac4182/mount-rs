@@ -1,6 +1,13 @@
 # Request performance and reliability
 
-The [local journal with a smaller cache](local-journal.md#smaller-cache-for-1000-drives)
+In a [36-cycle repeat](benchmarks/mixed-drives-20261214/README.md#repeating-the-36-cycle-test-after-the-reader-retry)
+with the HTTP and storage changes through `8c494ffa`, the local
+journal delivered **23,246 HTTP operations/s**, or **15.05×**
+the original defaults. All three rounds missed 25×. The original
+server reached 1,545/s and SQLite WAL reached 6,751/s. At that
+original rate, 25× would require about 38,625 operations/s.
+
+In an earlier session the [local journal with a smaller cache](local-journal.md#smaller-cache-for-1000-drives)
 handled **34,735 HTTP operations per second** in the 648,000-request
 test with **1,000 clients on 1,000 private drives**. The original
 server handled 1,074 and the updated SQLite WAL server handled
@@ -10,8 +17,8 @@ show where the improvement fell short of 25×.
 Each client issued equal numbers of PUTs, verified GETs and
 DELETEs on eight rotating paths. The test checked access denials
 across drives and reopened every drive in a new server process.
-The results below compare [four sessions](#local-journals-on-1000-drives)
-using the same original executable and the same workload.
+The table includes the repeat and [four earlier sessions](#local-journals-on-1000-drives).
+All five used the same original executable and the same workload.
 
 | Updated build | Replies per run | Original defaults | Updated SQLite WAL | Updated local journal | Journal gain | Lowest paired gain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -23,14 +30,15 @@ using the same original executable and the same workload.
 | `journalhandover`, A | 648,000 | 1,102/s | 6,559/s | 29,540/s | **26.82×** | 21.05× |
 | `journalhandover`, C | 108,000 | 1,006/s | 14,238/s | 34,555/s | **34.36×** | 22.57× |
 | `journalhandover`, C | 648,000 | 1,074/s | 10,748/s | 34,735/s | **32.33×** | 28.24× |
+| `fullgrace`, C | 108,000 | 1,545/s | 6,751/s | 23,246/s | **15.05×** | 14.68× |
 
 **Setting C** requests page reuse after 64 KiB and uses a 768 KiB
 cache per drive. **Setting A** waits for 256 KiB and uses a 1 MiB
-cache. With C, eight of nine pairs reached 25× both overall and in
-the early interval when all clients were still active. Including
-startup and setup, the gains were 27.59× for short runs and 30.94×
-for long runs. The p99 request latency fell from 4,540 to 73 ms
-and from 4,059 to 196 ms, respectively. In the slowest short
+cache. With C on `journalhandover`, eight of nine pairs reached
+25× both overall and in the early interval when all clients were
+still active. Including startup and setup gave 27.59× for short
+runs and 30.94× for long runs. The p99 request latency fell from
+4,540 to 73 ms and from 4,059 to 196 ms, respectively. In the slowest short
 pair the gain was 22.57× overall and 15.96× in the first two seconds.
 
 The first nine pairs cleared 25× over the full run and during

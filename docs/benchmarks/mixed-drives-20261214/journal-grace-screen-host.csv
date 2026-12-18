@@ -1,0 +1,10 @@
+suite,trial,sequence,profile,verified_iops,versus_original,samples,sample_span_s,min_free_gib,mean_compressed_mib,max_compressed_mib,pageins_mib,pageouts_mib,swapins_mib,swapouts_mib,compressions_mib,decompressions_mib
+jsteadychoice36cquick-fullgrace,1,1,before,1377.094,1.0,23,88.98,11.482,6025.3,7041.9,867.83,0.91,146.62,16.44,51913.94,51031.58
+jsteadychoice36cquick-fullgrace,1,2,wal,6750.705,4.9021,7,24.08,10.719,5581.0,5926.9,1582.34,12.17,35.12,0.0,21068.22,21158.77
+jsteadychoice36cquick-fullgrace,1,3,journal,23245.992,16.8805,2,4.01,12.627,5665.0,5781.5,119.69,0.02,0.06,0.0,3617.95,2888.98
+jsteadychoice36cquick-fullgrace,2,4,wal,6654.326,4.1608,7,24.15,10.643,6510.5,6919.6,1805.02,148.06,169.3,520.31,26914.97,27434.48
+jsteadychoice36cquick-fullgrace,2,5,journal,24282.283,15.1832,2,4.01,12.207,6084.3,6226.0,306.23,0.0,2.69,0.0,2586.81,2812.88
+jsteadychoice36cquick-fullgrace,2,6,before,1599.291,1.0,20,76.89,11.139,6457.4,7070.3,1877.92,11.0,443.62,1066.5,56299.89,55435.94
+jsteadychoice36cquick-fullgrace,3,7,journal,22682.698,14.6817,2,4.01,11.826,5092.2,5147.8,210.73,0.31,23.09,0.0,2082.12,1894.88
+jsteadychoice36cquick-fullgrace,3,8,before,1544.968,1.0,20,76.75,11.101,5946.9,6994.9,816.62,1.53,229.92,81.81,49681.02,47483.44
+jsteadychoice36cquick-fullgrace,3,9,wal,9583.215,6.2029,5,16.06,10.147,5427.5,5832.9,704.66,13.08,9.78,0.0,12697.66,13123.48

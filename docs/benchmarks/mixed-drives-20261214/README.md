@@ -16,6 +16,94 @@ measure registration, memory and cleanup with 1,000 live TCP clients.
 
 ## Paired checkpoints for small drives
 
+### Repeating the 36-cycle test after the reader retry
+
+The local journal missed 25× in **all three rounds**. In this
+session the median original rate was 1,545 HTTP operations/s,
+so reaching 25× on the ratio of medians required about 38,625/s.
+The journal delivered 23,246/s. The per-round gains ranged from
+14.68× to 16.88×. Each run used a fresh set of 1,000 drives and
+verified 108,000 mixed requests. Together the [nine runs](journal-grace-screen.csv)
+checked 972,000 operations, 9,000 reopens and 54,000 denials.
+
+We repeated [setting C](#selecting-cache-and-reuse-settings) with
+the original executable at `d472ed845cce` and the same load
+generator used for `journalhandover`. The new WAL and local journal
+profiles shared the `fullgrace` release binary. It used the HTTP
+and storage code from `8c494ffa`, including the [bounded wait for
+older downloads](allocation-checks.md#when-an-old-reader-holds-the-last-free-pages).
+The build predates three unrelated NFS file changes. We rotated
+the three profiles, starting each one first once. The client
+issued a PUT, verified GET and DELETE in rotating order across
+eight paths, with 700 clients at 4 KiB, 200 at 16 KiB and 100 at
+128 KiB. We used 32 concurrent setup tasks. The journal had a
+2 MiB block limit, 64 KiB chunks and reuse threshold, 12 cache
+entries up to 768 KiB, paired checkpoints and a 128 KiB GET buffer.
+
+| Server | HTTP ops/s | First 2 s | With setup | Seconds | p99 ms | PUT / GET / DELETE p99 ms | End RSS MiB | Threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 1,545 | 1,234 | 1,285 | 69.90 | 3,221.55 | 3,675.04 / 522.73 / 3,243.36 | 711.4 | 2,011 |
+| SQLite WAL | 6,751 | 7,371 | 4,444 | 16.00 | 488.71 | 505.15 / 5.45 / 362.72 | 803.7 | 31 |
+| Local journal | 23,246 | 22,207 | 17,285 | 4.65 | 125.27 | 135.94 / 46.00 / 127.40 | 295.3 | 35 |
+
+The table reports medians of per-run results. Seconds count the
+timed workload. The [setup-inclusive rate](journal-grace-screen-intervals.csv)
+adds server startup and all preparation before measurement.
+We sampled server RSS and threads once after each workload.
+The WAL server had the lowest GET p99, and the local journal
+had the lowest PUT and DELETE p99.
+
+| Server vs original | Timed | Active | With setup | After active window | Both checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SQLite WAL | 4.37× (0/3) | 5.97× (0/3) | 3.46× (0/3) | 4.33× (0/3) | 0/3 |
+| Local journal | 15.05× (0/3) | 18.00× (0/3) | 13.45× (0/3) | 16.04× (0/3) | 0/3 |
+
+Each gain above divides two median rates. Parentheses show how
+many individual pairs cleared 25×. The two required rates cover
+the full workload and the first two seconds, when all clients
+are still active. The benchmark returned a failing status on
+the speed check. It completed the restart and isolation checks.
+
+| Trial | Timed gain | First 2 s gain | With setup | Remaining rate gain | Original clients with no reply | Journal clients with no reply |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16.88× | 15.76× | 15.23× | 18.08× | 34 | 0 |
+| 2 | 15.18× | 21.24× | 13.71× | 16.07× | 51 | 0 |
+| 3 | 14.68× | 19.22× | 13.32× | 14.11× | 27 | 0 |
+
+In the first two seconds the journal completed at least 33
+requests per client in every round. On the original server 27
+to 51 clients had no reply in that window. All clients finished.
+We matched [completion times](journal-grace-screen-client-times.csv)
+by round and drive, then divided the original time by the
+journal time. The [per-size counts](journal-grace-screen-clients.csv)
+and [completion ratios](journal-grace-screen-completions.csv)
+include every drive. On the journal, the gap between the fastest
+and slowest size groups by median time to finish all 108 requests
+was 83, 64 and 83 ms across the three rounds. No size group
+accounted for the miss on its own.
+
+| Size | Completed pairs | At least 25× | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4 KiB | 2,100 | 0 | 10.64× | 14.99× | 18.43× |
+| 16 KiB | 600 | 0 | 11.17× | 14.84× | 18.25× |
+| 128 KiB | 300 | 0 | 13.79× | 15.22× | 17.64× |
+| All | 3,000 | 0 | 10.64× | 15.00× | 18.43× |
+
+Compared with the [previous 36-cycle session](#rechecking-the-smaller-cache-against-the-original),
+the original server ran 54% faster while the journal ran 33%
+slower. These changes span different sessions and server builds.
+They cannot isolate the cost of the reader retry. The
+[host samples](journal-grace-screen-host.csv) include other
+processes and cover only two samples per short journal run.
+Compressed memory reached 7,070 MiB during the original tests.
+
+| Executable or script | SHA-256 |
+| --- | --- |
+| Original server | `340a5745b34d53da6520d0523a2bbc0a94c66c2d83a799e4dca4214320081c48` |
+| `fullgrace` server | `9a7d5652c203ad0ae1229931a5639a56930a891aae08b74f03e36ec5e1667727` |
+| `drive_load` | `55984f2ddf1d7854c91559d28148c36da599b4ab3b4bbb429ffb8c905aebe33f` |
+| `bench-http-drives.py` | `bea27b2b62474dceb95d57b233c98bc2c58c0585e6e0efe51612b7a3a5d913cb` |
+
 ### Original defaults, SQLite WAL and paired checkpoints
 
 The [three-server comparison](journal-hand.csv) uses the [same
