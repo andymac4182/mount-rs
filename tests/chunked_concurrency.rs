@@ -269,203 +269,248 @@ async fn shared_inode_handles_match_memoryfs_across_links_rename_and_unlink() {
     assert_eq!(sqlite_split, expected);
 }
 
-#[tokio::test]
-async fn fixed_chunk_metadata_survives_partial_rewrite_truncate_extend_and_reopen() {
-    timeout(OP_TIMEOUT, async {
-        let directory = tempdir().unwrap();
-        let metadata_path = directory.path().join("metadata.sqlite");
-        let blocks_path = directory.path().join("blocks.sqlite");
+// Disk-backed scenarios span many FULL commits and several independent
+// opens. Bound each step so slow flushes do not consume the next step's
+// deadline, and a stalled operation identifies itself in the failure.
+async fn sqlite_step<T>(label: &str, operation: impl std::future::Future<Output = T>) -> T {
+    timeout(OP_TIMEOUT, operation)
+        .await
+        .unwrap_or_else(|_| panic!("SQLite {label} timed out after {OP_TIMEOUT:?}"))
+}
 
-        let first = ChunkedFs::open(
-            SqliteMetadataStore::open(&metadata_path).unwrap(),
-            SqliteBlockStore::open(&blocks_path).unwrap(),
-            ChunkedOptions::fixed("layout-first", 4).unwrap(),
+async fn open_sqlite_pair(
+    directory: &tempfile::TempDir,
+    options: ChunkedOptions,
+) -> mount_rs_core::Result<ChunkedFs<SqliteMetadataStore, SqliteBlockStore>> {
+    let label = format!("open for {}", options.owner);
+    sqlite_step(&label, async {
+        ChunkedFs::open(
+            SqliteMetadataStore::open(directory.path().join("metadata.sqlite")).unwrap(),
+            SqliteBlockStore::open(directory.path().join("blocks.sqlite")).unwrap(),
+            options,
         )
         .await
-        .unwrap();
-        let first_loopback = mount_rs_core::Loopback::new(first.clone());
-        let file = first.open("/payload", "w+", 0o600).await.unwrap();
-        file.write(b"abcdefghij", Some(0)).await.unwrap();
-        file.write(b"XYZZ", Some(3)).await.unwrap();
-        file.truncate(6).await.unwrap();
-        file.truncate(11).await.unwrap();
-        file.write(b"tail", Some(7)).await.unwrap();
-        file.sync().await.unwrap();
-        file.close().await.unwrap();
-
-        let expected = b"abcXYZ\0tail";
-        assert_eq!(
-            first_loopback.read_file("/payload").await.unwrap(),
-            expected
-        );
-        first.shutdown().await.unwrap();
-
-        let metadata = SqliteMetadataStore::open(&metadata_path).unwrap();
-        let loaded = metadata.load().await.unwrap();
-        assert!(
-            loaded.revision >= 6,
-            "each acknowledged mutation is versioned"
-        );
-        let namespace = loaded.namespace.clone().unwrap();
-        assert_eq!(namespace.format_version, NAMESPACE_FORMAT_VERSION);
-        assert_eq!(namespace.default_chunker.algorithm, "fixed-size");
-        assert_eq!(namespace.default_chunker.version, 1);
-        assert_eq!(namespace.default_chunker.parameters["chunk_size"], 4);
-        let payload = namespace
-            .nodes
-            .values()
-            .find(|node| {
-                node.stats.ino != namespace.root && node.stats.size == expected.len() as u64
-            })
-            .expect("persisted payload inode");
-        let NodeData::File(layout) = &payload.data else {
-            panic!("persisted payload must remain a file layout");
-        };
-        assert_eq!(layout.chunker, namespace.default_chunker);
-        assert!(layout.extents.iter().all(|extent| {
-            extent.file_offset % 4 == 0 && extent.block_offset == 0 && extent.length <= 4
-        }));
-        loaded.validate().unwrap();
-        drop(metadata);
-
-        // The persisted namespace default, rather than a new opener's
-        // requested default, must control files created after a reopen.
-        let reopened = ChunkedFs::open(
-            SqliteMetadataStore::open(&metadata_path).unwrap(),
-            SqliteBlockStore::open(&blocks_path).unwrap(),
-            ChunkedOptions::fixed("layout-second", 1024).unwrap(),
-        )
-        .await
-        .unwrap();
-        let reopened_loopback = mount_rs_core::Loopback::new(reopened.clone());
-        assert_eq!(
-            reopened_loopback.read_file("/payload").await.unwrap(),
-            expected
-        );
-        reopened_loopback
-            .write_file("/new", b"12345")
-            .await
-            .unwrap();
-        let reopened_namespace = reopened
-            .metadata_store()
-            .load()
-            .await
-            .unwrap()
-            .namespace
-            .unwrap();
-        let new_file = reopened_namespace
-            .nodes
-            .values()
-            .find(|node| node.stats.size == 5)
-            .expect("new file inode after reopen");
-        let NodeData::File(new_layout) = &new_file.data else {
-            panic!("new file must remain a file layout");
-        };
-        assert_eq!(new_layout.chunker.parameters["chunk_size"], 4);
-        reopened.shutdown().await.unwrap();
     })
     .await
-    .expect("fixed chunk persistence test timed out");
+}
+
+#[tokio::test]
+async fn fixed_chunk_metadata_survives_partial_rewrite_truncate_extend_and_reopen() {
+    let directory = tempdir().unwrap();
+    let metadata_path = directory.path().join("metadata.sqlite");
+
+    let first = open_sqlite_pair(
+        &directory,
+        ChunkedOptions::fixed("layout-first", 4).unwrap(),
+    )
+    .await
+    .unwrap();
+    let first_loopback = mount_rs_core::Loopback::new(first.clone());
+    let file = sqlite_step("create /payload", first.open("/payload", "w+", 0o600))
+        .await
+        .unwrap();
+    sqlite_step("initial write", file.write(b"abcdefghij", Some(0)))
+        .await
+        .unwrap();
+    sqlite_step("partial rewrite", file.write(b"XYZZ", Some(3)))
+        .await
+        .unwrap();
+    sqlite_step("truncate", file.truncate(6)).await.unwrap();
+    sqlite_step("extend", file.truncate(11)).await.unwrap();
+    sqlite_step("write after extension", file.write(b"tail", Some(7)))
+        .await
+        .unwrap();
+    sqlite_step("sync", file.sync()).await.unwrap();
+    sqlite_step("close", file.close()).await.unwrap();
+
+    let expected = b"abcXYZ\0tail";
+    assert_eq!(
+        sqlite_step("read before shutdown", first_loopback.read_file("/payload"))
+            .await
+            .unwrap(),
+        expected
+    );
+    sqlite_step("first shutdown", first.shutdown())
+        .await
+        .unwrap();
+
+    let metadata = SqliteMetadataStore::open(&metadata_path).unwrap();
+    let loaded = sqlite_step("load persisted metadata", metadata.load())
+        .await
+        .unwrap();
+    assert!(
+        loaded.revision >= 6,
+        "each acknowledged mutation is versioned"
+    );
+    let namespace = loaded.namespace.clone().unwrap();
+    assert_eq!(namespace.format_version, NAMESPACE_FORMAT_VERSION);
+    assert_eq!(namespace.default_chunker.algorithm, "fixed-size");
+    assert_eq!(namespace.default_chunker.version, 1);
+    assert_eq!(namespace.default_chunker.parameters["chunk_size"], 4);
+    let payload = namespace
+        .nodes
+        .values()
+        .find(|node| node.stats.ino != namespace.root && node.stats.size == expected.len() as u64)
+        .expect("persisted payload inode");
+    let NodeData::File(layout) = &payload.data else {
+        panic!("persisted payload must remain a file layout");
+    };
+    assert_eq!(layout.chunker, namespace.default_chunker);
+    assert!(layout.extents.iter().all(|extent| {
+        extent.file_offset % 4 == 0 && extent.block_offset == 0 && extent.length <= 4
+    }));
+    loaded.validate().unwrap();
+    drop(metadata);
+
+    // The persisted namespace default must control files created after a reopen.
+    let reopened = open_sqlite_pair(
+        &directory,
+        ChunkedOptions::fixed("layout-second", 1024).unwrap(),
+    )
+    .await
+    .unwrap();
+    let reopened_loopback = mount_rs_core::Loopback::new(reopened.clone());
+    assert_eq!(
+        sqlite_step("read after reopen", reopened_loopback.read_file("/payload"))
+            .await
+            .unwrap(),
+        expected
+    );
+    sqlite_step(
+        "write after reopen",
+        reopened_loopback.write_file("/new", b"12345"),
+    )
+    .await
+    .unwrap();
+    let reopened_namespace = sqlite_step("load after reopen", reopened.metadata_store().load())
+        .await
+        .unwrap()
+        .namespace
+        .unwrap();
+    let new_file = reopened_namespace
+        .nodes
+        .values()
+        .find(|node| node.stats.size == 5)
+        .expect("new file inode after reopen");
+    let NodeData::File(new_layout) = &new_file.data else {
+        panic!("new file must remain a file layout");
+    };
+    assert_eq!(new_layout.chunker.parameters["chunk_size"], 4);
+    sqlite_step("shutdown after reopen", reopened.shutdown())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
 async fn sqlite_writer_instances_fence_single_owner_across_connections() {
-    timeout(OP_TIMEOUT, async {
-        let directory = tempdir().unwrap();
-        let metadata_path = directory.path().join("metadata.sqlite");
-        let blocks_path = directory.path().join("blocks.sqlite");
+    let directory = tempdir().unwrap();
+    let metadata_path = directory.path().join("metadata.sqlite");
 
-        let first = ChunkedFs::open(
-            SqliteMetadataStore::open(&metadata_path).unwrap(),
-            SqliteBlockStore::open(&blocks_path).unwrap(),
-            ChunkedOptions::fixed("first-owner", 16)
-                .unwrap()
-                .with_lease_ttl(Duration::from_secs(60)),
-        )
-        .await
-        .unwrap();
-        let first_loopback = mount_rs_core::Loopback::new(first.clone());
-        first_loopback
-            .write_file("/before", b"before")
-            .await
-            .unwrap();
-
-        let busy = ChunkedFs::open(
-            SqliteMetadataStore::open(&metadata_path).unwrap(),
-            SqliteBlockStore::open(&blocks_path).unwrap(),
-            ChunkedOptions::fixed("busy-owner", 16)
-                .unwrap()
-                .with_lease_ttl(Duration::from_secs(60)),
-        )
-        .await;
-        let busy_error = match busy {
-            Ok(_) => panic!("a second live SQLite writer acquired the lease"),
-            Err(error) => error,
-        };
-        assert_eq!(busy_error.code, ErrorCode::Eagain);
-
-        // Expire the persisted authority explicitly after the live-owner
-        // assertion. Slow filesystem setup must not consume the test lease;
-        // publication and replacement still use the real SQLite provider.
-        let fault_connection = rusqlite::Connection::open(&metadata_path).unwrap();
-        assert_eq!(
-            fault_connection
-                .execute("UPDATE mount_rs_metadata SET expires=0", [])
-                .unwrap(),
-            1
-        );
-        drop(fault_connection);
-
-        let second = ChunkedFs::open(
-            SqliteMetadataStore::open(&metadata_path).unwrap(),
-            SqliteBlockStore::open(&blocks_path).unwrap(),
-            ChunkedOptions::fixed("second-owner", 16)
-                .unwrap()
-                .with_lease_ttl(Duration::from_secs(60)),
-        )
-        .await
-        .unwrap();
-        let second_loopback = mount_rs_core::Loopback::new(second.clone());
-        assert_eq!(
-            second_loopback.read_file("/before").await.unwrap(),
-            b"before"
-        );
-
-        let stale = first.stat("/").await.unwrap_err();
-        assert_eq!(stale.code, ErrorCode::Estale);
-        assert!(first.failed());
-
-        second_loopback
-            .write_file("/winner", b"winner")
-            .await
-            .unwrap();
-        second.shutdown().await.unwrap();
-        let first_shutdown = first
-            .shutdown()
-            .await
-            .expect_err("fenced writer unexpectedly released an old lease");
-        assert_eq!(first_shutdown.code, ErrorCode::Estale);
-
-        let third = ChunkedFs::open(
-            SqliteMetadataStore::open(&metadata_path).unwrap(),
-            SqliteBlockStore::open(&blocks_path).unwrap(),
-            ChunkedOptions::fixed("third-owner", 16).unwrap(),
-        )
-        .await
-        .unwrap();
-        let third_loopback = mount_rs_core::Loopback::new(third.clone());
-        assert_eq!(
-            third_loopback.read_file("/before").await.unwrap(),
-            b"before"
-        );
-        assert_eq!(
-            third_loopback.read_file("/winner").await.unwrap(),
-            b"winner"
-        );
-        third.shutdown().await.unwrap();
-    })
+    let first = open_sqlite_pair(
+        &directory,
+        ChunkedOptions::fixed("first-owner", 16)
+            .unwrap()
+            .with_lease_ttl(Duration::from_secs(60)),
+    )
     .await
-    .expect("SQLite writer fencing test timed out");
+    .unwrap();
+    let first_loopback = mount_rs_core::Loopback::new(first.clone());
+    sqlite_step(
+        "write before takeover",
+        first_loopback.write_file("/before", b"before"),
+    )
+    .await
+    .unwrap();
+
+    let busy = open_sqlite_pair(
+        &directory,
+        ChunkedOptions::fixed("busy-owner", 16)
+            .unwrap()
+            .with_lease_ttl(Duration::from_secs(60)),
+    )
+    .await;
+    let busy_error = match busy {
+        Ok(_) => panic!("a second live SQLite writer acquired the lease"),
+        Err(error) => error,
+    };
+    assert_eq!(busy_error.code, ErrorCode::Eagain);
+
+    // Expire the persisted authority explicitly after the live-owner
+    // assertion. Slow filesystem setup must not consume the test lease;
+    // publication and replacement still use the real SQLite provider.
+    let fault_connection = rusqlite::Connection::open(&metadata_path).unwrap();
+    assert_eq!(
+        fault_connection
+            .execute("UPDATE mount_rs_metadata SET expires=0", [])
+            .unwrap(),
+        1
+    );
+    drop(fault_connection);
+
+    let second = open_sqlite_pair(
+        &directory,
+        ChunkedOptions::fixed("second-owner", 16)
+            .unwrap()
+            .with_lease_ttl(Duration::from_secs(60)),
+    )
+    .await
+    .unwrap();
+    let second_loopback = mount_rs_core::Loopback::new(second.clone());
+    assert_eq!(
+        sqlite_step("read inherited data", second_loopback.read_file("/before"))
+            .await
+            .unwrap(),
+        b"before"
+    );
+
+    let stale = sqlite_step("reject stale owner", first.stat("/"))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, ErrorCode::Estale);
+    assert!(first.failed());
+
+    sqlite_step(
+        "write as new owner",
+        second_loopback.write_file("/winner", b"winner"),
+    )
+    .await
+    .unwrap();
+    sqlite_step("winner shutdown", second.shutdown())
+        .await
+        .unwrap();
+    let first_shutdown = sqlite_step("reject stale shutdown", first.shutdown())
+        .await
+        .expect_err("fenced writer unexpectedly released an old lease");
+    assert_eq!(first_shutdown.code, ErrorCode::Estale);
+
+    let third = open_sqlite_pair(
+        &directory,
+        ChunkedOptions::fixed("third-owner", 16).unwrap(),
+    )
+    .await
+    .unwrap();
+    let third_loopback = mount_rs_core::Loopback::new(third.clone());
+    assert_eq!(
+        sqlite_step(
+            "read original after clean reopen",
+            third_loopback.read_file("/before")
+        )
+        .await
+        .unwrap(),
+        b"before"
+    );
+    assert_eq!(
+        sqlite_step(
+            "read winner after clean reopen",
+            third_loopback.read_file("/winner")
+        )
+        .await
+        .unwrap(),
+        b"winner"
+    );
+    sqlite_step("final shutdown", third.shutdown())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
