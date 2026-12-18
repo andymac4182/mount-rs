@@ -59,8 +59,8 @@ the CLI and the Node bindings set it:
 mysql://user:password@tidb.example:4000/mount?statement_timeout_ms=30000
 ```
 
-The option wins over the URL. A `TidbStorePool` takes the value from its URL;
-a store borrowed from it may shorten its own client deadline with the option.
+The option wins over the URL. A `TidbStorePool` takes the value from its URL.
+A store borrowed from it may shorten its own client deadline with the option.
 
 The pool remembers successful table and index setup separately for
 metadata and blocks. Concurrent first opens can repeat the idempotent
@@ -70,16 +70,21 @@ the pool when replacing the database or changing its schema externally.
 Sharing connections does not assign volume keys or isolate drives with the
 same key. Choose distinct keys for independent drives.
 
-Two bounds work together:
+TiDB and the client enforce separate time limits.
 
-- The session sets `max_execution_time`, so TiDB interrupts a statement
-  itself and the connection stays usable. TiDB applies it to `SELECT`
-  (including `SELECT ... FOR UPDATE`) only; it does not interrupt `UPDATE`,
-  `INSERT`, `DELETE` or `COMMIT`. Checked against TiDB v8.5.7 by
-  `tests/statement_timeout.rs`.
+- The session sets `max_execution_time`. TiDB applies it to `SELECT`
+  (including `SELECT ... FOR UPDATE`) only. Writes and commits can
+  continue past this limit.
 - The client stops waiting one second after that limit. This is the only
   bound for writes, commits, connection attempts and a server that accepts
-  bytes and never answers. The abandoned connection is closed, not reused.
+  bytes and never answers. The client discards the abandoned connection.
+
+In the TiDB v8.5.7 test, an interrupted `SELECT SLEEP` can return 1
+and the very next read can still receive `1105 HY000 context canceled`.
+`tests/statement_timeout.rs` records that response and verifies the
+connection ID, statement limit and unchanged row on the same session.
+It issues the test update once. The provider has no special retry
+for this response.
 
 A timeout is never retried. When it ends a `COMMIT` or a single-statement
 publication, TiDB may already have committed, so the error says the commit

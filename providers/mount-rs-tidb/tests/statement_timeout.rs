@@ -24,6 +24,38 @@ fn server_code(error: &MysqlError) -> Option<u16> {
     }
 }
 
+// TiDB v8.5.7 can finish SLEEP with result 1 and still deliver
+// the cancellation to the first query after it. Recognize only
+// this specific response to the diagnostic read.
+fn late_cancellation(error: &MysqlError) -> bool {
+    matches!(error, MysqlError::Server(server)
+        if server.code == 1105 && server.state == "HY000" && server.message == "context canceled")
+}
+
+#[test]
+fn a_late_cancellation_is_distinct_from_other_probe_errors() {
+    let server = |code, state: &str, message: &str| {
+        MysqlError::Server(mysql_async::ServerError {
+            code,
+            state: state.to_owned(),
+            message: message.to_owned(),
+        })
+    };
+    assert!(late_cancellation(&server(
+        1105,
+        "HY000",
+        "context canceled"
+    )));
+    for error in [
+        server(1105, "HY000", "other failure"),
+        server(1105, "42000", "context canceled"),
+        server(3024, "HY000", "context canceled"),
+        MysqlError::from(std::io::Error::other("context canceled")),
+    ] {
+        assert!(!late_cancellation(&error), "{error}");
+    }
+}
+
 async fn counter(connection: &mut Conn, table: &str) -> i64 {
     connection
         .query_first(format!("SELECT v FROM {table} WHERE id=1"))
@@ -69,6 +101,12 @@ async fn actual_tidb_max_execution_time_interrupts_reads_but_not_writes() {
         .await
         .expect("set the session statement limit");
 
+    let session: u64 = connection
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .expect("read the probe connection ID")
+        .expect("the session has an ID");
+
     // A read-only statement is interrupted by the server and the connection
     // stays usable. TiDB ends an interrupted SLEEP early and reports it
     // either as the MySQL-compatible result 1 or as a server error.
@@ -92,7 +130,26 @@ async fn actual_tidb_max_execution_time_interrupts_reads_but_not_writes() {
         read_elapsed < WORK,
         "the read ran to completion: {read_elapsed:?}"
     );
-    assert_eq!(counter(&mut connection, &table).await, 0);
+    // Observe the immediate result separately. Even when the first
+    // read gets the late cancellation, the same session must return
+    // the unmodified row with its statement limit still in force.
+    let immediate: Result<Option<i64>, _> = connection
+        .query_first(format!("SELECT v FROM {table} WHERE id=1"))
+        .await;
+    match immediate {
+        Ok(value) => assert_eq!(value, Some(0)),
+        Err(error) if late_cancellation(&error) => {
+            println!("TIDB_STATEMENT_LIMIT immediate_read=late_cancellation");
+        }
+        Err(error) => panic!("unexpected error after interrupted read: {error}"),
+    }
+    let observed: Option<(u64, u64, i64)> = connection
+        .query_first(format!(
+            "SELECT CONNECTION_ID(), @@SESSION.max_execution_time, v FROM {table} WHERE id=1"
+        ))
+        .await
+        .expect("read the row and session settings after interruption");
+    assert_eq!(observed, Some((session, LIMIT.as_millis() as u64, 0)));
 
     // An autocommit write is not interrupted: it runs past the limit and
     // commits. Only the client deadline can bound it.

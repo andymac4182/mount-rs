@@ -255,12 +255,10 @@ async fn actual_tidb_crash_writer_publishes_until_the_cluster_is_killed() {
     let dir = crash_dir();
     assert_actual_tidb(&url).await;
 
-    let metadata = TidbMetadataStore::connect_with_options(&url, options(&volume_key))
-        .await
-        .expect("connect crash-test metadata");
-    let blocks = TidbBlockStore::connect_with_options(&url, options(&volume_key))
-        .await
-        .expect("connect crash-test blocks");
+    // In the durable topology the harness has just restarted TiDB,
+    // one TiKV and one PD. Their status endpoints (and even a SQL
+    // identity query) can return before the metadata region is writable.
+    let (metadata, blocks) = open_after_restart(&url, &volume_key).await;
     let block_ids = put_blocks(&blocks).await;
     let initial = metadata.load().await.expect("load crash-test metadata");
     assert_eq!(initial.revision, 0, "the crash-test volume must be new");
@@ -408,6 +406,21 @@ fn read_journal(path: &Path) -> JournalState {
     }
 }
 
+// Only retry opening the stores. The schema setup is idempotent and
+// initializing an existing metadata row leaves it unchanged. Never
+// replay a block write, lease operation or publication for readiness.
+async fn open_after_restart(url: &str, volume_key: &str) -> (TidbMetadataStore, TidbBlockStore) {
+    let metadata = until_recovered("open the metadata store", || {
+        TidbMetadataStore::connect_with_options(url, options(volume_key))
+    })
+    .await;
+    let blocks = until_recovered("open the block store", || {
+        TidbBlockStore::connect_with_options(url, options(volume_key))
+    })
+    .await;
+    (metadata, blocks)
+}
+
 /// Retry while the restarted cluster elects leaders and reloads its schema.
 async fn until_recovered<T, F, Fut>(what: &str, mut operation: F) -> T
 where
@@ -449,14 +462,7 @@ async fn actual_tidb_crash_survivors_match_the_acknowledged_publications() {
         .expect("at least one acknowledged publication");
     assert_eq!(journal.in_flight_base, acknowledged_revision);
 
-    let metadata = until_recovered("open the metadata store", || {
-        TidbMetadataStore::connect_with_options(&url, options(&volume_key))
-    })
-    .await;
-    let blocks = until_recovered("open the block store", || {
-        TidbBlockStore::connect_with_options(&url, options(&volume_key))
-    })
-    .await;
+    let (metadata, blocks) = open_after_restart(&url, &volume_key).await;
     let loaded = until_recovered("load the metadata", || metadata.load()).await;
     loaded
         .validate()
