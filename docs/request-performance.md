@@ -1,5 +1,26 @@
 # Request performance and reliability
 
+In [six rounds on 1,000 separate drives](benchmarks/mixed-drives-20261214/README.md#more-writers-on-one-path-and-1000-independent-drives)
+an experimental writer queue with the opt-in local journal
+delivered **19,825 HTTP operations/s** on macOS loopback.
+The original defaults reached 1,132/s and SQLite WAL reached
+3,141/s. That gives the journal **17.51×** the original
+rate overall, 20.45× during the first two seconds and
+14.73× with setup included. Median p99 fell from
+3,972 to 277 ms. All six full runs missed 25×. Only one
+met the target in the first two seconds.
+
+The larger queue helped [32 writers on the same uncapped path](benchmarks/mixed-drives-20261214/allocation-checks.md#thirty-two-writers-on-the-updated-journal).
+At 64 KiB chunks, median PUT throughput increased from 4,822 to
+8,391/s compared with the previous journal, and p99 fell from
+11.83 to 10.88 ms. With four readers, PUT p99 sometimes rose.
+On [1,000 capacity-limited drives](benchmarks/mixed-drives-20261214/allocation-checks.md#sustained-use-with-the-per-drive-counter),
+where each client had one outstanding request, the median paired
+rate changed by −0.34% over 216 cycles. The mixed workload's
+gain over the original comes mostly from earlier storage changes.
+We [kept the original queue length](benchmarks/mixed-drives-20261214/allocation-checks.md#repeating-the-replacement-tests-with-two-builds)
+after repeating the 32-writer comparisons with readers.
+
 In [six rounds on 1,000 separate drives](benchmarks/mixed-drives-20261214/README.md#checking-for-shutdown-during-uploads)
 the revised upload handler with the opt-in local journal
 delivered **33,529 HTTP operations/s** on macOS loopback.
@@ -49,8 +70,8 @@ show where the improvement fell short of 25×.
 Each client issued equal numbers of PUTs, verified GETs and
 DELETEs on eight rotating paths. The test checked access denials
 across drives and reopened every drive in a new server process.
-The table includes these three repeats and [four earlier sessions](#local-journals-on-1000-drives).
-All seven used the same original executable and the same workload.
+The table includes these four repeats and [four earlier sessions](#local-journals-on-1000-drives).
+All eight used the same original executable and the same workload.
 
 | Updated build | Replies per run | Original defaults | Updated SQLite WAL | Updated local journal | Journal gain | Lowest paired gain |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -65,6 +86,7 @@ All seven used the same original executable and the same workload.
 | `fullgrace`, C | 108,000 | 1,545/s | 6,751/s | 23,246/s | **15.05×** | 14.68× |
 | `checkwiresockwide`, C | 108,000 | 1,045/s | 5,500/s | 37,801/s | **36.19×** | 32.40× |
 | `waitopen`, C | 108,000 | 1,031/s | 5,423/s | 33,529/s | **32.53×** | 28.75× |
+| `watchbusy`, C | 108,000 | 1,132/s | 3,141/s | 19,825/s | **17.51×** | 15.39× |
 
 **Setting C** requests page reuse after 64 KiB and uses a 768 KiB
 cache per drive. **Setting A** waits for 256 KiB and uses a 1 MiB

@@ -8334,3 +8334,656 @@ Each reader completed at least 29 GETs. On all four profiles
 the final bytes and tag matched before and after every
 restart. The GET counts vary with the time it took the
 writers to finish. We use this check for correctness only.
+
+## Memory used by the replacement client
+
+These measurements use development builds of the replacement
+example and its test harness. The client fixes and command-line
+options are separate from the server used in this checkpoint.
+
+The Rust client retains a sample for each concurrent read
+until all the writers finish. Cloning the parsed ETag can
+hold the entire HTTP receive buffer behind a tiny header.
+We changed the client to keep only the tag bytes. In the
+regression test the parser borrows 34 bytes from a 128 KiB
+allocation. Dropping the original header now releases the
+last shared reference while the saved value still compares
+equal. The test failed with the old clone.
+
+For the [client memory check](journal-alloc-etag-loadreader.csv)
+we held the server at `waitopen`, did one seed PUT and
+then used a single connection to read the same file a fixed
+number of times. The two test builds differ in how they save
+the ETag. We alternated the order over four pairs per case
+(AB, BA, BA, AB). Each fresh process retained its samples
+until every payload and tag was checked. The values below
+are medians of the client process peak RSS on macOS measured
+by `/usr/bin/time -l`. Changes are medians of paired ratios.
+
+| File KiB | GETs per client | Clone MiB | Copy MiB | Change |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 128 | 4.08 | 3.12 | −23.52% |
+| 4 | 512 | 7.19 | 3.23 | −55.06% |
+| 4 | 2,048 | 19.38 | 3.39 | −82.51% |
+| 128 | 128 | 17.97 | 5.02 | −71.64% |
+| 128 | 512 | 59.49 | 5.35 | −91.00% |
+| 128 | 2,048 | 226.79 | 5.91 | −97.41% |
+
+All 24 pairs used less memory after the change. We verified
+43,008 GETs and reopened each of the 48 drives to check
+the final file and ETag. The client still retains one small
+record per response. The server and the 1,000-drive mixed
+workload use separate code. These savings apply only to the
+replacement client. Compare the earlier contention runs to
+one another using the same client, since memory pressure on a
+shared host can affect throughput and latency.
+
+## Allowing more writers after a quiet read interval
+
+The server at `93a94317` (`waitopen`) allows four
+unconditional buffered replacements per path on a write-through
+journal without a pack limit. A long line of small PUTs can
+spend most of its time waiting to enter. We isolated the
+effect of that limit from the storage changes in the
+[earlier test](#choosing-the-limit-for-a-busy-path).
+Both experimental servers use the same publication, format,
+durability, quota and cache settings as the control.
+
+Each path has 16 permits in a fair queue. A PUT of up to
+128 KiB that can overlap other replacements takes one.
+Larger replacements take four. A GET marks the next 16 small
+submissions on that drive to take four permits each, even
+for other files. The hint ages in submissions and never
+revokes work already admitted. An exclusive request still
+takes the entire queue. The read hint is local to a listener
+and has no role in ordering or correctness.
+
+- `guardbusy` allocates the hint separately for drives that
+  support overlap when configured.
+- `watchbusy` keeps one atomic counter in each drive and
+  checks for eligibility when publishing. Once set, the
+  counter stays full on drives that never use overlap.
+
+### One path with the earlier client
+
+The [108 trials on one path](journal-alloc-hot-waitpressurehot.csv)
+([host samples](journal-alloc-hot-waitpressurehot-host.csv)) and
+[72 trials on 32 paths](journal-alloc-hot-waitpressurepaths.csv)
+([host samples](journal-alloc-hot-waitpressurepaths-host.csv))
+used the client that cloned ETags. We verified 516,096 PUTs,
+492,621 GETs and 2,412 files after restart. The results below
+show the median paired changes for `watchbusy` on one path.
+Each pair used the same random seed. Counts show favorable
+rounds. Open means a writer started the next request as soon
+as it received a response.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | watchbusy | +58.64% (6/6) | −11.84% (5/6) | — | — |
+| 16 | 4 | Open | watchbusy | +5.06% (4/6) | +2.04% (3/6) | +7.91% (4/6) | −17.36% (5/6) |
+| 16 | 4 | 2000 | watchbusy | −0.06% (3/6) | −35.36% (4/6) | +1.93% (3/6) | −12.67% (3/6) |
+| 64 | 0 | Open | watchbusy | +78.83% (6/6) | −27.02% (5/6) | — | — |
+| 64 | 4 | Open | watchbusy | +4.87% (3/6) | −11.96% (3/6) | +2.19% (4/6) | −2.36% (4/6) |
+| 64 | 4 | 2000 | watchbusy | −2.57% (2/6) | +16.09% (3/6) | +3.66% (3/6) | −1.34% (3/6) |
+
+An additional test with a 2 MiB pack limit stopped at the
+host free space check after ten trials. We excluded that
+incomplete set, checked the client memory usage above and
+ran the entire test again with the smaller samples.
+
+### One path after copying just the ETag
+
+The [108 release trials](journal-alloc-hot-lowerheaphot.csv) used the
+same Rust client, 32 writers and 128 KiB per PUT. In 6 rounds
+per case, we checked 221,184 PUTs, 421,299 GETs and
+108 files on reopen. The [host samples](journal-alloc-hot-lowerheaphot-host.csv)
+showed a one-minute load average ranging from 13.36 to 15.84.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Chunks | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0 | Open | waitopen | 4,165 | 11.86 | — | — | 4,165 |
+| 16 KiB | 0 | Open | guardbusy | 7,294 | 9.07 | — | — | 7,294 |
+| 16 KiB | 0 | Open | watchbusy | 7,174 | 9.53 | — | — | 7,174 |
+| 16 KiB | 4 | Open | waitopen | 3,332 | 16.01 | 4,421 | 2.50 | 7,729 |
+| 16 KiB | 4 | Open | guardbusy | 3,140 | 19.06 | 4,225 | 2.68 | 7,348 |
+| 16 KiB | 4 | Open | watchbusy | 3,287 | 17.07 | 4,539 | 2.47 | 7,856 |
+| 16 KiB | 4 | 2,000 | waitopen | 1,997 | 14.48 | 4,661 | 3.00 | 6,659 |
+| 16 KiB | 4 | 2,000 | guardbusy | 1,997 | 4.68 | 5,017 | 2.24 | 7,015 |
+| 16 KiB | 4 | 2,000 | watchbusy | 1,998 | 4.39 | 4,976 | 2.12 | 6,973 |
+| 64 KiB | 0 | Open | waitopen | 5,200 | 10.19 | — | — | 5,200 |
+| 64 KiB | 0 | Open | guardbusy | 8,778 | 7.86 | — | — | 8,778 |
+| 64 KiB | 0 | Open | watchbusy | 9,236 | 7.93 | — | — | 9,236 |
+| 64 KiB | 4 | Open | waitopen | 4,756 | 10.99 | 9,565 | 1.50 | 14,233 |
+| 64 KiB | 4 | Open | guardbusy | 4,640 | 11.83 | 9,961 | 1.38 | 14,610 |
+| 64 KiB | 4 | Open | watchbusy | 4,603 | 13.02 | 10,442 | 1.32 | 14,907 |
+| 64 KiB | 4 | 2,000 | waitopen | 1,997 | 3.31 | 10,350 | 1.26 | 12,347 |
+| 64 KiB | 4 | 2,000 | guardbusy | 1,998 | 3.64 | 10,466 | 1.20 | 12,464 |
+| 64 KiB | 4 | 2,000 | watchbusy | 1,998 | 3.62 | 11,432 | 1.19 | 13,430 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | guardbusy | +72.27% (6/6) | −21.44% (6/6) | — | — |
+| 16 | 0 | Open | watchbusy | +64.02% (6/6) | −8.59% (4/6) | — | — |
+| 16 | 4 | Open | guardbusy | −7.17% (0/6) | +11.32% (1/6) | −5.13% (2/6) | +12.57% (1/6) |
+| 16 | 4 | Open | watchbusy | −0.72% (3/6) | +11.74% (1/6) | +1.46% (3/6) | −0.29% (3/6) |
+| 16 | 4 | 2000 | guardbusy | 0.00% (3/6) | −39.32% (4/6) | +4.45% (5/6) | −15.56% (5/6) |
+| 16 | 4 | 2000 | watchbusy | +0.03% (3/6) | −49.01% (5/6) | +12.10% (6/6) | −16.97% (6/6) |
+| 64 | 0 | Open | guardbusy | +73.43% (6/6) | −24.20% (5/6) | — | — |
+| 64 | 0 | Open | watchbusy | +72.70% (6/6) | −28.18% (4/6) | — | — |
+| 64 | 4 | Open | guardbusy | −2.62% (2/6) | +11.60% (2/6) | +0.63% (3/6) | +5.45% (2/6) |
+| 64 | 4 | Open | watchbusy | −3.91% (1/6) | +7.96% (2/6) | +4.94% (5/6) | −1.38% (3/6) |
+| 64 | 4 | 2000 | guardbusy | +0.01% (4/6) | +29.48% (2/6) | −1.74% (2/6) | +0.12% (3/6) |
+| 64 | 4 | 2000 | watchbusy | +0.03% (5/6) | +24.82% (2/6) | +1.46% (4/6) | +4.59% (2/6) |
+
+At 64 KiB chunks without readers both candidates gained
+throughput in six of six rounds. The median final block file
+grew from 644 to 2,180 KiB. With four readers, the advantage
+fell away. At 2,000 PUTs/s and 64 KiB chunks both experiments
+increased PUT p99 in the median pair in both client tests.
+At 16 KiB chunks `watchbusy` reduced it in both tests.
+
+### Separate paths after copying just the ETag
+
+The [72 release trials](journal-alloc-hot-lowerheappaths.csv) used the
+same Rust client, 32 writers on separate paths and 128 KiB per PUT. In 6 rounds
+per case, we checked 294,912 PUTs, 117,830 GETs and
+2,304 files on reopen. The [host samples](journal-alloc-hot-lowerheappaths-host.csv)
+showed a one-minute load average ranging from 14.77 to 16.13.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Chunks | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | 0 | Open | waitopen | 6,419 | 14.56 | — | — | 6,419 |
+| 16 KiB | 0 | Open | guardbusy | 6,028 | 14.68 | — | — | 6,028 |
+| 16 KiB | 0 | Open | watchbusy | 6,291 | 13.31 | — | — | 6,291 |
+| 16 KiB | 4 | Open | waitopen | 5,075 | 22.98 | 2,960 | 3.64 | 7,996 |
+| 16 KiB | 4 | Open | guardbusy | 5,326 | 18.98 | 3,036 | 3.67 | 8,318 |
+| 16 KiB | 4 | Open | watchbusy | 5,162 | 22.80 | 3,062 | 3.21 | 8,195 |
+| 64 KiB | 0 | Open | waitopen | 8,184 | 11.50 | — | — | 8,184 |
+| 64 KiB | 0 | Open | guardbusy | 8,397 | 10.48 | — | — | 8,397 |
+| 64 KiB | 0 | Open | watchbusy | 8,207 | 12.50 | — | — | 8,207 |
+| 64 KiB | 4 | Open | waitopen | 7,090 | 14.54 | 6,818 | 1.93 | 13,882 |
+| 64 KiB | 4 | Open | guardbusy | 6,777 | 16.04 | 6,623 | 2.13 | 13,381 |
+| 64 KiB | 4 | Open | watchbusy | 7,224 | 14.21 | 6,771 | 1.87 | 13,985 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| Chunk KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 0 | Open | guardbusy | −15.54% (1/6) | +12.74% (3/6) | — | — |
+| 16 | 0 | Open | watchbusy | −3.32% (1/6) | −5.40% (3/6) | — | — |
+| 16 | 4 | Open | guardbusy | +5.12% (4/6) | −9.53% (3/6) | +2.77% (4/6) | −4.37% (4/6) |
+| 16 | 4 | Open | watchbusy | +0.78% (4/6) | +3.50% (3/6) | +2.16% (4/6) | −7.30% (5/6) |
+| 64 | 0 | Open | guardbusy | +5.79% (4/6) | −8.74% (4/6) | — | — |
+| 64 | 0 | Open | watchbusy | +0.93% (4/6) | +8.54% (2/6) | — | — |
+| 64 | 4 | Open | guardbusy | +0.02% (3/6) | +4.13% (2/6) | +0.20% (3/6) | +3.51% (3/6) |
+| 64 | 4 | Open | watchbusy | +3.06% (5/6) | −11.24% (5/6) | +0.41% (3/6) | −3.80% (4/6) |
+
+Only one writer used each path. More permits cannot let
+another writer into a path here. At 64 KiB chunks with
+four readers, `watchbusy` improved PUT p99 in five of
+six pairs. Without readers, it regressed in four of six.
+
+### Replacements on a capacity-limited pack
+
+All three versions still serialize same-path replacements
+with `block_max_bytes` set to 2 MiB. We required every
+response to succeed, the final block file to respect the
+limit and each version to match on reopen. Differences here
+can include noise and the overhead of observing reads.
+
+The [72 release trials](journal-alloc-hot-lowerheapcapped.csv) used the
+same Rust client, 32 writers and 64 KiB chunks. In 6 rounds
+per case, we checked 147,456 PUTs, 1,627,217 GETs and
+72 files on reopen. The [host samples](journal-alloc-hot-lowerheapcapped-host.csv)
+showed a one-minute load average ranging from 14.75 to 18.92.
+Rows show medians. Open means that writers sent a new
+request as soon as the previous one completed. Combined
+throughput is the median of the within-run sums.
+
+| Files | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 ms | GET/s | GET p99 ms | Combined/s |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 128 KiB | 32 | Open | waitopen | 1,895 | 29.15 | 22,598 | 3.55 | 24,493 |
+| 128 KiB | 32 | Open | guardbusy | 1,817 | 41.95 | 22,435 | 3.55 | 24,316 |
+| 128 KiB | 32 | Open | watchbusy | 1,997 | 29.87 | 23,065 | 2.85 | 24,960 |
+| 128 KiB | 4 | Open | waitopen | 2,055 | 21.31 | 11,773 | 1.01 | 13,827 |
+| 128 KiB | 4 | Open | guardbusy | 2,180 | 23.29 | 12,058 | 0.94 | 14,238 |
+| 128 KiB | 4 | Open | watchbusy | 2,047 | 22.15 | 11,859 | 0.98 | 13,957 |
+| 4 KiB | 32 | Open | waitopen | 3,199 | 17.29 | 61,262 | 1.72 | 64,857 |
+| 4 KiB | 32 | Open | guardbusy | 3,205 | 18.25 | 64,375 | 1.50 | 67,776 |
+| 4 KiB | 32 | Open | watchbusy | 3,673 | 15.88 | 64,167 | 1.57 | 67,601 |
+| 4 KiB | 4 | Open | waitopen | 3,464 | 14.10 | 26,893 | 0.46 | 30,287 |
+| 4 KiB | 4 | Open | guardbusy | 3,565 | 12.39 | 28,014 | 0.42 | 31,647 |
+| 4 KiB | 4 | Open | watchbusy | 3,383 | 14.19 | 26,530 | 0.45 | 29,820 |
+
+Matched changes are medians of per-round percentages. Counts in
+parentheses show higher rates or lower p99 than the control.
+
+| File KiB | Readers | PUT limit/s | Candidate | PUT/s | PUT p99 | GET/s | GET p99 |
+| ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 128 | 32 | Open | guardbusy | +1.51% (4/6) | +25.48% (1/6) | −0.86% (2/6) | +10.61% (3/6) |
+| 128 | 32 | Open | watchbusy | +0.80% (3/6) | +3.02% (2/6) | +1.69% (6/6) | −16.74% (6/6) |
+| 128 | 4 | Open | guardbusy | +4.73% (5/6) | +4.20% (2/6) | +2.64% (5/6) | −8.31% (5/6) |
+| 128 | 4 | Open | watchbusy | +0.27% (4/6) | +3.10% (3/6) | +1.79% (4/6) | −3.58% (4/6) |
+| 4 | 32 | Open | guardbusy | −3.86% (2/6) | +12.59% (2/6) | +5.49% (4/6) | −12.49% (5/6) |
+| 4 | 32 | Open | watchbusy | +10.89% (5/6) | −7.90% (3/6) | +6.75% (4/6) | −15.92% (4/6) |
+| 4 | 4 | Open | guardbusy | +6.86% (4/6) | −18.71% (4/6) | +3.81% (4/6) | −9.12% (5/6) |
+| 4 | 4 | Open | watchbusy | +5.09% (4/6) | −0.09% (3/6) | +0.77% (3/6) | −1.50% (3/6) |
+
+The smaller client enabled a full comparison with 32 readers.
+At 128 KiB per file, `guardbusy` increased PUT p99 by
+25.48% in the median pair. The change with `watchbusy`
+was +3.02%, and GET p99 fell in all six pairs.
+
+### Checking both read hints across 1,000 drives
+
+The pack limit used in this workload keeps replacement
+publication serialized on all three servers. Each drive had
+one client and one request at a time. This checks the cost
+of the HTTP changes away from a busy path.
+
+The [18 release trials](journal-alloc-waitpressure-mixed.csv) and
+[client checks](journal-alloc-waitpressure-clients.csv) covered 1,944,000 requests,
+18,000 drive reopens and 108,000 cross-drive denials.
+Each of 1,000 clients issued 36 cycles on its own drive with
+eight rotating paths and the 70/20/10 mix of 4, 16 and 128 KiB
+payloads. The slowest client completed at least 30 requests
+in the first two seconds. The one-minute [host load](journal-alloc-waitpressure-mixed-host.csv)
+ranged from 14.10 to 45.20. We also recorded
+[pre-run counters](journal-alloc-waitpressure-mixed-pre.csv) for 17 trials.
+
+Rows in the first table are medians. The second reports
+median paired changes from `waitopen`. Counts in parentheses
+show faster rates, lower p99 or lower sampled peak RSS.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `waitopen` | 23,851 | 24,761 | 19,332 | 121.58 | 131.44 / 55.46 / 122.99 | 292.18 | 32 |
+| `guardbusy` | 22,815 | 23,516 | 18,183 | 120.27 | 132.74 / 49.44 / 115.19 | 292.94 | 31 |
+| `watchbusy` | 29,671 | 30,390 | 23,718 | 89.99 | 97.25 / 29.20 / 90.40 | 295.94 | 30 |
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `guardbusy` | −0.11% (3/6) | −0.04% (3/6) | −1.69% (3/6) | −0.77% (3/6) | +1.02% (3/6) | +1.33% (3/6) | −1.87% (4/6) | +0.20% (3/6) |
+| `watchbusy` | −0.87% (3/6) | −0.54% (3/6) | +1.69% (4/6) | +7.85% (2/6) | +12.20% (2/6) | +6.07% (3/6) | +12.76% (2/6) | +1.40% (1/6) |
+
+Comparing the two throughput medians alone would suggest
+a large gain for `watchbusy`. It was faster in only three
+pairs and the differences ranged from −19.04% to +46.83%.
+Both hints had a slightly negative median paired rate
+change. The wider window is only relevant for drives that
+allow overlap.
+
+### Allocation cost of the read hints
+
+The [18 instrumented runs](journal-alloc-pressurecostcounts-mixed.csv) cover 1,944,000 requests,
+18,000 reopens and 108,000 cross-drive denials. Each
+run used 36 cycles with the same 1,000 independent clients
+and eight rotating paths per drive. The [server counters](journal-alloc-pressurecostcounts-mixed-counts.csv),
+[size classes](journal-alloc-pressurecostcounts-mixed-sizes.csv) and [live samples](journal-alloc-pressurecostcounts-mixed-live.csv)
+count 132,736,403 allocation and reallocation calls.
+These are medians by build. Timings include instrumentation.
+
+| Variant | Calls/request | B/request | Peak live MiB | Peak RSS MiB | Requests/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nativewaitopen` | 68.27 | 40,077 | 239.58 | 284.56 | 25,563 | 113.50 |
+| `nativeguardbusy` | 68.28 | 40,896 | 256.60 | 293.12 | 21,628 | 418.72 |
+| `nativewatchbusy` | 68.29 | 40,020 | 240.68 | 283.20 | 23,902 | 121.60 |
+
+Median changes within rounds follow, with the count of rounds
+where the value fell in parentheses.
+
+| Build vs nativewaitopen | Calls | Requested B | Peak live | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `nativeguardbusy` | 0.00% (3/6) | +1.86% (0/6) | +4.41% (1/6) | +3.41% (2/6) |
+| `nativewatchbusy` | +0.01% (3/6) | −0.14% (3/6) | +0.93% (3/6) | +0.39% (3/6) |
+
+The larger p99 differences here include the overhead of
+counting. Four of the six instrumented `guardbusy` trials had
+p99 above 375 ms. The ordinary release measurements above
+did not show the same pattern. Pooled across 648,000
+requests per build, most of the extra bytes with `guardbusy`
+were in requests of 128 KiB or more. The figures below are
+requested bytes per HTTP operation. Reallocations count the
+full new size.
+
+| Allocation size | `waitopen` | `guardbusy` | `watchbusy` |
+| --- | ---: | ---: | ---: |
+| <8 KiB | 11,850 | 11,844 | 11,845 |
+| 8 KiB | 5,758 | 5,758 | 5,758 |
+| 16 KiB | 1,963 | 1,963 | 1,963 |
+| 32 KiB | 1,412 | 1,412 | 1,412 |
+| 64 KiB | 8,577 | 8,578 | 8,577 |
+| 128 KiB | 8,942 | 9,202 | 8,929 |
+| 256 KiB | 232 | 678 | 224 |
+| Other 8–256 KiB | 1,196 | 1,199 | 1,197 |
+| Larger | 130 | 385 | 123 |
+| All | 40,059 | 41,021 | 40,028 |
+
+### Allocations while many writers share a file
+
+Each series compared one build with `waitopen` on a single drive,
+using the same control binary. Across 160 runs we verified
+212,992 PUTs and 2,640 final files after reopening. We
+counted 31,124,556 Rust allocation and reallocation calls.
+
+- [`guardbusy`](journal-alloc-writer-meter-pressurecostguardbusy.csv) and [its size counts](journal-alloc-writer-meter-pressurecostguardbusy-sizes.csv)
+- [`watchbusy`](journal-alloc-writer-meter-pressurecostwatchbusy.csv) and [its size counts](journal-alloc-writer-meter-pressurecostwatchbusy-sizes.csv)
+
+The cache held 12 entries and 768 KiB. The 32-block case used a
+2 MiB reuse interval. All other cases used 64 KiB.
+
+The following tables show median paired changes. Parentheses
+count pairs where the value fell. Each case used 128 KiB files
+except Small, which used 4 KiB files. One used one writer.
+Shared used 32 writers on one path. The remaining cases used
+32 writers with one path each.
+
+**Calls per PUT**
+
+| Writers, chunk KiB | `guardbusy` | `watchbusy` |
+| --- | ---: | ---: |
+| One, 16 | −0.04% (4/4) | −0.07% (3/4) |
+| One, 64 | −0.13% (2/4) | +0.21% (1/4) |
+| Separate, 16 | −0.96% (3/6) | −2.53% (6/6) |
+| Separate, 64 | −0.03% (3/6) | +0.74% (2/6) |
+| Shared, 16 | −9.89% (6/6) | −8.64% (6/6) |
+| Shared, 64 | −3.37% (6/6) | −3.35% (6/6) |
+| Small, 64 | +0.26% (2/4) | −1.36% (3/4) |
+| 32 blocks, 4 | −3.33% (3/4) | −2.49% (3/4) |
+
+**Requested bytes per PUT**
+
+| Writers, chunk KiB | `guardbusy` | `watchbusy` |
+| --- | ---: | ---: |
+| One, 16 | +3.04% (0/4) | −3.15% (3/4) |
+| One, 64 | +3.19% (1/4) | +0.19% (2/4) |
+| Separate, 16 | −0.46% (4/6) | −0.57% (4/6) |
+| Separate, 64 | −0.50% (4/6) | +0.13% (2/6) |
+| Shared, 16 | +7.14% (0/6) | +7.19% (0/6) |
+| Shared, 64 | +10.38% (0/6) | +7.18% (0/6) |
+| Small, 64 | −0.39% (2/4) | −1.36% (4/4) |
+| 32 blocks, 4 | −0.79% (3/4) | +1.12% (1/4) |
+
+**Sampled peak live bytes**
+
+| Writers, chunk KiB | `guardbusy` | `watchbusy` |
+| --- | ---: | ---: |
+| One, 16 | +0.13% (1/4) | +9.03% (1/4) |
+| One, 64 | +14.92% (0/4) | −0.00% (2/4) |
+| Separate, 16 | +12.73% (1/6) | −7.47% (4/6) |
+| Separate, 64 | +1.88% (2/6) | +2.40% (2/6) |
+| Shared, 16 | −5.11% (5/6) | −17.73% (5/6) |
+| Shared, 64 | −15.95% (5/6) | −20.08% (5/6) |
+| Small, 64 | −2.91% (2/4) | +1.36% (1/4) |
+| 32 blocks, 4 | +5.37% (1/4) | +15.27% (1/4) |
+
+Both changes cut the number of calls in every shared-path
+pair, while requesting more bytes in every pair. On that
+path the sampled peak live bytes were lower in five of six
+pairs for both builds and both chunk sizes. Sampling can
+miss short peaks.
+
+We pooled the shared-path trials for both chunk sizes below.
+Each row uses its own matched control. The last four columns
+count calls per PUT requesting the indicated exact size. With
+`watchbusy`, 64 and 256 KiB allocations became more frequent.
+The size counts reconcile with the call and byte totals. They
+cannot identify which part of the server made a specific call.
+
+| Writers and file KiB | Candidate | PUTs per build | Calls/PUT | KiB/PUT | 32 KiB calls per PUT | 64 KiB | 128 KiB | 256 KiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 shared, 128 | guardbusy | 12,288 | 134.85 → 124.58 | 574.81 → 626.85 | 0.00 → 0.00 | 1.00 → 1.26 | 1.54 → 1.48 | 0.57 → 0.74 |
+| 32 shared, 128 | watchbusy | 12,288 | 134.42 → 125.22 | 581.22 → 630.08 | 0.00 → 0.00 | 1.00 → 1.26 | 1.45 → 1.41 | 0.64 → 0.78 |
+
+### Sustained use with the per-drive counter
+
+The [12 release trials](journal-alloc-waitsteadylong-long.csv) cover
+7,776,000 requests, 12,000 drive reopens and 72,000 cross-drive denials.
+We used the same mix with 216 cycles per drive. Each build
+occupied each position 3 times. The [client records](journal-alloc-waitsteadylong-clients.csv)
+show at least 241 replies to each of the 1,000 clients in the first
+12 seconds. The earliest finish was 23.39 seconds. The one-minute
+[host load](journal-alloc-waitsteadylong-long-host.csv) ranged from 22.49 to 27.16.
+
+The tables show medians and median paired changes from `waitopen`.
+Parentheses count rounds with higher throughput, lower p99 or
+lower peak RSS.
+
+| Build | Requests/s | First 12 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 12 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `waitopen` | 25,255 | 24,165 | 24,057 | 131.32 | 151.59 / 46.05 / 133.84 | 285.70 | 241 |
+| `watchbusy` | 25,169 | 23,627 | 23,929 | 130.14 | 147.33 / 47.11 / 133.77 | 291.50 | 246 |
+
+| Candidate | Requests/s | First 12 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `watchbusy` | −0.34% (3/6) | −1.41% (2/6) | −0.44% (3/6) | −2.73% (4/6) | −1.63% (3/6) | +3.03% (2/6) | +0.67% (2/6) | +2.30% (1/6) |
+
+The rate change ranged from −5.34% to +1.00% across the six
+pairs. One request at a time per drive left no opportunity to
+overlap replacements. Both servers were close in throughput.
+The counter version had higher sampled peak RSS in five pairs.
+
+### Verifying a shared file after slow PUTs
+
+In the first comparison the original server with 16 KiB
+chunks ran for longer than the 15-second header deadline
+and the client returned `ChannelClosed`. We left that
+incomplete series out of the timings and started a new
+series for **all** profiles. The first error did not say
+which socket closed.
+
+We [reproduced the disconnect](journal-alloc-paced-verification.csv)
+with two writers, 4 KiB files and eight PUTs/s in aggregate on
+the same `waitopen` journal. The setup connection wrote the
+initial file, sat idle throughout the trial, then tried to read
+the final version. In the revised client the setup socket closes
+after the seed and the final read uses a new connection. Both
+are outside the timed interval. No worker retries a request or
+reconnects, and the server deadlines are identical within
+each pair.
+
+| Client | Paths | PUTs scheduled | Header deadline | Reuse setup socket | Fresh socket |
+| --- | ---: | ---: | ---: | --- | --- |
+| Replacement example | 1 | 56 | 5 s | ChannelClosed | Passed |
+| Replacement example | 2 | 56 | 5 s | ChannelClosed | Passed |
+| Single-path comparison | 1 | 136 | 15 s | ChannelClosed | Passed |
+
+The revised clients verified all 248 PUT responses. Each
+of the four files passed independent payload and tag
+checks after restart.
+
+In a separate pacing check the 32 workers were asked to
+offer five PUTs/s in total. Each connection could wait
+6.4 seconds for its next turn. The five-second request
+deadline closed a worker connection even with fresh final
+verification. The replacement benchmark now allows at
+least a full rotation plus one second on its test server.
+With a 7.4-second deadline all 64 writes and the independent
+reopen check passed. The drain deadline stayed at five
+seconds. This only changes the benchmark's generated
+configuration for slow rates.
+
+### Thirty-two writers on the updated journal
+
+With 64 KiB chunks, increasing concurrency from eight to
+32 writers on one path changed `waitopen` from 4,813 to
+4,822 PUTs/s. Its p99 rose from 3.89 to 11.83 ms.
+With 16 permits, `watchbusy` went from 6,845 to 8,391 PUTs/s,
+and p99 rose from 2.63 to 10.88 ms. A deeper queue still
+cost time at 32 writers. More writers could prepare
+blocks together on a path that allowed overlap.
+
+We sent 128 KiB PUTs without readers. The [128 trials](journal-alloc-hot-freshpath.csv)
+used the same corrected single-path client with identical
+seeds within a round. We rotated the four profiles over eight
+rounds. Each position occurred twice per profile for each
+case. We sent 256 PUTs at one writer, 1,024 at eight and
+2,048 at 32. We verified all 172,032 responses and the
+winning file and tag before and after all 128 restarts.
+We recorded [host counters](journal-alloc-hot-freshpath-host.csv)
+for 125 of the trials.
+
+The original release is `d472ed845cce` with SQLite defaults.
+WAL uses the `watchbusy` executable with SQLite WAL enabled.
+We ran the journals with paired checkpoints, 64 KiB page
+reuse and a 12-entry, 768 KiB cache. There was no pack limit.
+The first table shows medians. The second compares
+`watchbusy` to each reference using median per-round
+differences. Counts in parentheses give the number of
+rounds with higher throughput or lower p99.
+
+| Chunk KiB | Writers | Server | PUT/s | PUT p50 ms | PUT p99 ms |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 16 | 32 | original | 106 | 261.81 | 1,005.50 |
+| 16 | 32 | WAL | 788 | 36.62 | 117.19 |
+| 16 | 32 | waitopen | 4,019 | 7.28 | 14.44 |
+| 16 | 32 | watchbusy | 6,497 | 4.18 | 14.72 |
+| 64 | 1 | original | 307 | 2.65 | 8.66 |
+| 64 | 1 | WAL | 728 | 0.86 | 11.36 |
+| 64 | 1 | waitopen | 1,357 | 0.57 | 1.82 |
+| 64 | 1 | watchbusy | 1,581 | 0.57 | 1.43 |
+| 64 | 8 | original | 330 | 19.37 | 122.65 |
+| 64 | 8 | WAL | 853 | 5.98 | 41.25 |
+| 64 | 8 | waitopen | 4,813 | 1.54 | 3.89 |
+| 64 | 8 | watchbusy | 6,845 | 1.06 | 2.63 |
+| 64 | 32 | original | 283 | 83.85 | 409.84 |
+| 64 | 32 | WAL | 847 | 33.38 | 105.70 |
+| 64 | 32 | waitopen | 4,822 | 6.28 | 11.83 |
+| 64 | 32 | watchbusy | 8,391 | 3.39 | 10.88 |
+
+| Chunk KiB | Writers | Reference | PUT/s | PUT p99 |
+| ---: | ---: | --- | ---: | ---: |
+| 16 | 32 | original | +5826.89% (8/8) | −98.71% (8/8) |
+| 16 | 32 | waitopen | +66.31% (7/8) | −9.84% (4/8) |
+| 64 | 1 | original | +398.34% (8/8) | −87.04% (8/8) |
+| 64 | 1 | waitopen | +8.22% (6/8) | −12.92% (6/8) |
+| 64 | 8 | original | +1816.26% (8/8) | −97.78% (8/8) |
+| 64 | 8 | waitopen | +57.23% (8/8) | −46.14% (7/8) |
+| 64 | 32 | original | +2886.33% (8/8) | −97.41% (8/8) |
+| 64 | 32 | waitopen | +83.70% (8/8) | −9.37% (4/8) |
+
+With 32 writers and 64 KiB chunks, the ratio of median PUT
+rates was 29.66× the original and 1.74× the previous journal.
+The candidate beat the previous journal's throughput in
+all eight rounds. Its p99 improved in four. With 16 KiB
+chunks the median p99 across runs rose slightly even though
+the median paired change was negative. The mixed workload
+on 1,000 separate drives is a different test.
+
+### Checking concurrent reads with the wider publication window
+
+We repeated the [two-half check](#checking-the-two-halves-of-a-get-during-replacement)
+for [32 more trials](journal-alloc-hot-splitwatchbusy.csv).
+On the original server, the first recorded mixed response
+in the 64 KiB case combined version 25 with version 14.
+All 22,174 reads on the updated profiles matched one full
+version and the corresponding tag.
+
+| Chunk KiB | Server | PUTs | GETs | Mixed GETs | Runs with a mixed GET | Wrong ETag on whole body |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | original | 2,048 | 27,644 | 2,561 | 4/4 | 178 |
+| 16 | WAL | 2,048 | 10,108 | 0 | 0/4 | 0 |
+| 16 | waitopen | 2,048 | 1,255 | 0 | 0/4 | 0 |
+| 16 | watchbusy | 2,048 | 1,387 | 0 | 0/4 | 0 |
+| 64 | original | 2,048 | 16,983 | 1,428 | 4/4 | 170 |
+| 64 | WAL | 2,048 | 7,741 | 0 | 0/4 | 0 |
+| 64 | waitopen | 2,048 | 695 | 0 | 0/4 | 0 |
+| 64 | watchbusy | 2,048 | 988 | 0 | 0/4 | 0 |
+
+All 66,801 GETs had the expected length and each half could
+be identified. Each reader completed at least 30 reads.
+The original server mixed versions in all eight trials
+and returned a mismatched ETag for another 348 whole files.
+In all 32 trials the final bytes and ETag matched after
+restarting. We use these GET counts for correctness only.
+
+### Testing the writer queue under cancellation and storage limits
+
+The release HTTP tests passed 266 cases for `watchbusy` and
+Clippy passed with warnings treated as errors. We compared
+the server source byte for byte with the measured build. A
+new test makes four submissions after a GET and checks that
+a fifth one waits. Canceling the fifth leaves the queue usable.
+A separate test checks that the hint ages out, does not affect
+a different drive and cannot raise the large-upload limit.
+
+We also repeated the [pipeline and interruption checks](journal-alloc-hintreadycheck.csv)
+on `waitopen` and `watchbusy` at 64 KiB and 1 MiB buffering
+thresholds. All 92 fixed-length and 92 chunked uploads
+passed an immediate GET and a second check after restart.
+We checked 56 Continue responses, eight oversized uploads
+and the previous contents after 64 interrupted uploads.
+
+In the [version and capacity checks](journal-alloc-hintready-extra.csv)
+with `watchbusy`, the four drives without a pack limit accepted
+all 1,024 concurrent PUTs. All 6,454 reads verified. The
+conditional races left a single winner, and the append-only
+tests reconstructed the acknowledged tags from the blocks.
+
+With a 260 KiB pack limit, the header and two complete
+128 KiB versions can occupy every page. The drives accepted
+10,222 of 10,240 ordinary PUTs and returned 507 for 18.
+Thirteen of those refusals came from the 16 KiB chunk test
+with 32 readers and no block cache. All 234,492 GETs matched
+one version and its tag. All ten oversized writes returned
+507 without changing the final file. Every drive passed the
+reopen and conditional delete checks. This is the bounded
+case in which only one replacement can publish at a time.
+The [older download test](#when-an-old-reader-holds-the-last-free-pages)
+explains how a temporarily pinned version can prevent reuse.
+
+### Repeating the replacement tests with two builds
+
+We ran 12 more pairs of `waitopen` and `watchbusy` for each
+case, using the same client versions that copy only the tag
+bytes. On [one path](journal-alloc-hot-morepressurehot.csv)
+we checked 294,912 PUTs, 756,944 GETs and 144 files after restart.
+On [32 paths](journal-alloc-hot-morepressurepaths.csv)
+we checked 393,216 PUTs, 222,436 GETs and 3,072 files after
+restart. We recorded host counters for [one path](journal-alloc-hot-morepressurehot-host.csv)
+and [32 paths](journal-alloc-hot-morepressurepaths-host.csv)
+separately.
+
+We combined these runs with the matching six pairs above.
+The table gives the median within-round changes against
+`waitopen`, with the number of favorable pairs out of 18.
+We checked the server, client and driver hashes, matched
+the seeds and required the same number of writes.
+
+| Paths | Chunks KiB | Readers | Offered PUTs/s | Build | PUT/s | PUT p99 | GET/s | GET p99 | Combined/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 | 0 | Open | watchbusy | +52.46% (18) | −12.81% (13) | — | — | +52.46% (18) |
+| 1 | 16 | 4 | Open | watchbusy | +0.85% (10) | −8.36% (11) | +0.41% (9) | +0.68% (9) | +0.86% (10) |
+| 1 | 16 | 4 | 2000 | watchbusy | +0.03% (10) | −37.57% (12) | +9.17% (13) | −11.10% (11) | +6.96% (13) |
+| 1 | 64 | 0 | Open | watchbusy | +72.70% (17) | −21.62% (11) | — | — | +72.70% (17) |
+| 1 | 64 | 4 | Open | watchbusy | −4.29% (4) | +13.14% (5) | +0.42% (9) | −1.38% (9) | −0.95% (8) |
+| 1 | 64 | 4 | 2000 | watchbusy | +0.01% (11) | +2.36% (9) | +2.49% (12) | +4.59% (8) | +2.28% (12) |
+| 32 | 16 | 0 | Open | watchbusy | −1.55% (8) | −5.40% (9) | — | — | −1.55% (8) |
+| 32 | 16 | 4 | Open | watchbusy | −6.65% (7) | +22.07% (7) | −4.22% (8) | −2.74% (10) | −6.43% (7) |
+| 32 | 64 | 0 | Open | watchbusy | +2.34% (11) | −7.22% (10) | — | — | +2.34% (11) |
+| 32 | 64 | 4 | Open | watchbusy | +2.19% (10) | −4.25% (11) | +0.41% (9) | −2.46% (10) | −0.96% (8) |
+
+With no readers, 32 writers on a single path benefited
+in 35 of the 36 throughput pairs. With four readers and
+64 KiB chunks on the same path, the median pair lost 4.29%
+of PUT throughput and write p99 rose 13.14%. On 32 paths
+with four readers and 16 KiB chunks, PUT p99 rose 22.07%.
+The median increase was 3.50% for that last case in
+the first six pairs and 70.39% in the later 12.
+
+We kept the four-permit default at this checkpoint.
+Improving the rate of competing writes alone did not give
+a consistent improvement with readers. The latest test
+[against the original](README.md#more-writers-on-one-path-and-1000-independent-drives)
+also missed 25×. The paired journal runs isolate the effect
+of this queue change better than comparing separate sessions.
