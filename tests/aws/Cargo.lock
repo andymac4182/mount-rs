@@ -1454,6 +1454,7 @@ dependencies = [
  "futures-util",
  "libc",
  "mount-rs-core",
+ "rustix",
  "tokio",
 ]
 
