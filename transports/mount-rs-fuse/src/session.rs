@@ -53,18 +53,13 @@ impl PreparedRead {
     }
 
     pub(crate) async fn reply(self) -> Vec<u8> {
-        let mut body = vec![0; self.size];
-        match self.handle.read(&mut body, Some(self.offset)).await {
-            Ok(count) if count <= self.size => {
-                body.truncate(count);
-                let mut reply = Vec::with_capacity(16 + body.len());
-                reply.extend(((16 + body.len()) as u32).to_le_bytes());
-                reply.extend(0i32.to_le_bytes());
-                reply.extend(self.unique.to_le_bytes());
-                reply.extend(body);
-                reply
-            }
-            Ok(_) => error_reply(self.unique, ErrorCode::Eio).to_vec(),
+        let Ok(mut buffer) = crate::protocol::alloc_reply(self.size) else {
+            return error_reply(self.unique, ErrorCode::Einval).to_vec();
+        };
+        match self.handle.read(buffer.body_mut(), Some(self.offset)).await {
+            Ok(count) => buffer
+                .into_reply(self.unique, Some(count))
+                .unwrap_or_else(|_| error_reply(self.unique, ErrorCode::Eio).to_vec()),
             Err(error) => error_reply(self.unique, error.code).to_vec(),
         }
     }
@@ -352,8 +347,7 @@ fn check_access(stats: &Stats, uid: u32, gid: u32, mask: u32) -> Result<()> {
         Err(FsError::new(ErrorCode::Eacces))
     }
 }
-fn attr(id: u64, s: &Stats) -> Vec<u8> {
-    let mut b = Vec::with_capacity(88);
+fn append_attr(b: &mut Vec<u8>, id: u64, s: &Stats) {
     for v in [
         if s.ino > 0 { s.ino } else { id },
         s.size,
@@ -378,7 +372,6 @@ fn attr(id: u64, s: &Stats) -> Vec<u8> {
     ] {
         b.extend(v.to_le_bytes());
     }
-    b
 }
 impl FuseSession {
     fn protocol_context(&self) -> ProtocolContext {
@@ -391,20 +384,30 @@ impl FuseSession {
         }
     }
 
-    fn write_attr_timeout(body: &mut [u8], timeout: std::time::Duration) {
-        body[..8].copy_from_slice(&timeout.as_secs().to_le_bytes());
-        body[8..12].copy_from_slice(&timeout.subsec_nanos().to_le_bytes());
+    fn attr_reply(&self, id: u64, stats: &Stats) -> Vec<u8> {
+        let timeout = self.session_options.attr_timeout;
+        let mut body = Vec::with_capacity(104);
+        body.extend(timeout.as_secs().to_le_bytes());
+        body.extend(timeout.subsec_nanos().to_le_bytes());
+        body.extend([0; 4]);
+        append_attr(&mut body, id, stats);
+        body
     }
 
-    fn write_entry_timeouts(
-        body: &mut [u8],
+    fn append_entry(
+        body: &mut Vec<u8>,
+        id: u64,
+        stats: &Stats,
         entry_timeout: std::time::Duration,
         attr_timeout: std::time::Duration,
     ) {
-        body[16..24].copy_from_slice(&entry_timeout.as_secs().to_le_bytes());
-        body[24..32].copy_from_slice(&attr_timeout.as_secs().to_le_bytes());
-        body[32..36].copy_from_slice(&entry_timeout.subsec_nanos().to_le_bytes());
-        body[36..40].copy_from_slice(&attr_timeout.subsec_nanos().to_le_bytes());
+        body.extend(id.to_le_bytes());
+        body.extend([0; 8]); // generation
+        body.extend(entry_timeout.as_secs().to_le_bytes());
+        body.extend(attr_timeout.as_secs().to_le_bytes());
+        body.extend(entry_timeout.subsec_nanos().to_le_bytes());
+        body.extend(attr_timeout.subsec_nanos().to_le_bytes());
+        append_attr(body, id, stats);
     }
 
     fn write_negative_timeout(body: &mut [u8], timeout: std::time::Duration) {
@@ -679,14 +682,14 @@ impl FuseSession {
         let stats = stat_of(self.driver.as_ref(), path).await?;
         let id = self.inodes.bind(path, &stats);
         self.inodes.acquire(id)?;
-        let mut body = vec![0; 40];
-        body[..8].copy_from_slice(&id.to_le_bytes());
-        Self::write_entry_timeouts(
+        let mut body = Vec::with_capacity(128);
+        Self::append_entry(
             &mut body,
+            id,
+            &stats,
             self.session_options.entry_timeout,
             self.session_options.attr_timeout,
         );
-        body.extend(attr(id, &stats));
         Ok(body)
     }
     pub fn new(driver: Arc<dyn FsDriver>) -> Self {
@@ -1073,10 +1076,7 @@ impl FuseSession {
                     )
                     .await?
                 };
-                let mut body = vec![0; 16];
-                Self::write_attr_timeout(&mut body, self.session_options.attr_timeout);
-                body.extend(attr(r.header.nodeid, &stats));
-                Ok(body)
+                Ok(self.attr_reply(r.header.nodeid, &stats))
             }
             38 => {
                 self.destroy().await;
@@ -1112,44 +1112,68 @@ impl FuseSession {
                     .directories
                     .get_mut(&fh)
                     .ok_or_else(|| FsError::new(ErrorCode::Ebadf))?;
-                let path = self.inodes.require_path(*inode)?.to_owned();
+                let path = self.inodes.require_path(*inode)?;
                 if start == 0 || snapshot.is_none() {
-                    let mut entries = vec![(".".to_owned(), 4), ("..".to_owned(), 4)];
+                    let children = self.driver.readdir(path).await?;
+                    let mut entries = Vec::with_capacity(children.len() + 2);
+                    entries.push((".".to_owned(), 4));
+                    entries.push(("..".to_owned(), 4));
                     entries.extend(
-                        self.driver
-                            .readdir(&path)
-                            .await?
+                        children
                             .into_iter()
                             .filter(|e| e.name != "." && e.name != "..")
                             .map(|e| (e.name, e.file_type.mode_bits() >> 12)),
                     );
                     *snapshot = Some(entries);
                 }
-                let mut body = Vec::new();
-                for (index, (name, kind)) in
-                    snapshot.as_ref().unwrap().iter().enumerate().skip(start)
-                {
-                    let size = ((24 + name.len() + 7) & !7) + if plus { 128 } else { 0 };
-                    if size > budget - body.len() {
+                // Measure just the page that fits. A small directory can
+                // receive a large budget, and the final page is often empty.
+                let pending = snapshot
+                    .as_deref()
+                    .unwrap()
+                    .get(start..)
+                    .unwrap_or_default();
+                let prefix = if plus { 128 } else { 0 };
+                let mut bytes = 0;
+                let mut longest = 0;
+                let mut count = 0;
+                for (name, _) in pending {
+                    let size = prefix + crate::protocol::dirent_size(name.len());
+                    if size > budget - bytes {
                         break;
                     }
-                    let mut entry = vec![0; if plus { 128 } else { 0 }];
+                    longest = longest.max(name.len());
+                    bytes += size;
+                    count += 1;
+                }
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                let parent = path.trim_end_matches('/');
+                let mut child = String::with_capacity(parent.len() + 1 + longest);
+                child.push_str(parent);
+                child.push('/');
+                let base = child.len();
+                let mut body = Vec::with_capacity(bytes);
+                for (index, (name, kind)) in pending[..count].iter().enumerate() {
+                    let begin = body.len();
                     let (ino, kind) = if name == "." || name == ".." {
                         (*inode, *kind)
                     } else {
-                        let child = format!("{}/{name}", path.trim_end_matches('/'));
+                        child.truncate(base);
+                        child.push_str(name);
                         match stat_of(self.driver.as_ref(), &child).await {
                             Ok(stats) => {
                                 if plus {
                                     let id = self.inodes.bind(&child, &stats);
-                                    entry[..8].copy_from_slice(&id.to_le_bytes());
-                                    Self::write_entry_timeouts(
-                                        &mut entry,
+                                    self.inodes.acquire(id)?;
+                                    Self::append_entry(
+                                        &mut body,
+                                        id,
+                                        &stats,
                                         entry_timeout,
                                         attr_timeout,
                                     );
-                                    entry[40..].copy_from_slice(&attr(id, &stats));
-                                    self.inodes.acquire(id)?;
                                 }
                                 (
                                     if stats.ino > 0 {
@@ -1163,15 +1187,17 @@ impl FuseSession {
                             Err(_) => (0, *kind),
                         }
                     };
-                    let begin = body.len();
-                    body.extend(entry);
+                    // Dot entries and names that vanished since the
+                    // snapshot carry a zero entry_out and take no lookup.
+                    body.resize(begin + prefix, 0);
                     body.extend(ino.to_le_bytes());
-                    body.extend(((index + 1) as u64).to_le_bytes());
+                    body.extend(((start + index + 1) as u64).to_le_bytes());
                     body.extend((name.len() as u32).to_le_bytes());
                     body.extend(kind.to_le_bytes());
                     body.extend(name.as_bytes());
-                    body.resize(begin + size, 0);
+                    body.resize(crate::protocol::dirent_align(body.len()), 0);
                 }
+                debug_assert_eq!(body.len(), bytes);
                 Ok(body)
             }
             FUSE_STATFS => {
@@ -1435,10 +1461,7 @@ impl FuseSession {
                 } else {
                     stat_of(self.driver.as_ref(), self.read_path(r.header.nodeid)?).await?
                 };
-                let mut body = vec![0; 16];
-                Self::write_attr_timeout(&mut body, self.session_options.attr_timeout);
-                body.extend(attr(r.header.nodeid, &stats));
-                Ok(body)
+                Ok(self.attr_reply(r.header.nodeid, &stats))
             }
             14 => {
                 let flags = open_flags(u32_at(r.body, 0)?);
@@ -1605,6 +1628,37 @@ mod handle_tests {
             assert!(session.replaced.is_empty());
             assert_eq!(handle.stat().await.unwrap_err().code, ErrorCode::Ebadf);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prepared_read_sends_only_the_returned_prefix_or_errno() {
+        let fs = MemoryFs::empty();
+        let handle = fs.open("/data", "w+", 0o644).await.unwrap();
+        handle.write(b"abcde", None).await.unwrap();
+        let read = |offset, size| PreparedRead {
+            unique: 1234,
+            handle: handle.clone(),
+            offset,
+            size,
+        };
+        for (offset, size, data) in [
+            (0, 5, b"abcde".as_slice()),
+            (1, 3, b"bcd"),
+            (3, 128 * 1024, b"de"),
+            (5, 4096, b""),
+            (0, 0, b""),
+        ] {
+            assert_eq!(
+                read(offset, size).reply().await,
+                crate::protocol::encode_reply(1234, data).unwrap()
+            );
+        }
+        handle.close().await.unwrap();
+        assert_eq!(
+            read(0, 4096).reply().await,
+            error_reply(1234, ErrorCode::Ebadf)
+        );
     }
 
     #[cfg(target_os = "linux")]

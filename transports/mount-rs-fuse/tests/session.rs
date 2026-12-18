@@ -1562,6 +1562,78 @@ async fn readlink_uses_typed_wire_encoding_and_rejects_embedded_nul() {
 }
 
 #[tokio::test]
+async fn directory_plus_only_acquires_visible_live_entries_and_preserves_cookies() {
+    use mount_rs_fuse::protocol::{dirent_plus_size, unpack_dirents, unpack_dirents_plus};
+
+    let fs = Arc::new(MemoryFs::empty());
+    let names = ["a-longer-name-λ", "b", "c-vanished", "d"];
+    for name in names {
+        let file = fs.open(&format!("/{name}"), "w", 0o640).await.unwrap();
+        file.write(name.as_bytes(), None).await.unwrap();
+        file.close().await.unwrap();
+    }
+    let mut session = FuseSession::with_options(
+        fs.clone(),
+        FuseSessionOptions {
+            entry_timeout: Duration::new(2, 300),
+            attr_timeout: Duration::new(4, 500),
+            ..Default::default()
+        },
+    );
+    let handle = number(&request(&mut session, FUSE_OPENDIR, 1, &[0; 8]).await, 0);
+    let plain = request(&mut session, 28, 1, &io_body(handle, 0, 4096)).await;
+    let entries = unpack_dirents(&plain).unwrap();
+    assert_eq!(entries.len(), names.len() + 2);
+    let vanished = &entries[4].name;
+    fs.unlink(&format!("/{vanished}")).await.unwrap();
+    let size: usize = entries[2..5]
+        .iter()
+        .map(|e| dirent_plus_size(e.name.len(), None))
+        .sum();
+    let page = request(&mut session, 44, 1, &io_body(handle, 2, size as u32)).await;
+    assert_eq!(page.len(), size);
+    let rows = unpack_dirents_plus(&page, None).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (actual, expected) in rows.iter().zip(&entries[2..5]) {
+        assert_eq!(actual.dirent.name, expected.name);
+        assert_eq!(actual.dirent.off, expected.off);
+        let path = format!("/{}", expected.name);
+        let entry = &actual.entry;
+        if &expected.name == vanished {
+            assert_eq!((entry.nodeid, actual.dirent.ino), (0, 0));
+            assert!(session.inodes.at(&path).is_none());
+        } else {
+            assert_eq!(actual.dirent.ino, expected.ino);
+            assert_eq!(entry.attr.ino, expected.ino);
+            assert_eq!(entry.attr.size, expected.name.len() as u64);
+            assert_eq!((entry.entry_valid, entry.entry_valid_nsec), (2, 300));
+            assert_eq!((entry.attr_valid, entry.attr_valid_nsec), (4, 500));
+            assert_eq!(session.inodes.get(entry.nodeid).unwrap().nlookup, 1);
+        }
+    }
+    assert!(
+        session
+            .inodes
+            .at(&format!("/{}", entries[5].name))
+            .is_none()
+    );
+    let next = request(&mut session, 44, 1, &io_body(handle, 5, 4096)).await;
+    let last = unpack_dirents_plus(&next, None).unwrap();
+    assert_eq!(last.len(), 1);
+    assert_eq!(last[0].dirent, entries[5]);
+    assert!(
+        request(&mut session, 44, 1, &io_body(handle, 6, u32::MAX))
+            .await
+            .is_empty()
+    );
+    let dots = request(&mut session, 44, 1, &io_body(handle, 0, 320)).await;
+    let dots = unpack_dirents_plus(&dots, None).unwrap();
+    assert_eq!(dots.len(), 2);
+    assert!(dots.iter().all(|e| e.entry.nodeid == 0));
+    request(&mut session, FUSE_RELEASEDIR, 1, &release_body(handle)).await;
+}
+
+#[tokio::test]
 async fn directory_pages_use_stable_cookies_and_refresh_on_rewind() {
     let fs = Arc::new(MemoryFs::empty());
     let file = fs.open("/a", "w", 0o644).await.unwrap();

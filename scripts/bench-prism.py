@@ -16,7 +16,7 @@ import time
 
 
 DRIVERS = ("local", "memory", "host", "sqlite", "journal")
-PROFILES = ("smoke", "selfcheck", "session", "tools", "git", "metadata", "checks", "replace", "sqlite")
+PROFILES = ("smoke", "selfcheck", "session", "tools", "git", "metadata", "pages", "checks", "replace", "sqlite")
 SQLITE_MODES = ("private-wal", "private-delete", "host-wal")
 
 
@@ -57,6 +57,13 @@ def jobs(profile, agents, seconds, iterations, think_scale=0.1, *,
     elif profile == "git":
         # The one-rank case of examples/plans/git-clone.yaml.
         yield "workflow.git_clone", 1, dict(num_files=10000, cache="cold")
+    elif profile == "pages":
+        # Exercise directory replies and file data separately. A cold
+        # buffered read makes one pass so no second pass can hit page cache.
+        yield "metadata.list", 1, dict(files_per_rank=256, listings=256,
+                                       stat_entries=False, duration_s=None)
+        yield "data.read", 1, dict(files_per_rank=128, file_size=[1048576], block_size=131072,
+                                   cache="cold", io_mode="buffered", duration_s=None)
     elif profile == "metadata":
         for op in ("create", "stat", "rename", "delete"):
             yield f"metadata.{op}", 1, dict(files_per_rank=1000)
@@ -106,7 +113,7 @@ def stop(proc):
 
 
 @contextmanager
-def mounted(binary, driver, scratch, output):
+def mounted(binary, driver, scratch, output, *, env=None):
     # Never recursively clean across a live mount or reuse a user path as one.
     work = Path(tempfile.mkdtemp(prefix="mrs-prism-", dir=scratch))
     target = work / "mnt"
@@ -119,7 +126,7 @@ def mounted(binary, driver, scratch, output):
             with (output / "mount.log").open("xb") as log:
                 proc = subprocess.Popen(
                     [binary, "mount", "--config", path], stdout=log, stderr=log,
-                    stdin=subprocess.DEVNULL, start_new_session=True,
+                    stdin=subprocess.DEVNULL, start_new_session=True, env=env,
                 )
             deadline = time.monotonic() + 30
             while not target.is_mount():
@@ -317,6 +324,18 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
         raise ValueError(f"missing phases or IO errors in {record['run_id']}")
     if params.get("duration_s") and any(p["exhausted_ranks"] for p in phases):
         raise ValueError(f"work exhausted before timeout in {record['run_id']}. Increase the iteration limit")
+    if scenario == "metadata.list" and (
+        len(phases) != 1 or phases[0]["name"] != "list" or phases[0]["ops"] != params["listings"] * ranks
+    ):
+        raise ValueError(f"incomplete directory scans in {record['run_id']}")
+    if scenario == "data.read":
+        size, = params["file_size"]
+        files = params["files_per_rank"] * ranks
+        if (
+            len(phases) != 1 or phases[0]["name"] != f"read-{size}"
+            or phases[0]["ops"] != files or phases[0]["bytes"] != files * size
+        ):
+            raise ValueError(f"incomplete dataset read in {record['run_id']}")
     extra = {}
     if scenario == "swarm.sqlite":
         if len(phases) != 1 or phases[0]["name"] != "txn":
@@ -325,7 +344,32 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
         limit = params["txns_per_rank"] * ranks
         if count > limit or (params["duration_s"] is None and count != limit):
             raise ValueError(f"unexpected SQLite transaction count in {record['run_id']}")
-        sqlite = (phases[0].get("hazards") or {}).get("sqlite") or {}
+        writers = phases[0].get("per_rank") or []
+        progress = [writer["ops"] for writer in writers]
+        if (
+            sorted(writer["rank"] for writer in writers) != list(range(ranks))
+            or sum(progress) != count or min(progress) <= 0 or max(progress) > params["txns_per_rank"]
+        ):
+            raise ValueError(f"unexpected SQLite writer progress in {record['run_id']}")
+        extra["sqlite_min_commits"] = min(progress)
+        extra["sqlite_max_commits"] = max(progress)
+        # The first transaction can wait behind thousands of short commits
+        # without changing the p99 of the whole run.
+        onset = phases[0].get("onset_latency") or {}
+        if onset.get("n") != ranks or onset.get("max_ns") is None:
+            raise ValueError(f"missing SQLite first transactions in {record['run_id']}")
+        extra["sqlite_first_p50_ns"] = onset.get("p50_ns")
+        extra["sqlite_first_max_ns"] = onset["max_ns"]
+        hazards = phases[0].get("hazards") or {}
+        locks = hazards.get("lock_wait") or {}
+        if params["share"] == "host" and (
+            locks.get("contenders") != ranks or locks.get("acquisitions") != count
+        ):
+            raise ValueError(f"missing SQLite lock measurements in {record['run_id']}")
+        for field in ("wait_p99_ns", "wait_max_ns", "waits_over_1s", "waits_over_10s",
+                      "hold_p99_ns", "hold_max_ns"):
+            extra["sqlite_" + field] = locks.get(field)
+        sqlite = hazards.get("sqlite") or {}
         if params["share"] == "host" and (
             sqlite.get("writers") != ranks or sqlite.get("readers") != ranks or not sqlite.get("reads")
         ):

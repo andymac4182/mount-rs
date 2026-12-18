@@ -156,6 +156,7 @@ caching. Mount startup and shutdown are outside PRISM's timers.
 | sqlite | One SQLite writer per rank using private databases or one database shared on a host | Committed transactions/s, p99 per transaction, read progress, retries and integrity |
 | git | Five clones of a 10,000-file repository under the cold cache policy | Median clone time per trial |
 | metadata | Separate create, stat, rename and delete scenarios with 1,000 names each | Operations/s and p99 for each call type |
+| pages | List 256 names repeatedly and read 128 separate 1 MiB files once | Scans/s, whole-file reads/s and p99 |
 | replace | One writer replaces a 4 KiB file 500 times while three readers verify it | Whole versions, no missing names or stale handles |
 | checks | Two local ranks test replacement, close-to-open visibility, task ownership, atomic append and fcntl locks | Verified outcomes and violations. A lost claim can return ENOENT. |
 
@@ -166,6 +167,26 @@ and teardown outside measured phases. In the session profile a step
 includes closing writes. The default PRISM close policy does not add
 an explicit fsync to each operation. Different storage drivers can do
 different work at that boundary.
+
+### Directory scans and buffered reads
+
+Use the `pages` profile to separate directory costs from file reads.
+It runs two native PRISM scenarios with one process and fixed work.
+
+```sh
+"$py" scripts/bench-prism.py --binary "$binary" --out "$lab/pages" \
+    --native-plan --profile pages --drivers local memory journal --repeat 5
+```
+
+* [`metadata.list`](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/metadata.list.md)
+  runs 256 complete scans of a directory with 256 names. It checks the
+  entry count. There is no separate application stat per entry. The
+  kernel can still ask for attributes and cache them.
+* [`data.read`](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/data.read.md)
+  reads 128 files of 1 MiB each once, in 128 KiB requests. This phase's
+  files/s and MiB/s have the same numerical value. PRISM checks the
+  cold client page cache before timing. A failed cache check means the
+  trial cannot be used. The driver and storage caches may still be warm.
 
 ### SQLite databases stored on a mount
 
@@ -210,6 +231,19 @@ of the samples. Its wait may be invisible at p99 even when it lasts
 seconds. Inspect each rank's timing and the report's imbalance warnings.
 A zero SQLite retry count can include time spent inside SQLite's busy
 handler before it returns control to the benchmark.
+
+| Columns in `phases.csv` | What to inspect |
+| --- | --- |
+| `sqlite_min_commits`, `sqlite_max_commits` | Fewest and most commits by a single writer. For fixed work both must equal the requested transaction count. |
+| `sqlite_first_p50_ns`, `sqlite_first_max_ns` | Median and slowest first transaction across ranks. Compare with the whole run's p99. |
+| `sqlite_wait_p99_ns`, `sqlite_wait_max_ns` | Time from transaction start through successful `BEGIN IMMEDIATE`, including any retries. |
+| `sqlite_hold_p99_ns`, `sqlite_hold_max_ns` | Time after acquiring the lock through the update, insert and commit. |
+| `sqlite_waits_over_1s`, `sqlite_waits_over_10s` | Counts of long acquisitions, even when the overall p99 is short. |
+
+With one session per rank, PRISM reports the lock breakdown only for
+the shared database. The wait and hold maxima can come from different
+transactions. Inspect the slowest operations in the raw record to see
+whether they happened at the start of each writer's work.
 
 To use the 60-second database jobs from the
 [agent home plan](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/examples/plans/agent-home.yaml),
@@ -938,6 +972,61 @@ unchanged ext4 control moved from 11,382 to 12,732/s with writers
 alone and from 12,646 to 11,599/s with readers. The writer-only
 result is inconclusive. The longer trials with readers showed a more
 consistent gain, though the shorter trials above had a worse tail.
+
+## Buffer reuse for FUSE reads and directory scans
+
+On the Linux prepared-read path, the driver can now read directly
+into the reply after its 16-byte header. Short reads trim the reply to
+the returned length. The directory encoder sizes the current page
+before binding any names, reuses one path buffer and appends each set
+of attributes directly to the reply.
+
+We compared `25c3ffb9` with this change in the same three-CPU Linux
+guest. In [four pairs](benchmarks/prism-reads-allocations.csv) the
+journal requested 50.80 → 34.02 MB to stream one 16 MiB file. The
+sampled peak rose from 2.99 to 3.19 MB. A short run can miss live
+buffers between samples. We repeated the test with 24 passes per
+trial and eight pairs per driver, reversing order each time.
+
+[Longer allocation runs](benchmarks/prism-reads-long.csv) give the
+following medians. The scan test lists and checks 256 names 128 times.
+The stream test reads and checks 384 MiB per trial and asks Linux to
+discard the test file's clean cache pages before each pass. The kernel
+can ignore this hint. MB below means one million bytes.
+
+| Driver and work | Allocator calls before → after | Requested MB before → after | Sampled peak MB before → after |
+| --- | ---: | ---: | ---: |
+| Journal scans | 311,808 → 201,856 | 36.88 → 29.04 | 1.94 → 1.93 |
+| Memory scans | 443,648 → 333,696 | 33.81 → 25.97 | 1.44 → 1.44 |
+| Journal stream | 95,473 → 92,342 | 1,219.27 → 816.61 | 3.23 → 3.22 |
+| Memory stream | 16,008 → 12,897 | 807.68 → 405.02 | 18.46 → 18.33 |
+
+The longer run saved about one allocation of the payload size per
+128 KiB read. Journal live bytes at the end of the stream grew by
+896 bytes on both builds. The counter samples live allocations at
+roughly 10 ms intervals. It misses some peaks and excludes kernel
+memory and allocator overhead. These samples do not establish an
+improvement in process RSS.
+
+In the separate 32-writer test, the effect on replacement latency
+varied with the run length. Every cell shows a median across trials.
+P99 is a median of trial p99 values. A faster pair counts a higher
+replacement rate on the updated build.
+
+| Replacements per trial | Readers | Replacements/s before → after | p99 in ms before → after | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| [1,024](benchmarks/prism-reads-solo.csv) | 0 | 489 → 450 | 108 → 109 | 2/6 |
+| [1,024](benchmarks/prism-reads-busy.csv) | 4 | 326 → 328 | 172 → 147 | 3/6 |
+| [4,096](benchmarks/prism-reads-more.csv) | 0 | 555 → 559 | 124 → 95 | 8/10 |
+| [4,096](benchmarks/prism-reads-many.csv) | 4 | 407 → 421 | 134 → 111 | 5/10 |
+
+The longer trials with no readers had a lower p99 in nine of ten pairs.
+With four readers it was six of ten. All 546,455 journal reads across
+both run lengths saw complete files. A short test with just writers was
+slower on the new build. The unchanged ext4 control also varied. In long
+trials it moved from 14,234 to 13,831/s for writers alone and 12,683
+to 13,057/s with readers. These results support the allocation savings
+more clearly than a general claim about write throughput.
 
 ## Testing a shared filesystem
 

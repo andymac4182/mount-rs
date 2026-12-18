@@ -214,6 +214,27 @@ class PrismTests(unittest.TestCase):
                 self.assertNotIn("ranks", task)
                 self.assertEqual(task["params"], groups[0][2])
 
+    def test_directory_and_cold_read_profiles_require_all_the_work(self):
+        groups = list(BENCH["jobs"]("pages", [1], 60, 30000))
+        self.assertEqual([job[0] for job in groups], ["metadata.list", "data.read"])
+        plan = BENCH["native_plan"](groups, ["local", "journal"], 3, "pages")
+        self.assertEqual(len({task["name"] for task in plan["jobs"]}), 4)
+        for (scenario, ranks, params), (name, ops, size) in zip(
+            groups, [("list", 256, 0), ("read-1048576", 128, 128 * 1024 * 1024)]
+        ):
+            self.assertIsNone(params["duration_s"])
+            self.record.update(scenario=scenario, params=params)
+            phase = self.record["phases"][0]
+            phase.update(name=name, ops=ops, bytes=size)
+            row, = BENCH["measurements"](self.record, self.target, "journal", 1, scenario, ranks, params)
+            self.assertEqual(row["ops"], ops)
+            for change in [dict(ops=ops - 1), dict(name="unexpected")] + ([dict(bytes=size - 1)] if size else []):
+                self.record["phases"] = [dict(phase, **change)]
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, "incomplete"):
+                    list(BENCH["measurements"](self.record, self.target, "journal", 1,
+                                               scenario, ranks, params))
+            self.record["phases"] = [phase]
+
     def test_sqlite_fixed_work_and_host_readers(self):
         scenario, ranks, params = next(BENCH["jobs"](
             "sqlite", [1], None, 30000, ranks=[2], sqlite_mode="host-wal", transactions=4
@@ -221,7 +242,12 @@ class PrismTests(unittest.TestCase):
         self.record.update(scenario=scenario, params=params, ranks={"world_size": ranks})
         phase = self.record["phases"][0]
         expected = dict(writers=2, readers=2, reads=4, busy_retries=0)
-        phase.update(name="txn", hazards={"sqlite": expected})
+        locks = dict(contenders=2, acquisitions=8, wait_max_ns=1000, hold_max_ns=87,
+                     waits_over_1s=0, waits_over_10s=0)
+        writers = [dict(rank=i, ops=4) for i in range(2)]
+        first = dict(n=2, p50_ns=23, max_ns=1027)
+        phase.update(name="txn", hazards=dict(sqlite=expected, lock_wait=locks),
+                     per_rank=writers, onset_latency=first)
 
         def rows():
             return list(BENCH["measurements"](self.record, self.target, "journal", 1, scenario, ranks, params))
@@ -229,19 +255,33 @@ class PrismTests(unittest.TestCase):
         row, = rows()
         self.assertEqual((row["ops"], row["sqlite_mode"]), (8, "host-wal"))
         self.assertEqual((row["sqlite_reads"], row["sqlite_busy_retries"]), (4, 0))
+        self.assertEqual((row["sqlite_min_commits"], row["sqlite_max_commits"]), (4, 4))
+        self.assertEqual((row["sqlite_first_p50_ns"], row["sqlite_first_max_ns"]), (23, 1027))
+        self.assertEqual((row["sqlite_wait_max_ns"], row["sqlite_hold_max_ns"]), (1000, 87))
+        self.assertEqual(row["sqlite_waits_over_1s"], 0)
         for change in [
             dict(ops=7), dict(ops=9), dict(name="different"), dict(hazards=None),
-            dict(hazards={"sqlite": dict(expected, reads=0)}),
-            dict(hazards={"sqlite": dict(expected, readers=1)}),
-            dict(hazards={"sqlite": dict(expected, writers=1)}),
+            dict(per_rank=None), dict(per_rank=writers[:1]), dict(per_rank=writers[:1] * 2),
+            dict(per_rank=[dict(rank=0, ops=3), dict(rank=1, ops=5)]),
+            dict(onset_latency=None), dict(onset_latency=dict(first, n=1)),
+            dict(hazards={"sqlite": expected}),
+            dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, acquisitions=7))),
+            dict(hazards=dict(sqlite=expected, lock_wait=dict(locks, contenders=1))),
+            dict(hazards=dict(lock_wait=locks, sqlite=dict(expected, reads=0))),
+            dict(hazards=dict(lock_wait=locks, sqlite=dict(expected, readers=1))),
+            dict(hazards=dict(lock_wait=locks, sqlite=dict(expected, writers=1))),
         ]:
             self.record["phases"] = [dict(phase, **change)]
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "SQLite"):
                 rows()
-        self.record["phases"] = [dict(phase, ops=6, hazards=None)]
+        self.record["phases"] = [dict(phase, ops=6, hazards=None,
+                                      per_rank=[dict(rank=0, ops=2), dict(rank=1, ops=4)])]
         params.update(share="private", readers_per_rank=0, read_interval_ms=0, duration_s=60)
         row, = rows()
         self.assertEqual((row["ops"], row["sqlite_mode"]), (6, "private-wal"))
+        self.assertEqual((row["sqlite_min_commits"], row["sqlite_max_commits"]), (2, 4))
+        self.assertIsNone(row["sqlite_wait_max_ns"])
+        self.assertIsNone(row["sqlite_hold_max_ns"])
         self.assertIsNone(row["sqlite_busy_retries"])
         self.assertIsNone(row["sqlite_reads"])
         self.record["phases"][0]["exhausted_ranks"] = 1

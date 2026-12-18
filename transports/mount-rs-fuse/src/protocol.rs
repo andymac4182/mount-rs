@@ -614,6 +614,18 @@ impl FuseReplyBuffer {
         }
         &mut self.message[FUSE_OUT_HEADER_SIZE..]
     }
+
+    /// A worker handing the frame to the device owns the buffer. Keep the
+    /// original allocation and send only the bytes the driver initialized.
+    pub(crate) fn into_reply(
+        mut self,
+        unique: u64,
+        used: Option<usize>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        let len = fill_reply_header(&mut self, unique, used)?;
+        self.message.truncate(len);
+        Ok(self.message)
+    }
 }
 
 pub fn alloc_reply(size: usize) -> Result<FuseReplyBuffer, ProtocolError> {
@@ -636,6 +648,15 @@ pub fn finish_reply(
     unique: u64,
     bytes_used: Option<usize>,
 ) -> Result<Vec<u8>, ProtocolError> {
+    let len = fill_reply_header(reply, unique, bytes_used)?;
+    Ok(reply.message[..len].to_vec())
+}
+
+fn fill_reply_header(
+    reply: &mut FuseReplyBuffer,
+    unique: u64,
+    bytes_used: Option<usize>,
+) -> Result<usize, ProtocolError> {
     let capacity = reply_body_capacity(reply.message.len(), reply.body_offset)
         .ok_or_else(|| ProtocolError::new("invalid FUSE reply buffer layout"))?;
     let used = bytes_used.unwrap_or(capacity);
@@ -654,13 +675,13 @@ pub fn finish_reply(
             unique,
         },
     )?;
-    Ok(reply.message[..len].to_vec())
+    Ok(len)
 }
 
 pub fn encode_reply(unique: u64, body: &[u8]) -> Result<Vec<u8>, ProtocolError> {
     let mut reply = alloc_reply(body.len())?;
     reply.body_mut().copy_from_slice(body);
-    finish_reply(&mut reply, unique, None)
+    reply.into_reply(unique, None)
 }
 
 pub fn encode_error_reply(unique: u64, errno: i32) -> [u8; FUSE_OUT_HEADER_SIZE] {
@@ -2884,4 +2905,32 @@ pub fn encode_reply_for(
 
 pub fn name_byte_length(name: &str) -> usize {
     name.len()
+}
+
+#[cfg(test)]
+mod owned_replies {
+    use super::*;
+
+    #[test]
+    fn owned_replies_keep_the_buffer_and_match_borrowed_replies() {
+        for used in [None, Some(0), Some(3), Some(4096)] {
+            let mut reply = alloc_reply(4096).unwrap();
+            reply.body_mut().fill(0xa5);
+            let ptr = reply.message.as_ptr();
+            let expected = finish_reply(&mut reply, 42, used).unwrap();
+            assert_eq!(reply.body().len(), 4096);
+            let frame = reply.into_reply(42, used).unwrap();
+            assert_eq!(frame.as_ptr(), ptr);
+            assert_eq!(frame, expected);
+            assert_eq!(frame.len(), FUSE_OUT_HEADER_SIZE + used.unwrap_or(4096));
+        }
+    }
+
+    #[test]
+    fn owned_replies_reject_invalid_buffers_and_oversized_counts() {
+        let mut reply = alloc_reply(16).unwrap();
+        reply.body_offset -= 1;
+        assert!(reply.into_reply(1, Some(2)).is_err());
+        assert!(alloc_reply(16).unwrap().into_reply(2, Some(17)).is_err());
+    }
 }
