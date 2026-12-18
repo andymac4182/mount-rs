@@ -980,6 +980,23 @@ pub struct WriterLease {
     pub expires_at_ms: u64,
 }
 
+/// The exact block store whose flush a cooperating metadata provider can
+/// perform. Hold the open instance alive across an asynchronous handoff.
+/// Two opens of the same path must never match just because their IDs do.
+pub struct BlockFlushTarget(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl BlockFlushTarget {
+    pub fn new<T: Send + Sync + 'static>(store: std::sync::Arc<T>) -> Self {
+        Self(store)
+    }
+
+    pub fn matches<T: Send + Sync + 'static>(&self, store: &T) -> bool {
+        self.0
+            .downcast_ref::<T>()
+            .is_some_and(|p| std::ptr::eq(p, store))
+    }
+}
+
 /// A metadata store that can check the exact live writer token and flush
 /// the underlying file in one transaction without extending the lease.
 #[async_trait]
@@ -989,6 +1006,18 @@ pub trait FencedMetadataFlush: Send + Sync {
     /// Return false for a stale token so the coordinator can renew or
     /// recover it. Report any storage or barrier failure as an error.
     async fn flush_if_current(&self, lease: std::sync::Arc<WriterLease>) -> Result<bool>;
+
+    /// Optionally perform both barriers in a single worker job. Return
+    /// true only for the exact block store, after its normal flush and
+    /// then a successful `flush_if_current`. False asks the caller to run
+    /// both barriers separately. Never turn a storage error into a retry.
+    async fn flush_pair_if_current(
+        &self,
+        _lease: std::sync::Arc<WriterLease>,
+        _blocks: BlockFlushTarget,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -1349,6 +1378,13 @@ pub trait SharedBlockWriter: Send + Sync {
 
 #[async_trait]
 pub trait BlockStore: Send + Sync {
+    /// Allow a paired metadata store to run this exact store's flush.
+    /// A wrapper may delegate only if it forwards flush unconditionally
+    /// without additional work, error handling or instrumentation.
+    fn flush_target(&self) -> Option<BlockFlushTarget> {
+        None
+    }
+
     /// Optional support for sharing the caller's immutable allocation.
     fn shared_writer(&self) -> Option<&dyn SharedBlockWriter> {
         None

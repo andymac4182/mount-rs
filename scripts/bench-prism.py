@@ -16,10 +16,12 @@ import time
 
 
 DRIVERS = ("local", "memory", "host", "sqlite", "journal")
-PROFILES = ("smoke", "selfcheck", "session", "tools", "git", "metadata", "checks", "replace")
+PROFILES = ("smoke", "selfcheck", "session", "tools", "git", "metadata", "checks", "replace", "sqlite")
+SQLITE_MODES = ("private-wal", "private-delete", "host-wal")
 
 
-def jobs(profile, agents, seconds, iterations, think_scale=0.1):
+def jobs(profile, agents, seconds, iterations, think_scale=0.1, *,
+         ranks=(1,), sqlite_mode="private-wal", transactions=200):
     """Only translate parameters. PRISM does the IO, timing and verification."""
     if profile == "selfcheck":
         yield "selfcheck", 1, {}
@@ -42,6 +44,16 @@ def jobs(profile, agents, seconds, iterations, think_scale=0.1):
                 tree_profile="repo-small@1", mix="bash-only@1", think_profile="public-openhands@1",
                 think_scale=think_scale, duration_s=seconds, agents_per_rank=n,
             )
+    elif profile == "sqlite":
+        # SQLite is the client here, independent of the mount's storage.
+        # Use fixed work unless the caller requests a stonewall.
+        share, journal = sqlite_mode.split("-")
+        params = dict(share=share, journal=journal, synchronous="full", row_size=256,
+                      busy_timeout_ms=30000, txns_per_rank=transactions, duration_s=seconds)
+        if share == "host":
+            params.update(readers_per_rank=1, read_interval_ms=1000)
+        for n in ranks:
+            yield "swarm.sqlite", n, params
     elif profile == "git":
         # The one-rank case of examples/plans/git-clone.yaml.
         yield "workflow.git_clone", 1, dict(num_files=10000, cache="cold")
@@ -200,14 +212,20 @@ def native_plan(groups, drivers, repeat, profile):
     for scenario, ranks, params in groups:
         # A single matrix keeps all levels of the same sweep together.
         matrix = {}
-        if "agents_per_rank" in params:
+        fixed = {"ranks": ranks}
+        if scenario == "swarm.sqlite":
+            if tasks:
+                continue
+            matrix["ranks"] = [n for _, n, _ in groups]
+            fixed = {}
+        elif "agents_per_rank" in params:
             if tasks:
                 continue
             matrix["agents_per_rank"] = [p["agents_per_rank"] for _, _, p in groups]
             params = {k: v for k, v in params.items() if k != "agents_per_rank"}
         for driver in drivers:
             tasks.append(dict(name=f"{scenario}-{driver}".replace(".", "-"), scenario=scenario,
-                              ranks=ranks, params=params, matrix=matrix, target=driver))
+                              params=params, matrix=matrix, target=driver, **fixed))
     return {
         "schema": "prism.plan/v1", "name": f"mount-rs-{profile}",
         "intent": f"Measure {profile} on fresh mounts in one Linux environment.",
@@ -299,6 +317,24 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
         raise ValueError(f"missing phases or IO errors in {record['run_id']}")
     if params.get("duration_s") and any(p["exhausted_ranks"] for p in phases):
         raise ValueError(f"work exhausted before timeout in {record['run_id']}. Increase the iteration limit")
+    extra = {}
+    if scenario == "swarm.sqlite":
+        if len(phases) != 1 or phases[0]["name"] != "txn":
+            raise ValueError(f"missing SQLite transactions in {record['run_id']}")
+        count = phases[0]["ops"]
+        limit = params["txns_per_rank"] * ranks
+        if count > limit or (params["duration_s"] is None and count != limit):
+            raise ValueError(f"unexpected SQLite transaction count in {record['run_id']}")
+        sqlite = (phases[0].get("hazards") or {}).get("sqlite") or {}
+        if params["share"] == "host" and (
+            sqlite.get("writers") != ranks or sqlite.get("readers") != ranks or not sqlite.get("reads")
+        ):
+            raise ValueError(f"missing SQLite writers or readers in {record['run_id']}")
+        extra["sqlite_mode"] = f"{params['share']}-{params['journal']}"
+        # PRISM omits aggregate reader and retry statistics for private
+        # databases with one writer per rank. Preserve missing values.
+        for field in ("busy_retries", "reads", "reader_busy_retries", "read_p99_ns", "wal_bytes_max"):
+            extra["sqlite_" + field] = sqlite.get(field)
     for p in phases:
         latency = p["latency"] or {}
         yield {
@@ -311,6 +347,7 @@ def measurements(record, target, driver, trial, scenario, ranks, params):
             "checked": sum(c["checked"] for c in checks), "lost_claims": p["errno_counts"].get("ENOENT", 0),
             "verify_ns": record["verify_ns"], "source_digest": record["tool"]["source_digest"],
             "run_id": record["run_id"],
+            **extra,
         }
 
 
@@ -345,7 +382,12 @@ def main():
     parser.add_argument("--native-plan", action="store_true",
                         help="expand a PRISM plan, run its jobs in order and generate the upstream report")
     parser.add_argument("--agents", type=positive, nargs="+", default=[1], help="agents per rank in session and tools")
-    parser.add_argument("--seconds", type=positive, default=60, help="steady phase duration in session and tools")
+    parser.add_argument("--seconds", type=positive,
+                        help="steady phase duration. Defaults to 60 for session and tools, fixed work for sqlite")
+    parser.add_argument("--ranks", type=positive, nargs="+", help="writer ranks in sqlite (default 1)")
+    parser.add_argument("--sqlite-mode", choices=SQLITE_MODES,
+                        help="client database sharing and journal mode (default private-wal)")
+    parser.add_argument("--transactions", type=positive, help="commits per sqlite rank (default 200)")
     parser.add_argument("--iterations", type=positive, default=30000, help="step limit per agent in session")
     parser.add_argument("--think-scale", type=float, choices=[0.0, 0.1], default=None,
                         help="tools only. Use 0 for back-to-back calls or 0.1 for scaled pauses (default)")
@@ -356,6 +398,12 @@ def main():
         parser.error("PRISM requires Linux mount information")
     if len(set(args.drivers)) != len(args.drivers) or len(set(args.agents)) != len(args.agents):
         parser.error("specify each driver and agent count only once")
+    if args.profile != "sqlite" and any((args.ranks, args.sqlite_mode, args.transactions)):
+        parser.error("--ranks, --sqlite-mode and --transactions apply only to sqlite")
+    if args.ranks and len(set(args.ranks)) != len(args.ranks):
+        parser.error("specify each rank count only once")
+    if args.profile == "sqlite" and args.agents != [1]:
+        parser.error("use --ranks for sqlite")
     if args.native_plan and args.profile == "selfcheck":
         parser.error("run selfcheck separately before the plan")
     if args.think_scale is not None and args.profile != "tools":
@@ -374,8 +422,11 @@ def main():
                 h.update(chunk)
             manifest["binary_sha256"] = h.hexdigest()
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    groups = list(jobs(args.profile, args.agents, args.seconds, args.iterations,
-                       args.think_scale if args.think_scale is not None else 0.1))
+    seconds = args.seconds if args.profile == "sqlite" else args.seconds or 60
+    groups = list(jobs(args.profile, args.agents, seconds, args.iterations,
+                       args.think_scale if args.think_scale is not None else 0.1,
+                       ranks=args.ranks or [1], sqlite_mode=args.sqlite_mode or "private-wal",
+                       transactions=args.transactions or 200))
     if args.native_plan:
         trials = planned_trials(groups, args.drivers, args.repeat, args.profile, out, args.timeout)
     else:

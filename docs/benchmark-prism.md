@@ -110,7 +110,7 @@ PY
     --drivers local memory journal --profile session --agents 1 8 32 \
     --seconds 60 --iterations "$steps" --repeat 3
 "$py" scripts/bench-prism.py --binary "$binary" --out "$lab/tools" \
-    --drivers local memory journal --profile tools --agents 1 8 \
+    --native-plan --drivers local memory journal --profile tools --agents 1 8 \
     --seconds 180 --repeat 3
 "$py" scripts/bench-prism.py --binary "$binary" --out "$lab/checks" \
     --drivers local memory journal --profile checks --repeat 3
@@ -153,6 +153,7 @@ caching. Mount startup and shutdown are outside PRISM's timers.
 | selfcheck | 12 rounds of direct reads and writes by PRISM, fio and dd | Read and write verdicts and relative differences from fio |
 | [session](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/agent.session.md) | One rank starts private workspaces on a 1,000-file, 16 MiB tree. Each step looks up the tree, reads 20 files, replaces two via rename and appends 256 bytes. No think time or peer reads. | Slowest startup, aggregate steady steps/s, p50 and p99 per step |
 | [tools](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/agent.tools.md) | Agents clone a seeded `repo-small@1` repository. Each turn runs a real program from `bash-only@1` with `public-openhands@1` pauses scaled by 0.1. | Slowest clone and p50 and p99 per turn. Rates include think time. Turn latency excludes it. |
+| sqlite | One SQLite writer per rank using private databases or one database shared on a host | Committed transactions/s, p99 per transaction, read progress, retries and integrity |
 | git | Five clones of a 10,000-file repository under the cold cache policy | Median clone time per trial |
 | metadata | Separate create, stat, rename and delete scenarios with 1,000 names each | Operations/s and p99 for each call type |
 | replace | One writer replaces a 4 KiB file 500 times while three readers verify it | Whole versions, no missing names or stale handles |
@@ -165,6 +166,58 @@ and teardown outside measured phases. In the session profile a step
 includes closing writes. The default PRISM close policy does not add
 an explicit fsync to each operation. Different storage drivers can do
 different work at that boundary.
+
+### SQLite databases stored on a mount
+
+The `sqlite` profile runs PRISM's experimental
+[`swarm.sqlite`](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/docs/swarm.sqlite.md).
+Here SQLite runs **inside the client** and opens files on the mount.
+For example, `--profile sqlite --drivers journal` puts a SQLite database
+on the local journal via FUSE. `--drivers sqlite` instead selects the
+SQLite storage driver behind FUSE. To compare HTTP server configurations,
+use the [separate drive test](request-performance.md).
+
+```sh
+for mode in private-wal private-delete host-wal
+do
+    "$py" scripts/bench-prism.py --binary "$binary" --native-plan \
+        --profile sqlite --sqlite-mode "$mode" --drivers local memory journal \
+        --ranks 1 8 --transactions 200 --repeat 3 --out "$lab/db-$mode"
+done
+```
+
+Each rank runs one writer in a separate process. The private modes
+give each writer its own database on the same filesystem. They compare
+WAL with a DELETE rollback journal. In `host-wal` all writers use one
+database on this host. Each rank also starts one reader that waits one
+second between reads. Start with one or two ranks to check resource use.
+To test 32 writers, use `--ranks 32` and a new output directory.
+
+The unit is **committed transactions**. Each one increments a counter
+and inserts a 256-byte row under `synchronous=FULL`. The fixed workload
+above requires 200 commits per rank. Afterward PRISM opens the databases
+again to check identity, integrity, counts and row contents. Under
+`host-wal` it also checks that readers see consistent data. Check
+`sqlite_reads`, `sqlite_read_p99_ns`, `sqlite_busy_retries` and
+`sqlite_reader_busy_retries` in `phases.csv`. A blank cell means the
+aggregate was unavailable. The individual transaction logs under
+`*-swarm/` include per-rank retries. In these profiles `checked` counts
+only PRISM's separate POSIX properties and can be zero on success.
+
+Check `max_ns` alongside `p99_ns` for a shared database. A writer
+waiting for its first transaction can account for much less than 1%
+of the samples. Its wait may be invisible at p99 even when it lasts
+seconds. Inspect each rank's timing and the report's imbalance warnings.
+A zero SQLite retry count can include time spent inside SQLite's busy
+handler before it returns control to the benchmark.
+
+To use the 60-second database jobs from the
+[agent home plan](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/examples/plans/agent-home.yaml),
+use `--sqlite-mode private-wal` or `--sqlite-mode host-wal` with
+`--seconds 60 --transactions 30000`. The upstream rank counts are 1, 16
+and 64. Size the guest before increasing ranks. The launcher rejects
+a timed run if any rank uses up its transaction budget. Raise the limit
+for every target and repeat the group if that happens.
 
 ### Running a native plan
 
@@ -224,6 +277,38 @@ The report uses these files to break down step time. For a session,
 `agent_cost.part_cost_ms` shows how much time each part of a step adds
 relative to the local control. Check `search`, `edit` and `note` before
 attributing a slow step to a file read or write.
+
+For `tools`, inspect the command mix before deciding what to optimize.
+`repo-small@1` takes its tree shape from pytest. The commands follow
+`bash-only@1` from the SWE-smith mini agent trajectories and the pauses
+follow `public-openhands@1` from the OpenHands Feedback Dataset. The
+[source tables](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/docs/agent-profiles.md)
+give the revisions and MIT licenses of all three inputs. PRISM creates
+the file contents locally. Its repository search recursively greps
+Python files, while the session profile reads a sample of files.
+
+This prints call counts and latency in milliseconds from a native
+`tools` plan. The class percentiles use pooled histograms. A missing
+p99 means the report cannot estimate it from those samples. For time
+spent by class, sum `class_span_ns` in each rank's `r*-steady.json`
+file under the original job directories. Avoid counting the copies
+in the report a second time. With concurrent agents the spans overlap.
+
+```sh
+"$py" - "$lab/tools/report/summary.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+print("target agents command calls p50_ms p99_ms")
+for cell in report["cells"]:
+    if cell["scenario"] != "agent.tools" or cell["phase"] != "steady":
+        continue
+    for name, row in sorted(cell["tool_classes"].items()):
+        latency = [row[k] for k in ("p50_ns", "p99_ns")]
+        print(cell["target_label"], cell["agents"], name, row["calls"],
+              *("n/a" if ns is None else round(ns / 1e6, 3) for ns in latency))
+PY
+```
 
 A coordination test can report `status=ok` even if a property that PRISM
 does not assume for a given mount failed. The launcher also checks the
@@ -779,6 +864,80 @@ elapsed time across the ten runs gives 554.6 before and 525.5 after.
 Ext4's median moved from 14,708 to 14,586 replacements/s. These tests
 support lower validation cost and fewer requested bytes. They leave
 throughput on a small, busy directory unresolved.
+
+## Keeping both syncs on one worker
+
+A search of a [repository generated by agent.tools](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/scenarios/agent_tools.py#L448-L453)
+helps explain the cost of opening files. We built its `repo-small@1`
+tree with seed 0, cloned it with `--no-hardlinks`, ran one recursive
+`grep -rn --include='*.py'` and traced two more searches for the same
+token. Each warm search opened, flushed and released all 274 Python
+files. The two searches together made 2,564 FUSE requests, with
+zero file data reads. They still required 1,096 journal syncs. These
+counts describe the command probe in a Linux guest with a warm page
+cache. Cache invalidation and search scope can change them.
+
+We compared `e9764e91`, which dispatched block and metadata syncs
+separately, with [combined dispatch](local-journal.md). One worker
+performs both syncs when the provider recognizes its open block store.
+Compare the syscall counts with
+[separate jobs](benchmarks/prism-pair-separate.csv) and
+[one job](benchmarks/prism-pair-joined.csv). In 20 read closes, the
+server issued 20 block syncs and 20 metadata syncs in that order on
+both builds. On the second build, the same thread handled both syncs
+for each of the 20 closes.
+Overwrite and replacement still have separate publication barriers.
+
+The [handle probe](../scripts/bench-fuse-sync.py) includes open, a
+4 KiB transfer and close in every latency measurement. It warms
+each file, checks every read, alternates write contents and verifies
+the final data. `read_sync` adds an explicit fsync before closing.
+Set `baseline` to the previous Linux release executable and `binary`
+to the new one.
+
+```sh
+"$py" scripts/bench-fuse-sync.py --baseline "$baseline" --binary "$binary" \
+    --drivers local journal --ops 1024 --repeat 12 --out "$lab/handles"
+```
+
+[Results](benchmarks/prism-pair-handles.csv) are medians of 12 trials
+per build on a three-CPU Linux arm64 guest. We reversed build and
+target order on alternate trials and rotated the operations. Each
+trial used a fresh mount. The p99 column is the median of trial p99s.
+
+| Journal operation | Operations/s before → after | p99 in µs before → after | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Read | 4,227 → 5,000 | 371 → 302 | 11/12 |
+| Read with explicit fsync | 2,284 → 2,823 | 653 → 560 | 12/12 |
+| Overwrite | 1,274 → 1,360 | 1,741 → 1,569 | 10/12 |
+
+The local ext4 control moved less than 1% in median read and write
+rate. Its explicit sync rate dropped from 22,083 to 20,546/s. The
+two labels run identical code on that control. Storage timing varied.
+In [four allocation trials](benchmarks/prism-pair-allocations.csv),
+median allocation calls per journal read fell from 24.1 to 18.1 and
+requested bytes fell from 7,513 to 7,082. The live peak stayed near 1.19 MB.
+
+The 32-writer results were mixed. Across six pairs of 1,024 replacements,
+median journal throughput with [four readers](benchmarks/prism-pair-busy.csv)
+rose from 394 to 414/s, with p99 rising from 108 to 111 ms. All 72,841
+journal reads returned complete files. With [no readers](benchmarks/prism-pair-solo.csv),
+median throughput was 551 → 546/s and p99 was 105 → 102 ms.
+
+We repeated the 32-writer test with 4,096 replacements per trial,
+ten pairs and the same order reversal. Rates are replacements/s.
+Pooled rates divide total replacements by total time across the ten trials.
+
+| Journal workload | Median before → after | Pooled before → after | Median p99 in ms before → after | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| [Writers only](benchmarks/prism-pair-more.csv) | 465 → 478 | 444 → 461 | 125 → 119 | 6/10 |
+| [With four readers](benchmarks/prism-pair-many.csv) | 320 → 356 | 315 → 361 | 190 → 174 | 9/10 |
+
+All 467,264 concurrent journal reads returned complete files. The
+unchanged ext4 control moved from 11,382 to 12,732/s with writers
+alone and from 12,646 to 11,599/s with readers. The writer-only
+result is inconclusive. The longer trials with readers showed a more
+consistent gain, though the shorter trials above had a worse tail.
 
 ## Testing a shared filesystem
 

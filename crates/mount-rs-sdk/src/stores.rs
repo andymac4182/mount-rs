@@ -11,10 +11,11 @@ use mount_rs_core::Result;
 use mount_rs_core::diagnostics::profile::{Event, Span, add};
 use mount_rs_core::storage::InodeId;
 use mount_rs_core::storage::{
-    BlockId, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
-    ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState,
-    DirectoryGrant, FencedMetadataFlush, InodeMetadataSnapshot, InodeModeState, InodeVersion,
-    LoadedInode, LoadedMetadata, MetadataStore, Namespace, NodeMetadata, WriterLease,
+    BlockFlushTarget, BlockId, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest,
+    ConcurrentBackingId, ConcurrentModeState, DelegatedCheckin, DelegatedPublish,
+    DelegatedRecovery, DelegationState, DirectoryGrant, FencedMetadataFlush, InodeMetadataSnapshot,
+    InodeModeState, InodeVersion, LoadedInode, LoadedMetadata, MetadataStore, Namespace,
+    NodeMetadata, WriterLease,
 };
 use mount_rs_core::versioning::VolumeId;
 
@@ -584,6 +585,17 @@ impl ErasedBlockStore {
 
 #[async_trait]
 impl BlockStore for ErasedBlockStore {
+    fn flush_target(&self) -> Option<BlockFlushTarget> {
+        #[cfg(feature = "observability")]
+        if self.telemetry.is_enabled() {
+            return None;
+        }
+        if mount_rs_core::diagnostics::profile::enabled() {
+            return None;
+        }
+        self.inner.flush_target()
+    }
+
     fn durable(&self) -> bool {
         self.inner.durable()
     }
@@ -1262,6 +1274,50 @@ mod tests {
                 .code,
             ErrorCode::Estale
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn erased_cache_forwards_flush_target_only_without_instrumentation() {
+        let root = tempfile::tempdir().unwrap();
+        let (metadata, store) = mount_rs_journal::open(root.path().join("drive"), None)
+            .await
+            .unwrap();
+        let lease = Arc::new(
+            metadata
+                .acquire_writer("owner", Duration::from_secs(30))
+                .await
+                .unwrap(),
+        );
+        let cache = mount_rs_chunked::CachedBlockStore::new(store, 64, 16);
+        let inner = Arc::new(cache) as Arc<dyn BlockStore>;
+        #[cfg(feature = "observability")]
+        {
+            let telemetry = Telemetry::new(mount_rs_observability::TelemetryConfig::enabled(
+                "flush-test",
+            ));
+            let observed = ErasedBlockStore::new(inner.clone(), telemetry.clone());
+            assert!(observed.flush_target().is_none());
+            observed.flush().await.unwrap();
+            assert_eq!(telemetry.snapshot().operations, 1);
+        }
+        #[cfg(feature = "observability")]
+        let erased = ErasedBlockStore::new(inner, Telemetry::disabled());
+        #[cfg(not(feature = "observability"))]
+        let erased = ErasedBlockStore::new(inner);
+        if mount_rs_core::diagnostics::profile::enabled() {
+            assert!(erased.flush_target().is_none());
+        } else {
+            let target = erased.flush_target().unwrap();
+            assert!(
+                metadata
+                    .fenced_flush()
+                    .unwrap()
+                    .flush_pair_if_current(lease, target)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 
     #[tokio::test]

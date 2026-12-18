@@ -25,10 +25,10 @@ use mount_rs_core::handle::OpenFlags;
 use mount_rs_core::node_map::NodeSnapshot;
 use mount_rs_core::path::{is_path_inside, normalize_path, split_path};
 use mount_rs_core::storage::{
-    BlockExtent, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
-    ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DirectoryGrant, FileLayout, InodeId,
-    InodeVersion, MetadataStore, NAMESPACE_FORMAT_VERSION, Namespace, NodeData, NodeMetadata,
-    WriterLease,
+    BlockExtent, BlockFlushTarget, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest,
+    ConcurrentBackingId, ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DirectoryGrant,
+    FencedMetadataFlush, FileLayout, InodeId, InodeVersion, MetadataStore,
+    NAMESPACE_FORMAT_VERSION, Namespace, NodeData, NodeMetadata, WriterLease,
 };
 use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, StatsFs,
@@ -6154,6 +6154,30 @@ where
         self.syncfs_with_syscall("syncfs").await
     }
 
+    // A close can be much more frequent than a lease renewal. The provider
+    // still checks the exact token and flushes the metadata after the block
+    // barrier. A pending renewal or stale token takes the ordinary path.
+    async fn try_fenced_flush(
+        &self,
+        syscall: &str,
+        flush: &dyn FencedMetadataFlush,
+        blocks: Option<BlockFlushTarget>,
+    ) -> Result<bool> {
+        let pending = self.inner.lease_gate.lock().await;
+        self.check_inode_runtime()?;
+        if pending.is_some() || !self.lease_is_cached() {
+            return Ok(false);
+        }
+        let Some(lease) = self.current_lease() else {
+            return Ok(false);
+        };
+        match blocks {
+            Some(target) => flush.flush_pair_if_current(lease, target).await,
+            None => flush.flush_if_current(lease).await,
+        }
+        .map_err(|error| self.fail_closed(with_context(error, syscall, None)))
+    }
+
     async fn syncfs_with_syscall(&self, syscall: &str) -> Result<()> {
         let _lifecycle = self.inner.lifecycle.write().await;
         let gate_profile = Span::new(Event::GateWait);
@@ -6175,6 +6199,19 @@ where
             return Ok(());
         }
         self.flush_pending_atime().await?;
+        let fenced = if self.lock_free_reads() && !self.inner.options.writeback {
+            self.inner.metadata.fenced_flush()
+        } else {
+            None
+        };
+        // A local journal owns both handles. When they match, the same
+        // worker can run both barriers without another queue round trip.
+        if let Some(flush) = fenced
+            && let Some(target) = self.inner.blocks.flush_target()
+            && self.try_fenced_flush(syscall, flush, Some(target)).await?
+        {
+            return Ok(());
+        }
         self.inner.blocks.flush().await.map_err(|error| {
             let error = with_context(error, syscall, None);
             if self.inner.options.writeback {
@@ -6183,26 +6220,10 @@ where
                 error
             }
         })?;
-        // File closes can arrive much more often than the lease needs
-        // renewal. The provider must still validate the exact token and
-        // perform its normal flush after the block barrier. Never skip
-        // completing an interrupted renewal or the stale-token recovery.
-        if self.lock_free_reads()
-            && !self.inner.options.writeback
-            && let Some(flush) = self.inner.metadata.fenced_flush()
+        if let Some(flush) = fenced
+            && self.try_fenced_flush(syscall, flush, None).await?
         {
-            let pending = self.inner.lease_gate.lock().await;
-            self.check_inode_runtime()?;
-            if pending.is_none()
-                && self.lease_is_cached()
-                && let Some(lease) = self.current_lease()
-                && flush
-                    .flush_if_current(lease)
-                    .await
-                    .map_err(|error| self.fail_closed(with_context(error, syscall, None)))?
-            {
-                return Ok(());
-            }
+            return Ok(());
         }
         self.validate_lease().await?;
         self.inner

@@ -428,10 +428,22 @@ async fn fenced_flush_persists_without_rewriting_a_live_lease() {
                 1 => wrong.fence += 1,
                 _ => wrong.expires_at_ms += 1,
             }
+            assert!(
+                !barrier
+                    .flush_pair_if_current(Arc::new(wrong.clone()), blocks.flush_target().unwrap())
+                    .await
+                    .unwrap()
+            );
             assert!(!barrier.flush_if_current(Arc::new(wrong)).await.unwrap());
         }
         blocks.flush().await.unwrap();
         for _ in 0..3 {
+            assert!(
+                barrier
+                    .flush_pair_if_current(Arc::new(held.clone()), blocks.flush_target().unwrap())
+                    .await
+                    .unwrap()
+            );
             assert!(
                 barrier
                     .flush_if_current(Arc::new(held.clone()))
@@ -460,6 +472,49 @@ async fn fenced_flush_persists_without_rewriting_a_live_lease() {
             serde_json::to_value(expected).unwrap()
         );
         assert_eq!(blocks.get(&id).await.unwrap(), b"abc");
+    }
+}
+
+#[tokio::test]
+async fn paired_barrier_requires_the_exact_block_store_and_both_live_files() {
+    for component in [disk::BLOCKS, disk::METADATA] {
+        let root = tempdir().unwrap();
+        let dir = root.path().join("drive");
+        let (metadata, blocks) = open(&dir, None).await.unwrap();
+        let (_other, unrelated) = open(root.path().join("second"), None).await.unwrap();
+        let lease = Arc::new(metadata.acquire_writer("owner", TTL).await.unwrap());
+        let barrier = metadata.fenced_flush().unwrap();
+        assert!(
+            !barrier
+                .flush_pair_if_current(lease.clone(), unrelated.flush_target().unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(
+            barrier
+                .flush_pair_if_current(lease.clone(), blocks.flush_target().unwrap())
+                .await
+                .unwrap()
+        );
+        let path = dir.join(component);
+        let moved = dir.join("original");
+        fs::rename(&path, &moved).unwrap();
+        fs::copy(&moved, &path).unwrap();
+        assert_eq!(
+            barrier
+                .flush_pair_if_current(lease, blocks.flush_target().unwrap())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Eio
+        );
+        assert_eq!(fs::read(&path).unwrap(), fs::read(&moved).unwrap());
+        if component == disk::BLOCKS {
+            assert!(blocks.flush().await.is_err());
+        } else {
+            assert!(metadata.flush().await.is_err());
+        }
+        unrelated.flush().await.unwrap();
     }
 }
 

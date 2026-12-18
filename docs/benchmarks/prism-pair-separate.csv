@@ -1,0 +1,11 @@
+build,operation,blocks,metadata,checkpoints,directory,total,adjacent_pairs,same_thread
+separate,stat,0,0,0,0,0,0,0
+separate,open,20,20,0,0,40,20,0
+separate,read,20,20,0,0,40,20,0
+separate,fsync,40,40,0,0,80,40,0
+separate,create,20,39,1,1,61,20,0
+separate,overwrite,40,40,0,0,80,40,0
+separate,replace,40,80,0,0,120,40,0
+separate,rename,0,20,0,0,20,0,0
+separate,delete,0,20,0,0,20,0,0
+separate,smoke,494,713,1,1,1209,494,0

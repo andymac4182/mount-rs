@@ -8,7 +8,7 @@ use mount_rs_core::park_cell::ParkCell;
 use mount_rs_core::storage::BlockInput;
 use mount_rs_core::{
     ErrorCode, FsError, Result,
-    storage::{BlockId, BlockStore, Namespace, NodeData, NodeMetadata},
+    storage::{BlockFlushTarget, BlockId, BlockStore, Namespace, NodeData, NodeMetadata},
 };
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -237,6 +237,12 @@ impl Pack {
             self.end.load(Ordering::Acquire)..,
         )
         .inspect_err(|_| self.failed.store(true, Ordering::Release))
+    }
+
+    pub fn flush(&self) -> Result<()> {
+        self.check_prefix()
+            .and_then(|()| disk::sync(&self.file))
+            .inspect_err(|_| self.failed.store(true, Ordering::Release))
     }
 
     pub fn read(&self, id: &BlockId) -> Result<Vec<u8>> {
@@ -681,6 +687,10 @@ impl Writer {
 
 #[async_trait]
 impl BlockStore for JournalBlocks {
+    fn flush_target(&self) -> Option<BlockFlushTarget> {
+        Some(BlockFlushTarget::new(self.0.pack.clone()))
+    }
+
     fn durable(&self) -> bool {
         true
     }
@@ -707,15 +717,7 @@ impl BlockStore for JournalBlocks {
 
     async fn flush(&self) -> Result<()> {
         let pack = self.0.pack.clone();
-        self.0
-            .workers
-            .writes
-            .run(move || {
-                pack.check_prefix()
-                    .and_then(|()| disk::sync(&pack.file))
-                    .inspect_err(|_| pack.failed.store(true, Ordering::Release))
-            })
-            .await
+        self.0.workers.writes.run(move || pack.flush()).await
     }
 
     async fn delete(&self, _: &BlockId) -> Result<()> {

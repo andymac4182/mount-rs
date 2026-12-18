@@ -1082,6 +1082,10 @@ impl<B: BlockStore + ?Sized> mount_rs_core::storage::SharedBlockWriter for Cache
 
 #[async_trait]
 impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
+    fn flush_target(&self) -> Option<mount_rs_core::storage::BlockFlushTarget> {
+        self.backing.flush_target()
+    }
+
     fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
         Some(self)
     }

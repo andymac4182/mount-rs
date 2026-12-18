@@ -7,8 +7,8 @@ use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{
-        BlockId, FencedMetadataFlush, LoadedMetadata, MetadataStore, Namespace, NodeData,
-        WriterLease,
+        BlockFlushTarget, BlockId, FencedMetadataFlush, LoadedMetadata, MetadataStore, Namespace,
+        NodeData, WriterLease,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -212,22 +212,50 @@ impl JournalMetadata {
             })
             .await
     }
-}
 
-#[async_trait]
-impl FencedMetadataFlush for JournalMetadata {
-    async fn flush_if_current(&self, lease: Arc<WriterLease>) -> Result<bool> {
+    async fn flush_fenced(
+        &self,
+        lease: Arc<WriterLease>,
+        blocks: Option<BlockFlushTarget>,
+    ) -> Result<bool> {
         // The volume lock and metadata turn protect this authority until
         // the barrier returns. A slow sync can still run past expiry.
         self.run(move |log, pack| {
             if !log.state.auth.is_current(&lease)? {
                 return Ok(false);
             }
+            if let Some(target) = blocks {
+                if !target.matches(pack) {
+                    return Ok(false);
+                }
+                pack.flush()?;
+                // The block sync can outlive the lease. Check it again
+                // before starting the metadata barrier, just as when
+                // dispatching the two flushes to separate workers.
+                if !log.state.auth.is_current(&lease)? {
+                    return Ok(false);
+                }
+            }
             pack.check_prefix()?;
             log.flush()?;
             Ok(lease.expires_at_ms > now()?)
         })
         .await
+    }
+}
+
+#[async_trait]
+impl FencedMetadataFlush for JournalMetadata {
+    async fn flush_if_current(&self, lease: Arc<WriterLease>) -> Result<bool> {
+        self.flush_fenced(lease, None).await
+    }
+
+    async fn flush_pair_if_current(
+        &self,
+        lease: Arc<WriterLease>,
+        blocks: BlockFlushTarget,
+    ) -> Result<bool> {
+        self.flush_fenced(lease, Some(blocks)).await
     }
 }
 

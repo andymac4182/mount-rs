@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 BENCH = runpy.run_path(str(Path(__file__).with_name("bench-prism.py")))
 WRITERS = runpy.run_path(str(Path(__file__).with_name("bench-fuse-replace.py")))
+SYNC = runpy.run_path(str(Path(__file__).with_name("bench-fuse-sync.py")))
 
 
 class PrismTests(unittest.TestCase):
@@ -193,6 +194,75 @@ class PrismTests(unittest.TestCase):
         plan = BENCH["native_plan"](cases, drivers, 3, "checks")
         self.assertEqual(len(plan["jobs"]), 2 * len(cases))
         self.assertTrue(all(job["ranks"] == 2 for job in plan["jobs"]))
+
+    def test_sqlite_rank_matrix_and_durability(self):
+        for mode in BENCH["SQLITE_MODES"]:
+            groups = list(BENCH["jobs"](
+                "sqlite", [1], 60, 30000, ranks=[1, 8, 32], sqlite_mode=mode, transactions=30000
+            ))
+            self.assertEqual([n for _, n, _ in groups], [1, 8, 32])
+            for scenario, _, params in groups:
+                self.assertEqual(scenario, "swarm.sqlite")
+                self.assertEqual((params["share"], params["journal"]), tuple(mode.split("-")))
+                self.assertEqual((params["duration_s"], params["txns_per_rank"]), (60, 30000))
+                self.assertEqual((params["synchronous"], params["row_size"]), ("full", 256))
+                self.assertEqual(params.get("readers_per_rank", 0), int(mode == "host-wal"))
+            plan = BENCH["native_plan"](groups, ["local", "journal"], 3, "sqlite")
+            self.assertEqual(len(plan["jobs"]), 2)
+            for task in plan["jobs"]:
+                self.assertEqual(task["matrix"], {"ranks": [1, 8, 32]})
+                self.assertNotIn("ranks", task)
+                self.assertEqual(task["params"], groups[0][2])
+
+    def test_sqlite_fixed_work_and_host_readers(self):
+        scenario, ranks, params = next(BENCH["jobs"](
+            "sqlite", [1], None, 30000, ranks=[2], sqlite_mode="host-wal", transactions=4
+        ))
+        self.record.update(scenario=scenario, params=params, ranks={"world_size": ranks})
+        phase = self.record["phases"][0]
+        expected = dict(writers=2, readers=2, reads=4, busy_retries=0)
+        phase.update(name="txn", hazards={"sqlite": expected})
+
+        def rows():
+            return list(BENCH["measurements"](self.record, self.target, "journal", 1, scenario, ranks, params))
+
+        row, = rows()
+        self.assertEqual((row["ops"], row["sqlite_mode"]), (8, "host-wal"))
+        self.assertEqual((row["sqlite_reads"], row["sqlite_busy_retries"]), (4, 0))
+        for change in [
+            dict(ops=7), dict(ops=9), dict(name="different"), dict(hazards=None),
+            dict(hazards={"sqlite": dict(expected, reads=0)}),
+            dict(hazards={"sqlite": dict(expected, readers=1)}),
+            dict(hazards={"sqlite": dict(expected, writers=1)}),
+        ]:
+            self.record["phases"] = [dict(phase, **change)]
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "SQLite"):
+                rows()
+        self.record["phases"] = [dict(phase, ops=6, hazards=None)]
+        params.update(share="private", readers_per_rank=0, read_interval_ms=0, duration_s=60)
+        row, = rows()
+        self.assertEqual((row["ops"], row["sqlite_mode"]), (6, "private-wal"))
+        self.assertIsNone(row["sqlite_busy_retries"])
+        self.assertIsNone(row["sqlite_reads"])
+        self.record["phases"][0]["exhausted_ranks"] = 1
+        with self.assertRaisesRegex(ValueError, "exhausted"):
+            rows()
+
+    def test_sqlite_cli_rejects_ignored_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "data"
+            base = ["bench", "--out", str(out), "--drivers", "local"]
+            for args in [
+                ["--ranks", "4"], ["--transactions", "10"], ["--sqlite-mode", "host-wal"],
+                ["--profile", "sqlite", "--agents", "2"], ["--profile", "sqlite", "--ranks", "1", "1"],
+            ]:
+                with (
+                    self.subTest(args=args), patch("sys.platform", "linux"), patch("sys.argv", base + args),
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc,
+                ):
+                    BENCH["main"]()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertFalse(out.exists())
 
     def test_plan_expansion_rejects_missing_duplicate_or_changed_jobs(self):
         groups = list(BENCH["jobs"]("session", [1], 60, 60000))
@@ -401,6 +471,38 @@ class ParallelReplaceTests(unittest.TestCase):
                     self.assertEqual(len(spans), 8)
                     self.assertEqual(tuple(spans[0]), WRITERS["STAGES"])
                     self.assertEqual(max(int(s["total_ns"]) for s in spans), int(row["max_ns"]))
+
+    def test_sync_probe_checks_contents_and_includes_explicit_fsync_only_when_requested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live"
+            for mode in SYNC["MODES"]:
+                with self.subTest(mode=mode), patch("os.fsync") as fsync:
+                    stats = SYNC["phase"](path, mode, 6)
+                    self.assertEqual(fsync.call_count, 6 if mode == "read_sync" else 0)
+                    self.assertEqual(stats["calls"], 6)
+                    self.assertLessEqual(stats["p50_ns"], stats["p99_ns"])
+                    self.assertLessEqual(stats["p99_ns"], stats["max_ns"])
+                    self.assertLessEqual(stats["max_ns"], stats["elapsed_ns"])
+                    self.assertEqual(stats["ops_s"], round(6e9 / stats["elapsed_ns"], 3))
+                    self.assertEqual(path.read_bytes(), (b"c" if mode == "write" else b"a") * 4096)
+
+    def test_sync_csv_alternates_builds_and_rotates_phases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "output"
+            args = ["bench-fuse-sync.py", "--binary", __file__, "--baseline", __file__,
+                    "--drivers", "local", "--ops", "3", "--repeat", "3", "--out", str(out)]
+            with patch.object(sys, "argv", args), patch.object(sys, "platform", "linux"):
+                with redirect_stdout(io.StringIO()):
+                    SYNC["main"]()
+                    with self.assertRaises(FileExistsError):
+                        SYNC["main"]()
+            with (out / "handles.csv").open(newline="") as f:
+                data = list(csv.DictReader(f))
+            self.assertEqual(len(data), 18)
+            self.assertEqual([r["build"] for r in data[::3]],
+                             ["baseline", "current", "current", "baseline", "baseline", "current"])
+            self.assertEqual([r["operation"] for r in data[::6]], ["read", "read_sync", "write"])
+            self.assertTrue(all(r["calls"] == "3" and r["driver"] == "local" for r in data))
 
     def test_seed_does_not_overwrite_a_file(self):
         with tempfile.TemporaryDirectory() as tmp:

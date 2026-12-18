@@ -434,8 +434,16 @@ blocks first, verifies the holder, fence and exact expiry under the
 metadata lock, checks the volume files, syncs the log and checks expiry
 again. This leaves the renewal deadline unchanged. A stale token or an
 unfinished renewal goes through normal lease recovery. A failed metadata
-barrier stops service on that volume. SDK storage telemetry keeps the
-separate renewal and flush events when enabled.
+barrier stops service on that volume.
+
+For a live exclusive writer with writeback off, the journal can run
+both syncs on one metadata worker. It checks that the block handle is
+the exact open instance owned by this volume and checks the lease
+before the first sync, between the syncs and after the last one. An
+error in either barrier stops service on the volume. A different block
+handle or a wrapper with extra flush work keeps the separate jobs. SDK
+telemetry and I/O profiling retain separate events when enabled.
+See the [handle measurements](benchmark-prism.md#keeping-both-syncs-on-one-worker).
 
 The owner heartbeat checks the configured directory and both open files
 even on an idle drive. It detects removal, replacement, extra hard links
