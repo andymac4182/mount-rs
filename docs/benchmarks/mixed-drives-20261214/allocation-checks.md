@@ -22,6 +22,13 @@ of the same round.
 
 ## Replacement costs at a glance
 
+- [With space for two versions of one file](#when-an-old-reader-holds-the-last-free-pages),
+  `1c910a7f` returned 1,086 HTTP 507 responses in
+  65,536 ordinary PUTs with 32 writers. A 1 ms grace period
+  for older readers reduced this count to zero. Deliberately
+  oversized writes still failed. Some accepted writes took
+  longer. With no RAM cache, four readers and 16 KiB chunks,
+  PUT p99 rose from 26.85 to 31.94 ms.
 - [With 1,000 drives and the experimental 16-permit build](#repeating-the-comparison-on-1000-separate-drives),
   the paired median rate fell 10.66% over 14 short pairs
   and [6.60% over four longer pairs](#longer-runs-after-the-replacement-limit-change)
@@ -5827,3 +5834,237 @@ We kept the previous server at this checkpoint. The gains for
 independent drives. The side-by-side check suggests host
 variation warrants further testing, but its two-server setup
 cannot replace either of the single-server comparisons.
+
+## When an old reader holds the last free pages
+
+A pack with room for two complete versions can still reject a
+replacement. One version is current and a download can still be
+reading the other. The next PUT needs free pages before publishing
+its version. If its only retry follows a scan that still sees the
+older download, the server can legitimately return HTTP 507.
+
+We tested the experimental 16-permit server above (`drivepeak`),
+a single yield to the runtime (`pinyield`) and a wait for a
+download to close, limited to 1 ms (`pingrace`). The 260 KiB
+pack holds its 4 KiB header and two 128 KiB files. The limit
+makes the server serialize publication on the shared path in
+all three builds. All used the same 64 KiB reuse threshold and a
+12-entry, 768 KiB RAM cache.
+
+Each trial used 32 Python writer threads, one persistent
+connection per thread and 1,024 PUTs with distinct bodies. The
+readers ran from the same barrier until the writers finished.
+Each GET's bytes had to match the ETag of the original file or
+a successful PUT. We also checked that the final ETag and bytes
+belonged to a writer's last success, survived a 384 KiB rejected
+PUT and matched after restart. A conditional DELETE then had to
+succeed. We checked the pack size and paired the payload seeds.
+The tables count responses across trials and give medians for
+rates and p99. PUT p99 includes requests that returned 507.
+
+The [4-reader test](journal-alloc-pressure-closewatch.csv) covered 36,864 ordinary PUTs,
+100,178 verified GETs and 36 reopens. The 36 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | drivepeak | 5,997 | 147 | 6/6 | 1,752 | 24.17 | 1.33 |
+| 16 KiB | pinyield | 6,026 | 118 | 6/6 | 1,702 | 28.03 | 1.36 |
+| 16 KiB | pingrace | 6,144 | 0 | 0/6 | 1,529 | 29.51 | 1.41 |
+| 64 KiB | drivepeak | 6,142 | 2 | 1/6 | 2,960 | 14.76 | 1.80 |
+| 64 KiB | pinyield | 6,141 | 3 | 2/6 | 2,956 | 16.17 | 1.73 |
+| 64 KiB | pingrace | 6,144 | 0 | 0/6 | 3,070 | 15.72 | 1.83 |
+
+The [8-reader test](journal-alloc-pressure-closebusy.csv) covered 36,864 ordinary PUTs,
+100,712 verified GETs and 36 reopens. The 36 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | drivepeak | 6,025 | 119 | 6/6 | 1,851 | 25.24 | 2.77 |
+| 16 KiB | pinyield | 6,046 | 98 | 6/6 | 1,817 | 24.49 | 2.59 |
+| 16 KiB | pingrace | 6,144 | 0 | 0/6 | 1,784 | 27.15 | 2.60 |
+| 64 KiB | drivepeak | 6,143 | 1 | 1/6 | 3,169 | 14.70 | 3.21 |
+| 64 KiB | pinyield | 6,142 | 2 | 2/6 | 3,197 | 13.80 | 3.17 |
+| 64 KiB | pingrace | 6,144 | 0 | 0/6 | 3,176 | 14.55 | 3.22 |
+
+Across the two tests the unchanged scan rejected 269 of 24,576
+ordinary PUTs. Yielding once reduced that count to 221. The
+1 ms grace period saw no such failures. The longer wait has a
+cost, most visible with 16 KiB chunks and four readers. The
+median accepted write rate fell from 1,752 to 1,529 per second
+and PUT p99 rose from 24.17 to 29.51 ms.
+
+### Shorter waits with the original four-permit limit
+
+We repeated the test with `1c910a7f` (`fastproof`). The other
+three builds change only the chunked filesystem. Before the
+one scan requested by a writer that ran out of space, the
+worker checks up to 32 pinned downloads for an older version.
+If it finds one, it listens for a close and checks again.
+A single deadline limits the wait even as other readers come
+and go. A scan still protects **every** pinned block, including
+those outside this sample and any in use after the deadline.
+
+The three deadlines were 250 µs (`shortgrace`), 500 µs
+(`halfgrace`) and 1 ms (`fullgrace`). These are timer settings.
+Actual time includes runtime scheduling. There were eight rounds
+at each chunk size. Every build ran twice in each position.
+
+The [4-reader test](journal-alloc-pressure-smallgrace.csv) covered 65,536 ordinary PUTs,
+181,511 verified GETs and 64 reopens. The 64 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | fastproof | 8,013 | 179 | 8/8 | 1,731 | 26.23 | 1.25 |
+| 16 KiB | shortgrace | 8,192 | 0 | 0/8 | 1,688 | 25.32 | 1.22 |
+| 16 KiB | halfgrace | 8,192 | 0 | 0/8 | 1,683 | 25.44 | 1.25 |
+| 16 KiB | fullgrace | 8,192 | 0 | 0/8 | 1,704 | 25.79 | 1.20 |
+| 64 KiB | fastproof | 8,190 | 2 | 1/8 | 3,186 | 13.84 | 1.65 |
+| 64 KiB | shortgrace | 8,192 | 0 | 0/8 | 3,224 | 13.67 | 1.58 |
+| 64 KiB | halfgrace | 8,192 | 0 | 0/8 | 3,160 | 13.74 | 1.59 |
+| 64 KiB | fullgrace | 8,192 | 0 | 0/8 | 3,208 | 13.68 | 1.57 |
+
+The [8-reader test](journal-alloc-pressure-busygrace.csv) covered 65,536 ordinary PUTs,
+186,935 verified GETs and 64 reopens. The 64 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | fastproof | 8,029 | 163 | 8/8 | 1,791 | 27.27 | 2.80 |
+| 16 KiB | shortgrace | 8,191 | 1 | 1/8 | 1,755 | 26.51 | 2.65 |
+| 16 KiB | halfgrace | 8,191 | 1 | 1/8 | 1,773 | 26.27 | 2.64 |
+| 16 KiB | fullgrace | 8,192 | 0 | 0/8 | 1,716 | 29.14 | 2.77 |
+| 64 KiB | fastproof | 8,190 | 2 | 2/8 | 3,061 | 15.28 | 3.52 |
+| 64 KiB | shortgrace | 8,192 | 0 | 0/8 | 3,062 | 15.19 | 3.40 |
+| 64 KiB | halfgrace | 8,192 | 0 | 0/8 | 3,227 | 14.41 | 3.23 |
+| 64 KiB | fullgrace | 8,192 | 0 | 0/8 | 3,084 | 15.60 | 3.14 |
+
+The [32-reader test](journal-alloc-pressure-crowdgrace.csv) covered 65,536 ordinary PUTs,
+185,734 verified GETs and 64 reopens. The 64 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | fastproof | 8,011 | 181 | 8/8 | 1,869 | 25.79 | 11.78 |
+| 16 KiB | shortgrace | 8,191 | 1 | 1/8 | 1,782 | 27.68 | 11.58 |
+| 16 KiB | halfgrace | 8,192 | 0 | 0/8 | 1,731 | 28.54 | 11.50 |
+| 16 KiB | fullgrace | 8,192 | 0 | 0/8 | 1,803 | 27.94 | 10.93 |
+| 64 KiB | fastproof | 8,190 | 2 | 2/8 | 3,094 | 18.55 | 13.18 |
+| 64 KiB | shortgrace | 8,192 | 0 | 0/8 | 3,088 | 18.35 | 12.98 |
+| 64 KiB | halfgrace | 8,192 | 0 | 0/8 | 3,070 | 18.12 | 12.89 |
+| 64 KiB | fullgrace | 8,192 | 0 | 0/8 | 2,986 | 19.14 | 13.33 |
+
+Across the three reader counts, `fastproof` returned HTTP 507 for
+529 of 49,152 ordinary writes. The three waits reduced that count
+to 2, 1 and 0 respectively. All 192 deliberate oversized writes
+returned 507. We saw no wrong versions in 554,180 concurrent GETs.
+
+We chose 1 ms for the next tests. It had the fewest refusals in
+this set. With 32 readers, 16 KiB chunks and a 1 ms timer, PUT p99
+went from 25.79 to 27.94 ms. The median rate of accepted writes fell
+from 1,869 to 1,803 per second. At 64 KiB the rate fell from 3,094
+to 2,986 and p99 rose from 18.55 to 19.14 ms. This is a trade-off
+between finishing a replacement and returning an error quickly.
+
+### Reading the same replacements without the RAM cache
+
+We also disabled the block cache so the reader had to go
+through the block store for every chunk. The OS could still
+cache data. All other drive limits, body and ETag checks,
+restart checks and rejection tests were unchanged.
+
+The [4-reader test](journal-alloc-pressure-coldfew.csv) covered 16,384 ordinary PUTs,
+49,077 verified GETs and 16 reopens. The 16 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | fastproof | 3,926 | 170 | 4/4 | 1,507 | 26.85 | 1.34 |
+| 16 KiB | fullgrace | 4,096 | 0 | 0/4 | 1,398 | 31.94 | 1.34 |
+| 64 KiB | fastproof | 3,987 | 109 | 4/4 | 2,492 | 17.72 | 1.41 |
+| 64 KiB | fullgrace | 4,096 | 0 | 0/4 | 2,452 | 17.98 | 1.54 |
+
+The [32-reader test](journal-alloc-pressure-coldmany.csv) covered 16,384 ordinary PUTs,
+54,530 verified GETs and 16 reopens. The 16 extra oversized
+requests returned 507 and left the last accepted version intact.
+
+| Chunk | Build | Accepted PUTs | HTTP 507 | Trials with any refusal | Accepted PUTs/s | PUT p99 ms | GET p99 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | fastproof | 3,933 | 163 | 4/4 | 1,521 | 33.58 | 13.37 |
+| 16 KiB | fullgrace | 4,096 | 0 | 0/4 | 1,357 | 34.52 | 12.28 |
+| 64 KiB | fastproof | 3,981 | 115 | 4/4 | 2,360 | 23.22 | 13.78 |
+| 64 KiB | fullgrace | 4,096 | 0 | 0/4 | 2,305 | 23.06 | 12.78 |
+
+Without the cache, `fastproof` refused 557 of 16,384 ordinary
+writes. With the 1 ms timer, all 16,384 succeeded. With four
+readers and 16 KiB chunks, PUT p99 went from 26.85 to 31.94 ms.
+At 64 KiB and 32 readers it went from 23.22 to 23.06 ms.
+
+Across these tests and the matching cached rows above, the control
+returned 1,086 errors in 65,536 ordinary PUTs. The changed build
+returned none. Every deliberately oversized request still failed.
+A remote download can easily outlast the timer. These counts
+describe this loopback test and do not guarantee success on a
+full drive.
+
+In a separate [integrity check](journal-alloc-grace-extra.csv), each of the
+32 writers generated its next 128 KiB payload after getting its
+previous reply. We tested four, eight and 32 readers with the
+cache, plus four and 32 without it. The 1 ms build accepted
+10,239 of 10,240 ordinary replacements.
+One returned 507 at 16 KiB with 32 readers and no block cache.
+All 468,092 concurrent GETs returned a matching ETag and digest.
+All ten oversized writes failed, and all ten volumes reopened
+with the last successful version. These reader counts and bodies
+differ from the timed trials, so we report the results separately.
+
+The same check on four larger volumes covered 1,024 concurrent
+PUTs and 12,312 GETs. Each of eight races per volume had one
+winner out of 32 conditional writers while another upload held
+back its last bytes. On append-only volumes the test reconstructed
+all acknowledged tags from the journal blocks after shutdown.
+
+### Checking the grace period across 1,000 separate drives
+
+The 2 MiB cap here leaves room for more than two versions of a
+128 KiB file. Each client had its own drive. This checks the
+ordinary request path with pressure relief enabled. A writer
+does not start the timer unless it first fails to allocate space
+and the worker sees an older download. Both executables used
+the same server settings and the same local journal format.
+
+The [16 release trials](journal-alloc-fullretry-mixed.csv) and
+[client checks](journal-alloc-fullretry-clients.csv) covered 1,728,000 requests,
+16,000 drive reopens and 96,000 cross-drive denials.
+Each of 1,000 clients issued 36 cycles on its own drive with
+eight rotating paths and the 70/20/10 mix of 4, 16 and 128 KiB
+payloads. The slowest client completed at least 14 requests
+in the first two seconds. The one-minute [host load](journal-alloc-fullretry-mixed-host.csv)
+ranged from 9.45 to 21.51. We also recorded
+[pre-run counters](journal-alloc-fullretry-mixed-pre.csv) for 15 trials.
+
+Rows in the first table are medians. The second reports
+median paired changes from `fastproof`. Counts in parentheses
+show faster rates, lower p99 or lower sampled peak RSS.
+
+| Build | Requests/s | First 2 s | With setup | p99 ms | PUT / GET / DELETE p99 ms | Peak RSS MiB | Min replies per client, first 2 s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fastproof` | 19,112 | 18,750 | 15,522 | 179.14 | 206.82 / 73.42 / 190.12 | 284.02 | 20 |
+| `fullgrace` | 21,540 | 21,091 | 17,465 | 143.70 | 157.04 / 52.05 / 146.32 | 285.53 | 14 |
+
+| Candidate | Requests/s | First 2 s | With setup | p99 | PUT p99 | GET p99 | DELETE p99 | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fullgrace` | +0.16% (4/8) | +4.07% (5/8) | +1.89% (5/8) | −7.12% (6/8) | −12.67% (5/8) | −8.47% (5/8) | −12.85% (6/8) | +0.47% (4/8) |
+
+The paired rate change was +0.16%. Each build won four pairs.
+Individual changes ranged from −39.59% to +48.61%. The p99
+fell in six pairs, with a median change of −7.12%. The changed
+server also had the slowest individual run, at 13,136 requests/s.
+
+The four slowest runs had median host load of 20.91 during the
+test, versus 11.87 for the four fastest. This does not establish
+what slowed them down. We kept the 1 ms timer because it reduced
+refusals on a nearly full drive. This comparison does not establish
+a throughput gain on separate drives.

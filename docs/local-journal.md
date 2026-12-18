@@ -303,6 +303,14 @@ pressure can still produce HTTP 507. This retry does not cover streamed
 writes, block flush errors, publication or metadata flush errors.
 See the [concurrent replacement tests](benchmarks/mixed-drives-20261214/allocation-checks.md#reclaiming-pages-during-overlapping-reads-and-writes).
 
+Before a scan with a queued retry, the worker checks up to 32 pinned
+downloads. If it sees an older version, it gives the reader a chance
+to finish before pausing reads. It sets a single 1 ms timer for that
+scan. A close can end the wait early. Scheduling and the scan itself
+can add more time. The scan still protects all versions in use. A
+slow reader can keep the drive full past the deadline. See the
+[two-version pack tests](benchmarks/mixed-drives-20261214/allocation-checks.md#when-an-old-reader-holds-the-last-free-pages).
+
 A host file-size limit or exhausted metadata budget also maps to 507.
 Check readiness before retrying. A pack limit reached before I/O leaves
 the owner healthy. An interrupted storage write can instead fail the

@@ -408,6 +408,8 @@ struct StateCell {
     /// lifecycle read permit. Reconciliation takes the exclusive permit
     /// before enumerating these and the published namespace together.
     downloads: mount_rs_core::park_cell::ParkCell<HashMap<u64, Arc<HandleVersion>>>,
+    /// Created only when a full volume has an older download.
+    download_closed: std::sync::OnceLock<Box<tokio::sync::Notify>>,
     /// Read access times awaiting publication, recorded without the mutex.
     atimes: PendingAtimes,
     /// True when `RuntimeState::pending_atime` holds entries the table
@@ -826,6 +828,7 @@ impl StateCell {
             retained: std::sync::atomic::AtomicU64::new(retained_filter(&state)),
             next_fd: Padded(std::sync::atomic::AtomicU64::new(3)),
             downloads: Default::default(),
+            download_closed: Default::default(),
             atimes: PendingAtimes::new(atime_policy),
             atime_overflow: AtomicBool::new(!state.pending_atime.is_empty()),
             mutex: mount_rs_core::park_cell::ParkCell::new(state),
@@ -876,6 +879,44 @@ impl StateCell {
         // linearized after it; one published before it is always seen.
         let namespace = self.published.load_full();
         (!self.locked_reads.load(Ordering::Acquire)).then_some(namespace)
+    }
+
+    // Never depend on a remote reader making progress. A single timer
+    // bounds the grace period even as other handles come and go.
+    async fn let_downloads_close(&self, grace: Duration) {
+        let signal = self.download_closed.get_or_init(Default::default);
+        let mut deadline = async_io::Timer::after(grace);
+        loop {
+            // Register before checking for readers so a close cannot
+            // fall between inspection and the first poll.
+            let done = std::pin::pin!(signal.notified());
+            if !self.older_download() {
+                return;
+            }
+            if let futures_util::future::Either::Left(_) =
+                futures_util::future::select(&mut deadline, done).await
+            {
+                return;
+            }
+        }
+    }
+    // An older download can be the last user of a whole file's pages.
+    // This is a scheduling hint. Only the full scan under the lifecycle
+    // gate decides which blocks may be reused.
+    fn older_download(&self) -> bool {
+        let Some(view) = self.published() else {
+            return false;
+        };
+        self.downloads
+            .lock_recovered()
+            .values()
+            .take(32)
+            .any(|version| {
+                let held = &*version.leaf;
+                view.nodes
+                    .get(&held.stats.ino)
+                    .is_none_or(|node| !std::ptr::eq(node, held))
+            })
     }
 
     /// `shared` without taking a reference count: for the per-operation
@@ -1844,6 +1885,12 @@ struct ScanRequests {
 }
 
 impl ScanRequests {
+    fn waiting(&self) -> bool {
+        self.pending
+            .get()
+            .is_some_and(|waiting| !waiting.is_empty())
+    }
+
     fn request(&self) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let waiting = self
             .pending
@@ -1862,11 +1909,7 @@ impl ScanRequests {
                 return Poll::Ready(message.is_some());
             }
             self.worker.register(cx.waker());
-            if self
-                .pending
-                .get()
-                .is_some_and(|waiting| !waiting.is_empty())
-            {
+            if self.waiting() {
                 Poll::Ready(true)
             } else {
                 Poll::Pending
@@ -3138,6 +3181,15 @@ where
                 // still allowing readers to use the published revision.
                 let writers = fs.inner.reuse_writes.get().expect("installed before spawn");
                 let _writers = writers.write().await;
+                // A writer that ran out of space has one retry. Give an
+                // older reader a chance to close before taking the locks
+                // that would otherwise block it from reading another frame.
+                if urgent.waiting() && fs.inner.state.older_download() {
+                    fs.inner
+                        .state
+                        .let_downloads_close(Duration::from_millis(1))
+                        .await;
+                }
                 // Same lock order and root set as explicit reconciliation.
                 // Drain optimistic writes and reads before taking the gate.
                 // Keep the heartbeat from replacing the lease under a scan.
@@ -6580,6 +6632,9 @@ impl<M: MetadataStore, B: BlockStore> ChunkedHandle<M, B> {
         let inner = &self.filesystem.inner;
         if self.state.version.get().is_some() {
             inner.state.downloads.lock_recovered().remove(&self.fd);
+            if let Some(ready) = inner.state.download_closed.get() {
+                ready.notify_waiters();
+            }
         }
     }
 }
@@ -15484,6 +15539,100 @@ mod tests {
             fs.shutdown().await.unwrap();
             assert!(tx.is_closed());
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_download_rechecks_the_last_reader_on_close_and_drop() {
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/doc", b"then").await.unwrap();
+        let first = fs.open("/doc", "r", 0).await.unwrap();
+        let last = fs.open("/doc", "r", 0).await.unwrap();
+        for file in [&first, &last] {
+            file.pin_read_version().await.unwrap().unwrap();
+        }
+        let state = &fs.inner.state;
+        assert!(!state.older_download());
+        fs.write_file("/doc", b"now").await.unwrap();
+        let current = fs.open("/doc", "r", 0).await.unwrap();
+        current.pin_read_version().await.unwrap().unwrap();
+        assert!(state.older_download());
+        let mut wait = std::pin::pin!(state.let_downloads_close(Duration::from_secs(60)));
+        assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
+        first.close().await.unwrap();
+        assert!(futures_lite::future::poll_once(&mut wait).await.is_none());
+        let mut buf = [0; 4];
+        assert_eq!(last.read(&mut buf, None).await.unwrap(), 4);
+        assert_eq!(&buf, b"then");
+        drop(last);
+        // The second version still has a reader but no older blocks.
+        assert!(futures_lite::future::poll_once(&mut wait).await.is_some());
+        assert!(!state.older_download());
+        current.close().await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_stays_a_root_even_if_the_full_drive_cannot_wait() {
+        let blocks = FaultBlockStore {
+            fault_code: ErrorCode::Enospc,
+            ..FaultBlockStore::new()
+        };
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            snapshot_options(),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/doc", b"old").await.unwrap();
+        let held = fs.open("/doc", "r", 0).await.unwrap();
+        held.pin_read_version().await.unwrap().unwrap();
+        fs.write_file("/doc", b"cur").await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let scans = Arc::new(AtomicUsize::new(0));
+        let count = scans.clone();
+        let budget = blocks.puts_before_failure.clone();
+        fs.start_block_reuse(rx, move |_, _, live| {
+            let round = count.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(live.len(), if round < 2 { 2 } else { 1 });
+            if round == 2 {
+                budget.store(1, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .unwrap();
+        tx.try_send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while scans.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await
+            }
+        })
+        .await
+        .unwrap();
+        assert!(fs.inner.state.download_closed.get().is_none());
+        blocks.puts_before_failure.store(0, Ordering::SeqCst);
+        let refused = tokio::time::timeout(Duration::from_secs(2), fs.write_file("/doc", b"new"))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, ErrorCode::Enospc);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert!(fs.inner.state.download_closed.get().is_some());
+        let mut buf = [0; 3];
+        assert_eq!(held.read(&mut buf, None).await.unwrap(), 3);
+        assert_eq!(&buf, b"old");
+        held.close().await.unwrap();
+        fs.write_file("/doc", b"new").await.unwrap();
+        assert_eq!(scans.load(Ordering::SeqCst), 3);
+        assert_eq!(fs.read_file("/doc").await.unwrap(), b"new");
+        fs.shutdown().await.unwrap();
+        assert!(tx.is_closed());
     }
 
     #[tokio::test]
