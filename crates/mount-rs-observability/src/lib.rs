@@ -644,6 +644,13 @@ impl std::fmt::Debug for InstrumentedDriver {
 }
 
 impl InstrumentedDriver {
+    fn wrap_handle(&self, inner: Arc<dyn FileHandle>) -> Arc<dyn FileHandle> {
+        Arc::new(InstrumentedFileHandle {
+            inner,
+            telemetry: self.telemetry.clone(),
+        })
+    }
+
     pub fn new<D>(driver: D, telemetry: Telemetry) -> Self
     where
         D: FsDriver + 'static,
@@ -734,10 +741,7 @@ impl FsDriver for InstrumentedDriver {
         Ok(match result {
             mount_rs_core::GuardedMutationResult::Opened { handle, identity } => {
                 mount_rs_core::GuardedMutationResult::Opened {
-                    handle: Arc::new(InstrumentedFileHandle {
-                        inner: handle,
-                        telemetry: self.telemetry.clone(),
-                    }),
+                    handle: self.wrap_handle(handle),
                     identity,
                 }
             }
@@ -881,12 +885,7 @@ impl FsDriver for InstrumentedDriver {
                 self.inner.open_lookup_read(path, expected),
             )
             .await?;
-        Ok(handle.map(|inner| {
-            Arc::new(InstrumentedFileHandle {
-                inner,
-                telemetry: self.telemetry.clone(),
-            }) as Arc<dyn FileHandle>
-        }))
+        Ok(handle.map(|inner| self.wrap_handle(inner)))
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
@@ -899,10 +898,28 @@ impl FsDriver for InstrumentedDriver {
                 self.inner.open(path, flags, mode),
             )
             .await?;
-        Ok(Arc::new(InstrumentedFileHandle {
-            inner: result,
-            telemetry: self.telemetry.clone(),
-        }))
+        Ok(self.wrap_handle(result))
+    }
+
+    async fn try_open_with_create_owner(
+        &self,
+        path: &str,
+        flags: mount_rs_core::OpenFlags,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        let handle = self
+            .telemetry
+            .observe_fs(
+                "core",
+                "try_open_with_create_owner",
+                Some(path),
+                self.inner
+                    .try_open_with_create_owner(path, flags, mode, uid, gid),
+            )
+            .await?;
+        Ok(handle.map(|inner| self.wrap_handle(inner)))
     }
 
     async fn open_flags(
@@ -920,10 +937,7 @@ impl FsDriver for InstrumentedDriver {
                 self.inner.open_flags(path, flags, mode),
             )
             .await?;
-        Ok(Arc::new(InstrumentedFileHandle {
-            inner: result,
-            telemetry: self.telemetry.clone(),
-        }))
+        Ok(self.wrap_handle(result))
     }
 
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
@@ -2104,6 +2118,30 @@ mod tests {
         assert_eq!(telemetry.snapshot().bytes_written, 5);
         assert_eq!(telemetry.snapshot().errors, 0);
         assert!(telemetry.snapshot().operations >= 2);
+    }
+
+    #[tokio::test]
+    async fn instrumented_driver_preserves_create_ownership_and_counts_writes() {
+        let telemetry = Telemetry::new(TelemetryConfig::enabled("create-test"));
+        let driver = InstrumentedDriver::new(MemoryFs::empty(), telemetry.clone());
+        let flags = mount_rs_core::OpenFlags::parse("wx", "/owned").unwrap();
+        let handle = driver
+            .try_open_with_create_owner("/owned", flags, 0o600, 31, 32)
+            .await
+            .unwrap()
+            .unwrap();
+        handle.write(b"hello", Some(0)).await.unwrap();
+        handle.close().await.unwrap();
+        let stat = driver.stat("/owned").await.unwrap();
+        assert_eq!((stat.uid, stat.gid, stat.size), (31, 32, 5));
+        assert_eq!(telemetry.snapshot().bytes_written, 5);
+        assert!(
+            driver
+                .try_open_with_create_owner("/owned", flags, 0o666, 1, 2)
+                .await
+                .is_err()
+        );
+        assert_eq!(telemetry.snapshot().errors, 1);
     }
 
     #[tokio::test]

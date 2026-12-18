@@ -409,6 +409,10 @@ impl FsDriver for NoMknodDriver {
         self.inner.open(path, flags, mode).await
     }
 
+    async fn lchown(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
+        self.inner.lchown(path, uid, gid).await
+    }
+
     async fn mknod(&self, _path: &str, _mode: u32, _dev: u64) -> Result<()> {
         Err(FsError::enosys("mknod"))
     }
@@ -1437,6 +1441,64 @@ async fn directory_and_symlink_mutations_through_frames() {
     request(&mut session, 11, 1, b"new\0").await;
     assert!(fs.lstat("/new").await.is_err());
     assert!(session.inodes.require_path(link).is_err());
+}
+
+#[tokio::test]
+async fn create_still_sets_ownership_when_only_open_and_lchown_are_available() {
+    let fs = Arc::new(MemoryFs::empty());
+    let mut session = FuseSession::new(Arc::new(NoMknodDriver { inner: fs.clone() }));
+    negotiate(&mut session).await;
+    let mut body = vec![0; 16];
+    body[..4].copy_from_slice(&0o1302u32.to_le_bytes());
+    body[4..8].copy_from_slice(&0o600u32.to_le_bytes());
+    body.extend(b"legacy\0");
+    let reply = session
+        .handle(&frame_with_credentials(35, 1, &body, 21, 22))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(errno(&reply), 0);
+    let stat = fs.stat("/legacy").await.unwrap();
+    assert_eq!((stat.uid, stat.gid), (21, 22));
+    let node = number(&reply, 16);
+    let handle = number(&reply, 144);
+    request(&mut session, 18, node, &release_body(handle)).await;
+    assert_eq!(session.open_handles(), 0);
+}
+
+#[tokio::test]
+async fn create_only_installs_credentials_on_a_new_file() {
+    let fs = Arc::new(MemoryFs::empty());
+    let mut session = FuseSession::new(fs.clone());
+    negotiate(&mut session).await;
+    let mut body = vec![0; 16];
+    body[4..8].copy_from_slice(&0o640u32.to_le_bytes());
+    body.extend(b"owned\0");
+    // The current name can already exist by the time CREATE is handled.
+    // A nonexclusive open must not chown it. Exclusive errors are final.
+    for (flags, uid, gid, expected) in [
+        (0o302u32, 41, 51, 0),
+        (0o302, 42, 52, -17),
+        (0o102, 43, 53, 0),
+        (0o1102, 44, 54, 0),
+        (0o2, 45, 55, 0),
+    ] {
+        body[..4].copy_from_slice(&flags.to_le_bytes());
+        let reply = session
+            .handle(&frame_with_credentials(35, 1, &body, uid, gid))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(errno(&reply), expected);
+        if expected == 0 {
+            let inode = number(&reply, 16);
+            let handle = number(&reply, 144);
+            request(&mut session, 18, inode, &release_body(handle)).await;
+        }
+        assert_eq!(session.open_handles(), 0);
+        let stat = fs.stat("/owned").await.unwrap();
+        assert_eq!((stat.uid, stat.gid, stat.mode & 0o777), (41, 51, 0o640));
+    }
 }
 
 #[tokio::test]

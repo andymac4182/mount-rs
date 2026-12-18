@@ -303,6 +303,39 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
+    async fn local_journal_reopens_with_the_owner_from_create() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("volume");
+        let options = SplitOptions::local_journal(&path, "owner", 4096, None)
+            .with_paired_checkpoints()
+            .unwrap();
+        let runtime = SplitRuntimeOptions::default();
+        let fs = Filesystem::split_with_runtime(options.clone(), runtime)
+            .await
+            .unwrap();
+        let flags = OpenFlags::parse("wx+", "/doc").unwrap();
+        let file = fs
+            .driver()
+            .try_open_with_create_owner("/doc", flags, 0o600, 301, 302)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(file.write(b"abc", Some(0)).await.unwrap(), 3);
+        file.close().await.unwrap();
+        drop(file);
+        fs.shutdown().await.unwrap();
+        drop(fs);
+        let fs = Filesystem::split_with_runtime(options, runtime)
+            .await
+            .unwrap();
+        let stat = fs.driver().stat("/doc").await.unwrap();
+        assert_eq!((stat.uid, stat.gid, stat.mode & 0o777), (301, 302, 0o600));
+        assert_eq!(fs.driver().read_file("/doc").await.unwrap(), b"abc");
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
     async fn local_journal_can_reopen_with_a_cold_cache() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("volume");

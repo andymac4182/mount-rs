@@ -225,8 +225,22 @@ impl<S: StateStore> PersistedFs<S> {
         Ok(())
     }
 
-    fn open_needs_persist(flags: OpenFlags) -> bool {
-        flags.create || flags.truncate
+    async fn finish_open(
+        &self,
+        inner: Arc<dyn FileHandle>,
+        flags: OpenFlags,
+    ) -> Result<Arc<dyn FileHandle>>
+    where
+        S: 'static,
+    {
+        if flags.create || flags.truncate {
+            self.persist().await?;
+        }
+        Ok(Arc::new(PersistedHandle {
+            inner,
+            filesystem: self.clone(),
+            save_on_close: true,
+        }))
     }
 }
 
@@ -373,14 +387,25 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
         let parsed = OpenFlags::parse(flags, path)?;
         let handle = self.core.open(path, flags, mode).await?;
-        if Self::open_needs_persist(parsed) {
-            self.persist().await?;
-        }
-        Ok(Arc::new(PersistedHandle {
-            inner: handle,
-            filesystem: self.clone(),
-            save_on_close: true,
-        }))
+        self.finish_open(handle, parsed).await
+    }
+
+    async fn try_open_with_create_owner(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        let Some(handle) = self
+            .core
+            .try_open_with_create_owner(path, flags, mode, uid, gid)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.finish_open(handle, flags).await.map(Some)
     }
 
     async fn open_flags(
@@ -390,14 +415,7 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
         mode: u32,
     ) -> Result<Arc<dyn FileHandle>> {
         let handle = self.core.open_flags(path, flags, mode).await?;
-        if Self::open_needs_persist(flags) {
-            self.persist().await?;
-        }
-        Ok(Arc::new(PersistedHandle {
-            inner: handle,
-            filesystem: self.clone(),
-            save_on_close: true,
-        }))
+        self.finish_open(handle, flags).await
     }
 
     /// The core replaces the file in one step and each saved snapshot is a
@@ -1124,6 +1142,55 @@ mod tests {
         let restored = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
         assert_eq!(read_file(&restored, "/file"), b"new");
         assert_eq!(block_on(restored.content_tag("/file")).unwrap(), current);
+    }
+
+    #[test]
+    fn one_snapshot_persists_creation_with_ownership_and_open_errors_are_final() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            let flags = OpenFlags::parse("wx+", "/new").unwrap();
+            let before = store.save_calls();
+            let handle = fs
+                .try_open_with_create_owner("/new", flags, 0o600, 14, 15)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(store.save_calls(), before + 1);
+            let restored = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            let stat = restored.stat("/new").await.unwrap();
+            assert_eq!((stat.uid, stat.gid, stat.mode & 0o777), (14, 15, 0o600));
+            let error = fs
+                .try_open_with_create_owner("/new", flags, 0o666, 91, 92)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::Eexist);
+            assert_eq!(store.save_calls(), before + 1);
+            handle.close().await.unwrap();
+            assert_eq!(store.save_calls(), before + 2);
+            store.fail_next_save();
+            let error = fs
+                .try_open_with_create_owner("/failure", flags, 0o600, 31, 32)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::Eio);
+            assert_eq!(store.save_calls(), before + 3);
+            let restored = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            assert_eq!(
+                restored.stat("/failure").await.unwrap_err().code,
+                ErrorCode::Enoent
+            );
+            // As with ordinary open, the live mutation can be covered by
+            // a later save. It must already carry the requested owner.
+            assert_eq!(fs.health().unwrap_err().code, ErrorCode::Eio);
+            fs.syncfs().await.unwrap();
+            fs.health().unwrap();
+            let restored = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            let stat = restored.stat("/failure").await.unwrap();
+            assert_eq!((stat.uid, stat.gid), (31, 32));
+        });
     }
 
     #[test]

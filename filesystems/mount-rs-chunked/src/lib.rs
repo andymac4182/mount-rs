@@ -6272,6 +6272,7 @@ where
         flags: OpenFlags,
         mode: u32,
         guard: Option<(&PathGuard, &str, ObservedEntry)>,
+        create_owner: Option<(u32, u32)>,
     ) -> Result<(Arc<dyn FileHandle>, PathIdentity)> {
         let mut trace = RequestTrace::new("chunked", "open");
         trace.stage(
@@ -6407,13 +6408,22 @@ where
                     .checked_add(1)
                     .ok_or_else(|| error_with_path(ErrorCode::Eoverflow, "open", &entry.path))?;
                 let mode = S_IFREG | (mode & !namespace.umask & 0o7777);
+                let (uid, gid) = create_owner.unwrap_or((u32::MAX, u32::MAX));
                 namespace.nodes.insert(
                     inode,
                     new_file_node(
                         inode,
                         mode,
-                        namespace.default_uid,
-                        namespace.default_gid,
+                        if uid == u32::MAX {
+                            namespace.default_uid
+                        } else {
+                            uid
+                        },
+                        if gid == u32::MAX {
+                            namespace.default_gid
+                        } else {
+                            gid
+                        },
                         FileLayout {
                             chunker: namespace.default_chunker.clone(),
                             extents: Vec::new(),
@@ -7603,7 +7613,7 @@ where
             } => {
                 let path = guarded_child_path(&parent, &name, "open")?;
                 let (handle, identity) = self
-                    .open_flags_inner(&path, flags, mode, Some((&parent, &name, observed)))
+                    .open_flags_inner(&path, flags, mode, Some((&parent, &name, observed)), None)
                     .await?;
                 Ok(GuardedMutationResult::Opened { handle, identity })
             }
@@ -7959,13 +7969,29 @@ where
         self.open_flags(path, parsed, mode).await
     }
 
+    async fn try_open_with_create_owner(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        if !flags.create || !self.lock_free_reads() || self.inner.options.writeback {
+            return Ok(None);
+        }
+        self.open_flags_inner(path, flags, mode, None, Some((uid, gid)))
+            .await
+            .map(|(handle, _)| Some(handle))
+    }
+
     async fn open_flags(
         &self,
         path: &str,
         flags: OpenFlags,
         mode: u32,
     ) -> Result<Arc<dyn FileHandle>> {
-        self.open_flags_inner(path, flags, mode, None)
+        self.open_flags_inner(path, flags, mode, None, None)
             .await
             .map(|(handle, _)| handle)
     }
@@ -14567,6 +14593,80 @@ mod tests {
             blocks.fail_flush.store(false, Ordering::SeqCst);
             let _ = block_on(filesystem.shutdown());
         }
+    }
+
+    #[test]
+    fn open_sets_the_owner_in_the_creation_revision_only() {
+        block_on(async {
+            let metadata = MemoryMetadataStore::new();
+            let fs = ChunkedFs::open(
+                metadata.clone(),
+                MemoryBlockStore::new(),
+                options("create-owner").with_atime_policy(AtimePolicy::NoAtime),
+            )
+            .await
+            .unwrap();
+            let before = metadata.load().await.unwrap().revision;
+            let path = "/new";
+            let flags = OpenFlags::parse("wx+", path).unwrap();
+            let file = fs
+                .try_open_with_create_owner(path, flags, 0o600, 31, 42)
+                .await
+                .unwrap()
+                .unwrap();
+            let first = metadata.load().await.unwrap();
+            assert_eq!(first.revision, before + 1);
+            let stat = file.stat().await.unwrap();
+            assert_eq!((stat.uid, stat.gid), (31, 42));
+            let ns = first.namespace.unwrap();
+            let persisted = &ns.nodes.get(&stat.ino).unwrap().stats;
+            assert_eq!((persisted.uid, persisted.gid), (31, 42));
+            assert_eq!(file.write(b"data", Some(0)).await.unwrap(), 4);
+            file.close().await.unwrap();
+
+            let current = metadata.load().await.unwrap().revision;
+            let err = fs
+                .try_open_with_create_owner(path, flags, 0o777, 51, 62)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(err.code, ErrorCode::Eexist);
+            assert!(
+                fs.try_open_with_create_owner(path, OpenFlags::READ_ONLY, 0, 51, 62)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let append = OpenFlags::parse("a", path).unwrap();
+            let handle = fs
+                .try_open_with_create_owner(path, append, 0o777, 51, 62)
+                .await
+                .unwrap()
+                .unwrap();
+            handle.close().await.unwrap();
+            assert_eq!(metadata.load().await.unwrap().revision, current);
+            assert_eq!(fs.read_file(path).await.unwrap(), b"data");
+            let truncate = OpenFlags::parse("w", path).unwrap();
+            let handle = fs
+                .try_open_with_create_owner(path, truncate, 0o777, 51, 62)
+                .await
+                .unwrap()
+                .unwrap();
+            let reopened = handle.stat().await.unwrap();
+            assert_eq!((reopened.uid, reopened.gid, reopened.size), (31, 42, 0));
+            handle.close().await.unwrap();
+            assert_eq!(metadata.load().await.unwrap().revision, current + 1);
+
+            let other = fs
+                .try_open_with_create_owner("/other", flags, 0o600, u32::MAX, 77)
+                .await
+                .unwrap()
+                .unwrap();
+            let stat = other.stat().await.unwrap();
+            assert_eq!((stat.uid, stat.gid), (ns.default_uid, 77));
+            other.close().await.unwrap();
+            fs.shutdown().await.unwrap();
+        });
     }
 
     #[test]

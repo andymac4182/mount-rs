@@ -73,10 +73,19 @@ of the free space the mount reports, capped at 1 GiB. Check actual RAM
 and disk capacity too. For example, a driver reporting 4 GiB free gets
 three 512 MiB files per round. Allow for copies, metadata and retained
 blocks. Run a single driver at a time with `--drivers NAME` if necessary.
-Check each trial's `stdout.log` and `stderr.log`. The command fails if a
-target is unsupported or either read or write fails the cross-check.
-Investigate a failure before comparing rates on that target. Passing
-covers this sequential I/O pattern alone.
+The launcher exits nonzero if either direction fails or the target is
+unsupported. When upstream returns exit 5, `selfcheck.csv` keeps both rows,
+including the read or write that passed. `selfcheck_exit` is 5 on **both**
+rows. Check the per-operation verdict, the interval for the PRISM/fio
+ratio (`ratio_low` and `ratio_high`) and the writeback error count. A row
+marked `inconclusive` can indicate wide variation even on local disk.
+Inspect `stdout.log` for samples in execution order and `stderr.log` for
+setup and teardown problems. A missing row is never a pass.
+
+Use both directions with exit 0 before comparing rates on that target.
+Passing covers this sequential I/O pattern alone. GNU dd reads and writes
+zero-filled data in this check. A backend that represents zeros as sparse
+ranges may do less storage work than with the other tools.
 
 The [upstream agents-per-node plan](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/examples/plans/agents-per-node.yaml)
 calls for a calibration on local disk. Set the per-agent iteration limit
@@ -204,8 +213,17 @@ Open `$lab/session-report/index.html` locally. Keep the dashboard and
 wall times and latencies in nanoseconds. For startup, compare the maximum
 latency, which is the last agent to finish. For steady work compare median
 rates across repetitions and inspect the p50 and p99 at the same agent
-count. Check individual runs for stalls and errors. Never merge percentiles
-by averaging them.
+count. PRISM uses the [lower median](https://github.com/facebookresearch/prism/blob/1a215e48b5092d0e1ac73c8ac3369fcd17ffa37a/src/prism_bench/summary.py#L822)
+for each metric. For four valid runs it selects the second smallest
+value. Use three or five repeats to avoid that ambiguity. The reported
+p99 across repeats is a median of run p99s. Inspect every run for stalls
+and errors.
+
+Keep the per-rank files and agent subdirectories beside their records.
+The report uses these files to break down step time. For a session,
+`agent_cost.part_cost_ms` shows how much time each part of a step adds
+relative to the local control. Check `search`, `edit` and `note` before
+attributing a slow step to a file read or write.
 
 A coordination test can report `status=ok` even if a property that PRISM
 does not assume for a given mount failed. The launcher also checks the
@@ -488,6 +506,71 @@ The new journal build also passed the 75 two-process and 15 four-process
 coordination trials across all five targets. It had no violations in
 3,264 one-reader and 57,937 three-reader replacement checks on the four
 FUSE drivers. These counts include the final read by each reader.
+
+## Publishing file ownership at creation
+
+With commit `895206ea`, a FUSE create request could open an existing file
+and then change its owner to the caller. A regression test reproduced the
+problem with the original uid and gid of 41 and 51 changing to 43 and 53.
+The [updated CREATE path](../transports/mount-rs-fuse/README.md)
+applies the owner when allocating a new file on memory, persisted memory
+and exclusive, non-delegated split stores without writeback. Existing
+files retain their owner even on truncate. Other drivers can still require
+a separate ownership change by name.
+
+On a fresh journal mount we repeated [the sync probe](benchmarks/prism-create-sync.csv)
+with that commit and the new CREATE path. For 20 empty file creates this
+removed 20 metadata syncs, bringing the total from 81 to 61. Both trials
+included one checkpoint. For 20 replacements the total went from 140 to
+120. Reads stayed at 40, explicit fsync with read and close at 80 and
+overwrites at 80. The probe ran without concurrent writers.
+
+To time the same change, we ran the 32-writer probe separately with
+the same build pair and fresh mounts. The [four-reader](benchmarks/prism-own-busy.csv)
+and [write-only](benchmarks/prism-own-solo.csv) journal tests each ran
+six alternating pairs, 1,024 replacements per trial. The shorter
+[memory and SQLite tests](benchmarks/prism-own-sqlite.csv) ran four pairs
+of 256 replacements each. These tables use the midpoint of the two
+central observations for even counts. These are measurements from
+`bench-fuse-replace.py`. The PRISM dashboards use their own summary rule.
+
+| Target | Readers | Replacements/s | p99 (ms) | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| journal | 4 | 332.0 → 345.5 | 148.8 → 145.9 | 5/6 |
+| ext4 | 4 | 15,796 → 14,183 | 4.8 → 7.7 | 1/6 |
+| journal | 0 | 354.1 → 477.8 | 180.1 → 103.9 | 6/6 |
+| ext4 | 0 | 16,220 → 14,749 | 8.8 → 8.7 | 2/6 |
+| memory | 0 | 4,299 → 4,246 | 9.0 → 9.1 | 0/4 |
+| SQLite | 0 | 140.1 → 155.7 | 265.7 → 248.0 | 3/4 |
+
+The journal p99 fell in five of six write-only pairs and four of six
+pairs with readers. Readers saw 35,699 complete versions on the old
+journal build and 36,299 on the new build, with no missing, stale or
+partial reads. The unchanged ext4 control slowed down in most pairs.
+Compare the two builds within this test. Absolute rates varied between
+test sessions even on the same binary.
+
+The new build passed all 75 two-process and 15 four-process coordination
+trials. The four FUSE targets returned complete files on all 3,228
+one-reader and 49,156 three-reader replacement checks. PRISM marked
+nine of the 90 phases as degraded for timing. We used these trials only
+for the consistency checks.
+
+The memory build lost all four short pairs. We checked that result
+again at two longer durations. At [2,048 replacements per trial](benchmarks/prism-own-memory.csv)
+its median fell from 4,931 to 4,160/s and it won 3 of 10 pairs. At
+[8,192 per trial](benchmarks/prism-own-large.csv) it ran at 4,033/s
+against 4,045/s and won 5 of 12. Its p99 there fell from 14.1 to
+10.9 ms. Ext4 in the same test ran at 16,187 and 16,369/s. The
+ownership change fixes correctness on this driver. We saw no consistent
+memory throughput gain.
+
+In [four more pairs with allocation counters enabled](benchmarks/prism-owner-allocations.csv),
+the journal server requested 14.68 → 13.18 MB for 256 replacements.
+Allocation and reallocation calls fell from about 90,247 to 82,750.
+The sampled live peak stayed near 1.44 MB. The memory drive requested
+3.56 → 3.43 MB, with a peak near 1.25 MB on both builds. The total
+requested over a trial includes buffers that have already been freed.
 
 ## Testing a shared filesystem
 

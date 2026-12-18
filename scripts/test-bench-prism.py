@@ -1,5 +1,8 @@
 """Offline checks for the PRISM launcher. No PRISM install or mount required."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import csv
+import io
 import json
 from pathlib import Path
 import runpy
@@ -43,7 +46,9 @@ class PrismTests(unittest.TestCase):
             log = root / "stdout.log"
             checks = [
                 dict(name=name, verdict="pass", rel_diff_fio=0.01, rel_diff_dd=0.03,
-                     writeback_errors=[]) for name in ("read", "write")
+                     file_size=4096, interval=[0.98, 1.05], writeback_errors=[],
+                     samples={tool: [42] * 12 for tool in ("prism", "fio", "dd")})
+                for name in ("read", "write")
             ]
             report = dict(target=str(root), rounds=12, file_size=4096, verdict="pass", checks=checks)
             log.write_text(json.dumps(report))
@@ -55,11 +60,45 @@ class PrismTests(unittest.TestCase):
                 dict(verdict="inconclusive"), dict(target="/other"), dict(rounds=1),
                 dict(checks=checks[:1]), dict(checks=[checks[0], checks[0]]),
                 dict(checks=[checks[0], {**checks[1], "writeback_errors": ["EIO"]}]),
+                dict(checks=[checks[0], {**checks[1], "file_size": 8192}]),
+                dict(checks=[checks[0], {**checks[1], "samples": {**checks[1]["samples"], "fio": []}}]),
             ]:
                 with self.subTest(bad=bad):
                     log.write_text(json.dumps({**report, **bad}))
                     with self.assertRaises(ValueError):
                         BENCH["selfcheck"]("local", root, root, 60, 1)
+
+    def test_selfcheck_keeps_partial_success_but_still_exits_nonzero(self):
+        for verdict in ("inconclusive", "out_of_band"):
+            def run(command, output, timeout):
+                checks = [
+                    dict(name=name, verdict=status, rel_diff_fio=diff, rel_diff_dd=0.25,
+                         file_size=4096, interval=interval, writeback_errors=[],
+                         samples={tool: [42] * 12 for tool in ("prism", "fio", "dd")})
+                    for name, status, diff, interval in [
+                        ("read", "pass", 0.04, [0.9, 1.07]),
+                        ("write", verdict, 0.17, [0.70, 1.2 if verdict == "inconclusive" else 0.84]),
+                    ]
+                ]
+                payload = {"error": {"kind": "selfcheck_" + verdict, "details": checks}}
+                (output / "stdout.log").write_text(json.dumps(payload))
+                return 5
+
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "results"
+                argv = ["bench", "--profile", "selfcheck", "--drivers", "local", "--out", str(out)]
+                with (
+                    patch("sys.platform", "linux"), patch("sys.argv", argv),
+                    patch.dict(BENCH["main"].__globals__, run_command=run),
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors,
+                ):
+                    self.assertEqual(BENCH["main"](), 1)
+                self.assertIn("PRISM selfcheck exit 5", errors.getvalue())
+                with (out / "selfcheck.csv").open() as stream:
+                    read, write = csv.DictReader(stream)
+                self.assertEqual([read["verdict"], write["verdict"]], ["pass", verdict])
+                self.assertEqual([read["selfcheck_exit"], write["selfcheck_exit"]], ["5", "5"])
+                self.assertEqual(float(write["ratio_low"]), 0.7)
 
     def test_upstream_phase_and_null_percentile(self):
         row, = self.rows()

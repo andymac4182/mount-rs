@@ -480,6 +480,17 @@ impl MemoryFs {
         rdev: u64,
         target: Option<String>,
     ) -> Result<u64> {
+        Self::create_node_owned(state, mode, rdev, target, None)
+    }
+
+    fn create_node_owned(
+        state: &mut MemoryState,
+        mode: u32,
+        rdev: u64,
+        target: Option<String>,
+        create_owner: Option<(u32, u32)>,
+    ) -> Result<u64> {
+        let (uid, gid) = create_owner.unwrap_or((u32::MAX, u32::MAX));
         let timestamp = now_ms();
         let ino = state.next_ino;
         state.next_ino = state.next_ino.checked_add(1).ok_or_else(|| {
@@ -492,8 +503,8 @@ impl MemoryFs {
             mode,
             nlink: 1,
             opens: 0,
-            uid: state.uid,
-            gid: state.gid,
+            uid: if uid == u32::MAX { state.uid } else { uid },
+            gid: if gid == u32::MAX { state.gid } else { gid },
             rdev,
             atime_ms: timestamp,
             mtime_ms: timestamp,
@@ -813,6 +824,7 @@ impl MemoryFs {
         normalized: &str,
         parsed: OpenFlags,
         mode: u32,
+        create_owner: Option<(u32, u32)>,
     ) -> Result<u64> {
         if !parsed.has_valid_truncate_access() {
             return Err(FsError::new(ErrorCode::Einval)
@@ -863,7 +875,13 @@ impl MemoryFs {
                     .with_syscall("open")
                     .with_path(entry.path));
             }
-            let node = Self::create_node(state, S_IFREG | (mode & !umask & 0o7777), 0, None)?;
+            let node = Self::create_node_owned(
+                state,
+                S_IFREG | (mode & !umask & 0o7777),
+                0,
+                None,
+                create_owner,
+            )?;
             Self::link_entry(state, &entry, node)?;
             node
         };
@@ -876,6 +894,7 @@ impl MemoryFs {
         path: &str,
         parsed: OpenFlags,
         mode: u32,
+        create_owner: Option<(u32, u32)>,
     ) -> Result<(Arc<dyn FileHandle>, PathIdentity)> {
         let normalized = normalize_path(path);
         // Fail before a create or truncate can change the live namespace.
@@ -885,7 +904,7 @@ impl MemoryFs {
                 .with_syscall("open")
                 .with_path(&normalized)
         })?;
-        let node = Self::prepare_open(state, &normalized, parsed, mode)?;
+        let node = Self::prepare_open(state, &normalized, parsed, mode, create_owner)?;
         state.next_fd = next;
         state.nodes.get_mut(&node).expect("opened inode").opens += 1;
         let handle = Arc::new(MemoryHandle {
@@ -1486,7 +1505,7 @@ impl FsDriver for MemoryFs {
                     None
                 };
                 let (handle, identity) =
-                    self.open_flags_locked(&mut state, &entry.path, flags, mode)?;
+                    self.open_flags_locked(&mut state, &entry.path, flags, mode, None)?;
                 if let Some(touch) = parent_touch {
                     Self::apply_touch(&mut state, entry.parent, touch);
                 }
@@ -1803,6 +1822,22 @@ impl FsDriver for MemoryFs {
         self.open_flags(&normalized, parsed, mode).await
     }
 
+    async fn try_open_with_create_owner(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        if !flags.create {
+            return Ok(None);
+        }
+        let mut state = self.lock()?;
+        self.open_flags_locked(&mut state, path, flags, mode, Some((uid, gid)))
+            .map(|(handle, _)| Some(handle))
+    }
+
     async fn open_flags(
         &self,
         path: &str,
@@ -1810,7 +1845,7 @@ impl FsDriver for MemoryFs {
         mode: u32,
     ) -> Result<Arc<dyn FileHandle>> {
         let mut state = self.lock()?;
-        self.open_flags_locked(&mut state, path, parsed, mode)
+        self.open_flags_locked(&mut state, path, parsed, mode, None)
             .map(|(handle, _identity)| handle)
     }
 
@@ -1841,7 +1876,7 @@ impl FsDriver for MemoryFs {
             append: false,
             exclusive: false,
         };
-        let inode = Self::prepare_open(&mut state, &normalized, flags, 0o666)?;
+        let inode = Self::prepare_open(&mut state, &normalized, flags, 0o666, None)?;
         let node = state
             .nodes
             .get_mut(&inode)

@@ -463,6 +463,23 @@ pub trait FsDriver: Send + Sync {
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>>;
 
+    /// Optionally open a file and assign ownership as part of its creation.
+    /// The caller must supply trusted IDs. A component of `u32::MAX` keeps
+    /// the default. Apply the IDs only to a newly created inode. An existing
+    /// file retains its owner, even on truncate. All other open semantics
+    /// match [`Self::open_flags`]. Return `None` without side effects if
+    /// unsupported. Errors are final and must not trigger a second open.
+    async fn try_open_with_create_owner(
+        &self,
+        _path: &str,
+        _flags: crate::OpenFlags,
+        _mode: u32,
+        _uid: u32,
+        _gid: u32,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        Ok(None)
+    }
+
     /// Open using decoded flags. Transports decode their own flag namespace.
     async fn open_flags(
         &self,

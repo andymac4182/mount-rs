@@ -65,6 +65,14 @@ pub fn watch_driver(driver: Arc<dyn FsDriver>, options: WatchOptions) -> Watched
 }
 
 impl WatchedDriver {
+    fn wrap_handle(&self, path: &str, inner: Arc<dyn FileHandle>) -> Arc<dyn FileHandle> {
+        Arc::new(WatchedHandle {
+            inner,
+            path: path.to_owned(),
+            options: self.options.clone(),
+        })
+    }
+
     fn emit(&self, operation: &str, subject: &str, note: &str) {
         emit_line(&self.options, operation, subject, note);
     }
@@ -436,13 +444,7 @@ impl FsDriver for WatchedDriver {
                 self.inner.open_lookup_read(path, expected),
             )
             .await?;
-        Ok(handle.map(|inner| {
-            Arc::new(WatchedHandle {
-                inner,
-                path: path.to_owned(),
-                options: self.options.clone(),
-            }) as Arc<dyn FileHandle>
-        }))
+        Ok(handle.map(|inner| self.wrap_handle(path, inner)))
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
@@ -456,11 +458,27 @@ impl FsDriver for WatchedDriver {
                 self.inner.open(path, flags, mode),
             )
             .await?;
-        Ok(Arc::new(WatchedHandle {
-            inner: handle,
-            path: path.to_owned(),
-            options: self.options.clone(),
-        }))
+        Ok(self.wrap_handle(path, handle))
+    }
+
+    async fn try_open_with_create_owner(
+        &self,
+        path: &str,
+        flags: OpenFlags,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Option<Arc<dyn FileHandle>>> {
+        let handle = self
+            .watched(
+                "try_open",
+                path.to_owned(),
+                flag_text(flags),
+                self.inner
+                    .try_open_with_create_owner(path, flags, mode, uid, gid),
+            )
+            .await?;
+        Ok(handle.map(|inner| self.wrap_handle(path, inner)))
     }
 
     async fn open_flags(
@@ -477,11 +495,7 @@ impl FsDriver for WatchedDriver {
                 self.inner.open_flags(path, flags, mode),
             )
             .await?;
-        Ok(Arc::new(WatchedHandle {
-            inner: handle,
-            path: path.to_owned(),
-            options: self.options.clone(),
-        }))
+        Ok(self.wrap_handle(path, handle))
     }
 
     async fn mkdir(&self, path: &str, options: MkdirOptions) -> Result<Option<String>> {
@@ -726,7 +740,27 @@ mod tests {
         pinned.read(&mut bytes, Some(0)).await.unwrap();
         assert_eq!(&bytes, b"hello");
         pinned.close().await.unwrap();
+        let flags = OpenFlags::parse("wx", "/owned").unwrap();
+        let created = driver
+            .try_open_with_create_owner("/owned", flags, 0o600, 31, 32)
+            .await
+            .unwrap()
+            .unwrap();
+        created.write(b"abc", Some(0)).await.unwrap();
+        created.close().await.unwrap();
+        let stats = driver.stat("/owned").await.unwrap();
+        assert_eq!((stats.uid, stats.gid, stats.size), (31, 32, 3));
         let lines = lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("try_open") && line.contains("/owned"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("write") && line.contains("/owned"))
+        );
         assert!(lines.iter().any(|line| line.contains("read")));
         assert!(lines.iter().any(|line| line.contains("open")));
         assert!(lines.iter().any(|line| line.contains("write")));

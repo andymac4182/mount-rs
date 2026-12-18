@@ -1279,8 +1279,29 @@ impl FuseSession {
                         .ok_or_else(|| FsError::new(ErrorCode::Einval))?,
                 )?;
                 let path = self.child(r.header.nodeid, name)?;
-                let handle = self.driver.open_flags(&path, flags, mode).await?;
-                let mut body = match self.created_entry(&path, &r.header).await {
+                // Publish the caller's ownership with a new inode when
+                // supported. A separate lchown needs another commit and
+                // can target a different inode if the name was replaced.
+                let created = if flags.create {
+                    self.driver
+                        .try_open_with_create_owner(&path, flags, mode, r.header.uid, r.header.gid)
+                        .await?
+                } else {
+                    None
+                };
+                let (handle, entry) = match created {
+                    Some(handle) => (handle, self.entry(&path).await),
+                    None => {
+                        let handle = self.driver.open_flags(&path, flags, mode).await?;
+                        let entry = if flags.create {
+                            self.created_entry(&path, &r.header).await
+                        } else {
+                            self.entry(&path).await
+                        };
+                        (handle, entry)
+                    }
+                };
+                let mut body = match entry {
                     Ok(body) => body,
                     Err(error) => {
                         let _ = handle.close().await;

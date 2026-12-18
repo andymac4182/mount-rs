@@ -147,22 +147,36 @@ def selfcheck(driver, target, output, timeout, trial):
         raise ValueError("missing FUSE mount before selfcheck")
     command = [sys.executable, "-m", "prism_bench", "selfcheck", "--target", str(target), "--json"]
     result = run_command(command, output, timeout)
-    if result:
-        raise RuntimeError(f"PRISM selfcheck exit {result}. See {output / 'stderr.log'}")
+    # With --json, upstream emits complete comparisons on stdout even for
+    # exit 5. Preserve both directions for diagnosis and fail the run below.
+    if result not in (0, 5):
+        raise RuntimeError(f"PRISM selfcheck exit {result}. See {output}")
     report = json.loads((output / "stdout.log").read_text())
-    checks = report["checks"]
+    if result:
+        error = report.get("error", {})
+        if error.get("kind") not in ("selfcheck_inconclusive", "selfcheck_out_of_band"):
+            raise RuntimeError(f"unexpected selfcheck failure. See {output}")
+        checks = error["details"]
+    else:
+        if Path(report["target"]) != target or report["verdict"] != "pass" or report["rounds"] != 12:
+            raise ValueError(f"incomplete or failed selfcheck in {output}")
+        checks = report["checks"]
     if (
         (driver != "local" and not target.is_mount())
-        or Path(report["target"]) != target or report["verdict"] != "pass"
-        or report["rounds"] != 12 or report["file_size"] <= 0
         or sorted(c["name"] for c in checks) != ["read", "write"]
-        or any(c["verdict"] != "pass" or c["writeback_errors"] for c in checks)
+        or checks[0]["file_size"] <= 0 or checks[1]["file_size"] != checks[0]["file_size"]
+        or any(len(c["samples"][tool]) != 12 for c in checks for tool in ("prism", "fio", "dd"))
+        or (not result and (
+            report["file_size"] != checks[0]["file_size"]
+            or any(c["verdict"] != "pass" or c["writeback_errors"] for c in checks)
+        ))
     ):
         raise ValueError(f"incomplete or failed selfcheck in {output}")
     return [
-        dict(driver=driver, trial=trial, operation=c["name"], file_size=report["file_size"],
-             rounds=report["rounds"], verdict=c["verdict"], rel_diff_fio=c["rel_diff_fio"],
-             rel_diff_dd=c["rel_diff_dd"])
+        dict(driver=driver, trial=trial, operation=c["name"], file_size=c["file_size"],
+             rounds=12, verdict=c["verdict"], rel_diff_fio=c["rel_diff_fio"],
+             rel_diff_dd=c["rel_diff_dd"], ratio_low=c["interval"][0], ratio_high=c["interval"][1],
+             writeback_errors=len(c["writeback_errors"]), selfcheck_exit=result)
         for c in checks
     ]
 
@@ -390,6 +404,10 @@ def main():
             finally:
                 if job:
                     records.extend(output.glob(f"{scenario}-*.json"))
+            if scenario == "selfcheck" and rows[0]["selfcheck_exit"]:
+                print(f"FAILED {label} PRISM selfcheck exit {rows[0]['selfcheck_exit']}. See {output}",
+                      file=sys.stderr, flush=True)
+                failures += 1
             for row in rows:
                 if writer is None:
                     writer = csv.DictWriter(stream, fieldnames=list(row))

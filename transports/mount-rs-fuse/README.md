@@ -80,6 +80,19 @@ negotiate or receive them.
 `FORGET` and `BATCH_FORGET` remain bookkeeping paths, while
 `NOTIFY_REPLY` is ignored without a reply.
 
+With the create flag set, `CREATE` first asks
+`FsDriver::try_open_with_create_owner` to publish the caller's uid and gid
+when allocating the inode. Memory, snapshot-backed memory and exclusive
+split storage without delegation or writeback support this operation.
+An open or truncate of an existing file preserves its owner on these
+drivers. The CLI and telemetry wrappers forward this operation.
+
+Returning `Ok(None)` means the driver made no changes. In that case the
+session uses `open_flags` and a separate `lchown` by name. This fallback
+cannot make ownership atomic with creation. An error from the combined
+operation ends the request. The session never retries it as an ordinary
+open. Without the create flag, the session never changes ownership.
+
 Plain `RENAME2` requests (`flags = 0`) use the same rename implementation.
 Flagged exchange/whiteout variants are rejected with `ENOSYS` without mutating
 the namespace because the core driver does not expose those semantics.
