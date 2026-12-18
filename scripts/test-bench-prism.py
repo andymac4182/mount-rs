@@ -53,10 +53,80 @@ class PositionalWriteTests(unittest.TestCase):
                 WRITES["exercise"](Path(tmp), 2, 3, True, False)
             self.assertEqual(path.read_bytes(), b"keep")
 
+    def test_recovery_requires_all_acknowledgements_and_no_torn_pages(self):
+        verify = runpy.run_path(str(Path(__file__).with_name("check-fuse-recovery.py")))["verify"]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            WRITES["exercise"](target, 3, 4, False, False)
+            a, b, c = (target / f"file-{i}" for i in range(3))
+            c.write_bytes(c.read_bytes()[:-4096])
+            self.assertEqual(verify(target, 3, 3, {0}),
+                             dict(acknowledged=10, interrupted=2, recovered_without_reply=1))
+            with self.assertRaisesRegex(ValueError, "bad final page"):
+                verify(target, 3, 3, {0, 2})
+            original = b.read_bytes()
+            for broken in (original[:-1], original + b"!", original[:-4096] + a.read_bytes()[-4096:]):
+                b.write_bytes(broken)
+                with self.assertRaisesRegex(ValueError, "bad final page"):
+                    verify(target, 3, 3, {0})
+            b.write_bytes(original)
+            c.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "wrong acknowledged page"):
+                verify(target, 3, 3, {0})
+            (target / "extra").touch()
+            with self.assertRaisesRegex(ValueError, "unexpected directory"):
+                verify(target, 3, 3, {0})
+
+    def test_failed_mount_cleanup_matches_only_the_exact_fuse_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp).resolve()
+            target = parent / "gone dev\\n\t\n"
+            name = os.fsencode(parent).replace(b" ", b"\\040") + b"/gone\\040dev\\134n\\011\\012"
+            line = b"41 31 0:1 / " + name + b" rw - fuse.mount-rs mount-rs rw\n"
+            self.assertTrue(BENCH["attached_fuse"](target, [line]))
+            self.assertFalse(BENCH["attached_fuse"](parent / "gone", [line]))
+            self.assertFalse(BENCH["attached_fuse"](target, [line.replace(b"fuse.mount-rs", b"ext4")]))
+            with self.assertRaisesRegex(ValueError, "requires retained journal"):
+                with BENCH["mount_session"](None, "local", parent, parent, crash_lease_ms=1000):
+                    self.fail("unexpected mount")
+
     def test_every_write_can_have_a_barrier(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(os, "fsync") as sync:
             WRITES["exercise"](Path(tmp), 3, 4, False, True)
             self.assertEqual(sync.call_count, 3 * 4 + 3)
+
+    def test_allocation_windows_exclude_open_close_and_verification(self):
+        from contextlib import contextmanager
+
+        script = Path(__file__).with_name("bench-fuse-allocations.py")
+        sample_writes = runpy.run_path(str(script))["sample_writes"]
+        original = os.pwrite
+        windows = []
+
+        @contextmanager
+        def count_writes(gate, output, reports, operation, count):
+            active = root / operation
+            files = list(active.iterdir())
+            self.assertTrue(files)
+            self.assertTrue(all(f.stat().st_size == 0 for f in files))
+            writes = []
+
+            def record(fd, data, offset):
+                writes.append((fd, offset))
+                return original(fd, data, offset)
+
+            with patch.object(os, "pwrite", record), patch.object(os, "fsync") as sync, \
+                    patch.object(Path, "open", side_effect=AssertionError("unexpected open")):
+                yield
+                self.assertEqual(len(set(writes)), count)
+                sync.assert_not_called()
+            self.assertTrue(all(f.stat().st_size == 2 * WRITES["PAGE"] for f in files))
+            windows.append((operation, count))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sample_writes.__globals__, sample=count_writes):
+            root = Path(tmp)
+            sample_writes(root, None, None, [], 2)
+        self.assertEqual(windows, [("pwrite1", 2), ("pwrite8", 16), ("pwrite32", 64)])
 
     def test_reopen_verification_uses_fresh_mount_and_owned_backing(self):
         from contextlib import contextmanager
@@ -537,6 +607,26 @@ class PrismTests(unittest.TestCase):
         self.record["phases"][0]["exhausted_ranks"] = 1
         with self.assertRaisesRegex(ValueError, "exhausted"):
             rows()
+
+    def test_profiles_reject_unused_load_controls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "unused"
+            for profile in BENCH["PROFILES"]:
+                for option, value, supports in [
+                    ("--agents", "32", ("session", "tools")),
+                    ("--seconds", "60", ("session", "tools", "sqlite")),
+                    ("--iterations", "30000", ("session",)),
+                ]:
+                    if profile in supports:
+                        continue
+                    args = ["bench", "--drivers", "local", "--out", str(out), "--profile", profile, option, value]
+                    with (
+                        self.subTest(profile=profile, option=option), patch("sys.platform", "linux"),
+                        patch("sys.argv", args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc,
+                    ):
+                        BENCH["main"]()
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertFalse(out.exists())
 
     def test_sqlite_cli_rejects_ignored_parameters(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -126,6 +126,11 @@ PY
     --drivers local memory journal --profile checks --repeat 3
 ```
 
+Use `--agents` for session and tools, and `--ranks` for SQLite and Git.
+Only session accepts `--iterations`. The `--seconds` option sets the timed
+phase for session, tools and SQLite. Other profiles use fixed amounts
+of work and reject these controls.
+
 Start with `--agents 1` to size each run. At 32 agents the session job
 creates 32,000 workspace files plus the seed tree on a single mount. Journal
 metadata can outgrow the compact format and switch to ordinary checkpoints.
@@ -1389,6 +1394,23 @@ varied between runs. These results support the reduction in allocations
 and the read reliability fix. They give no clear evidence of faster
 file replacement.
 
+In [ten more pairs with four readers](benchmarks/prism-replies-recheck.csv),
+we checked 163,840 journal replacements and 951,568 complete reads.
+The new build again queued no reads. This time it ran faster in eight
+pairs, and p99 was lower in seven. Median throughput rose from 289 to
+333/s and p99 fell from 324 to 243 ms. The median paired change in p99
+was −22.9%, the opposite direction from the first series. Combining
+all the elapsed time per build gives just 261 versus 266 replacements/s.
+The identical ext4 control also varied, from 10,971 to 9,736/s and
+10.6 to 11.7 ms at p99. The inconsistent results leave the effect on
+tail latency unresolved.
+
+Both journal builds averaged 31.94 replacements in flight at the median
+trial. Open and rename again accounted for about 49% each of the time
+spent across all writers, including waiting. Writing the 4 KiB payload
+accounted for only 1.2%. Grouping writes on open descriptors has little
+room to improve this case.
+
 ### Repeating the allocation checks
 
 To measure allocations separately, compile the
@@ -1509,6 +1531,293 @@ In the 32-writer sync test the receiver grouped 6,092 of 6,144 writes.
 On the shared file it grouped zero of 9,216. The shared-file medians
 moved in a favorable direction, but the pair counts show no consistent
 improvement.
+
+### Interrupting the server during a burst
+
+Use the [recovery check](../scripts/check-fuse-recovery.py) on Linux as
+an unprivileged user. It starts a new journal server and uses a new
+private directory for each trial. It sends `SIGKILL` only to the child
+it started. Allow about ten seconds per trial for the lease alone.
+
+```sh
+"$py" scripts/check-fuse-recovery.py --binary "$binary" \
+    --writers 32 --steps 64 --after 1 4 8 11 16 20 --out "$lab/recovery"
+cat "$lab/recovery/recovery.jsonl"
+```
+
+Each writer writes 64 distinct pages to its own file without a separate
+`fsync` or close. After a barrier, each attempts one more page. The
+numbers after `--after` set the reply count that triggers the kill in
+each trial. Other successful replies can still arrive, and those count
+as acknowledged too. The check fails if every reply succeeds. It
+requires at least one interruption in each trial.
+
+The first owner has an eight-second lease. The check waits nine seconds
+after the child exits, then opens the same storage on a new mount with a
+different owner. It checks every file, length, page number and writer ID.
+A missing reply can leave the last page either absent or completely
+written. Any other content or a lost acknowledged page fails the check.
+This tests process termination on a running kernel. Power loss and loss
+of the backing device are outside the test.
+
+[Six interruptions per build](benchmarks/prism-write-recovery.csv)
+verified 12,367 acknowledged pages on `776a64768119` and 12,371 on
+`736211015eae`. These builds used immediate and grouped worker
+submission respectively. Of 222 interrupted writes, none left a
+partial page or additional data in these trials. Applications should
+still treat a lost reply as an unknown outcome.
+
+### Allocation cost of sharing a commit
+
+The allocation probe accepts `--write-steps N`. It runs one, eight and
+32 threads in turn, each writing N new 4 KiB pages on one open file.
+It starts the counter after all files are open and stops before the
+final syncs, closes and reads. The mount still holds the earlier files
+from the other tests. This matters for the memory driver's peak.
+
+```sh
+"$py" scripts/bench-fuse-allocations.py --binary "$build/release/examples/http_allocations" \
+    --baseline "$old_meter" --drivers memory journal --repeat 6 --pages \
+    --stream-passes 24 --prism --write-steps 64 --out "$lab/alloc-write"
+```
+
+[Six pairs](benchmarks/prism-write-allocations.csv) compared instrumented
+versions of the two servers in the open-file test. Divide the median
+allocation calls and requested bytes by `count` in each window.
+`peak_live` measures the peak for the whole server in that window.
+This excludes the kernel, client and memory the allocator keeps after
+a free. The two allocation builds have SHA-256 prefixes `d0ac6815212d`
+and `319f0112618b`.
+
+| Target | Writers | Calls/write before → after | Bytes/write before → after | Peak live MiB before → after |
+| --- | ---: | ---: | ---: | ---: |
+| journal | 1 | 50.47 → 49.47 | 87,658 → 87,666 | 2.71 → 2.77 |
+| journal | 8 | 50.95 → 43.82 | 81,669 → 81,930 | 2.74 → 3.27 |
+| journal | 32 | 61.19 → 51.37 | 113,538 → 112,898 | 2.96 → 3.83 |
+| memory | 32 | 2.11 → 1.39 | 8,184 → 8,726 | 27.63 → 27.71 |
+
+With 32 writers, the journal used 16% fewer allocation calls but
+requested nearly as many bytes. More block writes were live together.
+The new receiver also holds reusable payload buffers. At eight writers
+the requested bytes increased slightly. The memory driver used fewer
+calls and requested 6.6% more bytes.
+
+### Reusing the reconstructed block
+
+A write into one fixed-size chunk may preserve bytes to the left,
+right or both. The chunked driver builds the complete block in a scratch
+buffer. The journal queue and cache used to allocate another copy. The
+[write path](../filesystems/mount-rs-chunked/src/lib.rs) now passes the
+existing allocation to stores that support shared blocks. The cache and
+queue keep the same size checks. Fully overwritten chunks still borrow
+the caller's bytes, and a zero-filled block leaves a hole. Validating
+a fixed-size layout also avoids constructing a new chunker and a copy
+of its settings.
+
+[Another six pairs](benchmarks/prism-write-reuse.csv) used the same
+command, with `319f0112618b` as the baseline and `2bdd58a41126` as
+the new allocation build. Both group independent writes. The table
+shows medians of the journal windows. Percentages are medians of the
+six paired changes in bytes per write.
+
+| Writers | Calls/write before → after | Bytes/write before → after | Fewer bytes | Peak live MiB before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 49.47 → 43.59 | 87,666 → 52,590 | 40.0% | 2.77 → 2.77 |
+| 8 | 44.07 → 37.88 | 81,957 → 46,852 | 42.8% | 3.30 → 2.91 |
+| 32 | 51.26 → 45.37 | 112,858 → 77,803 | 31.1% | 3.92 → 3.53 |
+
+All six 32-writer pairs used fewer calls, fewer bytes and less peak
+live memory. Peak live bytes still exceeded the earlier serial build
+in the first experiment. Each writer grows its file by 64 pages, with
+16 pages per chunk. Of every 16 writes, the last 15 rebuild a partial
+chunk. Avoiding those copies alone saves an average of 34,560 bytes
+per write. The 32-writer memory control changed by less than 0.2% in
+requested bytes in each pair. On the journal, repeatedly overwriting
+an entire 4 KiB file saved four calls and 396 bytes per operation.
+
+### Checking elapsed time after sharing blocks
+
+These [open-file tests](#writing-through-open-files) ran without the
+allocation counter. Both builds grouped writes. The baseline was
+`776a64768119` and the version sharing the scratch buffer was
+`c5ceca98042f`. Each pair ran in alternating order on fresh journal
+mounts. Steps count 4 KiB writes per writer. The sync rows used private
+files and an extra `fsync` after every write. Every page was verified
+again after remounting.
+
+| Files | Writers | Steps | Writes/s before → after | p99 ms before → after | Higher rate | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| private | 1 | [128](benchmarks/prism-reuse-private.csv) | 1,319 → 1,345 | 4.7 → 3.9 | 4/6 | 4/6 |
+| private | 8 | [128](benchmarks/prism-reuse-private.csv) | 2,837 → 2,711 | 9.7 → 9.4 | 2/6 | 2/6 |
+| private | 32 | [128](benchmarks/prism-reuse-private.csv) | 3,698 → 2,935 | 39.1 → 80.9 | 1/6 | 2/6 |
+| shared | 32 | [48](benchmarks/prism-reuse-shared.csv) | 864 → 848 | 136.2 → 103.8 | 4/6 | 4/6 |
+| sync each | 8 | [32](benchmarks/prism-reuse-barrier.csv) | 2,358 → 2,174 | 9.6 → 32.0 | 3/6 | 2/6 |
+| sync each | 32 | [32](benchmarks/prism-reuse-barrier.csv) | 2,901 → 2,305 | 52.9 → 75.9 | 1/6 | 3/6 |
+| private | 1 | [512](benchmarks/prism-reuse-single.csv) | 1,160 → 1,206 | 4.5 → 3.1 | 4/8 | 6/8 |
+| private | 32 | [256](benchmarks/prism-reuse-long.csv) | 3,902 → 3,803 | 23.3 → 38.7 | 2/8 | 1/8 |
+| private | 8 | [512](benchmarks/prism-reuse-through.csv) | 3,305 → 3,258 | 8.1 → 10.5 | 3/4 | 3/4 |
+| private | 32 | [512](benchmarks/prism-reuse-through.csv) | 4,097 → 4,633 | 27.2 → 22.2 | 3/4 | 2/4 |
+
+At 32 writers, the 128-step and 256-step tests often ran more slowly
+with sharing. At 256 steps the median paired change was −5.9% in rate
+and +83.7% in p99. The 512-step tests reversed the throughput result
+in three of four pairs. Fewer bytes allocated did not reliably give a
+faster write or a shorter wait.
+
+We also [sampled the server](benchmarks/prism-reuse-barriers.csv) on
+the same guest, this time checking pages before unmount only. In three
+pairs we traced just `fsync` and `fdatasync` from worker startup through
+worker exit, excluding the final explicit sync and close. For 2,048 writes on 32 files, median sync
+counts on the block pack went from 558 to 511 and on the metadata log
+from 528 to 498. The traces slow down the server and can affect grouping.
+Both builds often needed more than one sync of each file for eight writes.
+
+In eight pairs of 12,288 writes without tracing, median minor page faults
+fell from 119,438 to 48,837. Both versions wrote about 449 MiB according
+to the server's `/proc/PID/io`. Median throughput fell from 2,223 to
+2,059 writes/s and p99 rose from 94 to 112 ms. Guest-wide I/O pressure
+varied substantially. Those counters include other tasks and cannot
+attribute any particular pause to the journal.
+
+### Starting the journal worker after polling ready writes
+
+Even in a group of eight FUSE writes, the first block reaching an
+idle journal could start a worker before the second write ran.
+The [journal queue](../providers/mount-rs-journal/src/blocks.rs) can
+now collect the blocks that are ready during the same call to
+[`poll`](../src/storage/write_group.rs). At the end of that call it
+posts the worker, including when some writers still need a read or
+a lock to make progress. Neither a timer nor a minimum batch size
+delays the first write. The queue keeps its existing page limit.
+Responses still depend on completing both the block write and the
+metadata commit. A cancelled first waiter cannot strand the rest of
+the queue.
+
+[Open-file results](benchmarks/prism-wave-steps.csv) compare two
+baselines with a candidate that shares the block and defers the
+worker until the end of the poll (`736211015eae`). The grouped
+baseline (`776a64768119`) has the previous copy and immediate
+submission. The sharing baseline (`c5ceca98042f`) already shares
+the block. Its comparison isolates the effect of deferring submission.
+Each series used fresh mounts, reversed order on even trials and
+verified every page again after remounting. In total 498,176 pages
+matched. The last two columns count pairs won by the candidate.
+
+| Baseline | Files | Writers | Steps | Writes/s before → after | p99 ms before → after | Higher rate | Lower p99 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| grouped | private | 1 | 128 | 808 → 877 | 4.5 → 3.1 | 4/6 | 4/6 |
+| grouped | private | 8 | 128 | 2,029 → 2,139 | 11.6 → 10.2 | 3/6 | 4/6 |
+| grouped | private | 32 | 128 | 3,181 → 3,617 | 28.8 → 20.8 | 4/6 | 3/6 |
+| grouped | sync each | 8 | 32 | 2,149 → 2,329 | 5.9 → 6.7 | 4/6 | 2/6 |
+| grouped | sync each | 32 | 32 | 1,930 → 2,263 | 37.3 → 30.4 | 4/6 | 4/6 |
+| grouped | private | 32 | 256 | 3,379 → 4,463 | 31.9 → 21.8 | 6/8 | 7/8 |
+| grouped | shared | 32 | 48 | 641 → 528 | 159.1 → 307.3 | 4/6 | 3/6 |
+| grouped | private | 1 | 512 | 623 → 734 | 7.3 → 5.8 | 4/8 | 4/8 |
+| grouped | private | 8 | 512 | 2,065 → 1,837 | 32.7 → 68.2 | 3/4 | 2/4 |
+| grouped | private | 32 | 512 | 1,995 → 3,080 | 101.2 → 91.0 | 4/4 | 3/4 |
+| sharing | private | 32 | 256 | 1,107 → 1,497 | 136.0 → 103.3 | 4/6 | 4/6 |
+
+At 32 writers and 256 steps, median paired changes were +33.6% in
+throughput and −36.4% in p99 against the grouped baseline. With the
+same block sharing in both builds they were +19.0% and −11.7%.
+Compare within each pair. The VM host also ran other work, including
+a build during part of the shared-file control. Across the two series,
+the absolute rates differed more than the change under test. For the
+shared file, the server grouped zero of 9,216 candidate writes. The
+single-writer and eight-writer cases show no consistent latency win.
+
+We [traced syncs](benchmarks/prism-wave-barriers.csv) again, four pairs
+of 2,048 writes each on private files. Relative to the grouped baseline,
+median sync counts on the block pack fell from 544.5 to 471.5 and on
+the metadata log from 525 to 465. Both counts exceed the 256 syncs
+per backing file needed if every group held eight writes. In eight
+untraced pairs of 12,288 writes the median server CPU time fell from
+3.56 to 3.03 seconds and minor faults from 88,930 to 48,875. The two
+versions still wrote about 448 MiB each. These counters cover the
+write interval before the explicit final sync, with readback before
+unmount only.
+
+[Six allocation pairs](benchmarks/prism-wave-bytes.csv) per baseline
+used the same 64-step protocol as above. For 32 writers the candidate
+(`b5a70231f787`) used 44.01 calls and 77,710 requested bytes per
+write, down from 51.09 calls and 112,863 bytes on the grouped
+baseline (`319f0112618b`). Median peak live memory fell from 3.90
+to 3.64 MiB. Against the sharing baseline (`2bdd58a41126`), calls
+per write fell from 45.05 to 43.88 with a change of only −0.1% in
+requested bytes. A single writer requested 177 more bytes per write
+in this implementation. Allocation counts and timings come from
+separate builds.
+
+### Verifying which writes can share the worker
+
+A release build on macOS exposed an early submission in the preceding
+prototype. With a single-thread Tokio runtime, the comparison between
+a wake handle and its clone returned false on all 500 calls. As documented for
+[`Waker::will_wake`](https://doc.rust-lang.org/std/task/struct.Waker.html#method.will_wake),
+a negative result is possible for two handles to the same task. Here
+the data pointer stayed the same and the function table changed.
+
+The queue now compares the identity of the borrowed poll context. It
+never dereferences the stored address or keeps it across a suspension.
+This also keeps a new context that reuses the wake handle out of the
+group. A busy worker can still process newly queued writes on its next
+turn. A single write on an idle queue can start immediately.
+
+The [two journal tests](../providers/mount-rs-journal/src/blocks.rs)
+exercise cancellation of the first waiter and failure of an entire
+group. The original macOS build failed 14 of 120 repetitions. Thirteen
+times the worker had already taken at least one write. Once a write
+completed before the injected failure. After the change both tests passed
+in all 300 repetitions with the journal package alone and another
+300 with the same combination of packages as the original failure.
+
+### When a reader and an unmount overlap
+
+To run the five opt-in kernel tests in parallel, use an isolated Linux
+host with GNU dd and the FUSE prerequisites from the quick start. A
+process blocked in a kernel request can outlive a test runner timeout.
+
+```sh
+MOUNT_RS_RUN_NATIVE_FUSE=1 ./scripts/cargo-shared test --release --locked \
+    -p mount-rs-fuse --test native_mount -- --ignored --test-threads=5
+./scripts/cargo-shared test --release --locked -p mount-rs-fuse --lib \
+    fork_between_unregister_and_close -- --ignored
+```
+
+Two different failures showed up after the read workload finished or
+the backend stopped.
+
+* In one run all 64 readers and the concurrent stat loop got the right
+  answers, but the session reported a transport error. Linux can
+  [drop the waiter for a reply](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/dev.c#L1887-L1899)
+  before the unmount helper returns. In a diagnostic build we paused
+  for 5 ms before replying to RELEASE after the last of 8,192 direct
+  reads. In 4 of 30 runs the daemon reported ENOENT on a successful
+  close reply after the mount had disappeared. Repeating with the fix
+  exercised that race 37 times in 200 runs. All 200 passed.
+  [The session](../transports/mount-rs-fuse/src/mount.rs) now recognizes
+  that reply and [ENODEV on device read](https://man7.org/linux/man-pages/man4/fuse.4.html)
+  during unmount. Failed closes, flushes, data replies and errors on
+  active mounts keep their previous error handling.
+* When a test injected a backend panic, a reader and four children
+  remained in `request_wait_answer` after the timeout. A child can
+  inherit both a file on a mount and the device that must answer its
+  flush. An early fix closed registered devices in the child, but a
+  fork can happen between unregistering a device and closing it.
+  Holding that interval open in the second test above reproduced the
+  inherited descriptor 25 times in 25 attempts. The
+  [child process helper](../transports/mount-rs-fuse/README.md#starting-child-processes-with-active-linux-mounts)
+  now also checks the child's actual descriptors through procfs.
+  All 300 repeats closed the device before exec and kept an explicitly
+  inherited descriptor open. This checks the inheritance window
+  directly. We could not trace each child of the original stalled
+  process to that window.
+
+With both fixes, the five kernel tests passed 100 times with one to
+five test threads. Then 200 groups of three simultaneous test processes
+passed another 3,000 cases, including 4,915,200 direct reads. Neither
+series left a FUSE connection in the guest. This exercises teardown on
+one host. It does not measure how many active mounts a host can serve.
 
 ## Testing a shared filesystem
 

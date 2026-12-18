@@ -113,8 +113,33 @@ def stop(proc):
             proc.wait()
 
 
+def attached_fuse(target, mountinfo):
+    # stat(2) can fail with ENOTCONN after the daemon dies. Check the
+    # kernel mount table without touching the disconnected mountpoint.
+    name = os.fsencode(target.parent.resolve() / target.name)
+    for byte in (b"\\", b" ", b"\t", b"\n"):
+        name = name.replace(byte, b"\\%03o" % byte[0])
+    for line in mountinfo:
+        mount, _, fs = line.partition(b" - ")
+        fields = mount.split()
+        if len(fields) >= 5 and fields[4] == name and fs.split():
+            return fs.split()[0].split(b".")[0] in (b"fuse", b"fuseblk")
+    return False
+
+
 @contextmanager
 def mounted(binary, driver, scratch, output, *, env=None, backing=None):
+    with mount_session(binary, driver, scratch, output, env=env, backing=backing) as (target, _):
+        yield target
+
+
+@contextmanager
+def mount_session(binary, driver, scratch, output, *, env=None, backing=None, crash_lease_ms=None):
+    """Only the explicit journal recovery check expects a killed server."""
+    if crash_lease_ms is not None and (
+        driver != "journal" or backing is None or crash_lease_ms < 1000
+    ):
+        raise ValueError("a crash check requires retained journal storage and a lease")
     # A caller checking a restart can retain storage separately from
     # the mountpoint. Cleanup below only owns the fresh work directory.
     if backing is not None and driver not in ("journal", "sqlite"):
@@ -128,7 +153,10 @@ def mounted(binary, driver, scratch, output, *, env=None, backing=None):
         if driver != "local":
             path = output / "mount.json"
             root = work if backing is None else backing
-            path.write_text(json.dumps(config(driver, root, target), indent=2) + "\n")
+            spec = config(driver, root, target)
+            if crash_lease_ms is not None:
+                spec["driver"]["storage"].update(lease_ttl_ms=crash_lease_ms, owner="before-crash")
+            path.write_text(json.dumps(spec, indent=2) + "\n")
             with (output / "mount.log").open("xb") as log:
                 proc = subprocess.Popen(
                     [binary, "mount", "--config", path], stdout=log, stderr=log,
@@ -139,16 +167,22 @@ def mounted(binary, driver, scratch, output, *, env=None, backing=None):
                 if proc.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError(f"FUSE did not mount. See {output / 'mount.log'}")
                 time.sleep(0.05)
-        yield target
+        yield target, proc
     finally:
         if proc is not None:
             stop(proc)
-            if target.is_mount():
+            if proc.returncode and sys.platform == "linux":
+                with open("/proc/self/mountinfo", "rb") as table:
+                    attached = attached_fuse(target, table)
+            else:
+                attached = target.is_mount()
+            if attached:
                 subprocess.run(["fusermount3", "-u", target], check=True, timeout=15)
             # A failed rmdir preserves the directory for inspection.
             target.rmdir()
         shutil.rmtree(work)
-        if proc is not None and proc.returncode != 0:
+        expected = 0 if crash_lease_ms is None else -signal.SIGKILL
+        if proc is not None and proc.returncode != expected:
             raise RuntimeError(f"mount-rs exited {proc.returncode}. See {output / 'mount.log'}")
 
 
@@ -455,7 +489,7 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, default="smoke")
     parser.add_argument("--native-plan", action="store_true",
                         help="expand a PRISM plan, run its jobs in order and generate the upstream report")
-    parser.add_argument("--agents", type=positive, nargs="+", default=[1], help="agents per rank in session and tools")
+    parser.add_argument("--agents", type=positive, nargs="+", help="agents per rank in session and tools (default 1)")
     parser.add_argument("--seconds", type=positive,
                         help="steady phase duration. Defaults to 60 for session and tools, fixed work for sqlite")
     parser.add_argument("--ranks", type=positive, nargs="+", help="processes in sqlite or git (default 1)")
@@ -468,7 +502,7 @@ def main():
     parser.add_argument("--sqlite-mode", choices=SQLITE_MODES,
                         help="client database sharing and journal mode (default private-wal)")
     parser.add_argument("--transactions", type=positive, help="commits per sqlite rank (default 200)")
-    parser.add_argument("--iterations", type=positive, default=30000, help="step limit per agent in session")
+    parser.add_argument("--iterations", type=positive, help="step limit per agent in session (default 30000)")
     parser.add_argument("--think-scale", type=float, choices=[0.0, 0.1], default=None,
                         help="tools only. Use 0 for back-to-back calls or 0.1 for scaled pauses (default)")
     parser.add_argument("--repeat", type=positive, default=1)
@@ -476,7 +510,16 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("PRISM requires Linux mount information")
-    if len(set(args.drivers)) != len(args.drivers) or len(set(args.agents)) != len(args.agents):
+    if args.agents and args.profile not in ("session", "tools"):
+        if args.profile in ("sqlite", "git"):
+            parser.error(f"use --ranks for {args.profile}")
+        parser.error("--agents applies only to session and tools")
+    if args.seconds and args.profile not in ("session", "tools", "sqlite"):
+        parser.error("--seconds applies only to session, tools and sqlite")
+    if args.iterations and args.profile != "session":
+        parser.error("--iterations applies only to session")
+    agents = args.agents or [1]
+    if len(set(args.drivers)) != len(args.drivers) or len(set(agents)) != len(agents):
         parser.error("specify each driver and agent count only once")
     if args.profile != "sqlite" and (args.sqlite_mode or args.transactions):
         parser.error("--sqlite-mode and --transactions apply only to sqlite")
@@ -491,8 +534,6 @@ def main():
         parser.error("--ranks applies only to sqlite and git")
     if args.ranks and len(set(args.ranks)) != len(args.ranks):
         parser.error("specify each rank count only once")
-    if args.profile in ("sqlite", "git") and args.agents != [1]:
-        parser.error(f"use --ranks for {args.profile}")
     if args.native_plan and args.profile == "selfcheck":
         parser.error("run selfcheck separately before the plan")
     if args.think_scale is not None and args.profile != "tools":
@@ -512,7 +553,7 @@ def main():
             manifest["binary_sha256"] = h.hexdigest()
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     seconds = args.seconds if args.profile == "sqlite" else args.seconds or 60
-    groups = list(jobs(args.profile, args.agents, seconds, args.iterations,
+    groups = list(jobs(args.profile, agents, seconds, args.iterations or 30000,
                        args.think_scale if args.think_scale is not None else 0.1,
                        ranks=args.ranks or [1], sqlite_mode=args.sqlite_mode or "private-wal",
                        transactions=args.transactions or 200, git=git))

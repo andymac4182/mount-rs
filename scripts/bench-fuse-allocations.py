@@ -83,7 +83,21 @@ def sample_pages(target, gate, output, reports, passes):
                     raise RuntimeError("unexpected data after the last chunk")
 
 
-def exercise(target, gate, driver, output, trial, smoke, pages, passes):
+def sample_writes(target, gate, output, reports, steps):
+    """Compare allocation cost per 4 KiB write at fixed file sizes."""
+    issue = runpy.run_path(str(SCRIPTS / "bench-fuse-writes.py"))["exercise"]
+    for writers in (1, 8, 32):
+        operation = f"pwrite{writers}"
+        root = target / operation
+        root.mkdir()
+        count = writers * steps
+        window = sample(gate, output, reports, operation, count)
+        row = issue(root, writers, steps, shared=False, sync_each=False, window=window)
+        if row["writes"] != count:
+            raise RuntimeError(f"incomplete write count at {writers} writers")
+
+
+def exercise(target, gate, driver, output, trial, smoke, pages, passes, write_steps=None):
     reports = []
     doc = target / "doc"
     data = bytes(range(256)) * 16
@@ -118,6 +132,8 @@ def exercise(target, gate, driver, output, trial, smoke, pages, passes):
         raise RuntimeError("unexpected change to the first file")
     if pages:
         sample_pages(target, gate, output, reports, passes)
+    if write_steps is not None:
+        sample_writes(target, gate, output, reports, write_steps)
     return reports
 
 
@@ -128,6 +144,8 @@ def main():
     parser.add_argument("--drivers", nargs="+", choices=("memory", "journal"), default=["memory", "journal"])
     parser.add_argument("--repeat", type=MOUNT["positive"], default=4)
     parser.add_argument("--out", type=Path, required=True, help="new private output directory")
+    parser.add_argument("--write-steps", type=MOUNT["positive"],
+                        help="also count N writes per open file with 1, 8 and 32 writers", metavar="N")
     parser.add_argument("--pages", action="store_true", help="also count directory scans and a 16 MiB read")
     parser.add_argument("--stream-passes", type=MOUNT["positive"],
                         help="read and verify the same 16 MiB file this many times with --pages (default 1)")
@@ -161,7 +179,7 @@ def main():
                             if not gate.is_socket():
                                 raise RuntimeError("use the http_allocations example on both sides")
                             rows = exercise(target, gate, driver, output, trial, args.prism,
-                                            args.pages, args.stream_passes or 1)
+                                            args.pages, args.stream_passes or 1, args.write_steps)
                     for report in rows:
                         row = dict(trial=trial, driver=driver, build=name, **report)
                         if writer is None:

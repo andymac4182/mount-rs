@@ -2,7 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import csv
 import json
 import os
@@ -39,7 +39,7 @@ def verify(target, writers, steps, shared):
                 raise ValueError(f"trailing bytes in file {index}")
 
 
-def exercise(target, writers, steps, shared, sync_each):
+def exercise(target, writers, steps, shared, sync_each, *, window=None):
     """Each writer owns one descriptor, and each operation has a different offset."""
     start = []
     ready = threading.Barrier(writers, action=lambda: start.append(time.monotonic_ns()), timeout=30)
@@ -65,9 +65,12 @@ def exercise(target, writers, steps, shared, sync_each):
             path = target / f"file-{0 if shared else i}"
             mode = "r+b" if shared and i else "xb"
             files.append(opened.enter_context(path.open(mode, buffering=0)))
-        with ThreadPoolExecutor(max_workers=writers) as pool:
-            futures = [pool.submit(run, i, f.fileno()) for i, f in enumerate(files)]
-            results = [task.result() for task in futures]
+        # An optional server allocation window surrounds only the worker
+        # phase. It starts after the last open and ends before any close.
+        with window if window is not None else nullcontext():
+            with ThreadPoolExecutor(max_workers=writers) as pool:
+                futures = [pool.submit(run, i, f.fileno()) for i, f in enumerate(files)]
+                results = [task.result() for task in futures]
         # Flush and close outside the timed phase. A failed sync, close or
         # readback invalidates the trial, including its throughput.
         for f in files:
