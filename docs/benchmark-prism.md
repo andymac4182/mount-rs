@@ -414,6 +414,100 @@ SWE-smith mini-swe-agent-plus trajectories and the pauses from OpenHands
 Feedback. Upstream lists the MIT license and the revision for each source.
 `agent.tools` uses synthetic content and executes real tools on it.
 
+## Checking concurrent reads
+
+We saw `disk I/O error` during a read-only check after a 32-writer
+`swarm.sqlite` phase. That run failed validation. The original run did
+not capture a kernel trace, so its cause remains unconfirmed.
+
+[The read probe](../scripts/bench-fuse-reads.py) isolates the read path.
+Each reader gets a private database containing 200 rows with distinct
+payloads. SQLite closes and checkpoints it on local disk. The probe
+copies the resulting image to a new file and calls `fsync`. Before each
+round readers ask Linux to discard their file's cached pages with
+`POSIX_FADV_DONTNEED`, then wait at a barrier. Cache eviction is advisory.
+
+```sh
+"$py" scripts/bench-fuse-reads.py --binary "$binary" --out "$lab/blocks" \
+    --driver journal --mode pread --readers 96 --cycles 6
+"$py" scripts/bench-fuse-reads.py --binary "$binary" --out "$lab/db" \
+    --driver journal --mode immutable --readers 32 --cycles 16
+"$py" scripts/bench-fuse-reads.py --binary "$binary" --out "$lab/ro-wal" \
+    --driver journal --mode wal --readers 64 --cycles 10
+```
+
+Use `--driver memory` to remove journal I/O and `--driver local` to
+bypass FUSE. `pread` checks every 4 KiB block and EOF. `immutable` and
+`wal` use SQLite in read-only mode and check identity, integrity, the
+counter and every row. Only `immutable` tells SQLite it may skip locking
+and change detection. Each attempt is a full file or database check.
+This is a stress test outside PRISM. It does not measure IOPS.
+
+Inspect `run.json` for the workload and binary digest, `observed.json`
+for errors seen under pressure and `reads.json` for the subsequent serial
+checks. The probe exits unsuccessfully on any bad attempt, even if a
+later read succeeds. A worker crash or timeout can leave an incomplete
+report and must also count as a failure. On a FUSE mount check
+`mount.log` for the peak queue size and rejected reads. The launcher
+owns the mount in a separate process from the readers so it can still
+shut down the server if a reader exits unexpectedly.
+
+### Burst results on Linux
+
+We compared `5bb8d0f6` with the read queue and interrupt fix on a single
+Debian 13 arm64 guest (Linux 6.12.95, three virtual CPUs, 3 GiB RAM).
+We alternated the order of the release builds across four trials. The
+[raw counts](benchmarks/prism-fuse-read-bursts.csv) include one row per
+trial. Peak queue depth counts pending kernel requests after the change.
+
+| Driver | Mode | Readers | Attempts per build | Failed before | Failed after | Peak queue |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| journal | `pread` | 32 | 1,536 | 102 | 0 | 35 |
+| journal | `pread` | 96 | 2,304 | 1,031 | 0 | 81 |
+| journal | `immutable` | 32 | 2,048 | 557 | 0 | 37 |
+| journal | `immutable` | 256 | 3,072 | 2,111 | 0 | 100 |
+| memory | `pread` | 96 | 2,304 | 17 | 0 | 43 |
+
+The previous build failed 3,818 of 11,264 checks. We saw 1,150
+`BlockingIOError` exceptions from `pread`, 1,654 `SQLITE_IOERR_READ`
+exceptions and 1,014 failed SQLite assertions. The recorded assertion
+examples include `integrity_check` reporting inaccessible pages. Reading
+the same files serially afterward matched every byte and passed SQLite
+verification on both builds. We found no persistent damage in this test.
+
+Every check passed after the change. The memory driver uses the same
+FUSE receiver as the journal. A separate local control passed all 1,536
+checks.
+
+We also ran 6,656 read-only WAL checks on the updated server at 32,
+64 and 128 readers. All passed. An earlier WAL probe on a previous build
+had terminated a reader with `SIGBUS` and left requests blocked until
+we stopped the mount. We omitted the older build from this part of the
+rerun. Across all the updated FUSE runs the mount queued 102,846 of
+172,629 read requests. At most 102 waited at once. None were rejected.
+
+The old receiver ran 16 reads and held 16 more before rejecting excess
+work with `EAGAIN`. A caller cannot count on a transparent retry. The
+[updated receiver](../transports/mount-rs-fuse/README.md#native-linux-read-queue)
+holds up to 1,024 pending descriptors. Only 16 reads can run at
+once, which limits the number of reply buffers in use. A full queue can
+still return errors.
+
+We separately interrupted a blocked direct read through a real Linux
+mount. The earlier server hit the test deadline. It aborted the original
+operation and returned `EAGAIN` on the interrupt. Linux can
+[requeue the interrupt](https://docs.kernel.org/filesystems/fuse/fuse.html#interrupting-filesystem-operations)
+while it waits for the original reply. The new server answers the
+cancelled read with `EINTR` unless its reply already won the race.
+The native test also checks that the mount remains usable afterward.
+
+After these changes we repeated the PRISM 32-writer private WAL case
+three times, with 200 transactions per writer. All 19,200 transactions
+and the final database checks passed. The mount recorded 570 queued
+reads out of 2,987 and a peak queue of 17. This demonstrates that the
+workload can exceed the previous queue limit. It does not establish the
+cause of the earlier PRISM failure.
+
 ## What the replacement test caught
 
 A lookup can precede an atomic rename while the read-only open for that
@@ -1171,6 +1265,70 @@ median p99 was about 132 ms on each build, and the new build was
 faster in five of the eight pairs. The shorter series showed a higher
 p99. These runs support keeping the allocation reduction. They leave
 the effect on journal write latency uncertain.
+
+## Reusing the request buffer for replies
+
+The native Linux receiver used to decode a frame up to four times.
+It now decodes the header once. When serial dispatch finishes reading
+the request, the receiver can reuse that memory for the reply header
+and body. It writes only the initialized prefix. Larger replies get a
+separate buffer. Parallel reads still own their reply storage.
+
+We measured the read queue and reply changes together against
+`5bb8d0f6`. We used identical allocator instrumentation on both
+Linux arm64 builds and alternated the order for six pairs. The
+[per-window counters](benchmarks/prism-replies-allocations.csv)
+cover memory and journal mounts. These are medians on the journal,
+before and after. The smoke window includes setup, verification and
+teardown. The first two cases reopen the file every time.
+
+| Work per window | Allocation calls | Bytes requested |
+| --- | ---: | ---: |
+| 256 reads of a hot 4 KiB file | 4,108 → 3,339 | 1,804,896 → 1,788,392 |
+| 256 overwrites of a 4 KiB file | 16,377 → 15,098 | 5,237,728 → 5,184,600 |
+| 256 replacements by 32 writers | 58,559.5 → 55,618 | 11,553,927.5 → 11,367,091.5 |
+| 128 scans of 256 names | 135,808 → 134,656 | 27,126,144 → 25,002,368 |
+| 24 passes over a 16 MiB file | 92,230 → 92,135.5 | 816,608,036 → 816,603,576 |
+| One PRISM smoke run | 25,851 → 23,647 | 9,726,926 → 9,591,875 |
+
+A journal directory scan requested 16,592 fewer bytes on average.
+Reopening a hot file for reading used about three fewer allocation
+calls per open. Streaming reads changed little. The journal's median
+peak live bytes changed by less than 1% in each case. These counts
+measure allocations inside the server. They exclude the kernel, client
+and any memory retained by the system allocator after a free.
+
+### Rechecking 32 writers after queueing reads
+
+With allocation profiling off, 32 writers used temporary 4 KiB files
+to replace one path. Each build ran 8,192 replacements per trial in eight alternating
+pairs per target and reader count. We checked every stage duration and
+final file. The table shows medians and the number of pairs in which
+the new build was faster or had a lower p99. The ext4 control runs the
+same code for both labels.
+
+| Target | Readers | Replacements/s before → after | p99 ms before → after | Higher rate | Lower p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| journal | [0](benchmarks/prism-replies-solo.csv) | 557 → 563 | 112.2 → 105.8 | 4/8 | 6/8 |
+| memory | [0](benchmarks/prism-replies-solo.csv) | 3,838 → 3,868 | 11.6 → 11.3 | 3/8 | 5/8 |
+| ext4 | [0](benchmarks/prism-replies-solo.csv) | 12,576 → 13,581 | 10.7 → 7.8 | 5/8 | 6/8 |
+| journal | [4](benchmarks/prism-replies-busy.csv) | 398 → 398 | 134.8 → 158.3 | 6/8 | 3/8 |
+| memory | [4](benchmarks/prism-replies-busy.csv) | 5,470 → 5,878 | 9.8 → 9.3 | 5/8 | 4/8 |
+| ext4 | [4](benchmarks/prism-replies-busy.csv) | 10,951 → 11,621 | 11.9 → 10.0 | 5/8 | 5/8 |
+
+All 753,015 journal reads returned complete versions. There were no
+missing names or stale handles. Without readers, journal throughput
+improved in half the pairs. With four readers the two median rates
+were nearly identical, but the median p99 increased by 23.6 ms. The
+median of the eight paired changes in p99 was +14.5%. The updated
+build queued none of its 47,134 kernel reads in that series. The test
+does not explain the higher p99.
+
+The journal spent about 98% of the total replacement time in open and
+rename with both builds and both reader counts. The ext4 control also
+varied between runs. These results support the reduction in allocations
+and the read reliability fix. They give no clear evidence of faster
+file replacement.
 
 ## Testing a shared filesystem
 

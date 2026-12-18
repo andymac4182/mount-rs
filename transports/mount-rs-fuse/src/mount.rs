@@ -225,6 +225,24 @@ impl From<crate::ProtocolError> for MountError {
     }
 }
 
+/// Native request counts at the end of a session. Counts refer to decoded
+/// kernel messages, including requests for which the kernel expects no reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FuseSessionStats {
+    pub requests: u64,
+    pub reads: u64,
+    pub writes: u64,
+    /// Reads that had to wait for a worker, including any later interrupted.
+    pub queued_reads: u64,
+    /// Maximum number of waiting reads, excluding active workers.
+    pub peak_pending_reads: usize,
+    /// Reads rejected with EAGAIN because the pending queue was full.
+    pub rejected_reads: u64,
+    /// Reads cancelled by an interrupt, excluding races won by the reply.
+    pub interrupted_reads: u64,
+}
+
 /// A live native FUSE mount.
 #[cfg(target_os = "linux")]
 pub struct FuseMount {
@@ -293,6 +311,20 @@ impl FuseMount {
 }
 
 impl FuseMount {
+    /// Get final counters once the native request loop has stopped. Returns
+    /// `None` while serving, on unsupported platforms, or if the session was
+    /// aborted before it could publish its totals.
+    pub fn session_stats(&self) -> Option<FuseSessionStats> {
+        #[cfg(target_os = "linux")]
+        {
+            self.state.stats.get().copied()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     /// The configured `fsname` exposed as the native mount source. Unsupported
     /// platforms have no native FUSE source.
     pub fn source(&self) -> Option<&str> {
@@ -576,6 +608,7 @@ struct MountState {
     task: ArcSwapOption<tokio::task::JoinHandle<()>>,
     /// The first transport error; later ones do not replace it.
     transport_error: OnceLock<String>,
+    stats: OnceLock<FuseSessionStats>,
     transport_error_reported: AtomicBool,
     hooks: FuseMountHooks,
 }
@@ -602,6 +635,7 @@ impl MountState {
             stop: StopLatch::new(),
             task: ArcSwapOption::empty(),
             transport_error: OnceLock::new(),
+            stats: OnceLock::new(),
             transport_error_reported: AtomicBool::new(false),
             hooks,
         }
@@ -974,7 +1008,11 @@ async fn run_session(mut session: FuseSession, device: FuseDevice, state: Arc<Mo
 const MAX_PARALLEL_READS: usize = 16;
 
 #[cfg(target_os = "linux")]
-const MAX_PENDING_READS: usize = 16;
+// A buffered read can generate several requests, including readahead.
+// Queue descriptors only. The same 16 workers still bound backend I/O
+// and reply buffers. A hard cap leaves the pump responsive to interrupts
+// and DESTROY even when a backend has stopped making progress.
+const MAX_PENDING_READS: usize = 1024;
 
 #[cfg(target_os = "linux")]
 const READ_TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -987,9 +1025,9 @@ type ReadTaskResult = (u64, Result<(), FuseTransportError>);
 
 #[cfg(target_os = "linux")]
 async fn write_reply_until_stop(
-    device: Arc<FuseDevice>,
-    state: Arc<MountState>,
-    reply: Vec<u8>,
+    device: &FuseDevice,
+    state: &MountState,
+    reply: &[u8],
 ) -> Result<(), FuseTransportError> {
     if state.stop.is_set() {
         return Ok(());
@@ -1001,7 +1039,7 @@ async fn write_reply_until_stop(
     tokio::select! {
         biased;
         _ = state.stop.wait() => Ok(()),
-        result = device.write_frame(&reply) => result.map_err(|error| {
+        result = device.write_frame(reply) => result.map_err(|error| {
             FuseTransportError::from_io(FuseTransportErrorKind::Write, &error)
         }),
     }
@@ -1059,7 +1097,6 @@ fn spawn_prepared_read(
     read_tasks: &mut tokio::task::JoinSet<ReadTaskResult>,
     in_flight: &mut std::collections::HashMap<u64, tokio::task::AbortHandle>,
     prepared: PreparedRead,
-    permit: tokio::sync::OwnedSemaphorePermit,
     device: &Arc<FuseDevice>,
     state: &Arc<MountState>,
 ) {
@@ -1067,7 +1104,6 @@ fn spawn_prepared_read(
     let device = Arc::clone(device);
     let state = Arc::clone(state);
     let abort = read_tasks.spawn(async move {
-        let _permit = permit;
         let reply = prepared_read_reply(prepared, Arc::clone(&state)).await;
         (unique, write_terminal_reply(device, reply).await)
     });
@@ -1106,11 +1142,16 @@ async fn run_session_loop(
     state: Arc<MountState>,
 ) -> Option<FuseTransportError> {
     let mut failure = None;
-    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_READS));
+    // A completed worker keeps its slot until it is joined. This bounds
+    // both live payloads and uncollected cancellation handles, and makes
+    // pending reads FIFO even if a worker finishes during a device read.
     let mut read_tasks = tokio::task::JoinSet::<ReadTaskResult>::new();
     let mut in_flight: std::collections::HashMap<u64, tokio::task::AbortHandle> =
         std::collections::HashMap::new();
     let mut pending_reads = std::collections::VecDeque::<PreparedRead>::new();
+    // The receiver is the sole writer. Publish once at shutdown so a
+    // successful read needs no extra synchronization with its worker.
+    let mut stats = FuseSessionStats::default();
     // This loop is the sole receiver. Prepared reads own everything they
     // need, so the next kernel request can reuse the same allocation.
     let mut receive = device.frame_buffer();
@@ -1119,22 +1160,11 @@ async fn run_session_loop(
         if state.stop.is_set() {
             break;
         }
-        while let Some(prepared) = pending_reads.pop_front() {
-            let permit = match Arc::clone(&permits).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    pending_reads.push_front(prepared);
-                    break;
-                }
+        while read_tasks.len() < MAX_PARALLEL_READS {
+            let Some(prepared) = pending_reads.pop_front() else {
+                break;
             };
-            spawn_prepared_read(
-                &mut read_tasks,
-                &mut in_flight,
-                prepared,
-                permit,
-                &device,
-                &state,
-            );
+            spawn_prepared_read(&mut read_tasks, &mut in_flight, prepared, &device, &state);
         }
         if state.stop.is_set() {
             break;
@@ -1152,7 +1182,26 @@ async fn run_session_loop(
                         break;
                     }
                     None => {}
-                    Some(Err(error)) if error.is_cancelled() => {}
+                    Some(Err(error)) if error.is_cancelled() => {
+                        // Only an interrupt can cancel a worker while serving.
+                        // Wait for its join result to decide who owns the one
+                        // terminal reply. If the write won the race, joining
+                        // succeeds and we send nothing further.
+                        let target = in_flight.iter().find_map(|(&unique, task)| {
+                            (task.id() == error.id()).then_some(unique)
+                        });
+                        let Some(target) = target else {
+                            failure = Some(read_task_join_error(error));
+                            break;
+                        };
+                        in_flight.remove(&target);
+                        stats.interrupted_reads += 1;
+                        let reply = crate::error_reply(target, ErrorCode::Eintr);
+                        if let Err(error) = write_reply_until_stop(&device, &state, &reply).await {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
                     Some(Err(error)) => {
                         in_flight.clear();
                         failure = Some(read_task_join_error(error));
@@ -1177,8 +1226,8 @@ async fn run_session_loop(
         if state.stop.is_set() {
             break;
         }
-        let destroy = match session.is_destroy_frame(frame) {
-            Ok(destroy) => destroy,
+        let request = match session.decode(frame) {
+            Ok(request) => request,
             Err(error) => {
                 failure = Some(FuseTransportError::from_message(
                     FuseTransportErrorKind::Protocol,
@@ -1187,7 +1236,13 @@ async fn run_session_loop(
                 break;
             }
         };
-        if destroy {
+        stats.requests += 1;
+        match request.header.opcode {
+            crate::FUSE_READ => stats.reads += 1,
+            crate::FUSE_WRITE => stats.writes += 1,
+            _ => {}
+        }
+        if request.header.opcode == crate::FUSE_DESTROY {
             // FUSE_DESTROY is a terminal request with no reply. The kernel
             // waits for the userspace device to close, so continuing through
             // ordinary dispatch would leave fusermount blocked waiting for a
@@ -1205,65 +1260,44 @@ async fn run_session_loop(
             read_tasks.abort_all();
             break;
         }
-        match session.prepare_read(frame) {
-            Ok(Some(prepared)) => {
-                if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
-                    spawn_prepared_read(
-                        &mut read_tasks,
-                        &mut in_flight,
-                        prepared,
-                        permit,
-                        &device,
-                        &state,
-                    );
-                } else if pending_reads.len() < MAX_PENDING_READS {
-                    pending_reads.push_back(prepared);
-                } else {
-                    let reply = crate::error_reply(prepared.unique(), ErrorCode::Eagain).to_vec();
-                    if let Err(error) =
-                        write_reply_until_stop(Arc::clone(&device), Arc::clone(&state), reply).await
-                    {
-                        failure = Some(error);
-                        break;
-                    }
+        if let Some(prepared) = session.prepare_read(&request) {
+            if read_tasks.len() < MAX_PARALLEL_READS {
+                spawn_prepared_read(&mut read_tasks, &mut in_flight, prepared, &device, &state);
+            } else if pending_reads.len() < MAX_PENDING_READS {
+                pending_reads.push_back(prepared);
+                stats.queued_reads += 1;
+                stats.peak_pending_reads = stats.peak_pending_reads.max(pending_reads.len());
+            } else {
+                stats.rejected_reads += 1;
+                let reply = crate::error_reply(prepared.unique(), ErrorCode::Eagain);
+                if let Err(error) = write_reply_until_stop(&device, &state, &reply).await {
+                    failure = Some(error);
+                    break;
                 }
-                continue;
             }
-            Ok(None) => {
-                match session.interrupt_target(frame) {
-                    Ok(Some(target)) => {
-                        if let Some(abort) = in_flight.remove(&target) {
-                            abort.abort();
-                        } else {
-                            pending_reads.retain(|prepared| prepared.unique() != target);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failure = Some(FuseTransportError::from_message(
-                            FuseTransportErrorKind::Protocol,
-                            error.to_string(),
-                        ));
-                        break;
-                    }
+            continue;
+        }
+        // Linux waits for the original operation. EAGAIN on INTERRUPT
+        // requeues it and can starve the entire mount. This sole receiver
+        // knows all outstanding reads. A late interrupt for a completed
+        // operation can be ignored without writing to a stale kernel ID.
+        if serving && let Some(target) = FuseSession::interrupt_target(&request) {
+            if let Some(abort) = in_flight.get(&target) {
+                abort.abort();
+            } else if let Some(index) = pending_reads.iter().position(|r| r.unique() == target) {
+                pending_reads.remove(index);
+                stats.interrupted_reads += 1;
+                let reply = crate::error_reply(target, ErrorCode::Eintr);
+                if let Err(error) = write_reply_until_stop(&device, &state, &reply).await {
+                    failure = Some(error);
+                    break;
                 }
-                // Positional read workers do not borrow mutable session
-                // state, so interrupting one does not require draining
-                // unrelated reads. Leaving their join results in the set
-                // keeps the control plane responsive while those workers
-                // continue or are canceled independently.
             }
-            Err(error) => {
-                failure = Some(FuseTransportError::from_message(
-                    FuseTransportErrorKind::Protocol,
-                    error.to_string(),
-                ));
-                break;
-            }
+            continue;
         }
         let reply = tokio::select! {
             _ = state.stop.wait() => break,
-            result = session.handle(frame) => match result {
+            result = session.handle_request(request) => match result {
                 Ok(reply) => reply,
                 Err(error) => {
                     failure = Some(FuseTransportError::from_message(
@@ -1274,18 +1308,21 @@ async fn run_session_loop(
                 }
             },
         };
-        if let Some(reply) = reply
-            && let Err(error) =
-                write_reply_until_stop(Arc::clone(&device), Arc::clone(&state), reply).await
-        {
-            failure = Some(error);
-            break;
+        if let Some(reply) = reply {
+            // Dispatch has finished borrowing the request. Only this loop
+            // uses the receive buffer, and it awaits the write before reading.
+            let bytes = reply.encode(&mut receive);
+            if let Err(error) = write_reply_until_stop(&device, &state, &bytes).await {
+                failure = Some(error);
+                break;
+            }
         }
         if !serving && session.negotiated.is_some() {
             serving = true;
             state.mark_serving();
         }
     }
+    let _ = state.stats.set(stats);
     pending_reads.clear();
     // Wake positional-read workers before joining them. Each worker turns the
     // stop signal into an EIO reply, which releases a kernel read that would
@@ -2972,11 +3009,13 @@ mod tests {
         file.close().await.expect("close seed file");
         let active = Arc::new(AtomicUsize::new(0));
         let entered = Arc::new(tokio::sync::Notify::new());
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(MAX_PARALLEL_READS + 1));
         let driver = Arc::new(ReadBarrierDriver {
             inner,
             active: Arc::clone(&active),
-            max_active: Arc::new(AtomicUsize::new(0)),
-            barrier: Arc::new(tokio::sync::Barrier::new(MAX_PARALLEL_READS + 1)),
+            max_active: Arc::clone(&max_active),
+            barrier: Arc::clone(&barrier),
             entered: Arc::clone(&entered),
         });
 
@@ -3041,18 +3080,81 @@ mod tests {
             .expect("saturated read should enter its worker");
         }
 
-        // The next read exhausts the bounded pending queue's first slot. The
-        // terminal DESTROY must still be read from the device while all
-        // sixteen active workers remain blocked.
-        peer.send(&test_frame(
-            15,
-            4 + MAX_PARALLEL_READS as u64,
-            nodeid,
-            &read_body(handle),
-        ))
+        // A full batch of kernel reads may arrive before the first
+        // backend operation completes. GETATTR proves that the pump
+        // consumed the batch while the workers are still waiting.
+        let burst = 64_u64;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for unique in (4 + MAX_PARALLEL_READS as u64)..(4 + burst) {
+                peer.send(&test_frame(15, unique, nodeid, &read_body(handle)))
+                    .await
+                    .expect("queue read");
+            }
+            peer.send(&test_frame(
+                crate::FUSE_GETATTR,
+                4 + burst,
+                nodeid,
+                &[0; 16],
+            ))
+            .await
+            .expect("send getattr");
+            let marker = read_test_datagram(&mut peer).await;
+            let header = crate::protocol::decode_out_header(&marker).unwrap();
+            assert_eq!(header.error, 0, "a queued read was rejected: {header:?}");
+            assert_eq!(header.unique, 4 + burst);
+
+            // The pending target has no worker to write its final reply.
+            // Cancelling it cannot consume a worker or disturb the batch.
+            peer.send(&test_frame(15, 70, nodeid, &read_body(handle)))
+                .await
+                .expect("send pending read");
+            peer.send(&test_frame(
+                crate::constants::FUSE_INTERRUPT,
+                71,
+                0,
+                &70_u64.to_le_bytes(),
+            ))
+            .await
+            .expect("cancel pending read");
+            let interrupted = read_test_datagram(&mut peer).await;
+            assert_eq!(interrupted, crate::error_reply(70, ErrorCode::Eintr));
+            assert_eq!(active.load(Ordering::SeqCst), MAX_PARALLEL_READS);
+
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..burst as usize / MAX_PARALLEL_READS {
+                barrier.wait().await;
+                for _ in 0..MAX_PARALLEL_READS {
+                    let reply = read_test_datagram(&mut peer).await;
+                    let header = crate::protocol::decode_out_header(&reply).unwrap();
+                    assert_eq!(header.error, 0);
+                    assert!((4..4 + burst).contains(&header.unique));
+                    assert!(seen.insert(header.unique));
+                    assert_eq!(&reply[crate::OUT_HEADER_SIZE..], b"data");
+                }
+            }
+            assert_eq!(seen.len(), burst as usize);
+            assert_eq!(max_active.load(Ordering::SeqCst), MAX_PARALLEL_READS);
+
+            // A real overload must still leave room for DESTROY. Only the
+            // extra request gets EAGAIN, with no new read buffer or worker.
+            let extra = 100 + (MAX_PARALLEL_READS + MAX_PENDING_READS) as u64;
+            for unique in 100..=extra {
+                peer.send(&test_frame(15, unique, nodeid, &read_body(handle)))
+                    .await
+                    .expect("send read during overload");
+                if unique == 99 + MAX_PARALLEL_READS as u64 {
+                    while active.load(Ordering::SeqCst) < MAX_PARALLEL_READS {
+                        entered.notified().await;
+                    }
+                }
+            }
+            let rejected = read_test_datagram(&mut peer).await;
+            assert_eq!(rejected, crate::error_reply(extra, ErrorCode::Eagain));
+            assert_eq!(max_active.load(Ordering::SeqCst), MAX_PARALLEL_READS);
+        })
         .await
-        .expect("send pending read");
-        peer.send(&test_frame(crate::constants::FUSE_DESTROY, 100, 0, &[]))
+        .expect("the read pump must keep making progress");
+        peer.send(&test_frame(crate::constants::FUSE_DESTROY, 4096, 0, &[]))
             .await
             .expect("send destroy");
 
@@ -3061,6 +3163,20 @@ mod tests {
             .expect("destroy must remain serviceable at the read limit")
             .expect("saturated session task should finish");
         assert!(state.is_closed());
+        let stats = state.stats.get().expect("final counters");
+        assert_eq!(stats.requests, stats.reads + 6); // INIT, LOOKUP, OPEN, GETATTR, INTERRUPT, DESTROY
+        assert_eq!(
+            stats.reads,
+            burst + (MAX_PARALLEL_READS + MAX_PENDING_READS) as u64 + 2
+        );
+        assert_eq!(stats.writes, 0);
+        // The next batch may arrive before the last completed workers
+        // have been reaped, briefly queueing up to one additional wave.
+        let queued = burst - MAX_PARALLEL_READS as u64 + 1 + MAX_PENDING_READS as u64;
+        assert!((queued..=queued + MAX_PARALLEL_READS as u64).contains(&stats.queued_reads));
+        assert_eq!(stats.peak_pending_reads, MAX_PENDING_READS);
+        assert_eq!(stats.rejected_reads, 1);
+        assert_eq!(stats.interrupted_reads, 1);
         assert!(
             observed
                 .lock()
@@ -3480,6 +3596,7 @@ mod tests {
                 })),
             },
         ));
+        let active = Arc::clone(&driver.active);
         let entered = Arc::clone(&driver.entered);
         let task = tokio::spawn(run_session(
             FuseSession::new(driver),
@@ -3532,9 +3649,38 @@ mod tests {
         let interrupt = tokio::time::timeout(Duration::from_secs(1), read_test_reply(&mut peer))
             .await
             .expect("interrupt reply");
-        assert_eq!(i32::from_le_bytes(interrupt[4..8].try_into().unwrap()), -11);
-        assert_eq!(u64::from_le_bytes(interrupt[8..16].try_into().unwrap()), 5);
+        // Completing the original read releases the kernel waiter. EAGAIN
+        // on the interrupt itself would cause the kernel to requeue it.
+        assert_eq!(interrupt, crate::error_reply(4, ErrorCode::Eintr));
+        assert_eq!(active.load(Ordering::SeqCst), 1);
         assert!(!state.is_closed());
+
+        // A late interrupt may race a reply. There is no outstanding
+        // operation to answer and no second reply for the first read.
+        for target in [4_u64, 6] {
+            peer.write_all(&test_frame(
+                crate::constants::FUSE_INTERRUPT,
+                target + 1,
+                0,
+                &target.to_le_bytes(),
+            ))
+            .await
+            .expect("interrupt read");
+        }
+        let unrelated = tokio::time::timeout(Duration::from_secs(1), read_test_reply(&mut peer))
+            .await
+            .expect("second read reply");
+        assert_eq!(unrelated, crate::error_reply(6, ErrorCode::Eintr));
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        peer.write_all(&test_frame(crate::FUSE_GETATTR, 8, nodeid, &[0; 16]))
+            .await
+            .expect("send marker");
+        let marker = tokio::time::timeout(Duration::from_secs(1), read_test_reply(&mut peer))
+            .await
+            .expect("marker");
+        let header = crate::protocol::decode_out_header(&marker).unwrap();
+        assert_eq!((header.unique, header.error), (8, 0));
 
         state.request_stop();
         tokio::time::timeout(Duration::from_secs(1), task)
@@ -3542,6 +3688,10 @@ mod tests {
             .expect("stop should close the interrupted session")
             .expect("interrupted session task should finish");
         assert!(state.is_closed());
+        assert_eq!(
+            state.stats.get().expect("final counters").interrupted_reads,
+            2
+        );
         assert!(
             observed
                 .lock()

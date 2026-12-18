@@ -336,6 +336,69 @@ mod linux {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires the Linux FUSE kernel harness and dd with iflag=direct"]
+    async fn native_interrupted_reader_exits_before_unmount() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        assert_native_prerequisites();
+        let mountpoint = unique_mountpoint();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let inner = Arc::new(MemoryFs::empty());
+        let file = inner.open("/blocked", "w", 0o644).await.expect("seed");
+        file.write(&[1; 4096], Some(0)).await.expect("write");
+        file.close().await.expect("close");
+        let backend = Arc::new(BlockingReadDriver {
+            inner,
+            entered: Arc::clone(&entered),
+        });
+        std::fs::create_dir(&mountpoint).expect("create native interrupt mountpoint");
+        let limit = Duration::from_secs(15);
+        let mounted = timeout(limit, mount(backend, &mountpoint, native_mount_options()))
+            .await
+            .expect("mount timed out")
+            .expect("mount");
+
+        // O_DIRECT forces a synchronous request. Terminating this one
+        // disposable reader sends INTERRUPT while its backend is pending.
+        let result = timeout(limit, async {
+            let mut source = std::ffi::OsString::from("if=");
+            source.push(mountpoint.join("blocked"));
+            let mut child = tokio::process::Command::new("dd")
+                .arg(source)
+                .args(["bs=4096", "count=1", "iflag=direct"])
+                .stdout(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()?;
+            tokio::select! {
+                _ = entered.notified() => {}
+                status = child.wait() => return Err(std::io::Error::other(
+                    format!("reader exited before reaching the backend: {status:?}")
+                )),
+            }
+            child.start_kill()?;
+            let status = child.wait().await?;
+            // A stale interrupt reply must not close the entire mount.
+            let path = mountpoint.join("blocked");
+            let stat = tokio::task::spawn_blocking(move || std::fs::metadata(path)).await??;
+            Ok::<_, std::io::Error>((status.signal(), stat.len()))
+        })
+        .await;
+
+        // Even on regression, release the kernel waiter before asserting.
+        let unmounted = timeout(limit, mounted.unmount()).await;
+        let removed = std::fs::remove_dir(&mountpoint);
+        let exit = result
+            .expect("reader stayed blocked until unmount")
+            .expect("interrupt");
+        assert_eq!(exit, (Some(libc::SIGKILL), 4096));
+        unmounted.expect("unmount timed out").expect("unmount");
+        removed.expect("remove mountpoint");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires an explicitly enabled Linux FUSE kernel harness"]
     async fn native_unmount_interrupts_a_blocked_read() {
         assert_native_prerequisites();
@@ -515,9 +578,9 @@ mod linux {
     async fn native_parallel_reads_reply_without_a_reply_lock() {
         use std::os::unix::fs::FileExt;
 
-        const READERS: usize = 16;
+        const READERS: usize = 64;
         const FILE_SIZE: usize = 512 * 1024;
-        const PASSES: usize = 12;
+        const PASSES: usize = 4;
 
         assert_native_prerequisites();
 

@@ -102,13 +102,35 @@ operations, including `IOCTL`, `SETXATTR`, `GETXATTR`, `LISTXATTR`, `REMOVEXATTR
 `BMAP`, `POLL`, `FALLOCATE`, `LSEEK`, and `COPY_FILE_RANGE`. `GETLK` and
 `SETLK` use the session-scoped range-lock table; `SETLKW` is deliberately
 non-blocking and returns `EAGAIN` because the serialized mount-free session
-cannot safely wait for another owner. The Linux native request pump handles
-`INTERRUPT` for registered positional-read workers and returns `EAGAIN` for
-unknown targets. The typed Rust IOCTL codec covers the fixed header and its
+cannot safely wait for another owner.
+The typed Rust IOCTL codec covers the fixed header and its
 declared inline input bytes; the session validates that body before returning
 the explicit unsupported result. The N-API `./fuse` codec/session boundary is covered by the
 Rust-backed facade; hosted native device/mount, callback, crash/restart, and
 durability qualification remain outside this scoped slice.
+
+## Native Linux read queue
+
+The receiver admits at most 16 positional reads to the backend at once.
+A buffered read can also cause readahead. Up to 1,024 additional requests
+can wait in arrival order. Each waiting request retains a handle, offset,
+length and request ID. The worker allocates the reply after admission. A
+full queue rejects the next read with `EAGAIN`. A client may see this as
+a failed read. The receiver can still process interrupts and `DESTROY`.
+
+For a queued or active read, [an interrupt](https://docs.kernel.org/filesystems/fuse/fuse.html#interrupting-filesystem-operations)
+can complete the original request with `EINTR`. If the worker has already
+replied, its reply stands. The single receiver ignores late interrupts.
+The mount-free dispatcher has no live requests and returns `EAGAIN` for an
+unknown target.
+
+After unmount, `FuseMount::session_stats()` returns the final counters
+when available. The CLI prints them on a normal exit, including with
+per-request logging off. Compare `peak_pending_reads` with the queue limit
+and check `rejected_reads` and `interrupted_reads`. These count kernel
+requests. One SQLite operation may involve many of them.
+See the [read verification test](../../docs/benchmark-prism.md#checking-concurrent-reads)
+for a reproducible example.
 
 ## Native mount-object scope
 

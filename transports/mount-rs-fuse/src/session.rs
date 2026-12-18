@@ -1,7 +1,7 @@
 //! Driver-backed requests for modern FUSE (7.9+). Negotiation and mount
 //! lifecycle are separate and remain under implementation.
 #[cfg(target_os = "linux")]
-use crate::constants::{FUSE_DESTROY, FUSE_READ};
+use crate::constants::FUSE_READ;
 use crate::{
     Request,
     constants::{
@@ -35,6 +35,54 @@ const F_UNLCK: u32 = 2;
 // pinned mountx session: unsupported RENAME2 flag bits get ENOSYS so the
 // kernel can fall back to a plain rename where appropriate.
 const RENAME2_UNSUPPORTED_FLAGS: u32 = 0b111;
+
+/// The serial dispatcher no longer borrows the request when it returns.
+/// Keep the header on the stack until the frame can reuse that storage.
+pub(crate) struct SessionReply {
+    header: [u8; crate::OUT_HEADER_SIZE],
+    body: Vec<u8>,
+}
+
+impl SessionReply {
+    fn success(unique: u64, body: Vec<u8>) -> std::result::Result<Self, crate::ProtocolError> {
+        let len = body
+            .len()
+            .checked_add(crate::OUT_HEADER_SIZE)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| crate::ProtocolError::new("reply length exceeds u32"))?;
+        let header = crate::protocol::encode_out_header(crate::protocol::FuseOutHeader {
+            len,
+            error: 0,
+            unique,
+        });
+        Ok(Self { header, body })
+    }
+
+    fn error(unique: u64, code: ErrorCode) -> Self {
+        Self {
+            header: error_reply(unique, code),
+            body: Vec::new(),
+        }
+    }
+
+    /// Leave the receive buffer at its full size, including the sentinel.
+    /// A reply larger than the buffer still goes out as one whole message.
+    pub(crate) fn encode(self, buffer: &mut [u8]) -> std::borrow::Cow<'_, [u8]> {
+        use std::borrow::Cow;
+        let len = self.header.len() + self.body.len();
+        if let Some(frame) = buffer.get_mut(..len) {
+            let (header, body) = frame.split_at_mut(self.header.len());
+            header.copy_from_slice(&self.header);
+            body.copy_from_slice(&self.body);
+            Cow::Borrowed(frame)
+        } else {
+            let mut frame = Vec::with_capacity(len);
+            frame.extend(self.header);
+            frame.extend(self.body);
+            Cow::Owned(frame)
+        }
+    }
+}
 
 /// A validated read that can run without holding the mutable session state.
 /// Stateful requests continue through [`FuseSession::handle`] in order.
@@ -740,75 +788,47 @@ impl FuseSession {
     /// the backend future. Invalid or not-yet-ready reads return `None` so the
     /// normal serialized dispatcher can produce the canonical error reply.
     #[cfg(target_os = "linux")]
-    pub(crate) fn prepare_read(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<Option<PreparedRead>, crate::ProtocolError> {
-        let request = Request::decode(bytes, self.max_request)?;
+    pub(crate) fn prepare_read(&self, request: &Request<'_>) -> Option<PreparedRead> {
         if request.header.opcode != FUSE_READ
             || request.header.unique == 0
             || self.negotiated.is_none()
             || self.destroyed
             || validate_body(FUSE_READ, request.body, None).is_err()
         {
-            return Ok(None);
+            return None;
         }
-        let handle_id = match u64_at(request.body, 0) {
-            Ok(handle_id) => handle_id,
-            Err(_) => return Ok(None),
-        };
-        let offset = match u64_at(request.body, 8) {
-            Ok(offset) => offset,
-            Err(_) => return Ok(None),
-        };
-        let Ok(raw_size) = u32_at(request.body, 16) else {
-            return Ok(None);
-        };
-        let Ok(size) = usize::try_from(raw_size) else {
-            return Ok(None);
-        };
+        let handle_id = u64_at(request.body, 0).ok()?;
+        let offset = u64_at(request.body, 8).ok()?;
+        let size = usize::try_from(u32_at(request.body, 16).ok()?).ok()?;
         if size > self.max_request {
-            return Ok(None);
+            return None;
         }
-        let Ok(handle) = self.file_handle(handle_id, request.header.nodeid) else {
-            return Ok(None);
-        };
-        Ok(Some(PreparedRead {
+        let handle = self.file_handle(handle_id, request.header.nodeid).ok()?;
+        Some(PreparedRead {
             unique: request.header.unique,
             handle: handle.clone(),
             offset,
             size,
-        }))
+        })
     }
 
-    /// Extract a cancellable target for the native request pump. The normal
-    /// dispatcher still owns the wire reply, including `EAGAIN` for unknown
-    /// targets and the fixed-body error boundary.
+    /// Leave malformed interrupts to the regular body validator. The
+    /// native pump owns cancellation of active and queued reads.
     #[cfg(target_os = "linux")]
-    pub(crate) fn interrupt_target(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<Option<u64>, crate::ProtocolError> {
-        let request = Request::decode(bytes, self.max_request)?;
-        if request.header.opcode != FUSE_INTERRUPT
-            || validate_body(FUSE_INTERRUPT, request.body, None).is_err()
-        {
-            return Ok(None);
+    pub(crate) fn interrupt_target(request: &Request<'_>) -> Option<u64> {
+        if request.header.opcode != FUSE_INTERRUPT {
+            return None;
         }
-        let Ok(target) = u64_at(request.body, 0) else {
-            return Ok(None);
-        };
-        Ok(Some(target))
+        validate_body(FUSE_INTERRUPT, request.body, None).ok()?;
+        u64_at(request.body, 0).ok()
     }
 
-    /// Whether the native request pump should treat this lifecycle request as
-    /// terminal before ordinary dispatch.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn is_destroy_frame(
-        &self,
-        bytes: &[u8],
-    ) -> std::result::Result<bool, crate::ProtocolError> {
-        Ok(Request::decode(bytes, self.max_request)?.header.opcode == FUSE_DESTROY)
+    pub(crate) fn decode<'a>(
+        &mut self,
+        bytes: &'a [u8],
+    ) -> std::result::Result<Request<'a>, crate::ProtocolError> {
+        self.last_error = None;
+        Request::decode(bytes, self.max_request)
     }
 
     /// Returns no frame for FORGET and BATCH_FORGET. Malformed FORGET bodies
@@ -818,8 +838,17 @@ impl FuseSession {
         &mut self,
         bytes: &[u8],
     ) -> std::result::Result<Option<Vec<u8>>, crate::ProtocolError> {
-        self.last_error = None;
-        let request = Request::decode(bytes, self.max_request)?;
+        let request = self.decode(bytes)?;
+        Ok(self
+            .handle_request(request)
+            .await?
+            .map(|reply| reply.encode(&mut []).into_owned()))
+    }
+
+    pub(crate) async fn handle_request(
+        &mut self,
+        request: Request<'_>,
+    ) -> std::result::Result<Option<SessionReply>, crate::ProtocolError> {
         if request.header.opcode == FUSE_FORGET {
             // FORGET has no reply, and the pinned mountx session ignores a
             // malformed body rather than surfacing an unanswerable error.
@@ -862,27 +891,21 @@ impl FuseSession {
             request.body,
             Some(self.protocol_context()),
         ) {
-            self.last_error = Some(error.clone());
-            return Ok(Some(
-                error_reply(request.header.unique, error.code).to_vec(),
-            ));
+            let code = error.code;
+            self.last_error = Some(error);
+            return Ok(Some(SessionReply::error(request.header.unique, code)));
         }
         let unique = request.header.unique;
         match self.dispatch(request).await {
-            Ok(body) => {
-                let mut reply = Vec::with_capacity(16 + body.len());
-                reply.extend(((16 + body.len()) as u32).to_le_bytes());
-                reply.extend(0i32.to_le_bytes());
-                reply.extend(unique.to_le_bytes());
-                reply.extend(body);
-                Ok(Some(reply))
-            }
+            Ok(body) => SessionReply::success(unique, body).map(Some),
             Err(error) => {
-                self.last_error = Some(error.clone());
-                Ok(Some(error_reply(unique, error.code).to_vec()))
+                let code = error.code;
+                self.last_error = Some(error);
+                Ok(Some(SessionReply::error(unique, code)))
             }
         }
     }
+
     async fn dispatch(&mut self, r: Request<'_>) -> Result<Vec<u8>> {
         if r.header.opcode == 26 {
             if self.negotiated.is_some() {
@@ -1262,10 +1285,8 @@ impl FuseSession {
             FUSE_INTERRUPT => {
                 let target_unique = u64_at(r.body, 0)?;
                 // The mount-free dispatcher deliberately has no in-flight
-                // registry. The Linux native request pump may abort a
-                // registered read before reaching this boundary, but this
-                // serialized session still returns EAGAIN for the wire
-                // request when the original operation is not found here.
+                // registry. The Linux pump handles valid interrupts
+                // before dispatch and completes the original read.
                 Err(FsError::new(ErrorCode::Eagain).with_message(format!(
                     "FUSE_INTERRUPT target {target_unique} is not safely cancellable"
                 )))
@@ -1583,6 +1604,72 @@ mod handle_tests {
         bytes
     }
 
+    #[test]
+    fn reply_reuses_only_the_exact_prefix_or_owns_the_fallback() {
+        use std::borrow::Cow;
+        let body = b"short";
+        let unique = u64::MAX - 1;
+        let expected = crate::protocol::encode_reply(unique, body).unwrap();
+        for capacity in [0, expected.len() - 1, expected.len(), expected.len() + 18] {
+            let mut frame = vec![0xa5; capacity];
+            let reply = SessionReply::success(unique, body.to_vec()).unwrap();
+            let wire = reply.encode(&mut frame);
+            assert_eq!(wire.as_ref(), expected);
+            assert_eq!(matches!(wire, Cow::Borrowed(_)), capacity >= expected.len());
+            let filled = if capacity >= expected.len() {
+                expected.len()
+            } else {
+                0
+            };
+            assert!(frame[filled..].iter().all(|&b| b == 0xa5));
+        }
+    }
+
+    #[tokio::test]
+    async fn serial_replies_do_not_expose_previous_frames() {
+        use std::borrow::Cow;
+        let mut session = FuseSession::new(Arc::new(MemoryFs::empty()));
+        let init: Vec<u8> = [7u32, 41, 65536, u32::MAX, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let mut receive = [0xa5; 512];
+        for (index, message) in [
+            frame(26, 0, &init),
+            frame(crate::FUSE_GETATTR, 1, &[]),
+            frame(crate::FUSE_LOOKUP, 1, b"absent\0"),
+            frame(FUSE_FORGET, 1, &[]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            receive[..message.len()].copy_from_slice(&message);
+            let request = session.decode(&receive[..message.len()]).unwrap();
+            let reply = session.handle_request(request).await.unwrap();
+            if index == 3 {
+                assert!(reply.is_none());
+                assert!(session.take_last_error().is_none());
+                continue;
+            }
+            let bytes = reply.unwrap().encode(&mut receive);
+            assert!(matches!(bytes, Cow::Borrowed(_)));
+            if index == 0 {
+                let header = crate::protocol::decode_out_header(&bytes).unwrap();
+                assert_eq!(header.len as usize, bytes.len());
+                assert!(bytes.len() > crate::OUT_HEADER_SIZE);
+                assert_eq!((header.unique, header.error), (42, 0));
+            } else {
+                let code = if index == 1 {
+                    ErrorCode::Einval
+                } else {
+                    ErrorCode::Enoent
+                };
+                assert_eq!(bytes.as_ref(), error_reply(42, code));
+                assert_eq!(session.take_last_error().unwrap().code, code);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn last_lookup_and_last_release_close_the_pinned_file_in_either_order() {
         for first in [
@@ -1687,17 +1774,11 @@ mod handle_tests {
         read[..8].copy_from_slice(&9u64.to_le_bytes());
         read[16..20].copy_from_slice(&1u32.to_le_bytes());
 
-        assert!(
-            session
-                .prepare_read(&frame(FUSE_READ, one, &read))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            session
-                .prepare_read(&frame(FUSE_READ, two, &read))
-                .unwrap()
-                .is_some()
-        );
+        let foreign = frame(FUSE_READ, one, &read);
+        let correct = frame(FUSE_READ, two, &read);
+        let foreign = session.decode(&foreign).unwrap();
+        let correct = session.decode(&correct).unwrap();
+        assert!(session.prepare_read(&foreign).is_none());
+        assert!(session.prepare_read(&correct).is_some());
     }
 }

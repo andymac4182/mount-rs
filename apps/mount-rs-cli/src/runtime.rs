@@ -2511,9 +2511,18 @@ fn select_auto_transport(
 
 fn session_stats(mounted: &AutoMount) -> Option<String> {
     match mounted {
-        AutoMount::Fuse { .. } => Some(
-            "session stats unavailable: mount-rs-fuse does not expose FUSE counters".to_owned(),
-        ),
+        AutoMount::Fuse { mount, .. } => mount.session_stats().map(|stats| {
+            format!(
+                "session stats: requests={} reads={} writes={} queued_reads={} peak_pending_reads={} rejected_reads={} interrupted_reads={}",
+                stats.requests,
+                stats.reads,
+                stats.writes,
+                stats.queued_reads,
+                stats.peak_pending_reads,
+                stats.rejected_reads,
+                stats.interrupted_reads,
+            )
+        }),
         AutoMount::P9 { mount, .. } => {
             let stats = mount.connection.session.stats();
             Some(format!(

@@ -4,6 +4,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -16,6 +17,54 @@ BENCH = runpy.run_path(str(Path(__file__).with_name("bench-prism.py")))
 COMPARE = runpy.run_path(str(Path(__file__).with_name("compare-prism.py")))
 WRITERS = runpy.run_path(str(Path(__file__).with_name("bench-fuse-replace.py")))
 SYNC = runpy.run_path(str(Path(__file__).with_name("bench-fuse-sync.py")))
+READS = runpy.run_path(str(Path(__file__).with_name("bench-fuse-reads.py")))
+
+
+@unittest.skipUnless(hasattr(os, "pread"), "requires positional reads")
+class ReadBurstTests(unittest.TestCase):
+    def test_all_modes_reopen_separate_databases(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for mode in ("pread", "immutable", "wal"):
+                out = root / mode
+                target = out / "target"
+                target.mkdir(parents=True)
+                with patch.dict(READS["exercise"].__globals__, evict=lambda _path: None):
+                    READS["trial"](target, out, 3, 2, mode)
+                report = json.loads((out / "reads.json").read_text())
+                self.assertEqual((report["verified"], report["attempts"], report["failed"]),
+                                 (3, 6, 0))
+                with self.assertRaisesRegex(ValueError, "wrong database"):
+                    READS["check_sqlite"](target / "r00000.sqlite", 1, READS["rows"](1), mode)
+
+    def test_successful_recheck_cannot_hide_a_failed_read(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            target = root / "target"
+            target.mkdir()
+            read_bytes = READS["check_bytes"]
+            calls = []
+
+            def fail_once(path, data):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise BlockingIOError(11, "queue full")
+                read_bytes(path, data)
+
+            with patch.dict(READS["trial"].__globals__, check_bytes=fail_once, evict=lambda _path: None):
+                READS["trial"](target, root, 1, 3, "pread")
+            report = json.loads((root / "reads.json").read_text())
+            self.assertEqual((report["attempts"], report["failed"], report["verified"]), (3, 1, 1))
+            self.assertEqual(report["errors"], {"BlockingIOError": 1})
+            self.assertEqual(len(calls), 4)
+
+    def test_byte_check_requires_matching_contents_and_length(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "file"
+            path.write_bytes(b"x" * 4097)
+            for data in (b"x" * 4096, b"x" * 4098, b"x" * 4096 + b"y"):
+                with self.assertRaises(ValueError):
+                    READS["check_bytes"](path, data)
 
 
 class ComparisonTests(unittest.TestCase):
