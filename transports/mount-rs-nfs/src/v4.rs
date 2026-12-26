@@ -213,15 +213,21 @@ fn v4_op_name(op: u32) -> &'static str {
     }
 }
 
-fn v4_opcodes(operations: &[Op]) -> String {
-    operations
-        .iter()
-        .map(|operation| {
+/// Keep a borrowed view until the bounded diagnostic actually writes.
+/// Disabled tracing and runs past the event limit do no opcode formatting.
+struct V4Opcodes<'a>(&'a [Op]);
+
+impl fmt::Display for V4Opcodes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, operation) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(",")?;
+            }
             let op = operation.opnum();
-            format!("{op}:{}", v4_op_name(op))
-        })
-        .collect::<Vec<_>>()
-        .join(",")
+            write!(f, "{op}:{}", v4_op_name(op))?;
+        }
+        Ok(())
+    }
 }
 
 fn v4_trace_compound_reply(
@@ -1449,6 +1455,11 @@ impl V4OpResult {
         Self { op, status, body }
     }
 
+    fn encoded_len(&self) -> usize {
+        // Operation and status words, then the already encoded body.
+        8 + self.body.len()
+    }
+
     fn write(&self, writer: &mut XdrWriter) {
         writer.u32(self.op);
         writer.u32(self.status);
@@ -1532,8 +1543,22 @@ impl Op {
     }
 }
 
+fn compound_header_len(tag: &str) -> usize {
+    // Status, tag byte count, XDR-padded tag and result count.
+    12 + crate::xdr::xdr_align(tag.len())
+}
+
 fn compound_body(status: u32, tag: &str, results: &[V4OpResult]) -> Vec<u8> {
-    let mut writer = XdrWriter::with_capacity(64 + tag.len());
+    compound_body_with_capacity(status, tag, results, 64 + tag.len())
+}
+
+fn compound_body_with_capacity(
+    status: u32,
+    tag: &str,
+    results: &[V4OpResult],
+    capacity: usize,
+) -> Vec<u8> {
+    let mut writer = XdrWriter::with_capacity(capacity);
     writer.u32(status);
     writer.string(tag);
     writer.u32(results.len() as u32);
@@ -1988,7 +2013,7 @@ impl Nfs4Session {
     /// standard NULL and COMPOUND procedures and never treats a malformed RPC
     /// body as a filesystem operation.
     pub async fn handle_call(&self, message: &[u8], context: NfsRequestContext) -> Option<Vec<u8>> {
-        self.record_request(message);
+        self.stats.record_request();
         let reply = self.handle_call_inner(message, context).await;
         if reply.is_some() {
             self.stats.record_reply();
@@ -1996,16 +2021,6 @@ impl Nfs4Session {
             self.stats.record_dropped();
         }
         reply
-    }
-
-    fn record_request(&self, message: &[u8]) {
-        self.stats.record_request();
-        // A procedure number is the client's to choose: every one the
-        // service does not define shares a counter.
-        if let Ok((call, _)) = decode_call(message) {
-            self.stats
-                .record_procedure(ProcedureSlot::v4(call.procedure));
-        }
     }
 
     async fn handle_call_inner(
@@ -2030,6 +2045,10 @@ impl Nfs4Session {
                 return None;
             }
         };
+        // Count only decoded calls. Reuse this header instead of decoding
+        // it a second time for statistics.
+        self.stats
+            .record_procedure(ProcedureSlot::v4(call.procedure));
         v4_trace(
             "rpc-call",
             peer,
@@ -2295,7 +2314,7 @@ impl Nfs4Session {
             );
             return Err(error);
         }
-        let opcodes = v4_opcodes(&operations);
+        let opcodes = V4Opcodes(&operations);
         v4_trace(
             "compound-ops",
             peer,
@@ -2444,6 +2463,7 @@ impl Nfs4Session {
             NFS4_OK,
             sequence_body(*sessionid, *sequence, *slot, session.highest_slot),
         );
+        let mut body_len = compound_header_len(&tag) + sequence_result.encoded_len();
         let mut results = vec![sequence_result];
         let mut status = NFS4_OK;
         let mut may_have_mutated = false;
@@ -2457,22 +2477,17 @@ impl Nfs4Session {
                     Op::Getattr(_) | Op::Getfh | Op::Read(..) | Op::Readdir { .. } | Op::Readlink
                 )
             {
-                // These read-only operations have no mutation to replay. If a
-                // result would overflow a required cache,
-                // retain earlier results and cache a bounded error here.
-                let mut candidate = results.clone();
-                candidate.push(result.clone());
-                if compound_body(NFS4_OK, &tag, &candidate).len() > session.max_cached {
+                // The prefix never changes. Account for each result once,
+                // without cloning and encoding earlier reads to test the cap.
+                let remaining = session.max_cached.saturating_sub(body_len);
+                if result.encoded_len() > remaining {
                     let error = V4OpResult::new(operation.opnum(), NFS4ERR_REP_TOO_BIG_TO_CACHE);
-                    candidate.pop();
-                    candidate.push(error.clone());
-                    if compound_body(NFS4ERR_REP_TOO_BIG_TO_CACHE, &tag, &candidate).len()
-                        <= session.max_cached
-                    {
+                    if error.encoded_len() <= remaining {
                         result = error;
                     }
                 }
             }
+            body_len = body_len.saturating_add(result.encoded_len());
             status = result.status;
             results.push(result);
             if status != NFS4_OK {
@@ -2490,7 +2505,8 @@ impl Nfs4Session {
                 break;
             }
         }
-        let body = compound_body(status, &tag, &results);
+        let body = compound_body_with_capacity(status, &tag, &results, body_len);
+        debug_assert_eq!(body.len(), body_len);
         v4_trace_compound_reply(peer, xid, status, results.len(), false);
         // RFC 8881 permits caching the full reply even when sa_cachethis is
         // false. Keep bounded completed replies so a retry cannot re-execute
@@ -5352,6 +5368,16 @@ mod tests {
     };
 
     #[test]
+    fn compound_opcode_trace_keeps_wire_order_and_names() {
+        assert_eq!(super::V4Opcodes(&[]).to_string(), "");
+        let operations = [super::Op::Putrootfh, super::Op::Getfh, super::Op::Getfh];
+        assert_eq!(
+            super::V4Opcodes(&operations).to_string(),
+            "24:PUTROOTFH,10:GETFH,10:GETFH"
+        );
+    }
+
+    #[test]
     fn id_map_uses_numeric_fallback_and_separate_user_group_namespaces() {
         let map = Nfs4IdMap::new(Some("example.test".to_owned()))
             .with_user("alice", 1000)
@@ -5580,6 +5606,104 @@ mod tests {
         assert!(super::check_name("valid-name").is_ok());
     }
 
+    #[test]
+    fn compound_lengths_include_tag_padding_and_result_bodies() {
+        let results = [
+            super::V4OpResult::new(super::OP_PUTROOTFH, super::NFS4_OK),
+            super::V4OpResult::with_body(super::OP_READ, super::NFS4_OK, vec![7; 4096]),
+            // SETATTR has a bitmap body even on failure.
+            super::V4OpResult::new(super::OP_SETATTR, super::NFS4ERR_INVAL),
+        ];
+        for tag in ["", "a", "ab", "abc", "abcd", "é123"] {
+            let mut len = super::compound_header_len(tag);
+            for end in 0..=results.len() {
+                let body = super::compound_body(super::NFS4ERR_INVAL, tag, &results[..end]);
+                assert_eq!(len, body.len(), "tag={tag:?} end={end}");
+                if let Some(result) = results.get(end) {
+                    len += result.encoded_len();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compound_cache_checks_full_reply_then_bounded_error() {
+        async fn run(
+            session: &Nfs4Session,
+            count: u32,
+            max_cached: usize,
+        ) -> (Vec<u8>, Option<Vec<u8>>) {
+            let id = [7_u8; super::NFS4_SESSIONID_SIZE];
+            session.state.lock().unwrap().sessions.insert(
+                id,
+                super::SessionState {
+                    clientid: 1,
+                    next_sequence: vec![1],
+                    in_flight: vec![None],
+                    cached: vec![None],
+                    max_operations: 4,
+                    max_cached,
+                },
+            );
+            let credentials = crate::rpc::RpcCredentials {
+                flavor: crate::rpc::AUTH_NONE,
+                uid: None,
+                gid: None,
+                gids: Vec::new(),
+            };
+            let request = crate::xdr::encode_xdr(|writer| {
+                writer.string("abcde");
+                writer.u32(super::NFS4_MINOR_VERSION_1);
+                writer.u32(count);
+                writer.u32(super::OP_SEQUENCE);
+                writer.fixed_opaque(&id, super::NFS4_SESSIONID_SIZE);
+                writer.u32(1);
+                writer.u32(0);
+                writer.u32(0);
+                writer.bool(true);
+                writer.u32(super::OP_PUTROOTFH);
+                for _ in 2..count {
+                    writer.u32(super::OP_GETFH);
+                }
+            });
+            let body = session
+                .dispatch_compound(&mut crate::XdrReader::new(&request), &credentials, None, 1)
+                .await
+                .unwrap();
+            let state = session.state.lock().unwrap();
+            let cached = state.sessions[&id].cached[0]
+                .as_ref()
+                .map(|entry| entry.body.clone());
+            (body, cached)
+        }
+
+        let session = Nfs4Session::new(MemoryFs::empty(), NfsSessionOptions::default());
+        let (prefix, _) = run(&session, 3, 1024).await;
+        let (full, _) = run(&session, 4, 1024).await;
+        assert_eq!(&full[..4], &super::NFS4_OK.to_be_bytes());
+        let status = super::NFS4ERR_REP_TOO_BIG_TO_CACHE.to_be_bytes();
+        // Keep the full response's count and the first three results.
+        let mut bounded = full[..prefix.len()].to_vec();
+        bounded[..4].copy_from_slice(&status);
+        bounded.extend_from_slice(&super::OP_GETFH.to_be_bytes());
+        bounded.extend_from_slice(&status);
+        assert!(bounded.len() < full.len());
+        assert_eq!(
+            run(&session, 4, full.len()).await,
+            (full.clone(), Some(full.clone()))
+        );
+        for limit in [full.len() - 1, bounded.len()] {
+            assert_eq!(
+                run(&session, 4, limit).await,
+                (bounded.clone(), Some(bounded.clone()))
+            );
+        }
+        // If even the bounded error cannot fit, retain the original result.
+        for limit in [bounded.len() - 1, 0] {
+            assert_eq!(run(&session, 4, limit).await, (full.clone(), None));
+        }
+    }
+
     #[tokio::test]
     async fn session_slot_sequence_wraps_to_zero() {
         let session = Nfs4Session::new(MemoryFs::empty(), NfsSessionOptions::default());
@@ -5674,6 +5798,39 @@ mod tests {
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0].1, Some(45));
         assert!(observed[0].0.contains("COMPOUND.tag"));
+    }
+
+    #[tokio::test]
+    async fn truncated_headers_do_not_record_a_procedure() {
+        let session = Nfs4Session::new(MemoryFs::empty(), NfsSessionOptions::default());
+        let request = encode_call(
+            1,
+            NFS4_PROGRAM,
+            NFS_V4,
+            super::NFSPROC4_NULL,
+            None,
+            None,
+            &[],
+        );
+        let context = crate::NfsRequestContext {
+            peer: Some("::1".to_owned()),
+        };
+        // The procedure is present before the rest of the header.
+        for len in [0, 24, request.len() - 1] {
+            assert!(
+                session
+                    .handle_call(&request[..len], context.clone())
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(session.handle_call(&request, context).await.is_some());
+        let stats = session.stats();
+        assert_eq!((stats.requests, stats.dropped, stats.replies), (4, 3, 1));
+        assert_eq!(
+            stats.procedures,
+            HashMap::from([("NFS4:NULL".to_owned(), 1)])
+        );
     }
 
     #[tokio::test]
