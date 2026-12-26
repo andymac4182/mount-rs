@@ -930,6 +930,11 @@ jobs:
           echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
           echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Check vendored Quinn flow control
+        if: runner.os == 'Linux'
+        run: >-
+          cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml
+          --target-dir target --lib -- connection:: transport_parameters::
       - run: cargo fmt --all -- --check
       # The test crates under tests/ carry their own lock files. Catch one
       # left behind by a manifest change here, in seconds, not in a dozen

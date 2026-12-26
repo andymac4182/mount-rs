@@ -63,12 +63,19 @@ The root Cargo patches pin h3 0.0.9 and h3-quinn 0.0.12 to Agent Uplink
 requires its shared receive window extension. Downstream workspaces must
 carry all three root patches because Cargo ignores patches inside dependencies.
 
-The default peer connection keeps its 8 MiB payload budget. Upgrade both
-ends for progress with 127 paused readers. A legacy sender can still block
-its direction. The shared-credit policy is for fixed counts up to 128
-streams. It adapts future loans to the shortest observed round trip.
-Custom dense profiles and multiple simultaneous links need separate
-capacity measurements. The 8 MiB limit applies per connection.
+The default peer connection keeps its 8 MiB payload budget. With 128
+request slots and 16 unidirectional slots the initial wire allowance is
+50,639 bytes per stream. On matching peers the sender bounds outstanding
+data by what the receiver has consumed and the shortest observed RTT.
+A drained response can remain open without tying up a large grant.
+See the [Quinn patch](../../vendor/quinn-proto/UPSTREAM_PATCH.md).
+
+Upgrade both ends before relying on progress with 127 paused readers.
+Legacy uploaders can exhaust their own body allowance with 127 stalled
+uploads plus one 64 KiB write. Use at most 126 stalled uploads or 32 KiB
+pending writes during migration. The policy requires fixed counts up to
+128 request streams. Custom profiles and multiple simultaneous links need
+separate measurements. The 8 MiB limit applies per connection.
 
 Reviewed patch purposes: validated remote GOAWAY and unresolved-request
 cancellation/accounting; cancellation-safe Quinn receive adapters; immediate

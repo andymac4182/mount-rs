@@ -193,3 +193,6 @@ version = "1"
 level = "warn"
 priority = 0
 check-cfg = ["cfg(fuzzing)"]
+
+# Keep the vendored unit tests independent of the product feature graph.
+[workspace]
