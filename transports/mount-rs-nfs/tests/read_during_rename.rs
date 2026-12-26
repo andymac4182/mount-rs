@@ -24,6 +24,7 @@ struct DelayedRename {
     pause: Arc<Pause>,
     mapped_uid: bool,
     hide_ino: bool,
+    mapped_dev: bool,
 }
 
 #[async_trait::async_trait]
@@ -35,10 +36,17 @@ impl FsDriver for DelayedRename {
         self.fs.open(path, flags, mode).await
     }
     async fn stat(&self, path: &str) -> Result<Stats> {
-        self.fs.stat(path).await
+        let mut stats = self.fs.stat(path).await?;
+        if self.mapped_dev {
+            stats.dev = 42;
+        }
+        Ok(stats)
     }
     async fn lstat(&self, path: &str) -> Result<Stats> {
         let mut stats = self.fs.lstat(path).await?;
+        if self.mapped_dev {
+            stats.dev = 42;
+        }
         if self.mapped_uid {
             stats.uid = 42;
         }
@@ -107,6 +115,15 @@ async fn read(session: &Nfs3Session, xid: u32, file: &[u8], offset: u64, count: 
 }
 
 async fn run_case(offset: u64, count: u32, options: NfsSessionOptions) {
+    run_with_device_mapping(offset, count, options, false).await;
+}
+
+async fn run_with_device_mapping(
+    offset: u64,
+    count: u32,
+    options: NfsSessionOptions,
+    mapped_dev: bool,
+) {
     let fs = MemoryFs::empty();
     fs.write_file("/src", b"x").await.unwrap();
     fs.write_file("/dst", b"abcdef").await.unwrap();
@@ -117,6 +134,7 @@ async fn run_case(offset: u64, count: u32, options: NfsSessionOptions) {
             pause: Arc::clone(&pause),
             mapped_uid: false,
             hide_ino: false,
+            mapped_dev,
         },
         options,
     );
@@ -256,6 +274,7 @@ async fn check_wrapper(hide_ino: bool) {
             pause: Arc::default(),
             mapped_uid: true,
             hide_ino,
+            mapped_dev: false,
         },
         NfsSessionOptions {
             use_driver_ino: hide_ino,
@@ -295,4 +314,11 @@ async fn metadata_wrappers_keep_their_own_attributes_when_inode_keys_are_off() {
 #[tokio::test]
 async fn metadata_wrappers_keep_their_own_attributes_when_lstat_has_no_ino() {
     check_wrapper(true).await;
+}
+
+#[tokio::test]
+async fn exact_read_keeps_descriptor_eof_when_a_wrapper_maps_the_device() {
+    // The visible namespace reports a synthetic device. Its unwrapped
+    // descriptor still owns the bytes and knows the size of the old file.
+    run_with_device_mapping(0, 6, NfsSessionOptions::default(), true).await;
 }

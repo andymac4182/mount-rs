@@ -142,6 +142,40 @@ form, and incoming names from a different domain return `NFS4ERR_BADOWNER`.
 Both Rust and N-API callers may also provide synchronous `nameOf`/`idOf`
 callbacks; they take precedence over the static entries for that request.
 
+## Loopback TCP benchmark
+
+The `nfs_tcp` example starts a fresh `MemoryFs` and `NfsServer` on
+`127.0.0.1:0` per row. Run these commands from the repository root.
+
+```sh
+./scripts/cargo-shared test --locked -p mount-rs-nfs --example nfs_tcp
+./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --smoke
+./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --full
+./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --full --large
+```
+
+The default smoke run checks 512 GETATTR or READ calls per row on the
+current-thread, one-worker and four-worker Tokio servers. It uses one
+connection at depth 1 and four at depth 8. The test runs both file sizes
+without a throughput threshold. The full run checks 65,536 calls per row
+across the current-thread server and multi-thread servers with 1, 2, 4
+and 8 workers, 1 and 4 connections, and depths 1, 8, 32, 64 and 128.
+Depth limits both client requests outstanding and server calls in flight
+**per connection**. Each connection warms up with at least 64 calls.
+
+READ returns the entire 4 KiB file by default. Add `--large` to either
+mode for a 4 KiB read at offset 4096 in a 1 MiB file. The verifier checks
+the data, file size, EOF flag, transaction IDs and server counters. It
+accepts replies in any order and checks for extra bytes at shutdown.
+
+The client and server share one host and use separate runtimes. Four
+client workers refill free slots as replies arrive. CSV throughput spans
+the start signal to the final verified reply. The p50 and p99 include
+time from the start of each TCP batch write through verification of its
+individual replies, pooled across connections. Wire byte counts include
+RPC record markers. These closed-loop measurements include client and
+loopback costs and exclude setup, warmup and kernel mounting.
+
 ## Native macOS/Linux mount lifecycle
 
 `nfs_client_probe` reports host prerequisites and `mount_nfs` starts the
