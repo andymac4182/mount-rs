@@ -1263,7 +1263,8 @@ impl P9Session {
             let mut state = self.inner.state.lock().expect("9P session mutex poisoned");
             state.fids.snapshot(request.fid, names)?
         };
-        let mut packer = P9DirentPacker::new(budget);
+        let mut packer =
+            DirectoryReply::new(header.tag, budget, entries.get(index..).unwrap_or_default());
         while index < entries.len() {
             let name = &entries[index];
             let child = join_path(&[&snapshot.path, name]);
@@ -1275,15 +1276,13 @@ impl P9Session {
                 }
             };
             let qid = self.qid_for(&stats, &child);
-            let dirent = P9Dirent {
-                qid,
-                offset: (index + 1) as u64,
-                type_: ((stats.mode & S_IFMT) >> 12) as u8,
-                name: name.clone(),
-            };
-            if !packer.add(&dirent).map_err(|error| {
-                FsError::new(ErrorCode::Enametoolong).with_message(error.to_string())
-            })? {
+            let type_ = ((stats.mode & S_IFMT) >> 12) as u8;
+            if !packer
+                .add(qid, (index + 1) as u64, type_, name)
+                .map_err(|error| {
+                    FsError::new(ErrorCode::Enametoolong).with_message(error.to_string())
+                })?
+            {
                 break;
             }
             index += 1;
@@ -1291,21 +1290,15 @@ impl P9Session {
             let mut state = self.inner.state.lock().expect("9P session mutex poisoned");
             state.fids.note_offset(request.fid, offset, index);
         }
-        if packer.count() == 0 && index < entries.len() {
+        if packer.is_empty() && index < entries.len() {
             return Err(FsError::new(ErrorCode::Einval).with_message(format!(
                 "EINVAL: count {} has no room for a single entry",
                 request.count
             )));
         }
-        self.frame(header, P9_RREADDIR, packer.size() + 16, |writer| {
-            write_rreaddir(
-                writer,
-                &Rreaddir {
-                    data: packer.bytes(),
-                },
-            );
-            Ok(())
-        })
+        packer
+            .finish()
+            .map_err(|error| FsError::new(ErrorCode::Eio).with_message(error.to_string()))
     }
 
     async fn lopen(&self, header: P9Header, request: Tlopen) -> FsResult<Vec<u8>> {

@@ -28,6 +28,12 @@ pub fn encode_message<F>(type_: u8, tag: u16, capacity: usize, write: F) -> Resu
 where
     F: FnOnce(&mut P9Writer) -> Result<(), P9Error>,
 {
+    let mut writer = message_writer(type_, tag, capacity);
+    write(&mut writer)?;
+    finish_message(writer, type_)
+}
+
+fn message_writer(type_: u8, tag: u16, capacity: usize) -> P9Writer {
     let mut writer = P9Writer::new(capacity);
     write_header(
         &mut writer,
@@ -37,7 +43,10 @@ where
             tag,
         },
     );
-    write(&mut writer)?;
+    writer
+}
+
+fn finish_message(mut writer: P9Writer, type_: u8) -> Result<Vec<u8>, P9Error> {
     let size = u32::try_from(writer.len()).map_err(|_| {
         P9Error::new(format!(
             "{} is too large for the size field",
@@ -889,10 +898,19 @@ pub fn dirent_size(name: &str) -> usize {
     P9_QID_SIZE + 8 + 1 + 2 + string_byte_length(name)
 }
 pub fn write_dirent(writer: &mut P9Writer, value: &P9Dirent) -> Result<(), P9Error> {
-    writer.qid(value.qid);
-    writer.u64(value.offset);
-    writer.u8(value.type_);
-    writer.string(&value.name)
+    write_dirent_fields(writer, value.qid, value.offset, value.type_, &value.name)
+}
+fn write_dirent_fields(
+    writer: &mut P9Writer,
+    qid: P9Qid,
+    offset: u64,
+    type_: u8,
+    name: &str,
+) -> Result<(), P9Error> {
+    writer.qid(qid);
+    writer.u64(offset);
+    writer.u8(type_);
+    writer.string(name)
 }
 pub fn read_dirent(reader: &mut P9Reader<'_>) -> Result<P9Dirent, P9Error> {
     Ok(P9Dirent {
@@ -904,7 +922,9 @@ pub fn read_dirent(reader: &mut P9Reader<'_>) -> Result<P9Dirent, P9Error> {
 }
 pub fn read_dirents(data: &[u8]) -> Result<Vec<P9Dirent>, P9Error> {
     let mut reader = P9Reader::new(data);
-    let mut result = Vec::new();
+    // Long names can fill a whole page with very few entries.
+    const MIN_DIRENT_SIZE: usize = P9_QID_SIZE + 8 + 1 + 2;
+    let mut result = Vec::with_capacity((data.len() / MIN_DIRENT_SIZE).min(256));
     while !reader.at_end() {
         result.push(read_dirent(&mut reader)?);
     }
@@ -921,7 +941,8 @@ impl P9DirentPacker {
     pub fn new(max_size: usize) -> Self {
         Self {
             max_size,
-            writer: P9Writer::new(256),
+            // A large allowance can still produce a short final page.
+            writer: P9Writer::new(max_size.min(256)),
             count: 0,
         }
     }
@@ -935,22 +956,83 @@ impl P9DirentPacker {
         self.max_size.saturating_sub(self.writer.len())
     }
     pub fn add(&mut self, value: &P9Dirent) -> Result<bool, P9Error> {
-        let size = dirent_size(&value.name);
-        if string_byte_length(&value.name) > P9_MAX_STRING {
+        self.add_fields(value.qid, value.offset, value.type_, &value.name)
+    }
+    fn add_fields(
+        &mut self,
+        qid: P9Qid,
+        offset: u64,
+        type_: u8,
+        name: &str,
+    ) -> Result<bool, P9Error> {
+        if string_byte_length(name) > P9_MAX_STRING {
             return Err(P9Error::new(format!(
                 "dirent name is {} bytes, over the 16-bit count",
-                string_byte_length(&value.name)
+                string_byte_length(name)
             )));
         }
-        if size > self.remaining() {
+        if dirent_size(name) > self.remaining() {
             return Ok(false);
         }
-        write_dirent(&mut self.writer, value)?;
+        write_dirent_fields(&mut self.writer, qid, offset, type_, name)?;
         self.count += 1;
         Ok(true)
     }
     pub fn bytes(&self) -> Vec<u8> {
         self.writer.bytes()
+    }
+    /// Move the packed payload out without copying it.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.writer.into_bytes()
+    }
+}
+
+/// Pack a page directly in its final frame. Public raw dirent packers never
+/// contain a frame header, so their size and bytes keep their usual meaning.
+pub(crate) struct DirectoryReply(P9DirentPacker);
+
+impl DirectoryReply {
+    const PREFIX: usize = P9_HDRSZ + 4;
+
+    pub(crate) fn new(tag: u16, budget: usize, names: &[String]) -> Self {
+        let limit = budget.min(P9_DEFAULT_MAX_FRAME - Self::PREFIX);
+        let mut estimate = 0;
+        for name in names {
+            let size = dirent_size(name);
+            if size > limit - estimate {
+                break;
+            }
+            estimate += size;
+        }
+        let mut writer = message_writer(P9_RREADDIR, tag, Self::PREFIX + estimate);
+        writer.u32(0);
+        Self(P9DirentPacker {
+            max_size: budget.saturating_add(Self::PREFIX),
+            writer,
+            count: 0,
+        })
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        qid: P9Qid,
+        offset: u64,
+        type_: u8,
+        name: &str,
+    ) -> Result<bool, P9Error> {
+        self.0.add_fields(qid, offset, type_, name)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.count() == 0
+    }
+
+    pub(crate) fn finish(self) -> Result<Vec<u8>, P9Error> {
+        let mut writer = self.0.writer;
+        let data_len = u32::try_from(writer.len() - Self::PREFIX)
+            .map_err(|_| P9Error::new("directory page exceeds its 32-bit count"))?;
+        writer.patch_u32(P9_HDRSZ, data_len)?;
+        finish_message(writer, P9_RREADDIR)
     }
 }
 
@@ -1667,5 +1749,88 @@ mod tests {
         let mut packer = P9DirentPacker::new(dirent_size("x") - 1);
         assert!(!packer.add(&entry).unwrap());
         assert_eq!(packer.size(), 0);
+    }
+
+    #[test]
+    fn framed_dirents_match_raw_pages_at_byte_boundaries() {
+        let names = ["a".to_owned(), "βeta".to_owned(), "x".repeat(300)];
+        let qid = P9Qid {
+            type_: P9_QTFILE,
+            version: 0,
+            path: 7,
+        };
+        let total: usize = names.iter().map(|n| dirent_size(n)).sum();
+        for budget in [
+            0,
+            dirent_size("a") - 1,
+            dirent_size("a"),
+            total - 1,
+            total,
+            usize::MAX,
+        ] {
+            let mut framed = DirectoryReply::new(0xabcd, budget, &names);
+            let mut raw = P9DirentPacker::new(budget);
+            for (i, name) in names.iter().enumerate() {
+                let entry = P9Dirent {
+                    qid,
+                    offset: i as u64 + 2,
+                    type_: 8,
+                    name: name.clone(),
+                };
+                let accepted = raw.add(&entry).unwrap();
+                assert_eq!(framed.add(qid, entry.offset, 8, name).unwrap(), accepted);
+                if !accepted {
+                    break;
+                }
+            }
+            assert_eq!(framed.is_empty(), raw.count() == 0);
+            assert!(raw.size() <= budget);
+            let expected = encode_message(P9_RREADDIR, 0xabcd, 64, |w| {
+                write_rreaddir(
+                    w,
+                    &Rreaddir {
+                        data: raw.into_bytes(),
+                    },
+                );
+                Ok(())
+            })
+            .unwrap();
+            let frame = framed.finish().unwrap();
+            assert_eq!(frame, expected);
+            assert!(frame.capacity() <= (DirectoryReply::PREFIX + total).max(16));
+        }
+    }
+
+    #[test]
+    fn short_pages_under_a_large_budget_do_not_reserve_the_whole_frame() {
+        let packer = P9DirentPacker::new(usize::MAX);
+        assert!(packer.into_bytes().capacity() <= 256);
+        let mut page = DirectoryReply::new(5, usize::MAX, &[]);
+        let qid = P9Qid {
+            type_: P9_QTFILE,
+            version: 0,
+            path: 7,
+        };
+        assert!(page.add(qid, 1, 8, &"x".repeat(P9_MAX_STRING + 1)).is_err());
+        assert!(page.is_empty());
+        assert!(page.finish().unwrap().capacity() <= 16);
+    }
+
+    #[test]
+    fn dirent_packer_can_move_its_owned_payload() {
+        let entry = P9Dirent {
+            qid: P9Qid {
+                type_: P9_QTFILE,
+                version: 0,
+                path: 7,
+            },
+            offset: 1,
+            type_: 8,
+            name: "owned".to_owned(),
+        };
+        let mut packer = P9DirentPacker::new(dirent_size(&entry.name));
+        assert!(packer.add(&entry).unwrap());
+        let expected = packer.bytes();
+        assert_eq!(packer.into_bytes(), expected);
     }
 }

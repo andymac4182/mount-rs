@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::constants::{P9_MAX_ITEM, P9_MAX_STRING};
+use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_MAX_ITEM, P9_MAX_STRING};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct P9Error {
@@ -211,7 +211,8 @@ pub struct P9Writer {
 impl P9Writer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            bytes: Vec::with_capacity(capacity.max(16)),
+            // Bound the initial reservation. Appends can still grow the buffer.
+            bytes: Vec::with_capacity(capacity.clamp(16, P9_DEFAULT_MAX_FRAME)),
         }
     }
 
