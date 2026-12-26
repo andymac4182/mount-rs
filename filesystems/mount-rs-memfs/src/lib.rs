@@ -902,6 +902,38 @@ impl MemoryFs {
         Ok(node)
     }
 
+    /// Replace the whole file under one hold of the state lock: no reader or
+    /// other writer can observe the file truncated or half written, and a
+    /// failure leaves the previous content in place.
+    fn replace_file(&self, path: &str, content: Vec<u8>) -> Result<()> {
+        let normalized = normalize_path_cow(path);
+        let mut state = self.lock()?;
+        // Resolves or creates the file exactly as `open(path, "w")` would,
+        // except that an existing file keeps its content until the swap.
+        let flags = OpenFlags {
+            read: false,
+            write: true,
+            create: true,
+            truncate: false,
+            append: false,
+            exclusive: false,
+        };
+        let inode = Self::prepare_open(&mut state, &normalized, flags, 0o666, None)?;
+        let node = state
+            .nodes
+            .get_mut(&inode)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
+        let before = node.blocks();
+        node.data = FileData::shared(content);
+        node.mtime_ms = now_ms();
+        node.ctime_ms = node.mtime_ms;
+        let (after, linked) = (node.blocks(), node.nlink > 0);
+        if linked {
+            state.used_blocks = state.used_blocks + after - before;
+        }
+        Ok(())
+    }
+
     fn open_flags_locked(
         &self,
         state: &mut MemoryState,
@@ -1867,43 +1899,25 @@ impl FsDriver for MemoryFs {
         true
     }
 
-    /// Replace the whole file under one hold of the state lock: no reader or
-    /// other writer can observe the file truncated or half written, and a
-    /// failure leaves the previous content in place.
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
-        let normalized = normalize_path(path);
         let mut content = Vec::new();
         content.try_reserve_exact(data.len()).map_err(|_| {
             FsError::new(ErrorCode::Efbig)
                 .with_syscall("write")
-                .with_path(&normalized)
+                .with_path(normalize_path(path))
         })?;
         content.extend_from_slice(data);
-        let mut state = self.lock()?;
-        // Resolves or creates the file exactly as `open(path, "w")` would,
-        // except that an existing file keeps its content until the swap.
-        let flags = OpenFlags {
-            read: false,
-            write: true,
-            create: true,
-            truncate: false,
-            append: false,
-            exclusive: false,
-        };
-        let inode = Self::prepare_open(&mut state, &normalized, flags, 0o666, None)?;
-        let node = state
-            .nodes
-            .get_mut(&inode)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
-        let before = node.blocks();
-        node.data = FileData::shared(content);
-        node.mtime_ms = now_ms();
-        node.ctime_ms = node.mtime_ms;
-        let (after, linked) = (node.blocks(), node.nlink > 0);
-        if linked {
-            state.used_blocks = state.used_blocks + after - before;
+        self.replace_file(path, content)
+    }
+
+    async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        // Keep exact-sized uploads in place. A tiny file should not pin
+        // a large request buffer. Copy fallibly when trimming is needed.
+        if data.len() == data.capacity() {
+            self.replace_file(path, data)
+        } else {
+            self.write_file(path, &data).await
         }
-        Ok(())
     }
 
     async fn mkdir(&self, path: &str, options: MkdirOptions) -> Result<Option<String>> {

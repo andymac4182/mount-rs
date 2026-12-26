@@ -847,18 +847,50 @@ pub async fn read_file_from_handle(
     path: &str,
     mut prefix: Vec<u8>,
 ) -> Result<Vec<u8>> {
+    const CHUNK: usize = 64 * 1024;
+    const MAX_DIRECT: u64 = 256 * 1024;
+
     let operation = async {
-        if prefix.is_empty() {
-            handle.pin_read_version().await?;
-        }
-        let mut buffer = vec![0_u8; 64 * 1024];
-        loop {
-            let count = handle.read(&mut buffer, Some(prefix.len() as u64)).await?;
+        let read = async |buffer: &mut [u8], offset: usize| {
+            let count = handle.read(buffer, Some(offset as u64)).await?;
             if count > buffer.len() {
-                return Err(crate::error::FsError::new(crate::error::ErrorCode::Eio)
+                return Err(FsError::new(crate::error::ErrorCode::Eio)
                     .with_syscall("read")
                     .with_path(path));
             }
+            Ok(count)
+        };
+
+        // Use the size from the pin we already need. Bound allocation from
+        // metadata and keep the usual per-read limit even for a pinned file.
+        if prefix.is_empty()
+            && let Some(stats) = handle.pin_read_version().await?
+            && stats.is_file()
+            && stats.size <= MAX_DIRECT
+        {
+            prefix = vec![0; stats.size as usize];
+            let mut used = 0;
+            while used < prefix.len() {
+                let end = prefix.len().min(used + CHUNK);
+                let count = read(&mut prefix[used..end], used).await?;
+                if count == 0 {
+                    // An early EOF must not retain a large, unused buffer.
+                    return Ok(prefix[..used].to_vec());
+                }
+                used += count;
+            }
+            // Size is only a hint. Confirm EOF, including on empty files,
+            // and keep the probe byte if there is more to read.
+            let mut extra = [0];
+            if read(&mut extra, used).await? == 0 {
+                return Ok(prefix);
+            }
+            prefix.push(extra[0]);
+        }
+
+        let mut buffer = vec![0; CHUNK];
+        loop {
+            let count = read(&mut buffer, prefix.len()).await?;
             if count == 0 {
                 break;
             }

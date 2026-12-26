@@ -97,6 +97,35 @@ fn unlink_preserves_handles_and_hard_links_until_both_counts_reach_zero() {
 }
 
 #[test]
+fn owned_replacement_reuses_exact_buffers_and_preserves_pinned_reads() {
+    let fs = MemoryFs::empty();
+    let data = vec![42; 8192];
+    let allocation = data.as_ptr();
+    run(fs.write_file_owned("/file", data)).unwrap();
+    let pinned = run(fs.open("/file", "r", 0)).unwrap();
+    let ino = run(pinned.pin_read_version()).unwrap().unwrap().ino;
+    assert_eq!(
+        fs.lock().unwrap().nodes[&ino].data.bytes.as_ptr(),
+        allocation
+    );
+
+    let mut small = Vec::with_capacity(65536);
+    small.extend_from_slice(b"new");
+    run(fs.write_file_owned("/./file", small)).unwrap();
+    assert_eq!(run(fs.read_file("/file")).unwrap(), b"new");
+    {
+        let state = fs.lock().unwrap();
+        let bytes = &state.nodes[&ino].data.bytes;
+        assert_eq!(bytes.capacity(), bytes.len());
+        assert_eq!(state.used_blocks, state.nodes[&state.root].blocks() + 1);
+    }
+    let mut tail = [0; 2];
+    assert_eq!(run(pinned.read(&mut tail, Some(8190))).unwrap(), 2);
+    assert_eq!(tail, [42; 2]);
+    run(pinned.close()).unwrap();
+}
+
+#[test]
 fn file_tags_follow_the_bytes_in_each_handle_even_when_timestamps_match() {
     let fs = MemoryFs::empty();
     run(fs.write_file("/a", b"first")).unwrap();

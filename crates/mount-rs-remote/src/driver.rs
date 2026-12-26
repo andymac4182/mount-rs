@@ -100,9 +100,10 @@ impl RemoteFs {
         self.session.close().await
     }
     async fn path(&self, request: Value) -> Result<ReplyBody> {
-        self.session
-            .control_bytes(&json!({"operation":"path","request":request}))
-            .await
+        // Direct assignment moves the request tree without serializing it again.
+        let mut operation = json!({"operation":"path"});
+        operation["request"] = request;
+        self.session.control_bytes(&operation).await
     }
     async fn metadata<T: DeserializeOwned>(&self, request: Value) -> Result<T> {
         decode(&self.session, &self.path(request).await?)

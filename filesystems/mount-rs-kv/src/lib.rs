@@ -1092,10 +1092,10 @@ where
             .unwrap_or_default())
     }
 
-    async fn write_value(&self, path: &str, data: &[u8], syscall: &str) -> Result<()> {
+    async fn write_value(&self, path: &str, data: Vec<u8>, syscall: &str) -> Result<()> {
         let key = key_of(path, syscall)?;
         self.store
-            .set_item_raw(&key, data.to_vec())
+            .set_item_raw(&key, data)
             .await
             .map_err(|error| self.store_error(error, syscall, path))?;
         self.touch(path, syscall)
@@ -1453,7 +1453,7 @@ where
             self.inner.update_attributes(&path, "open", |attributes| {
                 attributes.mode = Some(mode & 0o7777);
             })?;
-            self.inner.write_value(&path, &[], "open").await?;
+            self.inner.write_value(&path, Vec::new(), "open").await?;
             let entry = self.inner.acquire(&path, Some(Vec::new()), "open").await?;
             return Ok(Arc::new(KvFileHandle {
                 inner: Arc::clone(&self.inner),
@@ -2098,7 +2098,7 @@ where
 
     /// The body of a save. The caller holds the entry's saving turn.
     async fn save(&self, entry: &Arc<OpenEntry>) -> Result<()> {
-        let snapshot = {
+        let (path, snapshot) = {
             let mut file = entry
                 .lock()
                 .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("fsync"))?;
@@ -2109,7 +2109,7 @@ where
             (file.path.clone(), file.data.clone())
         };
         let mut pending = PendingSave(Some(entry));
-        self.write_value(&snapshot.0, &snapshot.1, "fsync").await?;
+        self.write_value(&path, snapshot, "fsync").await?;
         pending.0 = None;
         Ok(())
     }
@@ -2281,6 +2281,20 @@ mod tests {
         let fs = create_unstorage_driver(store.clone(), UnstorageOptions::default());
         let handle = now(fs.open("/f", "r+", 0)).expect("open");
         (store, fs, handle)
+    }
+
+    #[test]
+    fn sync_publishes_a_snapshot_and_keeps_the_open_buffer_writable() {
+        let store = Store::default();
+        let fs = create_unstorage_driver(store.clone(), UnstorageOptions::default());
+        let handle = now(fs.open("/f", "w+", 0o600)).expect("create");
+        assert_eq!(store.bytes("f"), Some(Vec::new()));
+        now(handle.write(b"hello", Some(0))).expect("write");
+        now(handle.sync()).expect("sync");
+        now(handle.write(b"a", Some(1))).expect("overwrite");
+        assert_eq!(store.bytes("f").as_deref(), Some(b"hello".as_slice()));
+        now(handle.close()).expect("close");
+        assert_eq!(store.bytes("f").as_deref(), Some(b"hallo".as_slice()));
     }
 
     #[test]

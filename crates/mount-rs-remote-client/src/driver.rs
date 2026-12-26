@@ -375,13 +375,16 @@ impl FsDriver for RemoteFsDriver {
             return mount_rs_core::driver::write_file_through_handle(self, path, data).await;
         }
         let encoded = inline::encode(data).map_err(|_| FsError::new(ErrorCode::Einval))?;
+        let mut body = json!({"path":path});
+        // Direct assignment lets the request reuse the encoded buffer.
+        body["data_base64"] = Value::String(encoded);
         let reply = self
             .connection
             .request(
                 &self.drive_id,
                 Operation {
                     name: OperationName::Write,
-                    body: json!({"path":path, "data_base64":encoded}),
+                    body,
                 },
             )
             .await

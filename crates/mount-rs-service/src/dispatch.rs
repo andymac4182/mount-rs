@@ -925,7 +925,7 @@ impl DriveDispatcher {
                         bytes(body)?
                     };
                     driver
-                        .write_file(path(body)?, &data)
+                        .write_file_owned(path(body)?, data)
                         .await
                         .map_err(fs_error)?;
                     Ok(Value::Null)
