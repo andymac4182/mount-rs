@@ -839,53 +839,47 @@ impl IngressForwarder {
         timings.open.record(open_start);
         let (send, recv) = stream.split();
         let send = CancelSend(Some(send));
-        let empty = body.is_end_stream();
-        let progress = Arc::new(UploadProgress::new(forward_start));
-        let uploading = progress.clone();
-        let transfer = async move {
-            let mut send = send;
-            let mut count = 0u64;
-            // A large upload may take far longer than one operation timeout:
-            // each chunk must arrive and be sent within it instead.
-            while let Some(frame) = timeout_at(Instant::now() + idle, body.frame())
-                .await
-                .map_err(|_| ForwardError::OutcomeUnknown)?
-            {
-                let frame = frame.map_err(|_| ForwardError::OutcomeUnknown)?;
-                if let Ok(bytes) = frame.into_data() {
-                    count = count
-                        .checked_add(bytes.len() as u64)
-                        .filter(|n| *n <= maximum)
-                        .ok_or(ForwardError::OutcomeUnknown)?;
-                    send.0
-                        .as_mut()
-                        .unwrap()
-                        .send_body_until(
-                            tunnel_transport::PeerSendBody::Owned(bytes),
-                            Instant::now() + idle,
-                        )
-                        .await
-                        .map_err(|_| ForwardError::OutcomeUnknown)?;
-                    uploading.advanced();
-                }
-            }
-            timeout_at(Instant::now() + idle, send.0.as_mut().unwrap().finish())
-                .await
-                .map_err(|_| ForwardError::OutcomeUnknown)?
-                .map_err(|_| ForwardError::OutcomeUnknown)?;
-            send.0.take();
-            Ok(())
-        };
-        // Empty requests normally finish on the first poll. If FIN is pending,
-        // keep receiving response headers concurrently, as for a streaming upload.
-        let upload = if empty {
-            let mut transfer = Box::pin(transfer);
-            match transfer.as_mut().now_or_never() {
-                Some(result) => Upload::Complete(result.is_ok()),
-                None => Upload::Running(AbortUpload(tokio::spawn(transfer))),
-            }
+        // End-of-stream guarantees no further frame. Avoid tracking
+        // progress or boxing a whole body pump just to send FIN.
+        let (upload, progress) = if body.is_end_stream() {
+            drop(body);
+            (Upload::finish_empty(send.finish(idle)), None)
         } else {
-            Upload::Running(AbortUpload(tokio::spawn(transfer)))
+            let progress = Arc::new(UploadProgress::new(forward_start));
+            let uploading = progress.clone();
+            let transfer = async move {
+                let mut send = send;
+                let mut count = 0u64;
+                // A large upload may take far longer than one operation timeout:
+                // each chunk must arrive and be sent within it instead.
+                while let Some(frame) = timeout_at(Instant::now() + idle, body.frame())
+                    .await
+                    .map_err(|_| ForwardError::OutcomeUnknown)?
+                {
+                    let frame = frame.map_err(|_| ForwardError::OutcomeUnknown)?;
+                    if let Ok(bytes) = frame.into_data() {
+                        count = count
+                            .checked_add(bytes.len() as u64)
+                            .filter(|n| *n <= maximum)
+                            .ok_or(ForwardError::OutcomeUnknown)?;
+                        send.0
+                            .as_mut()
+                            .unwrap()
+                            .send_body_until(
+                                tunnel_transport::PeerSendBody::Owned(bytes),
+                                Instant::now() + idle,
+                            )
+                            .await
+                            .map_err(|_| ForwardError::OutcomeUnknown)?;
+                        uploading.advanced();
+                    }
+                }
+                send.finish(idle).await
+            };
+            (
+                Upload::Running(AbortUpload(tokio::spawn(transfer))),
+                Some(progress),
+            )
         };
         let mut state = ResponseState {
             failure_route: None,
@@ -905,7 +899,12 @@ impl IngressForwarder {
             body_failures: self.body_failures.clone(),
         };
         let headers_start = Instant::now();
-        let receive = progress.wait(state.recv.0.recv_response(), deadline, idle);
+        let receive = UploadProgress::wait(
+            progress.as_deref(),
+            state.recv.0.recv_response(),
+            deadline,
+            idle,
+        );
         let response = if let Some(trace) = &state.trace {
             let (result, timing) = mount_rs_core::wait_timing::observe(receive).await;
             trace.interval(Stage::HeaderPending, timing.pending_ns);
@@ -1054,6 +1053,16 @@ impl IngressForwarder {
 }
 
 struct CancelSend(Option<PeerClientSend>);
+impl CancelSend {
+    async fn finish(mut self, idle: Duration) -> Result<(), ForwardError> {
+        timeout_at(Instant::now() + idle, self.0.as_mut().unwrap().finish())
+            .await
+            .map_err(|_| ForwardError::OutcomeUnknown)?
+            .map_err(|_| ForwardError::OutcomeUnknown)?;
+        self.0.take();
+        Ok(())
+    }
+}
 impl Drop for CancelSend {
     fn drop(&mut self) {
         if let Some(send) = self.0.as_mut() {
@@ -1076,6 +1085,19 @@ impl Drop for AbortUpload {
 enum Upload {
     Complete(bool),
     Running(AbortUpload),
+}
+impl Upload {
+    fn finish_empty(
+        finish: impl std::future::Future<Output = Result<(), ForwardError>> + Send + 'static,
+    ) -> Self {
+        // Most FINs finish now. If a write is pending, keep the very same
+        // pinned operation alive while the caller receives response headers.
+        let mut finish = Box::pin(finish);
+        match finish.as_mut().now_or_never() {
+            Some(result) => Self::Complete(result.is_ok()),
+            None => Self::Running(AbortUpload(tokio::spawn(finish))),
+        }
+    }
 }
 struct ResponseState {
     failure_route: Option<(
@@ -1120,23 +1142,27 @@ impl UploadProgress {
         self.last.fetch_max(elapsed, Ordering::Relaxed);
     }
 
-    /// Wait for `future` until `deadline`, or until `idle` after the upload
-    /// last advanced, whichever is later.
+    /// The initial deadline already includes a full idle period. Only
+    /// inspect the upload clock on a timeout. A busy sender may extend
+    /// that deadline, but only until one idle period after its last chunk.
     async fn wait<F: std::future::Future>(
-        &self,
+        progress: Option<&Self>,
         future: F,
-        deadline: Instant,
+        mut deadline: Instant,
         idle: Duration,
     ) -> Result<F::Output, ()> {
         tokio::pin!(future);
         loop {
-            let seen = self.last.load(Ordering::Relaxed);
-            let until = deadline.max(self.start + Duration::from_nanos(seen) + idle);
-            match timeout_at(until, future.as_mut()).await {
-                Ok(output) => return Ok(output),
-                Err(_) if self.last.load(Ordering::Relaxed) != seen => continue,
-                Err(_) => return Err(()),
+            if let Ok(result) = timeout_at(deadline, future.as_mut()).await {
+                return Ok(result);
             }
+            let upload = progress.ok_or(())?;
+            let sent = Duration::from_nanos(upload.last.load(Ordering::Relaxed));
+            let extended = upload.start + sent + idle;
+            if extended <= deadline {
+                return Err(());
+            }
+            deadline = extended;
         }
     }
 }
@@ -1859,9 +1885,75 @@ mod route_lookup_tests {
 
 #[cfg(test)]
 mod upload_progress_tests {
-    use super::UploadProgress;
+    use super::{ForwardError, Upload, UploadProgress};
     use std::{sync::Arc, time::Duration};
     use tokio::time::{Instant, sleep};
+
+    #[tokio::test]
+    async fn empty_fin_completes_here_or_continues_the_same_future() {
+        assert!(matches!(
+            Upload::finish_empty(async { Ok(()) }),
+            Upload::Complete(true)
+        ));
+        assert!(matches!(
+            Upload::finish_empty(async { Err(ForwardError::OutcomeUnknown) }),
+            Upload::Complete(false)
+        ));
+        let (ready, pending) = tokio::sync::oneshot::channel();
+        let Upload::Running(mut task) =
+            Upload::finish_empty(
+                async move { pending.await.map_err(|_| ForwardError::OutcomeUnknown) },
+            )
+        else {
+            panic!("pending FIN must allow early response headers")
+        };
+        ready.send(()).unwrap();
+        assert!(matches!((&mut task.0).await, Ok(Ok(()))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_a_pending_empty_fin_aborts_its_work() {
+        let (mut ready, pending) = tokio::sync::oneshot::channel::<()>();
+        let upload =
+            Upload::finish_empty(
+                async move { pending.await.map_err(|_| ForwardError::OutcomeUnknown) },
+            );
+        assert!(matches!(&upload, Upload::Running(_)));
+        drop(upload);
+        tokio::time::timeout(Duration::from_secs(1), ready.closed())
+            .await
+            .expect("aborted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_upload_keeps_the_original_deadline_after_a_slow_open() {
+        let start = Instant::now();
+        let idle = Duration::from_millis(100);
+        sleep(Duration::from_millis(60)).await;
+        let waited =
+            UploadProgress::wait(None, std::future::pending::<()>(), start + idle, idle).await;
+        assert!(waited.is_err());
+        assert!(start.elapsed() >= idle);
+        assert!(start.elapsed() < idle + Duration::from_millis(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn progress_already_seen_before_waiting_extends_the_first_timeout() {
+        let start = Instant::now();
+        let idle = Duration::from_millis(100);
+        let progress = UploadProgress::new(start);
+        sleep(Duration::from_millis(60)).await;
+        progress.advanced();
+        let waited = UploadProgress::wait(
+            Some(&progress),
+            sleep(Duration::from_millis(70)),
+            start + idle,
+            idle,
+        )
+        .await;
+        assert!(waited.is_ok());
+        assert!(start.elapsed() > idle);
+    }
 
     // Keep the simulated chunk interval independent of runner load.
     #[tokio::test(start_paused = true)]
@@ -1877,9 +1969,13 @@ mod upload_progress_tests {
             }
         });
         // Ready long after both the deadline and one idle period.
-        let waited = progress
-            .wait(sleep(Duration::from_millis(500)), start + idle, idle)
-            .await;
+        let waited = UploadProgress::wait(
+            Some(&progress),
+            sleep(Duration::from_millis(500)),
+            start + idle,
+            idle,
+        )
+        .await;
         assert!(waited.is_ok(), "the wait ended while the upload advanced");
         assert!(start.elapsed() >= Duration::from_millis(500));
         upload.await.unwrap();
@@ -1890,9 +1986,13 @@ mod upload_progress_tests {
         let idle = Duration::from_millis(100);
         let start = Instant::now();
         let progress = UploadProgress::new(start);
-        let waited = progress
-            .wait(sleep(Duration::from_secs(5)), start + idle, idle)
-            .await;
+        let waited = UploadProgress::wait(
+            Some(&progress),
+            sleep(Duration::from_secs(5)),
+            start + idle,
+            idle,
+        )
+        .await;
         assert!(waited.is_err());
         assert!(start.elapsed() >= idle);
         assert!(start.elapsed() < idle * 2);
@@ -1908,7 +2008,12 @@ mod upload_progress_tests {
             progress.advanced();
             Instant::now()
         };
-        let wait = progress.wait(sleep(Duration::from_secs(5)), start + idle, idle);
+        let wait = UploadProgress::wait(
+            Some(&progress),
+            sleep(Duration::from_secs(5)),
+            start + idle,
+            idle,
+        );
         let (sent, waited) = tokio::join!(send_chunk, wait);
         assert!(waited.is_err());
         assert!(sent.elapsed() >= idle);
