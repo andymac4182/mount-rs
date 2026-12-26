@@ -10,17 +10,22 @@ use arc_swap::ArcSwapOption;
 use mount_rs_core::turn_gate::TurnGate;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 const SLOTS: usize = 256;
 const PROBE: usize = 8;
+const NO_ABSENCE: u64 = u64::MAX;
 
 struct Entry {
     key: String,
     turn: TurnGate,
     /// Callers sharing this entry. The one that takes it to zero frees the slot.
     sharers: AtomicUsize,
+    // Only the turn holder starts a read and publishes its outcome. A new
+    // caller can sample 'reads' at any time, including while Redis replies.
+    reads: AtomicU64,
+    absent_at: AtomicU64,
 }
 
 pub(crate) struct Coalesce {
@@ -39,6 +44,7 @@ impl Default for Coalesce {
 pub(crate) struct Share<'a> {
     slot: &'a ArcSwapOption<Entry>,
     entry: Arc<Entry>,
+    reads_at_join: u64,
 }
 
 impl Coalesce {
@@ -73,6 +79,8 @@ impl Coalesce {
                                 key: key.to_owned(),
                                 turn: TurnGate::new(),
                                 sharers: AtomicUsize::new(0),
+                                reads: AtomicU64::new(0),
+                                absent_at: AtomicU64::new(NO_ABSENCE),
                             })
                         }));
                         if slot
@@ -92,11 +100,34 @@ impl Coalesce {
 impl<'a> Share<'a> {
     fn new(slot: &'a ArcSwapOption<Entry>, entry: Arc<Entry>) -> Self {
         entry.sharers.fetch_add(1, Ordering::AcqRel);
-        Self { slot, entry }
+        let reads_at_join = entry.reads.load(Ordering::SeqCst);
+        Self {
+            slot,
+            entry,
+            reads_at_join,
+        }
     }
 
     pub(crate) fn turn(&self) -> &TurnGate {
         &self.entry.turn
+    }
+
+    /// Under the turn, share only a read started *after* this caller joined.
+    /// Redis could already have read an empty key when a new caller arrives.
+    pub(crate) fn shares_absence(&self, revision: u64) -> bool {
+        revision != NO_ABSENCE
+            && self.entry.absent_at.load(Ordering::Relaxed) == revision
+            && self.entry.reads.load(Ordering::Relaxed) != self.reads_at_join
+    }
+
+    pub(crate) fn begin_read(&self) {
+        // Even an error or cancellation supersedes an earlier observation.
+        self.entry.absent_at.store(NO_ABSENCE, Ordering::Relaxed);
+        self.entry.reads.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn record_absence(&self, revision: u64) {
+        self.entry.absent_at.store(revision, Ordering::Relaxed);
     }
 }
 

@@ -572,8 +572,22 @@ async fn redis_renewals_keep_running_when_the_poll_interval_exceeds_route_lifeti
         poll: Duration::from_secs(10),
         ..timings()
     };
-    let owner = Node::start(&second, &namespace, dir.path(), slow).await;
+    let filtered = Arc::new(AtomicUsize::new(0));
+    let calls = filtered.clone();
+    let owner = Node::configured(&second, &namespace, dir.path(), slow, move |options| {
+        let trusted = options.trusted.clone();
+        options.trusted = Arc::new(move |node| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            trusted(node)
+        });
+    })
+    .await;
     assert!(owner.supervisor.settled(Duration::from_secs(10)).await);
+    let startup = filtered.load(Ordering::SeqCst);
+    assert!(
+        startup > 0,
+        "a standby must read the candidate list before opening"
+    );
     let route = (second.clone(), owner.fence().expect("owner"));
     let standby = Node::start(&best, &namespace, dir.path(), slow).await;
     assert!(standby.supervisor.settled(Duration::from_secs(10)).await);
@@ -587,6 +601,11 @@ async fn redis_renewals_keep_running_when_the_poll_interval_exceeds_route_lifeti
     owner.supervisor.shutdown().await;
     assert_eq!(current, Some(route), "owner must refresh before expiry");
     assert!(candidates.contains(&best) && candidates.contains(&second));
+    assert_eq!(
+        filtered.load(Ordering::SeqCst),
+        startup,
+        "an owner with hand-back disabled should renew without ranking"
+    );
     assert_eq!(attempts, 0);
 }
 
@@ -654,6 +673,9 @@ async fn redis_a_delayed_owner_can_republish_without_surrendering_its_lease() {
     let gate = pause.clone();
     let preferred = best.clone();
     let owner = Node::configured(&second, &namespace, dir.path(), timings(), move |config| {
+        // This test pauses the owner inside membership filtering. Request
+        // rankings, but put the hand-back deadline well beyond the pause.
+        config.timings.fail_back_after = Some(Duration::from_secs(60));
         let trusted = config.trusted.clone();
         config.trusted = Arc::new(move |node| {
             if node == preferred {

@@ -312,7 +312,12 @@ return 1
 // Candidate liveness for failover: one sorted set per volume, node ids scored
 // with an expiry on the Redis server clock, so no node clock is compared.
 // Expired members are dropped on every call. An empty node only reads.
-const CANDIDATES: &str = r#"
+// Both variants perform exactly the same expiry, capacity and renewal
+// work. Only callers making a placement decision need the membership list.
+macro_rules! candidate_script {
+    ($reply:literal) => {
+        concat!(
+            r#"
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
@@ -323,8 +328,15 @@ if ARGV[1] ~= '' then
   redis.call('ZADD', KEYS[1], now + ARGV[2], ARGV[1])
   redis.call('PEXPIRE', KEYS[1], ARGV[2])
 end
-return redis.call('ZRANGE', KEYS[1], 0, 1023)
-"#;
+"#,
+            $reply,
+            "\n"
+        )
+    };
+}
+const CANDIDATES: &str = candidate_script!("return redis.call('ZRANGE', KEYS[1], 0, 1023)");
+#[cfg(feature = "http3")]
+const RENEW_CANDIDATE: &str = candidate_script!("return 1");
 
 impl RedisRouteRegistry {
     /// Set an outer deadline for registry commands. The supplied Redis
@@ -468,22 +480,58 @@ impl RedisRouteRegistry {
         }
         Ok(format!("mount-rs:{}:candidates:{volume}", self.namespace))
     }
-    async fn candidate_set(
+    async fn candidate_query<T: redis::FromRedisValue>(
         &self,
+        script: &str,
         volume: &str,
-        node: &str,
-        ttl: Duration,
-    ) -> Result<Vec<String>, RegistryError> {
+        announcement: Option<(&str, Duration)>,
+    ) -> Result<T, RegistryError> {
+        let (node, ttl) = match announcement {
+            Some((node, ttl)) => {
+                if !identifier(node)
+                    || ttl < Duration::from_millis(20)
+                    || ttl > Duration::from_secs(30)
+                {
+                    return Err(RegistryError::InvalidInput);
+                }
+                (node, ttl)
+            }
+            None => ("", Duration::from_secs(1)),
+        };
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(CANDIDATES)
+        cmd.arg(script)
             .arg(1)
             .arg(self.candidates_key(volume)?)
             .arg(node)
             .arg(ttl.as_millis() as u64);
-        let members: Vec<String> = tokio::time::timeout(self.timeout, self.connection.query(&cmd))
+        tokio::time::timeout(self.timeout, self.connection.query(&cmd))
             .await
             .map_err(|_| RegistryError::Unavailable)?
-            .map_err(|_| RegistryError::Unavailable)?;
+            .map_err(|_| RegistryError::Unavailable)
+    }
+    #[cfg(feature = "http3")]
+    async fn renew_candidate(
+        &self,
+        volume: &str,
+        node: &str,
+        ttl: Duration,
+    ) -> Result<(), RegistryError> {
+        match self
+            .candidate_query(RENEW_CANDIDATE, volume, Some((node, ttl)))
+            .await?
+        {
+            redis::Value::Int(1) => Ok(()),
+            _ => Err(RegistryError::InvalidRecord),
+        }
+    }
+    async fn candidate_set(
+        &self,
+        volume: &str,
+        announcement: Option<(&str, Duration)>,
+    ) -> Result<Vec<String>, RegistryError> {
+        let members: Vec<String> = self
+            .candidate_query(CANDIDATES, volume, announcement)
+            .await?;
         // Redis content is a hint; never let it hand back a malformed id.
         Ok(members.into_iter().filter(|m| identifier(m)).collect())
     }
@@ -500,14 +548,11 @@ impl RedisRouteRegistry {
         node: &str,
         ttl: Duration,
     ) -> Result<Vec<String>, RegistryError> {
-        if !identifier(node) || ttl < Duration::from_millis(20) || ttl > Duration::from_secs(30) {
-            return Err(RegistryError::InvalidInput);
-        }
-        self.candidate_set(volume, node, ttl).await
+        self.candidate_set(volume, Some((node, ttl))).await
     }
     /// The candidates currently announced for `volume`.
     pub async fn candidates(&self, volume: &str) -> Result<Vec<String>, RegistryError> {
-        self.candidate_set(volume, "", Duration::from_secs(1)).await
+        self.candidate_set(volume, None).await
     }
     /// Stop counting `node` as a candidate for `volume` at once, rather than
     /// when its announcement expires.
@@ -636,6 +681,62 @@ mod tests {
             );
         }
     }
+    #[cfg(feature = "http3")]
+    #[test]
+    fn renewing_a_candidate_skips_only_the_membership_read() {
+        let update = CANDIDATES
+            .strip_suffix("return redis.call('ZRANGE', KEYS[1], 0, 1023)\n")
+            .unwrap();
+        assert_eq!(RENEW_CANDIDATE.strip_suffix("return 1\n"), Some(update));
+        assert!(!RENEW_CANDIDATE.contains("ZRANGE"));
+    }
+
+    #[cfg(feature = "http3")]
+    #[tokio::test]
+    #[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+    async fn redis_renewing_a_candidate_recreates_only_its_own_announcement() {
+        let client =
+            redis::Client::open(std::env::var("MOUNT_RS_REDIS_TEST_URL").unwrap()).unwrap();
+        let registry = RedisRouteRegistry::new(
+            client.get_multiplexed_async_connection().await.unwrap(),
+            format!("renew-candidate-{}", std::process::id()),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let ttl = Duration::from_secs(5);
+        assert!(registry.renew_candidate("volume", "", ttl).await.is_err());
+        assert!(
+            registry
+                .renew_candidate("volume", "owner", Duration::ZERO)
+                .await
+                .is_err()
+        );
+        registry
+            .announce_candidate("volume", "standby", ttl)
+            .await
+            .unwrap();
+        registry
+            .renew_candidate("volume", "owner", ttl)
+            .await
+            .unwrap();
+        registry
+            .renew_candidate("volume", "owner", ttl)
+            .await
+            .unwrap();
+        let mut members = registry.candidates("volume").await.unwrap();
+        members.sort();
+        assert_eq!(members, ["owner", "standby"]);
+        registry
+            .withdraw_candidate("volume", "owner")
+            .await
+            .unwrap();
+        assert_eq!(registry.candidates("volume").await.unwrap(), ["standby"]);
+        registry
+            .withdraw_candidate("volume", "standby")
+            .await
+            .unwrap();
+    }
+
     #[cfg(feature = "http3")]
     #[tokio::test]
     #[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]

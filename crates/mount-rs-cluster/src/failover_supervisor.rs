@@ -325,7 +325,8 @@ struct Worker {
     machine: FailoverMachine,
     shared: Arc<Shared>,
     cancel: CancellationToken,
-    /// Trusted live candidates as last read; `None` when the read failed.
+    /// Trusted live candidates as last read, absent on failure and while
+    /// renewing an owner's announcement without requesting the list.
     live: Option<Vec<String>>,
     announced_at: Option<Instant>,
     announced: bool,
@@ -368,10 +369,8 @@ impl Worker {
     }
 
     fn candidates_due(&self, now: Instant) -> bool {
-        self.live.is_none()
-            || self
-                .announced_at
-                .is_none_or(|at| now.saturating_duration_since(at) >= self.cadence())
+        self.announced_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.cadence())
     }
 
     /// Keep this node's announcement alive while it is a viable candidate
@@ -413,6 +412,28 @@ impl Worker {
                 self.announced_at = None;
             }
         }
+    }
+
+    async fn refresh_owner_candidates(&mut self, now: Instant) {
+        if self.options.timings.fail_back_after.is_some() || !self.machine.is_candidate(now) {
+            self.refresh_candidates(now).await;
+            return;
+        }
+
+        // Keep this node visible to standbys. With hand-back off, no owner
+        // decision uses the ranking, even if the route is unpublished.
+        self.live = None;
+        let renewed = self
+            .registry
+            .renew_candidate(
+                &self.drive.volume,
+                &self.options.node,
+                self.options.route_ttl,
+            )
+            .await
+            .is_ok();
+        self.announced |= renewed;
+        self.announced_at = renewed.then_some(now);
     }
 
     async fn run(mut self) {
@@ -686,7 +707,7 @@ impl Worker {
             if view == OwnerView::Held
                 && (self.candidates_due(decide_at) || self.machine.fail_back_due(decide_at))
             {
-                self.refresh_candidates(decide_at).await;
+                self.refresh_owner_candidates(decide_at).await;
                 decide_at = Instant::now();
             }
             if let OwnerAction::Release(reason) =
@@ -760,8 +781,9 @@ impl Worker {
             }
         }
         self.machine.released(Instant::now(), reason);
-        // Read the candidate set again before the next decision.
+        // Read the candidate set again before the next standby decision.
         self.live = None;
+        self.announced_at = None;
         self.event(FailoverEvent::Released {
             volume,
             fence: owned.fence,

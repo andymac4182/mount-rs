@@ -227,6 +227,8 @@ pub struct ForwardTimings {
     /// Subset of hits found only after acquiring per-volume lookup admission.
     /// Subtract from total hits for immediate snapshot-cache hits.
     pub route_cache_coalesced_hits: u64,
+    /// Foreground registry reads attempted. A caller sharing an empty
+    /// reply records its admission wait, without starting another read.
     pub route_cache_misses: u64,
     pub route: ForwardStageTiming,
     /// Registry and per-volume admission waiting, excluding this caller's Redis
@@ -595,15 +597,27 @@ impl IngressForwarder {
             };
             return Ok((route, source));
         }
+        let revision = self.routes.revision();
+        if let Some(lookup) = &lookup {
+            if lookup.shares_absence(revision) {
+                return Err(ForwardError::RouteUnavailable);
+            }
+            lookup.begin_read();
+        }
         timings.route_cache_misses.fetch_add(1, Ordering::Relaxed);
         let lookup_start = trace.map(|_| Instant::now());
         let result = self.registry.lookup(volume).await;
         if let (Some(trace), Some(start)) = (trace, lookup_start) {
             trace.record(Stage::RegistryLookup, start);
         }
-        let route = result
-            .map_err(|_| ForwardError::RouteUnavailable)?
-            .ok_or(ForwardError::RouteUnavailable)?;
+        let Some(route) = result.map_err(|_| ForwardError::RouteUnavailable)? else {
+            // Only a confirmed empty GETRANGE can answer queued callers.
+            // An intervening cache change makes this revision ineligible.
+            if let Some(lookup) = &lookup {
+                lookup.record_absence(revision);
+            }
+            return Err(ForwardError::RouteUnavailable);
+        };
         if self.peers.route_pin(&route).is_none() {
             return Err(ForwardError::UntrustedRoute);
         }
@@ -639,7 +653,7 @@ impl IngressForwarder {
                     return;
                 };
                 let started = Instant::now();
-                if !entry.can_refresh(started, idle) {
+                if !cache.can_refresh(&entry, started, idle) {
                     return;
                 }
                 counters
@@ -1567,9 +1581,9 @@ mod route_lookup_tests {
         RedisRouteRegistry::new(connection, "test".into(), Duration::from_secs(10)).unwrap()
     }
 
-    #[tokio::test]
-    async fn concurrent_requests_on_a_cold_route_make_one_registry_lookup() {
-        const CALLERS: usize = 8;
+    fn test_forwarder(
+        registry: RedisRouteRegistry,
+    ) -> (IngressForwarder, VolumeRoute, VolumeRoute) {
         let peer = TrustedPeer {
             node: "owner".into(),
             boot: "boot".into(),
@@ -1601,9 +1615,6 @@ mod route_lookup_tests {
         };
         let first = route(&peer, 1);
         let moved = route(&successor, 2);
-        let lookups = Arc::new(AtomicUsize::new(0));
-        let (answer, held) = tokio::sync::watch::channel(None);
-        let registry = registry(lookups.clone(), held).await;
         let client = PeerClient::new(
             quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap(),
             ApprovedPeerPins::new([peer.pin, successor.pin]).unwrap(),
@@ -1621,6 +1632,103 @@ mod route_lookup_tests {
             },
         )
         .unwrap();
+        (forwarder, first, moved)
+    }
+
+    #[tokio::test]
+    async fn concurrent_absent_lookups_share_only_reads_started_after_admission() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (answer, held) = tokio::sync::watch::channel(None);
+        let (forwarder, first, _) = test_forwarder(registry(lookups.clone(), held).await);
+        let timings = TimingCounters::default();
+        let read = || Box::pin(forwarder.route("volume", &timings, None));
+        // Keep the gate allocated even after the callers finish. A fresh
+        // request must never reuse the preceding group's negative result.
+        let _share = forwarder.route_lookups.join("volume").unwrap();
+        let mut callers = Vec::new();
+        for _ in 0..32 {
+            let mut caller = read();
+            assert!(futures_util::poll!(&mut caller).is_pending());
+            callers.push(caller);
+        }
+        answer.send(Some(String::new())).unwrap();
+        for result in futures_util::future::join_all(callers).await {
+            assert!(matches!(result, Err(ForwardError::RouteUnavailable)));
+        }
+        // Caller one had already started its read. Caller two's read covers
+        // all the remaining waiters, including those who missed the first.
+        assert_eq!(lookups.load(Ordering::SeqCst), 2);
+        assert_eq!(timings.snapshot().route_cache_misses, 2);
+        assert_eq!(timings.snapshot().route_cache_hits, 0);
+        answer.send(Some(first.encode().unwrap())).unwrap();
+        assert_eq!(read().await.unwrap().0.route, first);
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn missing_routes_do_not_mask_a_new_publication_or_invalidation() {
+        for change in ["unchanged", "publish", "invalidate", "malformed", "cancel"] {
+            let lookups = Arc::new(AtomicUsize::new(0));
+            let (answer, held) = tokio::sync::watch::channel(None);
+            let (forwarder, first, moved) = test_forwarder(registry(lookups.clone(), held).await);
+            let timings = TimingCounters::default();
+            let read = || Box::pin(forwarder.route("volume", &timings, None));
+            let share = forwarder.route_lookups.join("volume").unwrap();
+            // Queue both callers before Redis is asked.
+            let turn = share.turn().lock().await;
+            let mut leader = read();
+            let mut early = read();
+            assert!(futures_util::poll!(&mut leader).is_pending());
+            assert!(futures_util::poll!(&mut early).is_pending());
+            drop(turn);
+            assert!(futures_util::poll!(&mut leader).is_pending());
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while lookups.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if change == "invalidate" {
+                // Even if the old record has already been evicted, a stream
+                // can still report a failure against it during this read.
+                forwarder.routes.invalidate(&first);
+            }
+            let reply = if change == "malformed" { "bad" } else { "" };
+            answer.send(Some(reply.into())).unwrap();
+            // The server has decided its reply. A later caller must ask
+            // again even though the leader has not consumed it yet.
+            let mut late = read();
+            assert!(futures_util::poll!(&mut late).is_pending());
+            if change == "cancel" {
+                drop(leader);
+            } else {
+                assert!(matches!(leader.await, Err(ForwardError::RouteUnavailable)));
+            }
+            answer.send(Some(moved.encode().unwrap())).unwrap();
+            if change == "publish" {
+                forwarder
+                    .routes
+                    .insert(&moved, Instant::now() + Duration::from_secs(5), 1);
+            }
+            if change == "unchanged" {
+                assert!(matches!(early.await, Err(ForwardError::RouteUnavailable)));
+                assert_eq!(lookups.load(Ordering::SeqCst), 1);
+            } else {
+                assert_eq!(early.await.unwrap().0.route, moved, "{change}");
+            }
+            assert_eq!(late.await.unwrap().0.route, moved, "{change}");
+            let expected = if change == "publish" { 1 } else { 2 };
+            assert_eq!(lookups.load(Ordering::SeqCst), expected, "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_on_a_cold_route_make_one_registry_lookup() {
+        const CALLERS: usize = 8;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (answer, held) = tokio::sync::watch::channel(None);
+        let (forwarder, first, moved) = test_forwarder(registry(lookups.clone(), held).await);
         let request = || {
             Request::get("/v1/drives/volume/fs/data")
                 .body(

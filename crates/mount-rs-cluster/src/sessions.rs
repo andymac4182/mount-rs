@@ -57,6 +57,7 @@ struct Record {
     backdated_ns: AtomicU64,
 }
 const CLOSING: u64 = 1;
+const EXPIRY_BATCH: usize = 32;
 impl Record {
     fn now_ns(&self) -> u128 {
         let now = self.created.elapsed().as_nanos();
@@ -290,24 +291,33 @@ impl VolumeSessions {
         }
         Ok(record.session.clone())
     }
-    async fn cleanup(&self, token: &SessionToken, session: Arc<OwnedHandleSession>) -> Result<()> {
-        session.close().await?;
-        // The record, and with it the budget permit, is released once the
-        // last snapshot listing it is dropped: never before it has left the
-        // registry.
+    /// Publish only successful closes. A concurrent explicit close can remove
+    /// a token and a later create can reuse it. Check the session identity
+    /// against the latest snapshot on every retry, retaining concurrent edits.
+    fn publish_closed(&self, closed: &[(SessionToken, Arc<OwnedHandleSession>)]) {
+        if closed.is_empty() {
+            return;
+        }
         self.state.rcu(|state| {
-            if !state
-                .sessions
-                .get(token)
-                .is_some_and(|record| Arc::ptr_eq(&record.session, &session))
-            {
-                return Arc::clone(state);
+            let mut sessions = None;
+            for (token, session) in closed {
+                if state
+                    .sessions
+                    .get(token)
+                    .is_some_and(|r| Arc::ptr_eq(&r.session, session))
+                {
+                    sessions
+                        .get_or_insert_with(|| state.sessions.clone())
+                        .remove(token);
+                }
             }
-            let mut sessions = state.sessions.clone();
-            sessions.remove(token);
-            state.with_sessions(sessions)
+            // Each permit stays with its record until the last snapshot
+            // listing it is dropped, even after publication.
+            sessions.map_or_else(
+                || Arc::clone(state),
+                |sessions| state.with_sessions(sessions),
+            )
         });
-        Ok(())
     }
     pub async fn close_session(
         &self,
@@ -324,11 +334,22 @@ impl VolumeSessions {
             record.retire();
             record.session.clone()
         };
-        self.cleanup(token, session).await
+        session.close().await?;
+        self.publish_closed(&[(token.clone(), session)]);
+        Ok(())
     }
     /// One bounded sweep; caller controls scheduling and timeout. Cancellation
     /// cannot discard a session that still owns handles.
     pub async fn expire_idle(&self) -> Result<usize> {
+        self.expire_with(OwnedHandleSession::close).await
+    }
+
+    async fn expire_with(
+        &self,
+        mut close: impl AsyncFnMut(&OwnedHandleSession) -> Result<()>,
+    ) -> Result<usize> {
+        // Retire the full set before awaiting any closes. Keep session
+        // references, never the registry snapshot, across suspension.
         let expired: Vec<_> = {
             let state = self.state.load();
             state
@@ -338,16 +359,49 @@ impl VolumeSessions {
                 .map(|(token, record)| (token.clone(), record.session.clone()))
                 .collect()
         };
+        if let [(_, session)] = expired.as_slice() {
+            close(session).await?;
+            self.publish_closed(&expired);
+            return Ok(1);
+        }
+
+        let total = expired.len();
+        let mut closed = Vec::with_capacity(EXPIRY_BATCH.min(total));
         let mut completed = 0;
         let mut error = None;
-        for (token, session) in expired {
-            match self.cleanup(&token, session).await {
-                Ok(()) => completed += 1,
+        for (index, (token, session)) in expired.into_iter().enumerate() {
+            // A blocked close must not retain earlier successes. Flush them
+            // before returning Pending, including when the caller cancels.
+            let result = {
+                let mut closing = std::pin::pin!(close(&session));
+                std::future::poll_fn(|cx| {
+                    let result = closing.as_mut().poll(cx);
+                    if result.is_pending() {
+                        self.publish_closed(&closed);
+                        closed.clear();
+                    }
+                    result
+                })
+                .await
+            };
+            match result {
+                Ok(()) => {
+                    closed.push((token, session));
+                    completed += 1;
+                }
                 Err(failure) => {
                     error.get_or_insert(failure);
                 }
             }
+            // Count attempts so a run of immediately failing closes also
+            // gives the caller's cancellation and deadline a chance to run.
+            if (index + 1).is_multiple_of(EXPIRY_BATCH) && index + 1 < total {
+                self.publish_closed(&closed);
+                closed.clear();
+                tokio::task::yield_now().await;
+            }
         }
+        self.publish_closed(&closed);
         error.map_or(Ok(completed), Err)
     }
     pub(crate) fn stop_admission(&self) {
@@ -423,6 +477,167 @@ mod tests {
                 .store(Duration::from_secs(61).as_nanos() as u64, Ordering::Relaxed);
         }
     }
+    async fn populated(
+        n: usize,
+    ) -> (
+        Arc<Filesystem>,
+        Arc<VolumeSessions>,
+        SessionBudget,
+        Vec<SessionToken>,
+    ) {
+        let (fs, mut registry) = fixture(n).await;
+        let budget = SessionBudget::new(n).unwrap();
+        registry.budget = Some(budget.clone());
+        let mut tokens = Vec::with_capacity(n);
+        for _ in 0..n {
+            tokens.push(registry.create("client").await.unwrap());
+        }
+        tokens.sort();
+        (fs, Arc::new(registry), budget, tokens)
+    }
+
+    fn expect_pending(future: std::pin::Pin<&mut impl Future>) {
+        use std::task::{Context, Waker};
+        assert!(
+            future
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_expiry_preserves_new_admissions_and_reused_tokens() {
+        let (fs, registry, budget, mut tokens) = populated(2 * EXPIRY_BATCH + 3).await;
+        let active = tokens.pop().unwrap();
+        for token in &tokens {
+            registry.backdate(token);
+        }
+        let pinned = registry.state.load_full();
+        let mut sweep = std::pin::pin!(registry.expire_idle());
+        expect_pending(sweep.as_mut());
+        assert_eq!(registry.state.load().sessions.len(), EXPIRY_BATCH + 3);
+        assert_eq!(budget.0.available_permits(), 0);
+        assert_eq!(
+            registry.create("new").await.unwrap_err().code,
+            ErrorCode::Enfile
+        );
+        drop(pinned);
+        assert_eq!(budget.0.available_permits(), EXPIRY_BATCH);
+        assert!(registry.lookup("client", &active).is_ok());
+
+        // Explicitly reclaim a session still in the sweep. Force token
+        // reuse so the outstanding close cannot evict its replacement.
+        let reused = &tokens[EXPIRY_BATCH];
+        registry.close_session("client", reused).await.unwrap();
+        let fresh = registry.create("replacement").await.unwrap();
+        let replacement = registry.lookup("replacement", &fresh).unwrap();
+        registry.state.rcu(|state| {
+            let mut sessions = state.sessions.clone();
+            let record = sessions.remove(&fresh).unwrap();
+            assert!(sessions.insert(reused.clone(), record).is_none());
+            state.with_sessions(sessions)
+        });
+
+        let writer = registry.clone();
+        let admissions = tokio::spawn(async move {
+            let mut admitted = Vec::new();
+            for _ in 0..EXPIRY_BATCH {
+                admitted.push(writer.create("new").await.unwrap());
+            }
+            admitted
+        });
+        assert_eq!(sweep.await.unwrap(), tokens.len());
+        for token in admissions.await.unwrap() {
+            assert!(registry.lookup("new", &token).is_ok());
+        }
+        assert!(Arc::ptr_eq(
+            &registry.lookup("replacement", reused).unwrap(),
+            &replacement
+        ));
+        assert!(registry.lookup("client", &active).is_ok());
+        assert_eq!(registry.state.load().sessions.len(), EXPIRY_BATCH + 2);
+        assert_eq!(budget.0.available_permits(), EXPIRY_BATCH + 1);
+        assert_eq!(registry.expire_idle().await.unwrap(), 0);
+        registry.close().await.unwrap();
+        assert_eq!(budget.0.available_permits(), 2 * EXPIRY_BATCH + 3);
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timed_out_expiry_publishes_successes_before_a_blocked_close() {
+        let (fs, registry, budget, tokens) = populated(5).await;
+        let session = registry.lookup("client", &tokens[2]).unwrap();
+        let handle = session.open("/file", "w+", 0o600).await.unwrap();
+        {
+            // Hold a real path admission. The third close must wait for it.
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let mut operation = std::pin::pin!(session.with_driver(|_| async move {
+                entered.send(()).unwrap();
+                std::future::pending::<Result<()>>().await
+            }));
+            tokio::select! {
+                result = &mut operation => panic!("operation exited early: {result:?}"),
+                result = started => result.unwrap(),
+            }
+            for token in &tokens {
+                registry.backdate(token);
+            }
+            let mut sweep = std::pin::pin!(registry.expire_idle());
+            expect_pending(sweep.as_mut());
+            assert_eq!(budget.0.available_permits(), 2);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), sweep)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(budget.0.available_permits(), 2);
+        assert_eq!(registry.state.load().sessions.len(), 3);
+        for token in &tokens[2..] {
+            assert!(
+                matches!(registry.lookup("client", token), Err(e) if e.code == ErrorCode::Estale)
+            );
+        }
+        assert_eq!(registry.expire_idle().await.unwrap(), 3);
+        assert_eq!(
+            session.stat(handle).await.unwrap_err().code,
+            ErrorCode::Ebadf
+        );
+        assert_eq!(budget.0.available_permits(), 5);
+        registry.close().await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_batch_yields_retains_first_error_and_retries_only_failures() {
+        let (fs, registry, budget, tokens) = populated(EXPIRY_BATCH + 2).await;
+        for token in &tokens {
+            registry.backdate(token);
+        }
+        let mut calls = 0;
+        let mut sweep = std::pin::pin!(registry.expire_with(async |session| {
+            calls += 1;
+            match calls {
+                1 => Err(failure(ErrorCode::Eio)),
+                2..=EXPIRY_BATCH => Err(failure(ErrorCode::Eagain)),
+                _ => session.close().await,
+            }
+        }));
+        expect_pending(sweep.as_mut());
+        assert_eq!(budget.0.available_permits(), 0);
+        assert_eq!(sweep.await.unwrap_err().code, ErrorCode::Eio);
+        assert_eq!(budget.0.available_permits(), 2);
+        for token in &tokens[..EXPIRY_BATCH] {
+            assert!(
+                matches!(registry.lookup("client", token), Err(e) if e.code == ErrorCode::Estale)
+            );
+        }
+        assert_eq!(registry.expire_idle().await.unwrap(), EXPIRY_BATCH);
+        assert_eq!(budget.0.available_permits(), tokens.len());
+        registry.close().await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn lookup_overlaps_shared_admission_and_timestamp_never_regresses() {
         let (fs, registry) = fixture(2).await;

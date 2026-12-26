@@ -24,7 +24,7 @@ impl CachedRoute {
     pub(crate) fn published_after(&self, since: Instant) -> bool {
         self.born > since
     }
-    pub(crate) fn can_refresh(&self, now: Instant, idle: Duration) -> bool {
+    fn can_refresh(&self, now: Instant, idle: Duration) -> bool {
         now < **self.expires.load()
             && now.saturating_duration_since(
                 self.born + Duration::from_nanos(self.last_use_ns.load(Ordering::Relaxed)),
@@ -44,14 +44,35 @@ type Routes = BTreeMap<String, Arc<CachedRoute>>;
 #[derive(Default)]
 pub(crate) struct RouteCache {
     routes: ArcSwap<Routes>,
+    // An older negative observation must not outlive any intervening cache
+    // publication or invalidation. Unrelated changes merely cost a reread.
+    revision: AtomicU64,
 }
 impl RouteCache {
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
     pub(crate) fn get(&self, volume: &str, now: Instant) -> Option<Arc<CachedRoute>> {
         self.routes
             .load()
             .get(volume)
             .filter(|entry| now < **entry.expires.load())
             .cloned()
+    }
+    pub(crate) fn can_refresh(
+        &self,
+        entry: &Arc<CachedRoute>,
+        now: Instant,
+        idle: Duration,
+    ) -> bool {
+        // A streaming response may still hold a removed or replaced entry.
+        // Only the exact snapshot currently serving lookups needs a Redis read.
+        entry.can_refresh(now, idle)
+            && self
+                .routes
+                .load()
+                .get(&entry.route.volume)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
     }
     pub(crate) fn get_active(&self, volume: &str, now: Instant) -> Option<Arc<CachedRoute>> {
         let snapshot = self.routes.load();
@@ -97,6 +118,7 @@ impl RouteCache {
             routes.insert(route.volume.clone(), entry.clone());
             routes
         });
+        self.revision.fetch_add(1, Ordering::Release);
         entry
     }
     pub(crate) fn discard_entry(&self, route: &VolumeRoute, expected: &Arc<CachedRoute>) {
@@ -119,6 +141,9 @@ impl RouteCache {
             }
             current = previous;
         }
+        // A failed response can invalidate an entry while a lookup is in
+        // flight, even if that entry is already gone from this snapshot.
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     /// Renew only a still-present exact route after a trusted peer response.
@@ -152,6 +177,7 @@ impl RouteCache {
                 previous.clone()
             }
         });
+        self.revision.fetch_add(1, Ordering::Release);
     }
 }
 #[cfg(test)]
@@ -285,6 +311,30 @@ mod tests {
                 .is_some()
         );
         assert!(cache.get("volume", start + ttl).is_none());
+    }
+
+    #[test]
+    fn streaming_references_do_not_keep_background_lookups_running() {
+        let cache = RouteCache::default();
+        let ttl = Duration::from_secs(1);
+        let now = Instant::now();
+        let old = route("volume".into(), 1);
+        let held: Vec<_> = (0..16).map(|_| cache.insert(&old, now + ttl, 1)).collect();
+        assert_eq!(
+            held.iter()
+                .filter(|entry| cache.can_refresh(entry, now, ttl))
+                .count(),
+            1
+        );
+        let current = held.last().unwrap();
+        assert!(cache.can_refresh(current, now, ttl));
+        assert!(!cache.can_refresh(current, now + ttl, ttl));
+
+        let other = cache.insert(&route("other".into(), 1), now + ttl, 1);
+        assert!(!cache.can_refresh(current, now, ttl));
+        assert!(cache.can_refresh(&other, now, ttl));
+        cache.invalidate(&other.route);
+        assert!(!cache.can_refresh(&other, now, ttl));
     }
 
     #[test]
