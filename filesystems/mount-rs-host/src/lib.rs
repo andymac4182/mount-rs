@@ -17,7 +17,8 @@ mod disk_cache;
 pub use blocks::{LOCAL_MAX_BLOCK_BYTES, LocalBlockStore, LocalWriteBudget};
 pub use disk_cache::{DiskCacheBudget, DiskCacheStats, DiskCachedBlockStore};
 
-use mount_rs_core::turn_gate::TurnLock;
+use arc_swap::ArcSwapOption;
+use mount_rs_core::drain_gate::{DrainGate, OwnedDrainExclusive, OwnedDrainShared};
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(windows))]
 use std::fs::Metadata;
@@ -25,6 +26,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use mount_rs_core::path::{normalize_path, split_path};
@@ -997,14 +999,43 @@ fn utimes_host(_path: &Path, _atime_ms: i64, _mtime_ms: i64, _follow: bool) -> i
     ))
 }
 
+// Cap concurrent blocking jobs and their temporary read buffers per
+// descriptor. Excess and larger requests use the original exclusive path.
+const MAX_SHARED_JOBS: u8 = 8;
+const MAX_SHARED_READ_BYTES: usize = 1024 * 1024;
+
 struct HandleState {
-    file: Option<File>,
+    shared_jobs: AtomicU8,
+    file: File,
     flags: OpenFlags,
-    position: u64,
+    // Only cursor operations access this, always under exclusive admission.
+    position: AtomicU64,
+}
+
+enum Admission {
+    Shared { _guard: OwnedDrainShared },
+    Exclusive { _guard: OwnedDrainExclusive },
+}
+
+// Keep both in the blocking job even when its async caller is cancelled.
+// Fields drop in declaration order: the descriptor reference must be gone
+// before close is admitted, including on a panic or a discarded job.
+struct HandleJob {
+    state: Arc<HandleState>,
+    admission: Admission,
+}
+
+impl Drop for HandleJob {
+    fn drop(&mut self) {
+        if matches!(self.admission, Admission::Shared { .. }) {
+            self.state.shared_jobs.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 struct HostHandle {
-    state: Arc<TurnLock<HandleState>>,
+    state: ArcSwapOption<HandleState>,
+    gate: Arc<DrainGate>,
     path: String,
     fd: Option<u64>,
 }
@@ -1015,14 +1046,65 @@ fn host_handle(file: File, path: String, flags: OpenFlags) -> Arc<dyn FileHandle
     #[cfg(not(unix))]
     let fd = None;
     Arc::new(HostHandle {
-        state: Arc::new(TurnLock::new(HandleState {
-            file: Some(file),
+        state: ArcSwapOption::from_pointee(HandleState {
+            file,
+            shared_jobs: AtomicU8::new(0),
             flags,
-            position: 0,
-        })),
+            position: AtomicU64::new(0),
+        }),
+        gate: Arc::new(DrainGate::new()),
         path,
         fd,
     })
+}
+
+impl HostHandle {
+    fn bad_fd(&self, syscall: &'static str) -> FsError {
+        FsError::new(ErrorCode::Ebadf)
+            .with_syscall(syscall)
+            .with_path(&self.path)
+    }
+
+    async fn admit(&self, syscall: &'static str, shared: bool) -> Result<HandleJob> {
+        if shared {
+            let guard = Arc::clone(&self.gate).read_owned().await;
+            let state = self.state.load_full().ok_or_else(|| self.bad_fd(syscall))?;
+            if state
+                .shared_jobs
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
+                    (active < MAX_SHARED_JOBS).then_some(active + 1)
+                })
+                .is_ok()
+            {
+                return Ok(HandleJob {
+                    state,
+                    admission: Admission::Shared { _guard: guard },
+                });
+            }
+            // Fully release shared admission before requesting a drain. Once
+            // queued, this job has priority over newly arriving shared jobs.
+        }
+        let guard = Arc::clone(&self.gate).write_owned().await;
+        let state = self.state.load_full().ok_or_else(|| self.bad_fd(syscall))?;
+        Ok(HandleJob {
+            state,
+            admission: Admission::Exclusive { _guard: guard },
+        })
+    }
+
+    async fn run<T, F>(&self, job: HandleJob, syscall: &'static str, operation: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&HandleState) -> io::Result<T> + Send + 'static,
+    {
+        run_blocking(move || {
+            // Move the whole job, not just the state that the operation borrows.
+            let admitted = job;
+            Ok(operation(&admitted.state))
+        })
+        .await?
+        .map_err(|error| fs_error_from_io(error, syscall, self.path.clone()))
+    }
 }
 
 #[async_trait]
@@ -1032,110 +1114,72 @@ impl FileHandle for HostHandle {
     }
 
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
-        // Waits for the handle's other operations without holding a thread.
-        let mut state = Arc::clone(&self.state).lock_owned().await;
+        // Unix pread does not change the descriptor's cursor. Keep seek_read
+        // exclusive on Windows, and keep all cursor changes ordered with writes.
+        let job = self
+            .admit(
+                "read",
+                cfg!(unix) && position.is_some() && buffer.len() <= MAX_SHARED_READ_BYTES,
+            )
+            .await?;
+        if !job.state.flags.read {
+            return Err(self.bad_fd("read"));
+        }
+        #[cfg(test)]
         let path = self.path.clone();
         let length = buffer.len();
-        let (bytes, count) = run_blocking(move || {
-            let file = state.file.as_ref().ok_or_else(|| {
-                FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("read")
-                    .with_path(path.clone())
-            })?;
-            if !state.flags.read {
-                return Err(FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("read")
-                    .with_path(path.clone()));
-            }
-            if file
-                .metadata()
-                .map_err(|error| fs_error_from_io(error, "read", path.clone()))?
-                .is_dir()
-            {
-                // Node's FileHandle.read() reports EISDIR with its syscall,
-                // but does not attach the handle's path. Keep path context
-                // for closed handles and backend failures below.
-                return Err(FsError::new(ErrorCode::Eisdir).with_syscall("read"));
-            }
-            #[cfg(test)]
-            tests::hold_read(&path);
-            let start = position.unwrap_or(state.position);
-            let mut bytes = vec![0_u8; length];
-            let count = read_file_at(file, &mut bytes, start)
-                .map_err(|error| fs_error_from_io(error, "read", path.clone()))?;
-            if position.is_none() {
-                state.position = start.saturating_add(count as u64);
-            }
-            Ok((bytes, count))
-        })
-        .await?;
+        let (bytes, count) = self
+            .run(job, "read", move |state| {
+                if state.file.metadata()?.is_dir() {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                tests::hold_read(&path, position);
+                let start = position.unwrap_or_else(|| state.position.load(Ordering::Relaxed));
+                let mut bytes = vec![0_u8; length];
+                let count = read_file_at(&state.file, &mut bytes, start)?;
+                if position.is_none() {
+                    state
+                        .position
+                        .store(start.saturating_add(count as u64), Ordering::Relaxed);
+                }
+                Ok(Some((bytes, count)))
+            })
+            .await?
+            // Node's directory read error omits the path.
+            .ok_or_else(|| FsError::new(ErrorCode::Eisdir).with_syscall("read"))?;
         buffer[..count].copy_from_slice(&bytes[..count]);
         Ok(count)
     }
 
     async fn write(&self, buffer: &[u8], position: Option<u64>) -> Result<usize> {
-        // Waits for the handle's other operations without holding a thread.
-        let mut state = Arc::clone(&self.state).lock_owned().await;
-        let path = self.path.clone();
+        let job = self.admit("write", false).await?;
+        if !job.state.flags.write {
+            // Node's write on a read-only descriptor omits the path.
+            return Err(FsError::new(ErrorCode::Ebadf).with_syscall("write"));
+        }
         let bytes = buffer.to_vec();
-        run_blocking(move || {
-            let flags = state.flags;
-            if state.file.is_none() {
-                return Err(FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("write")
-                    .with_path(path.clone()));
+        self.run(job, "write", move |state| {
+            let mut file = &state.file;
+            if file.metadata()?.is_dir() {
+                return Err(io::ErrorKind::IsADirectory.into());
             }
-            if !flags.write {
-                // Node's FileHandle.write() reports EBADF with its syscall,
-                // but does not attach the handle's path. Keep path context
-                // for closed handles and backend failures below.
-                return Err(FsError::new(ErrorCode::Ebadf).with_syscall("write"));
+            if state.flags.append && position.is_none() {
+                // pwrite does not consistently honor O_APPEND on Unix. Use
+                // an ordinary write to append atomically on macOS and Linux.
+                use std::io::Write as _;
+                let count = file.write(&bytes)?;
+                state
+                    .position
+                    .store(file.metadata()?.len(), Ordering::Relaxed);
+                return Ok(count);
             }
-            let start = position.unwrap_or(state.position);
-            let (count, appended_position) = {
-                let file = state.file.as_mut().ok_or_else(|| {
-                    FsError::new(ErrorCode::Ebadf)
-                        .with_syscall("write")
-                        .with_path(path.clone())
-                })?;
-                if file
-                    .metadata()
-                    .map_err(|error| fs_error_from_io(error, "write", path.clone()))?
-                    .is_dir()
-                {
-                    return Err(FsError::new(ErrorCode::Eisdir)
-                        .with_syscall("write")
-                        .with_path(path.clone()));
-                }
-                let count = if flags.append && position.is_none() {
-                    // `pwrite(2)`/`FileExt::write_at` does not consistently honor
-                    // O_APPEND across Unix platforms: on macOS it writes at the
-                    // supplied offset. Use the descriptor's ordinary write path
-                    // for the implicit-position form so the kernel performs the
-                    // append atomically on both macOS and Linux. An explicit
-                    // position remains positional, matching node:fs.
-                    use std::io::Write as _;
-                    file.write(&bytes)
-                        .map_err(|error| fs_error_from_io(error, "write", path.clone()))?
-                } else {
-                    write_file_at(file, &bytes, start)
-                        .map_err(|error| fs_error_from_io(error, "write", path.clone()))?
-                };
-                let appended_position = if flags.append && position.is_none() {
-                    Some(
-                        file.metadata()
-                            .map_err(|error| fs_error_from_io(error, "write", path.clone()))?
-                            .len(),
-                    )
-                } else {
-                    None
-                };
-                (count, appended_position)
-            };
-            if let Some(position) = appended_position {
-                state.position = position;
-            } else if position.is_none() {
-                state.position = start.saturating_add(count as u64);
+            let start = position.unwrap_or_else(|| state.position.load(Ordering::Relaxed));
+            let count = write_file_at(file, &bytes, start)?;
+            if position.is_none() {
+                state
+                    .position
+                    .store(start.saturating_add(count as u64), Ordering::Relaxed);
             }
             Ok(count)
         })
@@ -1143,78 +1187,39 @@ impl FileHandle for HostHandle {
     }
 
     async fn stat(&self) -> Result<Stats> {
-        // Waits for the handle's other operations without holding a thread.
-        let state = Arc::clone(&self.state).lock_owned().await;
-        let path = self.path.clone();
-        run_blocking(move || {
-            let file = state.file.as_ref().ok_or_else(|| {
-                FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("fstat")
-                    .with_path(path.clone())
-            })?;
-            fstat_host(file).map_err(|error| fs_error_from_io(error, "fstat", path))
-        })
-        .await
+        let job = self.admit("fstat", true).await?;
+        self.run(job, "fstat", |state| fstat_host(&state.file))
+            .await
     }
 
     async fn truncate(&self, length: u64) -> Result<()> {
-        // Waits for the handle's other operations without holding a thread.
-        let state = Arc::clone(&self.state).lock_owned().await;
-        let path = self.path.clone();
-        run_blocking(move || {
-            let file = state.file.as_ref().ok_or_else(|| {
-                FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("ftruncate")
-                    .with_path(path.clone())
-            })?;
-            if !state.flags.write {
-                return Err(FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("ftruncate")
-                    .with_path(path.clone()));
-            }
-            file.set_len(length)
-                .map_err(|error| fs_error_from_io(error, "ftruncate", path))
-        })
-        .await
+        let job = self.admit("ftruncate", false).await?;
+        if !job.state.flags.write {
+            return Err(self.bad_fd("ftruncate"));
+        }
+        self.run(job, "ftruncate", move |state| state.file.set_len(length))
+            .await
     }
 
     async fn sync(&self) -> Result<()> {
-        // Waits for the handle's other operations without holding a thread.
-        let state = Arc::clone(&self.state).lock_owned().await;
-        let path = self.path.clone();
-        run_blocking(move || {
-            let file = state.file.as_ref().ok_or_else(|| {
-                FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("fsync")
-                    .with_path(path.clone())
-            })?;
-            file.sync_all()
-                .map_err(|error| fs_error_from_io(error, "fsync", path))
-        })
-        .await
+        let job = self.admit("fsync", false).await?;
+        self.run(job, "fsync", |state| state.file.sync_all()).await
     }
 
     async fn datasync(&self) -> Result<()> {
-        // Waits for the handle's other operations without holding a thread.
-        let state = Arc::clone(&self.state).lock_owned().await;
-        let path = self.path.clone();
-        run_blocking(move || {
-            let file = state.file.as_ref().ok_or_else(|| {
-                FsError::new(ErrorCode::Ebadf)
-                    .with_syscall("fdatasync")
-                    .with_path(path.clone())
-            })?;
-            file.sync_data()
-                .map_err(|error| fs_error_from_io(error, "fdatasync", path))
-        })
-        .await
+        let job = self.admit("fdatasync", false).await?;
+        self.run(job, "fdatasync", |state| state.file.sync_data())
+            .await
     }
 
     async fn close(&self) -> Result<()> {
-        // Waits for the handle's other operations without holding a thread.
-        let mut state = Arc::clone(&self.state).lock_owned().await;
+        let admission = Arc::clone(&self.gate).write_owned().await;
+        let Some(state) = self.state.swap(None) else {
+            return Ok(());
+        };
         run_blocking(move || {
-            let _ = state.file.take();
+            drop(state);
+            drop(admission);
             Ok(())
         })
         .await
@@ -1691,7 +1696,7 @@ mod tests {
         result.expect("host error-shape regression");
     }
 
-    /// The handle lock (`HostHandle.state`): cursor reads on one handle each
+    /// Exclusive admission: cursor reads on one handle each
     /// load the position, read and store it as one step, so no two return
     /// the same range. The step is one blocking file read with no seam to
     /// park in, so this is a race loop: four tasks read 4-byte records
@@ -1701,10 +1706,126 @@ mod tests {
     static HOLDING_READ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     const HELD_PATH: &str = "/held-read";
 
-    pub(super) fn hold_read(path: &str) {
+    pub(super) fn hold_read(path: &str, _position: Option<u64>) {
         while path == HELD_PATH && HOLDING_READ.load(std::sync::atomic::Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        #[cfg(unix)]
+        if path == HELD_PREAD && _position == Some(1) {
+            PREAD_STARTED.fetch_add(1, Ordering::Release);
+            while HOLD_PREAD.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    const HELD_PREAD: &str = "/held-pread";
+    #[cfg(unix)]
+    static HOLD_PREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(unix)]
+    static PREAD_STARTED: AtomicU8 = AtomicU8::new(0);
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn positional_reads_overlap_but_cancelling_one_still_drains_its_worker() {
+        use tokio::time::{Duration, timeout};
+
+        // Panics must release the blocking worker before Tokio tears down.
+        struct Release;
+        impl Drop for Release {
+            fn drop(&mut self) {
+                HOLD_PREAD.store(false, Ordering::Release);
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("held-pread"), b"abc").unwrap();
+        let fs = Loopback::new(HostFs::new(root.path()));
+        let handle = fs.open(HELD_PREAD, "r+", 0).await.unwrap();
+        HOLD_PREAD.store(true, Ordering::Release);
+        let release = Release;
+        let reader = {
+            let handle = Arc::clone(&handle);
+            tokio::spawn(async move {
+                let mut byte = [0];
+                handle.read(&mut byte, Some(1)).await
+            })
+        };
+        let deadline = Duration::from_secs(5);
+        timeout(deadline, async {
+            while PREAD_STARTED.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the first pread must be in the worker");
+        let mut byte = [0];
+        timeout(deadline, async {
+            assert_eq!(handle.read(&mut byte, Some(2)).await.unwrap(), 1);
+            assert_eq!(byte, [b'c']);
+            handle.stat().await.unwrap();
+        })
+        .await
+        .expect("independent read and stat must not queue behind pread");
+        let wait = Duration::from_millis(50);
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+
+        // The detached blocking worker still owns the descriptor. Cancel each
+        // operation while it is waiting for the drain.
+        assert!(timeout(wait, handle.read(&mut byte, None)).await.is_err());
+        assert!(timeout(wait, handle.write(b"x", Some(0))).await.is_err());
+        assert!(timeout(wait, handle.truncate(0)).await.is_err());
+        assert!(timeout(wait, handle.close()).await.is_err());
+        // A request larger than the shared limit must drain, even with
+        // spare slots. No worker or temporary buffer is queued for it.
+        let mut large = vec![0; MAX_SHARED_READ_BYTES + 1];
+        assert!(
+            timeout(wait, handle.read(&mut large, Some(2)))
+                .await
+                .is_err()
+        );
+
+        // Fill the remaining slots with independent blocking jobs. The
+        // next small read normally completes at once, but now must wait.
+        let mut readers = tokio::task::JoinSet::new();
+        for _ in 1..MAX_SHARED_JOBS {
+            let handle = Arc::clone(&handle);
+            readers.spawn(async move {
+                let mut byte = [0];
+                assert_eq!(handle.read(&mut byte, Some(1)).await.unwrap(), 1);
+                assert_eq!(byte, [b'b']);
+            });
+        }
+        timeout(deadline, async {
+            while PREAD_STARTED.load(Ordering::Acquire) < MAX_SHARED_JOBS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all shared slots should overlap");
+        assert!(
+            timeout(wait, handle.read(&mut byte, Some(2)))
+                .await
+                .is_err()
+        );
+        assert_eq!(PREAD_STARTED.load(Ordering::Acquire), MAX_SHARED_JOBS);
+
+        drop(release);
+        timeout(deadline, async {
+            while let Some(result) = readers.join_next().await {
+                result.unwrap();
+            }
+            assert_eq!(handle.read(&mut byte, None).await.unwrap(), 1);
+            assert_eq!(byte, [b'a']);
+            handle.close().await.unwrap();
+            let error = handle.read(&mut byte, Some(0)).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Ebadf);
+            assert_eq!(error.path.as_deref(), Some(HELD_PREAD));
+        })
+        .await
+        .expect("the worker must release admission on completion");
     }
 
     /// Close must wait for a read in a worker, not return while the worker
