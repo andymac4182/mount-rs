@@ -73,8 +73,9 @@ See the [Quinn patch](../../vendor/quinn-proto/UPSTREAM_PATCH.md).
 Upgrade both ends before relying on progress with 127 paused readers.
 Legacy uploaders can exhaust their own body allowance with 127 stalled
 uploads plus one 64 KiB write. Use at most 126 stalled uploads or 32 KiB
-pending writes during migration. The policy requires fixed counts up to
-128 request streams. Custom profiles and multiple simultaneous links need
+pending writes during migration. The policy requires a 256 KiB stream body,
+at least 8 MiB per connection and a fixed count of at most 128 request
+streams. Custom profiles and multiple simultaneous links need
 separate measurements. The 8 MiB limit applies per connection.
 
 Reviewed patch purposes: validated remote GOAWAY and unresolved-request
