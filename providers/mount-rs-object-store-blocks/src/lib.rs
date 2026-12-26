@@ -16,7 +16,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use mount_rs_core::storage::{BlockId, BlockReconcileReport, BlockStore, ConcurrentBackingId};
+use mesh_cache::front::{Entry, HotFront, RecencyFloor};
+use mesh_cache::pending::Pending;
+use mount_rs_core::storage::{
+    BlockId, BlockInput, BlockReconcileReport, BlockStore, ConcurrentBackingId, SharedBlock,
+    SharedBlockWriter,
+};
 use mount_rs_core::turn_cell::TurnCell;
 use mount_rs_core::{ErrorCode, FsError, Result, backend_error};
 use object_store::path::Path as ObjectPath;
@@ -496,22 +501,7 @@ impl ObjectStoreBlockStoreStatsState {
     }
 }
 
-/// What a hit needs from a cached block. Shared between the index and the
-/// lock-free table in front of it.
-struct HotObject {
-    id: String,
-    bytes: Arc<[u8]>,
-    /// Epoch of the latest hit; written at most once per epoch.
-    used: AtomicU64,
-}
-
-impl HotObject {
-    fn touch(&self, epoch: u64) {
-        if self.used.load(Ordering::Relaxed) != epoch {
-            self.used.store(epoch, Ordering::Relaxed);
-        }
-    }
-}
+type HotObject = Entry<bytes::Bytes>;
 
 struct CachedObject {
     hot: Arc<HotObject>,
@@ -527,10 +517,11 @@ type Download = tokio::sync::OnceCell<Result<bytes::Bytes>>;
 #[derive(Default)]
 struct ObjectStoreBlockCacheState {
     downloads: HashMap<String, std::sync::Weak<Download>>,
-    entries: HashMap<String, CachedObject>,
+    entries: HashMap<Arc<str>, CachedObject>,
     /// Eviction order by (epoch of last known use, link sequence). Hits do
     /// not write here; eviction re-files entries hit since they were linked.
-    recency: BTreeMap<(u64, u64), String>,
+    recency: BTreeMap<(u64, u64), Arc<str>>,
+    floor: RecencyFloor,
     /// Advances by two per insertion, so the odd epoch a hit records is
     /// newer than every earlier link. Hits only read it.
     sequence: u64,
@@ -557,12 +548,11 @@ impl ObjectStoreBlockCacheState {
     fn take(&mut self, id: &str) -> Option<Arc<HotObject>> {
         let entry = self.entries.remove(id)?;
         self.recency.remove(&entry.linked);
-        self.bytes = self.bytes.saturating_sub(entry.hot.bytes.len());
+        self.bytes = self.bytes.saturating_sub(entry.hot.value.len());
         Some(entry.hot)
     }
 }
 
-const CACHE_FRONT_SLOTS: usize = (MAX_CACHE_ENTRIES * 4).next_power_of_two();
 const CACHE_FRONT_PROBE: usize = 4;
 
 /// Bounded cache of recently written and fetched blocks.
@@ -575,16 +565,16 @@ const CACHE_FRONT_PROBE: usize = 4;
 /// entry whose probe window is full is not published and is read through
 /// the index.
 ///
-/// An insert never waits for the index either. It queues its block and
-/// tries the index once; if another thread is in it, that thread files the
-/// block before it leaves, and looks at the queue again after letting go so
-/// that a block queued at the last moment is not stranded.
+/// A completed upload tries the index once. Under contention, one
+/// additional batch (at most 256 entries and 64 MiB) can wait for the
+/// index. Excess uploads skip cache admission. Removals and successful
+/// provider confirmations still use the authoritative path.
 struct ObjectStoreBlockCache {
     /// Taken with one compare-and-swap and held only for in-memory index
     /// updates; see `TurnCell`.
     state: TurnCell<ObjectStoreBlockCacheState>,
-    arriving: crossbeam_queue::SegQueue<(String, Arc<[u8]>)>,
-    front: Box<[arc_swap::ArcSwapOption<HotObject>]>,
+    arriving: std::sync::OnceLock<Pending<(Arc<str>, bytes::Bytes)>>,
+    front: HotFront<bytes::Bytes, CACHE_FRONT_PROBE>,
     /// The index's current sequence, for hits to stamp recency with.
     epoch: AtomicU64,
 }
@@ -593,48 +583,14 @@ impl Default for ObjectStoreBlockCache {
     fn default() -> Self {
         Self {
             state: TurnCell::new(ObjectStoreBlockCacheState::default()),
-            arriving: crossbeam_queue::SegQueue::new(),
-            front: (0..CACHE_FRONT_SLOTS)
-                .map(|_| arc_swap::ArcSwapOption::empty())
-                .collect(),
+            arriving: std::sync::OnceLock::new(),
+            front: HotFront::new(MAX_CACHE_ENTRIES),
             epoch: AtomicU64::new(0),
         }
     }
 }
 
 impl ObjectStoreBlockCache {
-    fn window(&self, id: &str) -> impl Iterator<Item = &arc_swap::ArcSwapOption<HotObject>> {
-        // Ids are digests: their tail is as good a hash as any.
-        let bytes = id.as_bytes();
-        let tail = &bytes[bytes.len().saturating_sub(16)..];
-        let hash = tail.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-        });
-        let start = (hash ^ (hash >> 29)) as usize;
-        (0..CACHE_FRONT_PROBE)
-            .map(move |step| &self.front[start.wrapping_add(step) & (CACHE_FRONT_SLOTS - 1)])
-    }
-
-    /// Index writers only.
-    fn publish(&self, hot: &Arc<HotObject>) {
-        if let Some(slot) = self.window(&hot.id).find(|slot| slot.load().is_none()) {
-            slot.store(Some(Arc::clone(hot)));
-        }
-    }
-
-    /// Index writers only.
-    fn retract(&self, hot: &Arc<HotObject>) {
-        for slot in self.window(&hot.id) {
-            if slot
-                .load()
-                .as_ref()
-                .is_some_and(|held| Arc::ptr_eq(held, hot))
-            {
-                slot.store(None);
-            }
-        }
-    }
-
     fn next_sequence(&self, state: &mut ObjectStoreBlockCacheState) -> u64 {
         state.sequence += 2;
         self.epoch.store(state.sequence, Ordering::Relaxed);
@@ -642,17 +598,24 @@ impl ObjectStoreBlockCache {
     }
 
     fn evict_oldest(&self, state: &mut ObjectStoreBlockCacheState) -> Option<Arc<HotObject>> {
+        let mut check_tie = true;
         loop {
             let (key, id) = state.recency.pop_first()?;
-            let used = state.entries.get(&id)?.hot.used.load(Ordering::Relaxed);
-            if used > key.0 {
+            let used = state.entries.get(&id)?.hot.last_used();
+            if state.floor.needs_relink(key.0, used, || {
+                std::mem::take(&mut check_tie)
+                    && state
+                        .entries
+                        .values()
+                        .all(|other| other.linked.0 < used && other.hot.last_used() == used)
+            }) {
                 let linked = (used, self.next_sequence(state));
                 state.entries.get_mut(&id)?.linked = linked;
                 state.recency.insert(linked, id);
                 continue;
             }
             let entry = state.entries.remove(&id)?;
-            state.bytes = state.bytes.saturating_sub(entry.hot.bytes.len());
+            state.bytes = state.bytes.saturating_sub(entry.hot.value.len());
             return Some(entry.hot);
         }
     }
@@ -666,25 +629,22 @@ impl ObjectStoreBlockCache {
         read: impl FnOnce(&[u8]) -> R,
     ) -> std::result::Result<R, Arc<Download>> {
         let epoch = self.epoch.load(Ordering::Relaxed) | 1;
-        for slot in self.window(id) {
-            let hot = slot.load();
-            if let Some(hot) = hot.as_deref()
-                && hot.id == id
-            {
+        self.front.visit(id, |entry| {
+            if let Some(hot) = entry {
                 hot.touch(epoch);
-                return Ok(read(&hot.bytes));
+                return Ok(read(&hot.value));
             }
-        }
-        let bytes = self
-            .with(|state| {
-                let Some(entry) = state.entries.get(id) else {
-                    return Err(state.download(id));
-                };
-                entry.hot.touch(epoch);
-                Ok(Arc::clone(&entry.hot.bytes))
-            })
-            .unwrap_or_else(|| Err(Arc::default()))?;
-        Ok(read(&bytes))
+            let bytes = self
+                .with(|state| {
+                    let Some(entry) = state.entries.get(id) else {
+                        return Err(state.download(id));
+                    };
+                    entry.hot.touch(epoch);
+                    Ok(entry.hot.value.clone())
+                })
+                .unwrap_or_else(|| Err(Arc::default()))?;
+            Ok(read(&bytes))
+        })
     }
 
     #[cfg(test)]
@@ -699,7 +659,7 @@ impl ObjectStoreBlockCache {
             .as_ref()
             .ok()
             .filter(|b| b.len() <= MAX_CACHE_BYTES)
-            .map(|b| Arc::<[u8]>::from(b.as_ref()));
+            .map(|b| bytes::Bytes::copy_from_slice(b));
         let _retired = self.with(|state| {
             // A later put or remove may have invalidated this download
             // while the provider was reading it. Never resurrect that entry.
@@ -711,28 +671,55 @@ impl ObjectStoreBlockCache {
                 return None;
             }
             state.downloads.remove(id);
-            cached.map(|bytes| self.file(state, id.to_owned(), bytes))
+            cached.map(|bytes| self.file(state, Arc::from(id), bytes))
         });
     }
 
+    #[cfg(test)]
     fn insert(&self, id: &str, bytes: &[u8]) {
+        self.insert_upload(id, bytes::Bytes::copy_from_slice(bytes));
+    }
+
+    // Only complete, exact allocations prepared by the writer enter here.
+    // Provider-returned views still go through finish_download.
+    fn insert_upload(&self, id: &str, bytes: bytes::Bytes) {
         if bytes.len() > MAX_CACHE_BYTES {
             return;
         }
-        // Copy before the index is involved at all.
-        self.arriving.push((id.to_owned(), Arc::from(bytes)));
+        let id = Arc::from(id);
+        if !self.has_pending()
+            && let Some(Ok(mut state)) = self.state.try_lock()
+        {
+            let retired = self.file(&mut state, id, bytes);
+            drop(state);
+            drop(retired);
+        } else {
+            // Only a verified, content-addressed write reaches this path.
+            // Skipping admission cannot change the bytes for this ID.
+            let pending = self
+                .arriving
+                .get_or_init(|| Pending::new(INFLIGHT_PUT_SLOTS, MAX_CACHE_BYTES));
+            let len = bytes.len();
+            let _ = pending.try_push((id, bytes), len);
+        }
         self.settle();
+    }
+
+    fn has_pending(&self) -> bool {
+        self.arriving
+            .get()
+            .is_some_and(|pending| !pending.is_empty())
     }
 
     /// Files one block. Returns what the caller frees after unlocking.
     fn file(
         &self,
         state: &mut ObjectStoreBlockCacheState,
-        id: String,
-        payload: Arc<[u8]>,
+        id: Arc<str>,
+        payload: bytes::Bytes,
     ) -> Vec<Arc<HotObject>> {
         let mut retired = Vec::new();
-        state.downloads.remove(&id);
+        state.downloads.remove(id.as_ref());
         retired.extend(state.take(&id));
         while state.entries.len() >= MAX_CACHE_ENTRIES
             || state.bytes.saturating_add(payload.len()) > MAX_CACHE_BYTES
@@ -742,25 +729,24 @@ impl ObjectStoreBlockCache {
             };
             retired.push(evicted);
         }
-        retired.iter().for_each(|hot| self.retract(hot));
+        retired.iter().for_each(|hot| self.front.retract(hot));
         let sequence = self.next_sequence(state);
         let linked = (sequence, sequence);
         state.bytes = state.bytes.saturating_add(payload.len());
-        state.recency.insert(linked, id.clone());
-        let hot = Arc::new(HotObject {
-            id: id.clone(),
-            bytes: payload,
-            used: AtomicU64::new(sequence),
-        });
-        self.publish(&hot);
+        state.recency.insert(linked, Arc::clone(&id));
+        let hot = Arc::new(HotObject::new(Arc::clone(&id), payload, sequence));
+        // The index remains authoritative on a full probe window.
+        let _ = self.front.publish(&hot);
         state.entries.insert(id, CachedObject { hot, linked });
         retired
     }
 
     fn file_arrivals(&self, state: &mut ObjectStoreBlockCacheState) -> Vec<Arc<HotObject>> {
         let mut retired = Vec::new();
-        while let Some((id, payload)) = self.arriving.pop() {
-            retired.extend(self.file(state, id, payload));
+        if let Some(pending) = self.arriving.get() {
+            pending.drain(usize::MAX, |(id, payload)| {
+                retired.extend(self.file(state, id, payload));
+            });
         }
         retired
     }
@@ -768,8 +754,15 @@ impl ObjectStoreBlockCache {
     /// Files queued blocks unless another thread holds the index, in which
     /// case that thread does it.
     fn settle(&self) {
-        while !self.arriving.is_empty() {
-            let Some(Ok(mut state)) = self.state.try_lock() else {
+        while self.has_pending() {
+            let Some(turn) = self.state.try_lock() else {
+                return;
+            };
+            let Ok(mut state) = turn else {
+                // A panicked writer has abandoned this cache.
+                if let Some(pending) = self.arriving.get() {
+                    pending.drain(usize::MAX, drop);
+                }
                 return;
             };
             let retired = self.file_arrivals(&mut state);
@@ -793,7 +786,7 @@ impl ObjectStoreBlockCache {
         let retired = self.with(|state| {
             state.downloads.remove(id);
             let retired = state.take(id);
-            retired.iter().for_each(|hot| self.retract(hot));
+            retired.iter().for_each(|hot| self.front.retract(hot));
             retired
         });
         drop(retired);
@@ -1276,10 +1269,50 @@ impl ObjectStoreBlockStore {
         leader(None)
     }
 
+    async fn put_block(&self, input: BlockInput<'_>) -> Result<BlockId> {
+        let bytes = input.as_ref();
+        let started = self.stats.start(BlockOperation::Put);
+        let id = BlockId(block_id(bytes));
+        let path = self.object_path(&id)?;
+        match self.claim_put(&id.0) {
+            InFlightPutClaim::Follower(receiver) => match wait_for_inflight_put(receiver).await {
+                Ok(()) => {
+                    self.stats.success(started, 0, bytes.len() as u64);
+                    Ok(id)
+                }
+                Err(error) => {
+                    self.stats.logical_error(started);
+                    Err(error)
+                }
+            },
+            InFlightPutClaim::Leader(guard) => {
+                // Only the leader needs an upload buffer. Never pin spare
+                // capacity on behalf of the provider or its local cache.
+                let payload = match input {
+                    BlockInput::Shared(owner) if owner.len() == owner.capacity() => {
+                        bytes::Bytes::from_owner(SharedBlock(owner))
+                    }
+                    input => bytes::Bytes::copy_from_slice(input.as_ref()),
+                };
+                let result = self.put_remote(&id, payload, &path, started).await;
+                match result {
+                    Ok(()) => {
+                        guard.finish(Ok(()));
+                        Ok(id)
+                    }
+                    Err(error) => {
+                        guard.finish(Err(error.clone()));
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
     async fn put_remote(
         &self,
         id: &BlockId,
-        bytes: &[u8],
+        bytes: bytes::Bytes,
         path: &ObjectPath,
         started: Instant,
     ) -> Result<()> {
@@ -1287,7 +1320,7 @@ impl ObjectStoreBlockStore {
             .store
             .put_opts(
                 path,
-                PutPayload::from(bytes.to_vec()),
+                PutPayload::from(bytes.clone()),
                 PutOptions {
                     mode: PutMode::Create,
                     ..Default::default()
@@ -1296,8 +1329,9 @@ impl ObjectStoreBlockStore {
             .await;
         match result {
             Ok(_) => {
-                self.cache.insert(&id.0, bytes);
-                self.stats.success(started, 0, bytes.len() as u64);
+                let len = bytes.len() as u64;
+                self.cache.insert_upload(&id.0, bytes);
+                self.stats.success(started, 0, len);
                 Ok(())
             }
             // Content addressing makes a conditional-create conflict an
@@ -1324,15 +1358,16 @@ impl ObjectStoreBlockStore {
                         return Err(map_not_found(error));
                     }
                 };
-                if existing.as_ref() != bytes {
+                if existing != bytes {
                     self.cache.remove(&id.0);
                     increment(&self.stats.errors);
                     return Err(backend_error(
                         "object-store content-addressed block collision",
                     ));
                 }
-                self.cache.insert(&id.0, bytes);
-                self.stats.success(started, 0, bytes.len() as u64);
+                let len = bytes.len() as u64;
+                self.cache.insert_upload(&id.0, bytes);
+                self.stats.success(started, 0, len);
                 Ok(())
             }
             Err(error) => {
@@ -1341,6 +1376,13 @@ impl ObjectStoreBlockStore {
                 Err(backend_error(format!("put object-store block: {error}")))
             }
         }
+    }
+}
+
+#[async_trait]
+impl SharedBlockWriter for ObjectStoreBlockStore {
+    async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+        self.put_block(BlockInput::Shared(Arc::clone(bytes))).await
     }
 }
 
@@ -1375,35 +1417,12 @@ impl BlockStore for ObjectStoreBlockStore {
         Ok(bytes.to_vec())
     }
 
+    fn shared_writer(&self) -> Option<&dyn SharedBlockWriter> {
+        Some(self)
+    }
+
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        let started = self.stats.start(BlockOperation::Put);
-        let id = BlockId(block_id(bytes));
-        let path = self.object_path(&id)?;
-        match self.claim_put(&id.0) {
-            InFlightPutClaim::Follower(receiver) => match wait_for_inflight_put(receiver).await {
-                Ok(()) => {
-                    self.stats.success(started, 0, bytes.len() as u64);
-                    Ok(id)
-                }
-                Err(error) => {
-                    self.stats.logical_error(started);
-                    Err(error)
-                }
-            },
-            InFlightPutClaim::Leader(guard) => {
-                let result = self.put_remote(&id, bytes, &path, started).await;
-                match result {
-                    Ok(()) => {
-                        guard.finish(Ok(()));
-                        Ok(id)
-                    }
-                    Err(error) => {
-                        guard.finish(Err(error.clone()));
-                        Err(error)
-                    }
-                }
-            }
-        }
+        self.put_block(BlockInput::Borrowed(bytes)).await
     }
 
     async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
@@ -1722,6 +1741,7 @@ mod tests {
         get_delay: Duration,
         get_gate: Option<tokio::sync::Semaphore>,
         put_calls: AtomicUsize,
+        last_upload: AtomicUsize,
         marker_create_calls: AtomicUsize,
         non_atomic_create: bool,
         marker_fault_once: AtomicUsize,
@@ -1746,6 +1766,7 @@ mod tests {
                 get_delay: Duration::ZERO,
                 get_gate: None,
                 put_calls: AtomicUsize::new(0),
+                last_upload: AtomicUsize::new(0),
                 marker_create_calls: AtomicUsize::new(0),
                 non_atomic_create,
                 marker_fault_once: AtomicUsize::new(marker_fault_once),
@@ -1771,6 +1792,13 @@ mod tests {
             opts: PutOptions,
         ) -> object_store::Result<PutResult> {
             self.put_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_upload.store(
+                payload
+                    .iter()
+                    .next()
+                    .map_or(0, |part| part.as_ptr() as usize),
+                Ordering::SeqCst,
+            );
             if location.as_ref().ends_with(BACKING_ID_NAME) {
                 if opts.mode == PutMode::Create {
                     self.marker_create_calls.fetch_add(1, Ordering::SeqCst);
@@ -2391,6 +2419,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_and_cache_share_only_an_exact_whole_allocation() {
+        let remote = Arc::new(InterceptStore::new(0));
+        let store = ObjectStoreBlockStore::new(remote.clone(), "objects", false).unwrap();
+        let data = Arc::new(vec![42; 4096]);
+        let id = store.put(&data).await.unwrap();
+        let cached = || {
+            let ptr = store
+                .cache
+                .read(&id.0, |bytes| {
+                    assert_eq!(bytes, data.as_slice());
+                    bytes.as_ptr() as usize
+                })
+                .ok()
+                .unwrap();
+            assert_eq!(ptr, remote.last_upload.load(Ordering::SeqCst));
+            ptr
+        };
+        assert_ne!(cached(), data.as_ptr() as usize);
+
+        // A verified create conflict must still consult the provider.
+        let writer = store.shared_writer().unwrap();
+        assert_eq!(writer.put_shared(&data).await.unwrap(), id);
+        assert_eq!(cached(), data.as_ptr() as usize);
+        let mut spare = Vec::with_capacity(65536);
+        spare.extend_from_slice(&data);
+        let spare = Arc::new(spare);
+        assert_eq!(writer.put_shared(&spare).await.unwrap(), id);
+        assert_ne!(cached(), spare.as_ptr() as usize);
+        assert_eq!(remote.put_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(remote.get_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
     async fn put_reuses_a_completed_inflight_upload() {
         let (store, _, _) = stores().await;
         let bytes = b"coalesced bytes";
@@ -2726,6 +2787,111 @@ mod tests {
         assert!(first.delete(&id).await.unwrap_err().is(ErrorCode::Enoent));
     }
 
+    #[test]
+    fn contended_uploads_bound_entries_and_removal_orders_after_queued_data() {
+        let cache = ObjectStoreBlockCache::default();
+        cache.insert("warm", b"stored");
+        assert!(cache.arriving.get().is_none());
+        let turn = cache.state.lock().unwrap();
+        for i in 0..INFLIGHT_PUT_SLOTS {
+            cache.insert(&format!("held-{i}"), b"x");
+        }
+        let extra = Arc::new(vec![2; 8]);
+        let weak = Arc::downgrade(&extra);
+        cache.insert_upload("overflow", bytes::Bytes::from_owner(SharedBlock(extra)));
+        assert!(weak.upgrade().is_none());
+        let pending = cache.arriving.get().unwrap();
+        assert_eq!(pending.len(), INFLIGHT_PUT_SLOTS);
+        assert_eq!(pending.reserved_bytes(), INFLIGHT_PUT_SLOTS);
+        drop(turn);
+        cache.remove("held-0");
+        assert!(pending.is_empty());
+        assert_eq!(pending.reserved_bytes(), 0);
+        assert!(cache.get("overflow").is_none());
+        assert!(cache.get("held-0").is_none());
+        assert_eq!(cache.get("held-1").unwrap(), b"x");
+        assert_eq!(cache.get("warm").unwrap(), b"stored");
+    }
+
+    #[test]
+    fn contended_uploads_charge_each_buffer_and_release_superseded_owners() {
+        let cache = ObjectStoreBlockCache::default();
+        let turn = cache.state.lock().unwrap();
+        // Charge clones independently without allocating 64 MiB in the test.
+        let payload = Arc::new(vec![42; MAX_CACHE_BYTES / 64]);
+        let weak = Arc::downgrade(&payload);
+        let bytes = bytes::Bytes::from_owner(SharedBlock(payload));
+        for _ in 0..64 {
+            cache.insert_upload("same", bytes.clone());
+        }
+        drop(bytes);
+        cache.insert("extra", b"x");
+        let pending = cache.arriving.get().unwrap();
+        assert_eq!(pending.len(), 64);
+        assert_eq!(pending.reserved_bytes(), MAX_CACHE_BYTES);
+        drop(turn);
+        cache.settle();
+        assert!(pending.is_empty());
+        assert_eq!(pending.reserved_bytes(), 0);
+        assert!(cache.get("extra").is_none());
+        assert!(weak.upgrade().is_some());
+        cache.remove("same");
+        assert!(weak.upgrade().is_none());
+        cache.insert("again", b"x");
+        assert_eq!(cache.get("again").unwrap(), b"x");
+    }
+
+    #[test]
+    fn a_full_front_window_still_serves_the_index_and_shares_keys() {
+        let cache = ObjectStoreBlockCache::default();
+        let ids = (0..=CACHE_FRONT_PROBE)
+            .map(|i| format!("{i}-0123456789abcdef"))
+            .collect::<Vec<_>>();
+        for (i, id) in ids.iter().enumerate() {
+            cache.insert(id, &[i as u8]);
+        }
+        let last = ids.last().unwrap();
+        assert!(cache.front.visit(last, |entry| entry.is_none()));
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(cache.get(id).unwrap(), [i as u8]);
+        }
+        cache.remove(&ids[0]);
+        assert!(cache.get(&ids[0]).is_none());
+        assert_eq!(cache.get(last).unwrap(), [CACHE_FRONT_PROBE as u8]);
+        let state = cache.state.lock().unwrap();
+        for (key, entry) in &state.entries {
+            assert!(Arc::ptr_eq(key, &entry.hot.key));
+            assert!(Arc::ptr_eq(key, &state.recency[&entry.linked]));
+        }
+    }
+
+    #[test]
+    fn a_read_sweep_preserves_eviction_order_without_relinking_every_entry() {
+        let cache = ObjectStoreBlockCache::default();
+        for key in ["a", "b", "c"] {
+            cache.insert(key, key.as_bytes());
+        }
+        for key in ["c", "b", "a"] {
+            assert_eq!(cache.get(key).unwrap(), key.as_bytes());
+        }
+        {
+            let mut state = cache.state.lock().unwrap();
+            let old = cache.evict_oldest(&mut state).unwrap();
+            cache.front.retract(&old);
+            assert_eq!(old.key.as_ref(), "a");
+            assert_eq!(state.sequence, 6);
+        }
+        cache.insert("d", b"d");
+        assert_eq!(cache.get("b").unwrap(), b"b");
+        let mut state = cache.state.lock().unwrap();
+        for victim in ["c", "d", "b"] {
+            let old = cache.evict_oldest(&mut state).unwrap();
+            cache.front.retract(&old);
+            assert_eq!(old.key.as_ref(), victim);
+        }
+        assert_eq!(state.bytes, 0);
+    }
+
     #[tokio::test]
     async fn cached_blocks_serve_ranges_and_keep_recently_hit_entries() {
         let (store, _, _) = stores().await;
@@ -2915,19 +3081,16 @@ mod tests {
         cache.with(|_| ()).unwrap();
         let state = cache.state.lock().unwrap();
         let mut published = 0;
-        for slot in cache.front.iter() {
-            let Some(hot) = slot.load_full() else {
-                continue;
-            };
+        for hot in cache.front.published() {
             published += 1;
             let indexed = state
                 .entries
-                .get(&hot.id)
-                .unwrap_or_else(|| panic!("{} is served but no longer cached", hot.id));
+                .get(&hot.key)
+                .unwrap_or_else(|| panic!("{} is served but no longer cached", hot.key));
             assert!(
                 Arc::ptr_eq(&indexed.hot, &hot),
                 "{} is served from a payload the index replaced",
-                hot.id
+                hot.key
             );
         }
         assert!(published <= IDS);
@@ -2935,7 +3098,7 @@ mod tests {
         let held: usize = state
             .entries
             .values()
-            .map(|entry| entry.hot.bytes.len())
+            .map(|entry| entry.hot.value.len())
             .sum();
         assert_eq!(state.bytes, held);
     }

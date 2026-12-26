@@ -1,5 +1,7 @@
 //! Bounded process-local cache for immutable blocks.
 use async_trait::async_trait;
+use mesh_cache::front::{Entry, HotFront, RecencyFloor, tail_hash};
+use mesh_cache::pending::Pending;
 use mount_rs_core::Result;
 use mount_rs_core::storage::{BlockId, BlockStore};
 use mount_rs_core::turn_gate::TurnGate;
@@ -78,7 +80,7 @@ pub struct BlockCacheStats {
 // Keep the block in the eviction order. The lookup index only
 // needs its position. A hit looks only at the shared front table.
 type Position = (u64, u64);
-type Positions = BTreeMap<BlockId, Position>;
+type Positions = BTreeMap<Arc<str>, Position>;
 type Recency = BTreeMap<Position, Arc<Hot>>;
 
 const FILL_SLOTS: usize = 256;
@@ -200,23 +202,7 @@ impl Drop for FillRef<'_> {
     }
 }
 
-/// What a hit needs from a cached block. Shared between the index and
-/// the lock-free table in front of it.
-struct Hot {
-    id: BlockId,
-    bytes: Arc<Vec<u8>>,
-    /// Epoch of the latest hit. Written at most once per epoch, so repeated
-    /// hits on a hot block share its cache line without bouncing it.
-    used: AtomicU64,
-}
-
-impl Hot {
-    fn touch(&self, epoch: u64) {
-        if self.used.load(Ordering::Relaxed) != epoch {
-            self.used.store(epoch, Ordering::Relaxed);
-        }
-    }
-}
+type Hot = Entry<Arc<Vec<u8>>>;
 
 const FRONT_PROBE: usize = 8;
 
@@ -226,16 +212,6 @@ const DELETE_STRIPES: usize = 64;
 /// A copy of every stripe's generation, taken by a put, which does not know
 /// its block's id (and so its stripe) until the backing store has answered.
 type Generations = [u64; DELETE_STRIPES];
-
-fn tail_hash(id: &BlockId) -> u64 {
-    // Ids are digests or counters: their tail varies the most.
-    let bytes = id.0.as_bytes();
-    let tail = &bytes[bytes.len().saturating_sub(16)..];
-    let hash = tail.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    hash ^ (hash >> 29)
-}
 
 // Space eight sets of counters 128 bytes apart to avoid false sharing (1 KiB total).
 // A thread chooses its lane once for all caches. Threads can share a
@@ -276,7 +252,7 @@ fn read_lane() -> usize {
 /// The counters are here for the same reason: `stats` reads them without
 /// taking the index's turn.
 struct Front {
-    slots: Box<[arc_swap::ArcSwapOption<Hot>]>,
+    table: HotFront<Arc<Vec<u8>>, FRONT_PROBE>,
     /// The index's current sequence, for hits to stamp recency with.
     epoch: AtomicU64,
     /// Delete generations, striped by block id. This is what keeps a deleted
@@ -309,15 +285,8 @@ struct Front {
 
 impl Front {
     fn new(max_entries: usize) -> Self {
-        // Four slots per entry keep nearly every probe window short of full.
-        let slots = max_entries
-            .saturating_mul(4)
-            .clamp(64, 1 << 20)
-            .next_power_of_two();
         Self {
-            slots: (0..slots)
-                .map(|_| arc_swap::ArcSwapOption::empty())
-                .collect(),
+            table: HotFront::new(max_entries),
             epoch: AtomicU64::new(0),
             deletes: (0..DELETE_STRIPES).map(|_| AtomicU64::new(0)).collect(),
             lanes: Default::default(),
@@ -355,15 +324,9 @@ impl Front {
         stats
     }
 
-    fn window(&self, id: &BlockId) -> impl Iterator<Item = &arc_swap::ArcSwapOption<Hot>> {
-        let start = tail_hash(id) as usize;
-        let mask = self.slots.len() - 1;
-        (0..FRONT_PROBE).map(move |step| &self.slots[start.wrapping_add(step) & mask])
-    }
-
     fn stripe(id: &BlockId) -> usize {
         // The high bits: the low ones choose the probe window.
-        (tail_hash(id) >> 32) as usize % DELETE_STRIPES
+        (tail_hash(&id.0) >> 32) as usize % DELETE_STRIPES
     }
 
     /// The block's delete generation, to be read before the backing call
@@ -380,66 +343,24 @@ impl Front {
     /// Runs `read` on the cached block, if it is published here.
     #[inline]
     fn hit<R>(&self, id: &BlockId, count_hit: bool, read: impl FnOnce(&[u8]) -> R) -> Option<R> {
-        self.with_bytes(id, count_hit, |bytes| read(bytes.as_slice()))
+        self.with_bytes(&id.0, count_hit, |bytes| read(bytes.as_slice()))
     }
 
     #[inline]
     fn with_bytes<R>(
         &self,
-        id: &BlockId,
+        id: &str,
         count_hit: bool,
         read: impl FnOnce(&Arc<Vec<u8>>) -> R,
     ) -> Option<R> {
-        for slot in self.window(id) {
-            let hot = slot.load();
-            if let Some(hot) = hot.as_deref()
-                && hot.id == *id
-            {
-                hot.touch(self.epoch.load(Ordering::Relaxed) | 1);
-                if count_hit {
-                    self.lanes[read_lane()].hits.fetch_add(1, Ordering::Relaxed);
-                }
-                return Some(read(&hot.bytes));
+        self.table.visit(id, |entry| {
+            let hot = entry?;
+            hot.touch(self.epoch.load(Ordering::Relaxed) | 1);
+            if count_hit {
+                self.lanes[read_lane()].hits.fetch_add(1, Ordering::Relaxed);
             }
-        }
-        None
-    }
-
-    /// Index only. When the block's probe window has no free slot, returns
-    /// the least recently used block in it, which the index evicts.
-    fn crowded(&self, id: &BlockId) -> Option<Arc<Hot>> {
-        // The index turn keeps slot membership stable. Avoid copying
-        // every candidate ID, especially if a later slot turns out
-        // to be free and we never evict anything.
-        let mut oldest = None;
-        for slot in self.window(id) {
-            let hot = slot.load();
-            let used = hot.as_deref()?.used.load(Ordering::Relaxed);
-            if oldest.as_ref().is_none_or(|(least, _)| used < *least) {
-                oldest = Some((used, slot));
-            }
-        }
-        oldest?.1.load_full()
-    }
-
-    /// Index only, after `crowded` returned `None` for this block.
-    fn publish(&self, hot: &Arc<Hot>) {
-        if let Some(slot) = self.window(&hot.id).find(|slot| slot.load().is_none()) {
-            slot.store(Some(Arc::clone(hot)));
-        }
-    }
-
-    /// Index writers only.
-    fn retract(&self, hot: &Arc<Hot>) {
-        for slot in self.window(&hot.id) {
-            if slot
-                .load()
-                .as_ref()
-                .is_some_and(|held| Arc::ptr_eq(held, hot))
-            {
-                slot.store(None);
-            }
-        }
+            Some(read(&hot.value))
+        })
     }
 }
 
@@ -449,6 +370,7 @@ struct State {
     /// trail its entry's `used` epoch; eviction re-links such entries before
     /// choosing a victim, so hits never write to this map.
     recency: Recency,
+    floor: RecencyFloor,
     front: Arc<Front>,
     /// Advances by two on each insertion, so the odd value a hit records is
     /// always newer than every link made before it. Hits only read it.
@@ -473,6 +395,7 @@ impl State {
         Self {
             entries: BTreeMap::new(),
             recency: Recency::new(),
+            floor: RecencyFloor::default(),
             front,
             sequence: AtomicU64::new(0),
             idle: None,
@@ -504,17 +427,17 @@ impl State {
     }
 
     fn retire(&mut self, hot: Arc<Hot>) -> Arc<Vec<u8>> {
-        self.front.retract(&hot);
-        self.stats.resident_bytes -= hot.bytes.len();
+        self.front.table.retract(&hot);
+        self.stats.resident_bytes -= hot.value.len();
         self.stats.resident_entries -= 1;
         // The table's reference is gone; a hit that still guards the block
         // keeps it alive until it has copied its range.
         match Arc::try_unwrap(hot) {
-            Ok(hot) => hot.bytes,
-            Err(hot) => Arc::clone(&hot.bytes),
+            Ok(hot) => hot.value,
+            Err(hot) => Arc::clone(&hot.value),
         }
     }
-    fn remove(&mut self, id: &BlockId) -> Option<Arc<Vec<u8>>> {
+    fn remove(&mut self, id: &str) -> Option<Arc<Vec<u8>>> {
         let position = self.entries.remove(id)?;
         let hot = self
             .recency
@@ -527,7 +450,7 @@ impl State {
     /// See `Front::deletes`.
     fn invalidate(&mut self, id: &BlockId) -> Option<Arc<Vec<u8>>> {
         self.front.deletes[Front::stripe(id)].fetch_add(1, Ordering::SeqCst);
-        self.remove(id)
+        self.remove(&id.0)
     }
     /// Empties the cache and makes every entry still on its way stale.
     fn invalidate_all(&mut self) -> (Vec<Arc<Vec<u8>>>, Positions) {
@@ -544,6 +467,7 @@ impl State {
             .map(|hot| self.retire(hot))
             .collect();
         *self.sequence.get_mut() = 0;
+        self.floor = RecencyFloor::default();
         self.idle = None;
         self.front.epoch.store(0, Ordering::Relaxed);
         (payloads, std::mem::take(&mut self.entries))
@@ -569,20 +493,30 @@ impl State {
     }
     /// Removes the least recently used entry, first re-linking entries that
     /// were hit in a later epoch than the one they are filed under.
-    fn evict_oldest(&mut self) -> Option<Arc<Vec<u8>>> {
+    fn evict_oldest(&mut self, incoming: u64) -> Option<Arc<Vec<u8>>> {
+        let mut check_tie = true;
         loop {
             let (key, hot) = self.recency.pop_first()?;
-            let used = hot.used.load(Ordering::Relaxed);
-            if used > key.0 {
+            let used = hot.last_used();
+            if self.floor.needs_relink(key.0, used, || {
+                // A hit racing this insertion can be newer than the
+                // incoming block. Keep normal refiling for that case.
+                std::mem::take(&mut check_tie)
+                    && used < incoming
+                    && self
+                        .recency
+                        .iter()
+                        .all(|(link, other)| link.0 < used && other.last_used() == used)
+            }) {
                 let linked = (used, self.next_sequence());
                 *self
                     .entries
-                    .get_mut(&hot.id)
+                    .get_mut(&hot.key)
                     .expect("cached block is indexed") = linked;
                 self.recency.insert(linked, hot);
                 continue;
             }
-            self.entries.remove(&hot.id);
+            self.entries.remove(&hot.key);
             return Some(self.retire(hot));
         }
     }
@@ -602,34 +536,36 @@ impl State {
             retired = self.clear().0;
         }
         let sequence = self.next_sequence();
-        retired.extend(self.remove(&id));
+        retired.extend(self.remove(&id.0));
         while self.stats.resident_entries >= max_entries
             || self.stats.resident_bytes > max_bytes - bytes.len()
         {
-            let Some(oldest) = self.evict_oldest() else {
+            let Some(oldest) = self.evict_oldest(sequence) else {
                 break;
             };
             retired.push(oldest);
             self.stats.evictions = self.stats.evictions.saturating_add(1);
         }
-        while let Some(crowding) = self.front.crowded(&id) {
-            let Some(evicted) = self.remove(&crowding.id) else {
-                break;
-            };
+        let key: Arc<str> = id.0.into();
+        let linked = (sequence, sequence);
+        let hot = Arc::new(Hot::new(Arc::clone(&key), bytes, sequence));
+        // Every indexed entry must be readable from this front. Only
+        // probe twice if a full window actually needs an eviction.
+        if let Err(crowding) = self.front.table.publish(&hot) {
+            let evicted = self
+                .remove(&crowding.key)
+                .expect("published block is indexed");
             retired.push(evicted);
             self.stats.evictions = self.stats.evictions.saturating_add(1);
+            assert!(
+                self.front.table.publish(&hot).is_ok(),
+                "eviction freed a slot"
+            );
         }
-        self.stats.resident_bytes += bytes.len();
+        self.stats.resident_bytes += hot.value.len();
         self.stats.resident_entries += 1;
-        let linked = (sequence, sequence);
-        let hot = Arc::new(Hot {
-            id: id.clone(),
-            bytes,
-            used: AtomicU64::new(sequence),
-        });
-        self.front.publish(&hot);
         self.recency.insert(linked, hot);
-        self.entries.insert(id, linked);
+        self.entries.insert(key, linked);
         retired
     }
 }
@@ -640,10 +576,7 @@ impl State {
 /// entries a thread files after releasing its turn.
 const SETTLE_LIMIT: usize = 4;
 
-struct PendingFills {
-    entries: crossbeam_queue::ArrayQueue<(BlockId, Arc<Vec<u8>>, u64)>,
-    bytes: AtomicUsize,
-}
+type PendingFills = Pending<(BlockId, Arc<Vec<u8>>, u64)>;
 
 struct Index {
     busy: std::sync::atomic::AtomicBool,
@@ -737,12 +670,7 @@ impl Index {
         let Some(pending) = self.arriving.get() else {
             return (0, retired);
         };
-        let mut filed = 0;
-        let mut consumed = 0;
-        while filed < limit.min(pending.entries.capacity())
-            && let Some((id, bytes, generation)) = pending.entries.pop()
-        {
-            consumed += bytes.len();
+        let filed = pending.drain(limit, |(id, bytes, generation)| {
             // The stripe is only written inside the turn, which this is.
             if state.front.generation(&id) == generation {
                 retired.extend(state.insert(id, bytes, self.max_bytes, self.max_entries));
@@ -751,14 +679,7 @@ impl Index {
                 // this entry started: it may hold a deleted block.
                 retired.push(bytes);
             }
-            filed += 1;
-        }
-        // Keep reservations until the end of the batch. Otherwise
-        // more arrivals can replace those bytes while we still hold
-        // all the earlier evictions in the same list.
-        if consumed != 0 {
-            pending.bytes.fetch_sub(consumed, Ordering::Relaxed);
-        }
+        });
         (filed, retired)
     }
 
@@ -796,26 +717,11 @@ impl Index {
                 drop(retired);
             }
         } else {
-            let pending = self.arriving.get_or_init(|| PendingFills {
-                entries: crossbeam_queue::ArrayQueue::new(
-                    self.max_entries.min(super::MAX_WRITE_PUTS),
-                ),
-                bytes: AtomicUsize::new(0),
+            let pending = self.arriving.get_or_init(|| {
+                Pending::new(self.max_entries.min(super::MAX_WRITE_PUTS), self.max_bytes)
             });
             let len = bytes.len();
-            // The queue publishes its contents. Only the numeric bound
-            // depends on this counter. Release the reservation on a full
-            // queue, even if another producer won the last slot.
-            if pending
-                .bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    n.checked_add(len).filter(|total| *total <= self.max_bytes)
-                })
-                .is_ok()
-                && pending.entries.push((id, bytes, generation)).is_err()
-            {
-                pending.bytes.fetch_sub(len, Ordering::Relaxed);
-            }
+            let _ = pending.try_push((id, bytes, generation), len);
         }
         self.settle();
     }
@@ -824,7 +730,7 @@ impl Index {
     fn has_pending(&self) -> bool {
         self.arriving
             .get()
-            .is_some_and(|pending| !pending.entries.is_empty())
+            .is_some_and(|pending| !pending.is_empty())
     }
 
     /// File at most one full queue before the exclusive action so
@@ -1133,7 +1039,7 @@ impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
             if extent.block_offset != 0 {
                 return None;
             }
-            let bytes = self.front.with_bytes(&extent.block, false, Arc::clone)?;
+            let bytes = self.front.with_bytes(&extent.block.0, false, Arc::clone)?;
             if extent.length != bytes.len() as u64 {
                 return None;
             }
@@ -1390,15 +1296,15 @@ mod tests {
                 })
             };
             let pending = cache.index.arriving.get().unwrap();
-            assert_eq!(pending.entries.len(), expected);
-            assert_eq!(pending.bytes.load(Ordering::Relaxed), expected * 4);
+            assert_eq!(pending.len(), expected);
+            assert_eq!(pending.reserved_bytes(), expected * 4);
             drop(hold);
             // Clear accounts for every queued entry and invalidates
             // the prior generation. Every put still reached the store.
             block_on(cache.clear());
             assert_eq!(block_on(cache.stats()).resident_entries, 0);
-            assert!(pending.entries.is_empty());
-            assert_eq!(pending.bytes.load(Ordering::Relaxed), 0);
+            assert!(pending.is_empty());
+            assert_eq!(pending.reserved_bytes(), 0);
             for (id, bytes) in ids {
                 assert_eq!(block_on(store.get(&id)).unwrap(), bytes);
                 assert_eq!(block_on(cache.get(&id)).unwrap(), bytes);
@@ -1422,8 +1328,8 @@ mod tests {
         index.settle();
         let pending = index.arriving.get().unwrap();
         let left = count - SETTLE_LIMIT;
-        assert_eq!(pending.entries.len(), left);
-        assert_eq!(pending.bytes.load(Ordering::Relaxed), left * 4);
+        assert_eq!(pending.len(), left);
+        assert_eq!(pending.reserved_bytes(), left * 4);
         assert_eq!(cache.front.stats().resident_entries, SETTLE_LIMIT);
 
         // A clear invalidates both the entries already filed and the
@@ -1431,7 +1337,7 @@ mod tests {
         index.try_turn().unwrap().invalidate_all();
         index.exclusive(|state| assert!(state.entries.is_empty()));
         assert!(!index.has_pending());
-        assert_eq!(pending.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(pending.reserved_bytes(), 0);
     }
 
     #[tokio::test]
@@ -1445,8 +1351,8 @@ mod tests {
             index.insert(id.clone(), Arc::new(Vec::new()), old);
         }
         let queue = index.arriving.get().unwrap();
-        assert_eq!(queue.entries.len(), 3);
-        assert_eq!(queue.bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.len(), 3);
+        assert_eq!(queue.reserved_bytes(), 0);
         turn.invalidate(&id);
         drop(turn);
         index.settle();
@@ -1746,9 +1652,9 @@ mod tests {
         assert_eq!(cache.stats().await.hits, 2);
 
         // Eviction and deletion retract a block before its payload is freed.
-        let payload = cache
-            .index
-            .exclusive(|state| Arc::downgrade(&state.recency[&state.entries[&second]].bytes));
+        let payload = cache.index.exclusive(|state| {
+            Arc::downgrade(&state.recency[&state.entries[second.0.as_str()]].value)
+        });
         let third = cache.put(b"third").await.unwrap();
         assert!(cache.front.hit(&first, false, <[u8]>::len).is_none());
         assert_eq!(cache.front.hit(&third, false, <[u8]>::len), Some(5));
@@ -1778,6 +1684,48 @@ mod tests {
                 assert_eq!(state.stats, BlockCacheStats::default());
             });
         }
+    }
+
+    #[test]
+    fn equal_hits_keep_fifo_order_and_later_hits_still_protect_blocks() {
+        let front = Arc::new(Front::new(3));
+        let mut state = State::new(Arc::clone(&front));
+        let keys = ["a", "b", "c", "d", "e"].map(|key| BlockId(key.into()));
+        let add = |state: &mut State, i: usize| {
+            state.insert(keys[i].clone(), Arc::new(vec![i as u8]), 3, 3)
+        };
+        for i in 0..3 {
+            assert!(add(&mut state, i).is_empty());
+        }
+        for i in (0..3).rev() {
+            assert_eq!(front.hit(&keys[i], true, |v| v[0]), Some(i as u8));
+        }
+        assert_eq!(&**add(&mut state, 3).first().unwrap(), &[0]);
+        // Only the new insertion advanced the sequence.
+        assert_eq!(*state.sequence.get_mut(), 8);
+        assert!(front.hit(&keys[1], true, |_| ()).is_some());
+        assert_eq!(&**add(&mut state, 4).first().unwrap(), &[2]);
+        state.clear();
+        for i in 0..3 {
+            assert!(add(&mut state, i).is_empty());
+        }
+        assert!(front.hit(&keys[0], true, |_| ()).is_some());
+        assert_eq!(&**add(&mut state, 3).first().unwrap(), &[1]);
+    }
+
+    #[test]
+    fn hits_newer_than_a_reserved_insertion_cannot_be_collapsed() {
+        let front = Arc::new(Front::new(3));
+        let mut state = State::new(Arc::clone(&front));
+        for key in ["a", "b", "c"] {
+            state.insert(BlockId(key.into()), Arc::new(vec![1]), 3, 3);
+        }
+        let reserved = state.next_sequence();
+        for key in ["a", "b", "c"] {
+            assert!(front.hit(&BlockId(key.into()), true, |_| ()).is_some());
+        }
+        assert!(state.evict_oldest(reserved).is_some());
+        assert!(state.recency.keys().all(|key| key.0 > reserved));
     }
 
     #[test]
@@ -1817,7 +1765,7 @@ mod tests {
             {
                 assert!(
                     front
-                        .hit(&hot.id, false, |data| data == hot.bytes.as_slice())
+                        .with_bytes(&hot.key, false, |value| Arc::ptr_eq(value, &hot.value))
                         .unwrap()
                 );
                 visits += 1;
@@ -1830,13 +1778,15 @@ mod tests {
             assert!(state.stats.resident_entries <= 16);
             let mut used = 0;
             for (position, hot) in &state.recency {
-                assert_eq!(state.entries[&hot.id], *position);
+                let (key, linked) = state.entries.get_key_value(&hot.key).unwrap();
+                assert!(Arc::ptr_eq(key, &hot.key));
+                assert_eq!(*linked, *position);
                 assert!(
                     front
-                        .hit(&hot.id, false, |data| data == hot.bytes.as_slice())
+                        .with_bytes(&hot.key, false, |value| Arc::ptr_eq(value, &hot.value))
                         .unwrap()
                 );
-                used += hot.bytes.len();
+                used += hot.value.len();
             }
             assert_eq!(state.stats.resident_bytes, used);
             assert!(used <= 64);
@@ -1866,15 +1816,15 @@ mod tests {
         assert!(weak.upgrade().is_some());
         drop(retired);
         assert!(weak.upgrade().is_none());
-        let old = Arc::downgrade(&state.recency[&state.entries[&second]].bytes);
+        let old = Arc::downgrade(&state.recency[&state.entries[second.0.as_str()]].value);
         let retired = state.insert(second.clone(), Arc::new(vec![3; 4]), 16, 1);
         assert_eq!(state.stats.resident_bytes, 4);
         assert_eq!(state.stats.evictions, 1);
         assert!(old.upgrade().is_some());
         drop(retired);
         assert!(old.upgrade().is_none());
-        let old = Arc::downgrade(&state.recency[&state.entries[&second]].bytes);
-        let retired = state.remove(&second);
+        let old = Arc::downgrade(&state.recency[&state.entries[second.0.as_str()]].value);
+        let retired = state.remove(&second.0);
         assert_eq!(state.stats.resident_entries, 0);
         assert_eq!(state.stats.resident_bytes, 0);
         assert!(old.upgrade().is_some());
@@ -1968,7 +1918,12 @@ mod tests {
             assert_eq!(cache.stats().await.backing_gets_completed, 1);
             assert_eq!(cache.stats().await.backing_read_bytes, 6);
             cache.index.exclusive(|state| {
-                assert_eq!(state.recency[&state.entries[&id]].bytes.capacity(), 6);
+                assert_eq!(
+                    state.recency[&state.entries[id.0.as_str()]]
+                        .value
+                        .capacity(),
+                    6
+                );
             });
         }
     }
@@ -2082,8 +2037,8 @@ mod tests {
             cache.index.exclusive(|state| {
                 assert_eq!(state.entries.len(), 1);
                 let hot = state.recency.values().next().unwrap();
-                assert_eq!(hot.bytes.as_ptr() as usize, ptr);
-                assert_eq!(hot.bytes.capacity(), n);
+                assert_eq!(hot.value.as_ptr() as usize, ptr);
+                assert_eq!(hot.value.capacity(), n);
             });
             assert_eq!(fs.read_file("/one").await.unwrap(), vec![7; n]);
             // Clearing the cache must not change the authoritative bytes.
@@ -2095,7 +2050,7 @@ mod tests {
         extra.extend_from_slice(b"tail");
         fs.write_file_owned("/one", extra).await.unwrap();
         cache.index.exclusive(|state| {
-            assert_eq!(state.recency.values().next().unwrap().bytes.capacity(), 4);
+            assert_eq!(state.recency.values().next().unwrap().value.capacity(), 4);
         });
         assert_eq!(fs.read_file("/one").await.unwrap(), b"tail");
 
@@ -2641,7 +2596,7 @@ mod tests {
             assert!(
                 !cache
                     .index
-                    .exclusive(|state| state.entries.contains_key(&id)),
+                    .exclusive(|state| state.entries.contains_key(id.0.as_str())),
                 "round {round}: cached after delete returned"
             );
             assert!(cache.front.hit(&id, false, <[u8]>::len).is_none());

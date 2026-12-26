@@ -4,11 +4,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use mesh_cache::budget::Capacity;
 use mount_rs_remote_protocol::binary::{self, Incoming, InlineDriveId, IoRequest};
 use mount_rs_remote_protocol::{Message, PROTOCOL_VERSION, WireError};
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::sync::Semaphore;
 
 use crate::dispatch::{DriveDispatcher, SessionHandles, SessionIdentity};
 pub use crate::transfer::RemoteTransferLimits;
@@ -170,11 +170,11 @@ impl RemoteServer {
             quinn::default_runtime().ok_or("no async runtime found")?,
         )?;
         let accept_endpoint = endpoint.clone();
-        let connections = Arc::new(Semaphore::new(options.max_connections));
+        let connections = Arc::new(Capacity::new(options.max_connections));
         let task = tokio::spawn(async move {
             let mut sessions = tokio::task::JoinSet::new();
             while let Some(incoming) = accept_endpoint.accept().await {
-                let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
+                let Some(permit) = connections.try_charge(1) else {
                     incoming.refuse();
                     continue;
                 };
@@ -214,7 +214,7 @@ async fn serve_connection(
     authenticator: Arc<dyn Authenticator>,
     budgets: Arc<Budgets>,
 ) {
-    let connection_operations = Arc::new(Semaphore::new(MAX_DATA_STREAMS));
+    let connection_operations = Arc::new(Capacity::new(MAX_DATA_STREAMS));
     let Some(handshake) = connection.handshake_data() else {
         return;
     };
@@ -359,7 +359,7 @@ async fn serve_stream(
     handles: Arc<SessionHandles>,
     connection: quinn::Connection,
     budgets: Arc<Budgets>,
-    connection_operations: Arc<Semaphore>,
+    connection_operations: Arc<Capacity>,
 ) {
     let Ok(Ok((incoming, admission))) = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -602,7 +602,7 @@ async fn serve_io(
 async fn read_incoming(
     recv: &mut quinn::RecvStream,
     budgets: &Budgets,
-    connection_operations: &Arc<Semaphore>,
+    connection_operations: &Arc<Capacity>,
 ) -> Result<(Incoming, Admission), mount_rs_remote_protocol::FrameError> {
     let header = binary::Header::read(recv).await?;
     let admission = budgets.ingress(header, connection_operations).await?;

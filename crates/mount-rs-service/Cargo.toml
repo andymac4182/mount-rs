@@ -12,6 +12,7 @@ allocation-profiling = ["resource-profiling"]
 saturation-foundationdb = ["mount-rs-sdk/foundationdb"]
 
 [dependencies]
+mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", rev = "7cfcaf317f3480e25a462e5e4f24025333427002", default-features = false }
 arc-swap = "1.9"
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite", optional = true }
 async-trait = "0.1"

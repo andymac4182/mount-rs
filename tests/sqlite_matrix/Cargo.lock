@@ -348,6 +348,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "mesh-cache"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+dependencies = [
+ "arc-swap",
+ "crossbeam-queue",
+]
+
+[[package]]
 name = "mount-rs-chunked"
 version = "0.1.0"
 dependencies = [
@@ -356,6 +365,7 @@ dependencies = [
  "async-trait",
  "crossbeam-queue",
  "futures-util",
+ "mesh-cache",
  "mount-rs-core",
  "sha2",
  "tokio",

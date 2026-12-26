@@ -307,6 +307,10 @@ impl RustFsBlockStore {
 
 #[async_trait]
 impl BlockStore for RustFsBlockStore {
+    fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
+        self.blocks.shared_writer()
+    }
+
     fn durable(&self) -> bool {
         self.blocks.durable()
     }

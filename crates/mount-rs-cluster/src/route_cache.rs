@@ -1,6 +1,7 @@
 //! Immutable advisory route snapshots. Readers do not take a map mutex.
 use crate::{VolumeRoute, transport::PeerDestination};
 use arc_swap::ArcSwap;
+use mesh_cache::expiry::ExpiryHint;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -51,9 +52,26 @@ pub(crate) enum Publication {
 // Publishing or invalidating one route copies a snapshot. Keep the
 // unchanged names shared with its readers instead of reallocating each one.
 type Routes = BTreeMap<Arc<str>, Arc<CachedRoute>>;
+// Publish the bound and the entries in the same compare-and-swap. Renew
+// and confirm only extend lifetimes. Removing an entry or extending it
+// can therefore trigger an early sweep but never delay one.
+#[derive(Clone, Default)]
+struct Snapshot {
+    entries: Routes,
+    expiry: ExpiryHint<Instant>,
+}
+
+impl std::ops::Deref for Snapshot {
+    type Target = Routes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct RouteCache {
-    routes: ArcSwap<Routes>,
+    routes: ArcSwap<Snapshot>,
     // An older negative observation must not outlive any intervening cache
     // publication or invalidation. Unrelated changes merely cost a reread.
     revision: AtomicU64,
@@ -198,11 +216,20 @@ impl RouteCache {
             }
 
             let mut routes = (**current).clone();
-            routes.retain(|_, entry| **entry.expires.load() > now);
-            if routes.len() >= maximum && !routes.contains_key(route.volume.as_str()) {
-                routes.pop_first();
+            if routes.expiry.due(now) {
+                let mut live = ExpiryHint::default();
+                routes
+                    .entries
+                    .retain(|_, entry| live.retain_if(now, **entry.expires.load(), || true));
+                routes.expiry = live;
             }
-            routes.insert(Arc::from(route.volume.as_str()), entry.clone());
+            if routes.len() >= maximum && !routes.contains_key(route.volume.as_str()) {
+                routes.entries.pop_first();
+            }
+            routes.expiry.observe(expires);
+            routes
+                .entries
+                .insert(Arc::from(route.volume.as_str()), entry.clone());
             let previous = self.routes.compare_and_swap(&*current, Arc::new(routes));
             if Arc::ptr_eq(&previous, &current) {
                 self.revision.fetch_add(1, Ordering::Release);
@@ -224,7 +251,7 @@ impl RouteCache {
         let mut current = self.routes.load();
         while current.get(volume).is_some_and(&matches) {
             let mut routes = (**current).clone();
-            routes.remove(volume);
+            routes.entries.remove(volume);
             let previous = self.routes.compare_and_swap(&*current, Arc::new(routes));
             if Arc::ptr_eq(&current, &previous) {
                 break;
@@ -325,6 +352,45 @@ mod tests {
         cache.invalidate(&route("shared".into(), 32));
         assert!(cache.get("shared", Instant::now()).is_none());
     }
+    #[tokio::test(start_paused = true)]
+    async fn an_earlier_expiry_is_pruned_before_evicting_a_live_route() {
+        let cache = RouteCache::default();
+        let second = Duration::from_secs(1);
+        let now = Instant::now();
+        let a = cache.insert(route("a".into(), 1), now + second * 10, 2);
+        cache.insert(route("z".into(), 1), now + second, 2);
+        tokio::time::advance(second).await;
+        cache.insert(route("b".into(), 1), now + second * 4, 2);
+        // Without the sweep the first name, a, would have been evicted.
+        assert!(Arc::ptr_eq(&a, &cache.get("a", Instant::now()).unwrap()));
+        let snapshot = cache.routes.load();
+        assert!(!snapshot.contains_key("z"));
+        assert_eq!(snapshot.expiry.earliest(), Some(now + second * 4));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn extending_or_removing_the_first_deadline_can_only_wake_a_sweep_early() {
+        let cache = RouteCache::default();
+        let second = Duration::from_secs(1);
+        let now = Instant::now();
+        let a = cache.insert(route("a".into(), 1), now + second, 3);
+        assert!(a.confirm(now, second * 10));
+        tokio::time::advance(second).await;
+        let b = cache.insert(route("b".into(), 1), now + second * 2, 3);
+        assert_eq!(
+            cache.routes.load().expiry.earliest(),
+            Some(now + second * 2)
+        );
+        cache.discard_entry(&b);
+        tokio::time::advance(second).await;
+        cache.insert(route("c".into(), 1), now + second * 12, 3);
+        assert!(Arc::ptr_eq(&a, &cache.get("a", Instant::now()).unwrap()));
+        assert_eq!(
+            cache.routes.load().expiry.earliest(),
+            Some(now + second * 10)
+        );
+    }
+
     #[test]
     fn retained_snapshots_share_surviving_volume_names() {
         let cache = RouteCache::default();

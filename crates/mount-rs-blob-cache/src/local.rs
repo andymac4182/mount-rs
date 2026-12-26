@@ -603,22 +603,11 @@ impl LocalCache {
             .map_err(|_| error())
     }
     pub fn scope_hash(scope: &CacheScope) -> CacheKey {
-        hash_parts(&[
-            scope.identity.cluster.as_bytes(),
-            scope.identity.partition.as_bytes(),
-            scope.identity.drive.as_bytes(),
-            &scope.backing.as_bytes(),
-        ])
+        scope.raw_digest().into()
     }
     /// Preserves the original digest filename contract without heap allocations.
     pub fn key_hashed(scope: &CacheKey, id: &BlockId) -> CacheKey {
-        let mut hex = [0u8; 64];
-        const DIGITS: &[u8] = b"0123456789abcdef";
-        for (i, b) in scope.iter().enumerate() {
-            hex[2 * i] = DIGITS[usize::from(*b >> 4)];
-            hex[2 * i + 1] = DIGITS[usize::from(*b & 15)];
-        }
-        hash_parts(&[&hex, id.0.as_bytes()])
+        raw_digest(&[&hex_key_bytes(scope), id.0.as_bytes()]).into()
     }
     fn key(scope: &CacheScope, id: &BlockId) -> CacheKey {
         Self::key_hashed(&Self::scope_hash(scope), id)
@@ -694,11 +683,14 @@ impl LocalCache {
     /// them, so where the next one will go is not known in advance.
     pub fn path_for(&self, scope: &CacheScope, id: &BlockId) -> PathBuf {
         let key = Self::key(scope, id);
-        let name = match self.state.load().entries.get(&key) {
-            Some(entry) if entry.disk => file_name(&key, entry.generation),
-            _ => hex_key(&key),
-        };
-        self.config.directory.join(name)
+        let generation = self
+            .state
+            .load()
+            .entries
+            .get(&key)
+            .filter(|entry| entry.disk)
+            .map(|entry| entry.generation);
+        block_path(&self.config.directory, &key, generation)
     }
     /// RAM bytes are immutable and verified at admission; only the returned Vec allocates.
     pub fn get_memory_shared_hashed(&self, key: &CacheKey) -> Option<Arc<[u8]>> {
@@ -786,7 +778,7 @@ impl LocalCache {
         } = read;
         let bytes = read_checked(
             &self.root,
-            &file_name(&key, generation),
+            block_name(&mut [0; 85], &key, Some(generation)),
             &key,
             size,
             self.config.max_blob_bytes,
@@ -1058,7 +1050,6 @@ impl LocalCache {
             doomed,
             hold,
         } = room;
-        let name = file_name(&key, generation);
         let stuck: Vec<&Doomed> = doomed
             .iter()
             .filter(|file| unlink_relative(&self.root, &file.name).is_err())
@@ -1086,17 +1077,21 @@ impl LocalCache {
         if !index {
             return Ok(());
         }
-        if disk && write_checked(&self.root, &name, &key, &bytes).is_err() {
-            let temp = format!("{name}.tmp");
-            let left = open_relative(&self.root, &temp, false, false).is_ok();
-            self.step(|state| {
-                if left {
-                    quarantine(state, &temp, disk_bytes);
-                } else {
-                    state.disk = state.disk.saturating_sub(disk_bytes);
-                }
-            });
-            return Err(error());
+        if disk {
+            let mut filename = [0; 85];
+            let name = block_name(&mut filename, &key, Some(generation));
+            if write_checked(&self.root, name, &key, &bytes).is_err() {
+                let temp = format!("{name}.tmp");
+                let left = open_relative(&self.root, &temp, false, false).is_ok();
+                self.step(|state| {
+                    if left {
+                        quarantine(state, &temp, disk_bytes);
+                    } else {
+                        state.disk = state.disk.saturating_sub(disk_bytes);
+                    }
+                });
+                return Err(error());
+            }
         }
         #[cfg(test)]
         if disk && let Some(written) = self.written.get() {
@@ -1141,7 +1136,7 @@ impl LocalCache {
             // Not indexed, so this insert's own file goes; the room held
             // for it is released when it has.
             doomed.push(Doomed {
-                name,
+                name: file_name(&key, generation),
                 charge: disk_bytes,
             });
         }
@@ -1299,21 +1294,45 @@ fn quarantine(state: &mut State, name: &str, charge: usize) {
     }
     state.quarantined.insert(name.to_owned(), charge);
 }
-fn hash_parts(parts: &[&[u8]]) -> CacheKey {
-    let mut h = Sha256::new();
-    for p in parts {
-        h.update((p.len() as u64).to_be_bytes());
-        h.update(p);
+/// The lowercase scope prefix used by both cache keys and peer ranking.
+pub(super) fn hex_key_bytes(key: &CacheKey) -> [u8; 64] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0; 64];
+    for (i, &byte) in key.iter().enumerate() {
+        hex[2 * i] = DIGITS[usize::from(byte >> 4)];
+        hex[2 * i + 1] = DIGITS[usize::from(byte & 15)];
     }
-    h.finalize().into()
+    hex
 }
+/// A lowercase key and optionally a separator and up to 20 decimal digits.
+/// Disk reads and writes borrow the result. Only queued removals need ownership.
+fn block_name<'a>(out: &'a mut [u8; 85], key: &CacheKey, generation: Option<u64>) -> &'a str {
+    use std::io::Write as _;
+    out[..64].copy_from_slice(&hex_key_bytes(key));
+    let len = if let Some(generation) = generation {
+        let mut suffix = &mut out[64..];
+        write!(suffix, ".{generation}").expect("21 bytes cover every u64 suffix");
+        85 - suffix.len()
+    } else {
+        64
+    };
+    std::str::from_utf8(&out[..len]).expect("hex and decimal digits are ASCII")
+}
+fn block_path(
+    directory: &std::path::Path,
+    key: &CacheKey,
+    generation: Option<u64>,
+) -> std::path::PathBuf {
+    let mut out = [0; 85];
+    let name = block_name(&mut out, key, generation);
+    let mut path = std::path::PathBuf::with_capacity(directory.as_os_str().len() + 1 + name.len());
+    path.push(directory);
+    path.push(name);
+    path
+}
+#[cfg(test)]
 fn hex_key(key: &CacheKey) -> String {
-    let mut out = String::with_capacity(64);
-    for b in key {
-        use std::fmt::Write;
-        write!(&mut out, "{b:02x}").unwrap();
-    }
-    out
+    block_name(&mut [0; 85], key, None).to_owned()
 }
 fn parse_key(key: &str) -> Option<CacheKey> {
     if !is_key(key) {
@@ -1327,7 +1346,7 @@ fn parse_key(key: &str) -> Option<CacheKey> {
 }
 /// The name of the file an insert of `key` with this generation writes.
 fn file_name(key: &CacheKey, generation: u64) -> String {
-    format!("{}.{generation}", hex_key(key))
+    block_name(&mut [0; 85], key, Some(generation)).to_owned()
 }
 /// The key and generation in a file name; only the exact form `file_name`
 /// writes is accepted.
@@ -1460,6 +1479,37 @@ fn write_checked(root: &File, name: &str, key: &CacheKey, bytes: &[u8]) -> Resul
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    #[test]
+    fn inline_scope_and_block_keys_match_the_original_hex_prefix() {
+        for drive in ["d", "d-é", "d.with.separator"] {
+            let scope = scope(drive);
+            let key = LocalCache::scope_hash(&scope);
+            assert_eq!(&hex_key_bytes(&key)[..], scope.digest().as_bytes());
+            for id in ["a", "β", "a:b"] {
+                let id = BlockId(id.to_owned());
+                let expected = digest(&[scope.digest().as_bytes(), id.0.as_bytes()]);
+                assert_eq!(hex_key(&LocalCache::key_hashed(&key, &id)), expected);
+            }
+        }
+    }
+    #[test]
+    fn generation_names_preserve_every_hex_digit_and_longest_suffix() {
+        for byte in 0..=u8::MAX {
+            let key = [byte; 32];
+            let hex = format!("{byte:02x}").repeat(32);
+            assert_eq!(hex_key(&key), hex);
+            for generation in [1, 9, 10, u64::MAX] {
+                let name = file_name(&key, generation);
+                assert_eq!(name, format!("{hex}.{generation}"));
+                assert_eq!(parse_name(&name), Some((key, generation)));
+                for base in ["", ".", "nested", "nested/", "cache/é"] {
+                    let dir = std::path::Path::new(base);
+                    assert_eq!(block_path(dir, &key, Some(generation)), dir.join(&name));
+                    assert_eq!(block_path(dir, &key, None), dir.join(&hex));
+                }
+            }
+        }
+    }
     fn scope(drive: &str) -> CacheScope {
         CacheScope {
             identity: ScopeIdentity {

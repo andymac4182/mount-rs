@@ -1,6 +1,7 @@
 use crate::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
+use mesh_cache_distributed::maintenance;
 use mount_rs_core::storage::{BlockReconcileReport, BlockStore, copy_block_range};
 use std::{
     borrow::Cow,
@@ -126,6 +127,24 @@ impl Placer {
     }
 }
 type Advertisement = (Arc<CacheScope>, BlockId);
+
+impl maintenance::Handler for Placer {
+    type Work = Maintenance;
+    type Hint = Advertisement;
+
+    async fn place(&self, item: Maintenance) {
+        Placer::place(self, &item).await;
+    }
+
+    async fn advertise(&self, hints: &[Advertisement]) {
+        let _ = self.discovery.advertise_batch(hints, &self.local).await;
+    }
+
+    async fn heartbeat(&self) {
+        let _ = self.discovery.heartbeat(&self.local).await;
+    }
+}
+
 /// Bounded placement workers and miss budget shared by all server drives.
 pub struct DistributedRuntime {
     discovery: Arc<dyn Discovery>,
@@ -164,51 +183,24 @@ impl DistributedRuntime {
         {
             return Err(error());
         }
-        let (queue, mut receiver) = mpsc::channel::<Maintenance>(config.maintenance_capacity);
-        let (advertisements, mut hints) =
-            mpsc::channel::<Advertisement>(config.maintenance_capacity);
+        let (queue, receiver) = mpsc::channel::<Maintenance>(config.maintenance_capacity);
+        let (advertisements, hints) = mpsc::channel::<Advertisement>(config.maintenance_capacity);
         let advertisement_period = discovery.advertisement_refresh_interval();
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
         let placer = Arc::new(Placer {
             discovery: discovery.clone(),
             transport: transport.clone(),
             local: local.clone(),
         });
-        let deadline = config.deadline;
-        let placement_concurrency = config.placement_concurrency;
-        let heartbeat_period = discovery
-            .heartbeat_interval()
-            .max(Duration::from_millis(100));
-        let worker = tokio::spawn(async move {
-            let mut placements = tokio::task::JoinSet::new();
-            let d = &placer.discovery;
-            let p = &placer.local;
-            let batch_size = d.advertisement_batch_size().clamp(1, hints.max_capacity());
-            let mut pending = Vec::with_capacity(batch_size);
-            let mut heartbeat = tokio::time::interval(heartbeat_period);
-            heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _=stopped.changed()=>{break;}
-                    _=placements.join_next(), if !placements.is_empty()=>{}
-                    item=receiver.recv(), if placements.len()<placement_concurrency=>{
-                        let Some(item)=item else {break};
-                        let placer = placer.clone();
-                        placements.spawn(async move {
-                            let _ = timeout(deadline, placer.place(&item)).await;
-                        });
-                    }
-                    // recv_many waits only for the first hint, then takes ready
-                    // hints in FIFO order. Revisit heartbeat and stop every batch.
-                    n = hints.recv_many(&mut pending, batch_size) => {
-                        if n == 0 { break; }
-                        let _ = timeout(deadline, d.advertise_batch(&pending, p)).await;
-                        pending.clear();
-                    }
-                    _=heartbeat.tick()=>{let _=timeout(deadline,d.heartbeat(p)).await;}
-                }
-            }
-        });
+        let schedule = maintenance::Schedule {
+            concurrency: config.placement_concurrency,
+            batch_size: discovery.advertisement_batch_size(),
+            heartbeat_period: discovery
+                .heartbeat_interval()
+                .max(Duration::from_millis(100)),
+            deadline: config.deadline,
+        };
+        let worker = tokio::spawn(maintenance::run(placer, receiver, hints, stopped, schedule));
         Ok(Arc::new(Self {
             discovery,
             transport,
@@ -599,6 +591,50 @@ impl CachedBlockStore {
         }
     }
 
+    async fn peer_read(
+        &self,
+        d: &DistributedRuntime,
+        scope: &Arc<CacheScope>,
+        id: &BlockId,
+    ) -> Option<bytes::Bytes> {
+        use mesh_cache_distributed::read::{ReadLimits, get_from_peers, unique};
+        use tokio::time::{Instant, timeout_at};
+
+        // Discovery and all peer attempts share one budget.
+        let deadline = Instant::now().checked_add(d.config.deadline)?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let peers = timeout_at(deadline, d.discovery.locate(scope, id))
+            .await
+            .ok()?
+            .ok()?;
+        let limits = ReadLimits {
+            deadline,
+            hedge_after: d.config.hedge_delay.min(d.config.deadline / 4),
+            max_attempts: d.config.max_peer_queries,
+        };
+        get_from_peers(
+            unique(peers, &d.local, limits.max_attempts),
+            limits,
+            |peer| {
+                let transport = d.transport.clone();
+                let scope = scope.clone();
+                let id = id.clone();
+                async move { transport.get_shared(&peer, &scope, &id).await }
+            },
+            |bytes| {
+                bytes.len() <= self.cache.max_blob_bytes() && self.policy.verify(id, bytes).is_ok()
+            },
+            |_| {
+                self.metrics.cache_errors.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn fetch<T>(
         &self,
         scope: &Arc<CacheScope>,
@@ -617,49 +653,18 @@ impl CachedBlockStore {
             self.metrics.backing_fetches.fetch_add(1, Ordering::Relaxed);
             return read(Cow::Owned(self.backing.get(id).await?));
         }
-        if let Some(d) = &self.distributed {
-            let peer_result = timeout(d.config.deadline, async {
-                let peers = d.discovery.locate(scope, id).await?;
-                let mut peers=distributed::unique(peers,&d.local,d.config.max_peer_queries).into_iter();
-                let mut queries=tokio::task::JoinSet::new();
-                let start=|queries: &mut tokio::task::JoinSet<_>, peer: PeerId| {
-                    let transport=d.transport.clone(); let scope=scope.clone(); let id=id.clone();
-                    queries.spawn(async move {transport.get_shared(&peer,&scope,&id).await});
-                };
-                if let Some(peer)=peers.next(){start(&mut queries,peer);}
-                let hedge=tokio::time::sleep(d.config.hedge_delay.min(d.config.deadline/4));
-                tokio::pin!(hedge);
-                let mut hedged=false;
-                while !queries.is_empty() {
-                    tokio::select! {
-                        _=&mut hedge, if !hedged=>{
-                            hedged=true;
-                            if let Some(peer)=peers.next(){start(&mut queries,peer);}
-                        }
-                        result=queries.join_next()=>{
-                            match result {
-                                Some(Ok(Ok(Some(bytes)))) if bytes.len()<=self.cache.max_blob_bytes() && self.policy.verify(id,&bytes).is_ok()=>return Ok(Some(bytes)),
-                                Some(Ok(Ok(None)))=>{},
-                                _=>{self.metrics.cache_errors.fetch_add(1,Ordering::Relaxed);}
-                            }
-                            if let Some(peer)=peers.next(){start(&mut queries,peer);}
-                        }
-                    }
-                }
-                Ok::<_, mount_rs_core::FsError>(None)
-            })
-            .await;
-            if let Ok(Ok(Some(bytes))) = peer_result {
-                self.metrics.peer_hits.fetch_add(1, Ordering::Relaxed);
-                self.metrics
-                    .hit_bytes
-                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                self.fill(scope, id, &mut FillBytes::Borrowed(&bytes), None);
-                d.touch(&self.cache, scope, id, key);
-                // Keep the verified transfer charged until the synchronous
-                // read finishes. A range only copies the requested slice.
-                return read(Cow::Borrowed(&bytes));
-            }
+        if let Some(d) = &self.distributed
+            && let Some(bytes) = self.peer_read(d, scope, id).await
+        {
+            self.metrics.peer_hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .hit_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.fill(scope, id, &mut FillBytes::Borrowed(&bytes), None);
+            d.touch(&self.cache, scope, id, key);
+            // Keep the verified transfer charged until the synchronous
+            // read finishes. A range only copies the requested slice.
+            return read(Cow::Borrowed(&bytes));
         }
         self.metrics.backing_fetches.fetch_add(1, Ordering::Relaxed);
         let bytes = self.backing.get(id).await?;
@@ -2236,7 +2241,7 @@ mod tests {
                         peer
                     })
                     .collect::<Vec<_>>();
-                let expected = distributed::unique(candidates.clone(), &local, 2);
+                let expected = mesh_cache_distributed::read::unique(candidates.clone(), &local, 2);
                 let targets = Placer::targets(candidates, &local);
                 assert!(targets.into_iter().flatten().eq(expected));
             }

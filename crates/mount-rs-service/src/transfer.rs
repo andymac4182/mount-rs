@@ -3,6 +3,7 @@
 //! provider-returned metadata are separate from this bound, as is QUIC's
 //! explicitly configured receive window.
 use bytes::Bytes;
+use mesh_cache::budget::{Capacity, Charge};
 use mount_rs_core::diagnostics::profile::{Event, Span};
 use mount_rs_remote_protocol::{
     FrameError, Message, OperationName,
@@ -93,35 +94,36 @@ fn saturated() -> FrameError {
         "transfer admission saturated",
     ))
 }
-fn take(pool: &Arc<Semaphore>, bytes: usize) -> Result<OwnedSemaphorePermit, FrameError> {
-    let count = u32::try_from(bytes).map_err(|_| FrameError::InvalidLength)?;
-    pool.clone()
-        .try_acquire_many_owned(count)
-        .map_err(|_| saturated())
+// These quotas reject excess immediately. A semaphore would lock its waiter
+// list on each release even though no task may ever queue for these units.
+// Operation slots below still need a fair queue and a deadline.
+fn take(pool: &Arc<Capacity>, units: usize) -> Result<Charge, FrameError> {
+    u32::try_from(units).map_err(|_| FrameError::InvalidLength)?;
+    pool.try_charge(units).ok_or_else(saturated)
 }
 
 pub(crate) struct Budgets {
-    ingress_data: Arc<Semaphore>,
-    ingress_control: Arc<Semaphore>,
-    egress_data: Arc<Semaphore>,
-    egress_control: Arc<Semaphore>,
+    ingress_data: Arc<Capacity>,
+    ingress_control: Arc<Capacity>,
+    egress_data: Arc<Capacity>,
+    egress_control: Arc<Capacity>,
     data_operations: Arc<Semaphore>,
     control_operations: Arc<Semaphore>,
     wait_for_slot: bool,
 }
 pub(crate) struct Admission {
-    _bytes: OwnedSemaphorePermit,
+    _bytes: Charge,
     _operation: OwnedSemaphorePermit,
-    _connection_operation: Option<OwnedSemaphorePermit>,
+    _connection_operation: Option<Charge>,
     control: bool,
 }
 impl Budgets {
     pub(crate) fn new(limits: RemoteTransferLimits) -> Self {
         Self {
-            ingress_data: Arc::new(Semaphore::new(limits.data_bytes)),
-            ingress_control: Arc::new(Semaphore::new(limits.control_bytes)),
-            egress_data: Arc::new(Semaphore::new(limits.data_bytes)),
-            egress_control: Arc::new(Semaphore::new(limits.control_bytes)),
+            ingress_data: Arc::new(Capacity::new(limits.data_bytes)),
+            ingress_control: Arc::new(Capacity::new(limits.control_bytes)),
+            egress_data: Arc::new(Capacity::new(limits.data_bytes)),
+            egress_control: Arc::new(Capacity::new(limits.control_bytes)),
             data_operations: Arc::new(Semaphore::new(limits.active_data_operations)),
             control_operations: Arc::new(Semaphore::new(limits.active_control_operations)),
             wait_for_slot: true,
@@ -158,7 +160,7 @@ impl Budgets {
     pub(crate) async fn ingress(
         &self,
         header: Header,
-        connection: &Arc<Semaphore>,
+        connection: &Arc<Capacity>,
     ) -> Result<Admission, FrameError> {
         Header::new(
             header.kind,
@@ -211,13 +213,13 @@ impl Budgets {
     pub(crate) async fn request_operation(
         &self,
         admission: Admission,
-        connection: &Arc<Semaphore>,
+        connection: &Arc<Capacity>,
     ) -> Result<Admission, FrameError> {
         if !admission.control {
             return Ok(admission);
         }
         let connection_operation = take(connection, 1)?;
-        let bytes = take(&self.ingress_data, admission._bytes.num_permits())?;
+        let bytes = take(&self.ingress_data, admission._bytes.amount())?;
         // The decoded request is charged continuously. Release *both*
         // control permits before waiting behind any data operations.
         drop(admission);
@@ -228,11 +230,7 @@ impl Budgets {
             control: false,
         })
     }
-    pub(crate) fn egress(
-        &self,
-        control: bool,
-        bytes: usize,
-    ) -> Result<OwnedSemaphorePermit, FrameError> {
+    pub(crate) fn egress(&self, control: bool, bytes: usize) -> Result<Charge, FrameError> {
         take(
             if control {
                 &self.egress_control
@@ -243,11 +241,7 @@ impl Budgets {
         )
     }
     #[cfg(test)]
-    async fn acquire(
-        &self,
-        control: bool,
-        bytes: usize,
-    ) -> Result<OwnedSemaphorePermit, FrameError> {
+    async fn acquire(&self, control: bool, bytes: usize) -> Result<Charge, FrameError> {
         take(
             if control {
                 &self.ingress_control
@@ -310,21 +304,18 @@ impl ResponseReservation {
 
 struct ChargedBytes {
     bytes: Vec<u8>,
-    _permit: OwnedSemaphorePermit,
+    _permit: Charge,
 }
 impl AsRef<[u8]> for ChargedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
 }
-pub(crate) fn charged_bytes(bytes: Vec<u8>, mut permit: OwnedSemaphorePermit) -> Bytes {
+pub(crate) fn charged_bytes(bytes: Vec<u8>, mut permit: Charge) -> Bytes {
     // Serialization is complete and its transients are gone. Keep the
     // actual allocation charged, including spare Vec capacity, until ACK.
     let retained = bytes.capacity().saturating_add(IO_METADATA_OVERHEAD);
-    if permit.num_permits() > retained {
-        let excess = permit.num_permits() - retained;
-        drop(permit.split(excess));
-    }
+    permit.shrink_to(retained);
     // Quinn retains owned Bytes chunks for queued/retransmitted data. Every
     // slice/clone shares this owner, releasing the permit only with the last
     // chunk, including cancellation and connection teardown.
@@ -368,42 +359,64 @@ impl AsyncWrite for ResponseBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_charges_cannot_overdraw_and_release_only_what_they_hold() {
+        let budget = Arc::new(Capacity::new(13));
+        let start = std::sync::Barrier::new(16);
+        let mut held = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..16)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        budget.try_charge(3)
+                    })
+                })
+                .collect();
+            jobs.into_iter()
+                .filter_map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(held.len(), 4);
+        assert_eq!(budget.available(), 1);
+        assert!(budget.try_charge(2).is_none());
+        assert!(budget.try_charge(usize::MAX).is_none());
+        held[0].shrink_to(1);
+        held[0].shrink_to(3);
+        let last = budget.try_charge(3).unwrap();
+        assert_eq!(budget.available(), 0);
+        drop(held);
+        assert_eq!(budget.available(), 10);
+        drop(last);
+        assert_eq!(budget.available(), 13);
+    }
+
     #[tokio::test]
     async fn saturation_keeps_control_credit_and_cancellation_returns_credit() {
         let budgets = Budgets::new(RemoteTransferLimits::default());
         let full = budgets
             .ingress_data
-            .clone()
-            .acquire_many_owned(RemoteTransferLimits::default().data_bytes as u32)
-            .await
+            .try_charge(RemoteTransferLimits::default().data_bytes)
             .unwrap();
-        assert!(budgets.ingress_data.clone().try_acquire_owned().is_err());
+        assert!(budgets.ingress_data.try_charge(1).is_none());
         let control = budgets.acquire(true, 1024).await.unwrap();
         drop(control);
         drop(full);
-        assert!(budgets.ingress_data.clone().try_acquire_owned().is_ok());
+        assert!(budgets.ingress_data.try_charge(1).is_some());
     }
     #[tokio::test]
     async fn queued_bytes_retain_credit_until_last_slice_is_dropped() {
         let budgets = Budgets::new(RemoteTransferLimits::default());
-        let before = budgets.egress_control.available_permits();
-        let permit = budgets
-            .egress_control
-            .clone()
-            .try_acquire_many_owned(4096)
-            .unwrap();
+        let before = budgets.egress_control.available();
+        let permit = budgets.egress_control.try_charge(4096).unwrap();
         let mut data = Vec::with_capacity(2048);
         data.resize(1024, 1);
         let retained = data.capacity() + IO_METADATA_OVERHEAD;
         let bytes = charged_bytes(data, permit);
         let queued = bytes.slice(512..);
         drop(bytes);
-        assert_eq!(
-            budgets.egress_control.available_permits(),
-            before - retained
-        );
+        assert_eq!(budgets.egress_control.available(), before - retained);
         drop(queued);
-        assert_eq!(budgets.egress_control.available_permits(), before);
+        assert_eq!(budgets.egress_control.available(), before);
     }
     #[test]
     fn generic_numeric_array_charge_accounts_decoded_values_and_transients() {
@@ -414,7 +427,7 @@ mod tests {
     #[tokio::test]
     async fn raw_body_and_generic_value_admission_charge_distinct_representations() {
         let budgets = Budgets::new(RemoteTransferLimits::default());
-        let connection = Arc::new(Semaphore::new(1));
+        let connection = Arc::new(Capacity::new(1));
         let raw = Header::new(
             Kind::Write,
             1,
@@ -423,25 +436,25 @@ mod tests {
             0,
         )
         .unwrap();
-        let before = budgets.ingress_data.available_permits();
+        let before = budgets.ingress_data.available();
         let permit = budgets.ingress(raw, &connection).await.unwrap();
         assert_eq!(
-            before - budgets.ingress_data.available_permits(),
+            before - budgets.ingress_data.available(),
             binary::MAX_IO_BYTES + 2 * binary::MAX_IO_CONTROL_BYTES + IO_METADATA_OVERHEAD
         );
         drop(permit);
         let generic = Header::new(Kind::Control, 0, binary::MAX_CONTROL_BYTES, 0, 0).unwrap();
         let permit = budgets.ingress(generic, &connection).await.unwrap();
         assert_eq!(
-            before - budgets.ingress_data.available_permits(),
+            before - budgets.ingress_data.available(),
             json_charge(binary::MAX_CONTROL_BYTES)
         );
         drop(permit);
-        assert_eq!(budgets.ingress_data.available_permits(), before);
+        assert_eq!(budgets.ingress_data.available(), before);
     }
     #[tokio::test(start_paused = true)]
     async fn global_operation_and_egress_saturation_leave_control_lane_available() {
-        let connection = Arc::new(Semaphore::new(2));
+        let connection = Arc::new(Capacity::new(2));
         let budgets = Budgets::new(RemoteTransferLimits {
             active_data_operations: 1,
             ..RemoteTransferLimits::default()
@@ -458,7 +471,7 @@ mod tests {
         let start = tokio::time::Instant::now();
         assert!(budgets.ingress(data, &connection).await.is_err());
         assert!(start.elapsed() >= OPERATION_WAIT);
-        assert_eq!(connection.available_permits(), 1);
+        assert_eq!(connection.available(), 1);
         let control = Header::new(Kind::Control, 0, 128, 0, 0).unwrap();
         let renewal = budgets.ingress(control, &connection).await.unwrap();
         let egress = budgets
@@ -493,8 +506,8 @@ mod tests {
             ..RemoteTransferLimits::default()
         };
         let budgets = Budgets::new(limits);
-        let other = Arc::new(Semaphore::new(1));
-        let connection = Arc::new(Semaphore::new(1));
+        let other = Arc::new(Capacity::new(1));
+        let connection = Arc::new(Capacity::new(1));
         let raw = Header::new(
             Kind::Write,
             1,
@@ -504,15 +517,15 @@ mod tests {
         )
         .unwrap();
         let held = budgets.ingress(raw, &other).await.unwrap();
-        let remaining = budgets.ingress_data.available_permits();
+        let remaining = budgets.ingress_data.available();
         let mut waiting = Box::pin(budgets.ingress(raw, &connection));
         tokio::select! {
             biased;
             _ = &mut waiting => panic!("global data bound exceeded"),
             () = std::future::ready(()) => {}
         }
-        assert_eq!(connection.available_permits(), 0);
-        assert_eq!(budgets.ingress_data.available_permits(), remaining);
+        assert_eq!(connection.available(), 0);
+        assert_eq!(budgets.ingress_data.available(), remaining);
         let start = tokio::time::Instant::now();
         assert!(budgets.ingress(raw, &connection).await.is_err());
         let control = Header::new(Kind::Control, 0, 128, 0, 0).unwrap();
@@ -526,11 +539,11 @@ mod tests {
         }
         drop(held);
         let accepted = waiting.await.unwrap();
-        assert_eq!(budgets.ingress_data.available_permits(), remaining);
+        assert_eq!(budgets.ingress_data.available(), remaining);
         assert_eq!(start.elapsed(), std::time::Duration::from_secs(2));
         drop(accepted);
-        assert_eq!(connection.available_permits(), 1);
-        assert_eq!(budgets.ingress_data.available_permits(), limits.data_bytes);
+        assert_eq!(connection.available(), 1);
+        assert_eq!(budgets.ingress_data.available(), limits.data_bytes);
     }
 
     #[tokio::test(start_paused = true)]
@@ -541,11 +554,11 @@ mod tests {
             ..RemoteTransferLimits::default()
         };
         let budgets = Budgets::new(limits);
-        let connection = Arc::new(Semaphore::new(1));
+        let connection = Arc::new(Capacity::new(1));
         let data = Header::new(Kind::Read, 1, binary::MAX_IO_CONTROL_BYTES, 0, 16).unwrap();
         let control = Header::new(Kind::Control, 0, 128, 0, 0).unwrap();
         for cancel in [true, false] {
-            let held = take(&budgets.data_operations, 1).unwrap();
+            let held = budgets.operation_slot(false).await.unwrap();
             let parsed = budgets.ingress(control, &connection).await.unwrap();
             let mut waiting = Box::pin(budgets.request_operation(parsed, &connection));
             tokio::select! {
@@ -554,12 +567,9 @@ mod tests {
                 () = std::future::ready(()) => {}
             }
             assert_eq!(budgets.control_operations.available_permits(), 1);
+            assert_eq!(budgets.ingress_control.available(), limits.control_bytes);
             assert_eq!(
-                budgets.ingress_control.available_permits(),
-                limits.control_bytes
-            );
-            assert_eq!(
-                budgets.ingress_data.available_permits(),
+                budgets.ingress_data.available(),
                 limits.data_bytes - ingress_json_charge(128)
             );
             let start = tokio::time::Instant::now();
@@ -576,9 +586,9 @@ mod tests {
                 assert_eq!(budgets.data_operations.available_permits(), 0);
                 drop(admitted);
             }
-            assert_eq!(budgets.ingress_data.available_permits(), limits.data_bytes);
+            assert_eq!(budgets.ingress_data.available(), limits.data_bytes);
             assert_eq!(budgets.data_operations.available_permits(), 1);
-            assert_eq!(connection.available_permits(), 1);
+            assert_eq!(connection.available(), 1);
         }
     }
     #[tokio::test]
@@ -596,7 +606,7 @@ mod tests {
     #[tokio::test]
     async fn forged_oversized_header_never_acquires_a_charge() {
         let budgets = Budgets::new(RemoteTransferLimits::default());
-        let before = budgets.ingress_data.available_permits();
+        let before = budgets.ingress_data.available();
         let header = Header {
             kind: Kind::Write,
             request_id: 1,
@@ -605,10 +615,10 @@ mod tests {
             count: 0,
         };
         assert!(matches!(
-            budgets.ingress(header, &Arc::new(Semaphore::new(1))).await,
+            budgets.ingress(header, &Arc::new(Capacity::new(1))).await,
             Err(FrameError::InvalidLength)
         ));
-        assert_eq!(budgets.ingress_data.available_permits(), before);
+        assert_eq!(budgets.ingress_data.available(), before);
     }
     #[test]
     fn a_thousand_small_file_requests_fit_with_decoded_input_charged() {

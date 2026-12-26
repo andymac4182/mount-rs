@@ -10,7 +10,7 @@ license = "Apache-2.0"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
-crossbeam-queue = "0.3"
+mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", rev = "7cfcaf317f3480e25a462e5e4f24025333427002", default-features = false, features = ["tables", "pending"] }
 arc-swap = "1.9"
 async-trait = "0.1"
 bytes = "1"

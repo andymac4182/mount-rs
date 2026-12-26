@@ -1,11 +1,7 @@
 use crate::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     io::{
         AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
@@ -148,12 +144,9 @@ impl FixedDiscovery {
         if self.peers.len() < 2 {
             return self.peers[..count].to_vec();
         }
+        let hash = crate::local::hex_key_bytes(&LocalCache::scope_hash(scope));
         let mut peers = Vec::with_capacity(count);
-        peers.extend(
-            self.ordered(scope.digest().as_bytes(), id)
-                .take(count)
-                .cloned(),
-        );
+        peers.extend(self.ordered(&hash, id).take(count).cloned());
         peers
     }
 
@@ -161,35 +154,30 @@ impl FixedDiscovery {
     /// by the other peers in their original (sorted) order.
     fn ordered(&self, scope_hash: &[u8], id: &BlockId) -> impl Iterator<Item = &PeerId> {
         // Match digest's length prefixes. Comparing the raw bytes gives
-        // the same order as lowercase hex. Index breaks ties stably.
+        // the same order as lowercase hex. Peer IDs are sorted and unique,
+        // so tie-breaking by peer ID preserves the original index order.
         let mut prefix = Sha256::new();
         for part in [scope_hash, id.0.as_bytes()] {
             prefix.update((part.len() as u64).to_be_bytes());
             prefix.update(part);
         }
-        let mut best = [([u8::MAX; 32], usize::MAX); 2];
-        for (index, peer) in self.peers.iter().enumerate() {
+        let owners = mesh_cache_distributed::read::preferred_pair(&self.peers, |peer| {
             let mut hash = prefix.clone();
             hash.update((peer.0.len() as u64).to_be_bytes());
             hash.update(peer.0.as_bytes());
-            let score = (hash.finalize().into(), index);
-            if score < best[1] {
-                best[1] = score;
-                if best[1] < best[0] {
-                    best.swap(0, 1);
-                }
-            }
-        }
-        let owners = best.map(|(_, index)| index);
+            <[u8; 32]>::from(hash.finalize())
+        });
+        // Both owners borrow this slice. Compare addresses to skip them
+        // in the remaining sorted tail without re-reading peer names.
         owners
             .into_iter()
-            .filter_map(move |i| self.peers.get(i))
-            .chain(
-                self.peers
+            .flatten()
+            .chain(self.peers.iter().filter(move |peer| {
+                !owners
                     .iter()
-                    .enumerate()
-                    .filter_map(move |(i, peer)| (!owners.contains(&i)).then_some(peer)),
-            )
+                    .flatten()
+                    .any(|owner| std::ptr::eq(*owner, *peer))
+            }))
     }
 }
 #[async_trait]
@@ -1287,33 +1275,12 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     }
     Ok(Reply::Holders(found))
 }
-pub(crate) fn unique(mut peers: Vec<PeerId>, local: &PeerId, max: usize) -> Vec<PeerId> {
-    // Deterministic discovery normally returns just two owners. Compact
-    // short lists in place without allocating a set or cloning their names.
-    if peers.len() <= 8 {
-        let mut kept = 0;
-        for i in 0..peers.len() {
-            if kept == max {
-                break;
-            }
-            if &peers[i] != local && !peers[..kept].contains(&peers[i]) {
-                peers.swap(i, kept);
-                kept += 1;
-            }
-        }
-        peers.truncate(kept);
-        return peers;
-    }
-    let mut seen = BTreeSet::new();
-    peers
-        .into_iter()
-        .filter(|p| p != local && seen.insert(p.clone()))
-        .take(max)
-        .collect()
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_cache_distributed::read::unique;
+    use std::collections::BTreeSet;
     use tokio::time::timeout;
     #[test]
     fn peer_shortlists_preserve_the_first_distinct_remote_ids() {

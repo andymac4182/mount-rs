@@ -1721,18 +1721,39 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "mesh-cache"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
+]
+
+[[package]]
+name = "mesh-cache-distributed"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+dependencies = [
+ "mesh-cache",
+ "tokio",
+]
+
+[[package]]
 name = "mesh-http"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
 dependencies = [
  "bytes",
  "http",
+ "mesh-cache",
 ]
 
 [[package]]
 name = "mesh-redis"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=69a34bf1efb105850ce7eff836809b18edec23be#69a34bf1efb105850ce7eff836809b18edec23be"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
 dependencies = [
  "tokio",
 ]
@@ -1740,7 +1761,7 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
 dependencies = [
  "quinn",
  "tokio",
@@ -1749,7 +1770,7 @@ dependencies = [
 [[package]]
 name = "mesh-transport"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
 dependencies = [
  "bytes",
  "h3",
@@ -1841,6 +1862,8 @@ dependencies = [
  "im",
  "libc",
  "md-5 0.10.6",
+ "mesh-cache",
+ "mesh-cache-distributed",
  "mesh-redis",
  "mount-rs-core",
  "quinn",
@@ -1862,6 +1885,7 @@ dependencies = [
  "crossbeam-queue",
  "futures-lite",
  "futures-util",
+ "mesh-cache",
  "mount-rs-core",
  "mount-rs-memory",
  "mount-rs-sqlite",
@@ -1927,6 +1951,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libc",
+ "mesh-cache",
  "mesh-http",
  "mesh-test-support",
  "mount-rs-core",
@@ -2182,8 +2207,8 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
- "crossbeam-queue",
  "futures-util",
+ "mesh-cache",
  "mount-rs-core",
  "object_store 0.12.5",
  "sha2 0.10.9",
@@ -2395,6 +2420,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "libc",
+ "mesh-cache",
  "mount-rs-chunked",
  "mount-rs-core",
  "mount-rs-memfs",
