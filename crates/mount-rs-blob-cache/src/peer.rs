@@ -309,13 +309,15 @@ impl QuicPeerTransport {
             let key = LocalCache::key_hashed(&LocalCache::scope_hash(&scope), &block);
             if let Some(bytes) = self.cache.get_memory_shared_hashed(&key) {
                 Some(Bytes::from_owner(bytes))
-            } else {
+            } else if let Some(read) = self.cache.disk_read(key) {
                 let disk_charge = charge.clone();
                 bounded_cache_work(self.cache.clone(), move |cache| {
                     let _charge = disk_charge;
-                    cache.get_disk(&scope, &block, policy).map(Bytes::from)
+                    cache.read_indexed(read, &block, policy).map(Bytes::from)
                 })
                 .await?
+            } else {
+                None
             }
         } else {
             let shared: Arc<[u8]> = Arc::from(bytes);

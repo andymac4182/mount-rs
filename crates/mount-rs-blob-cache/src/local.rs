@@ -152,6 +152,13 @@ impl Drop for Stamps {
         self.slab.give_back(self.slot);
     }
 }
+// A snapshot of the indexed file, taken before queuing a disk worker.
+// No index guard, payload or permit is retained while that worker waits.
+pub(crate) struct DiskRead {
+    key: CacheKey,
+    size: usize,
+    generation: u64,
+}
 #[derive(Clone)]
 struct Entry {
     bytes: Option<Arc<[u8]>>,
@@ -743,23 +750,36 @@ impl LocalCache {
         id: &BlockId,
         policy: IntegrityPolicy,
     ) -> Option<Vec<u8>> {
-        let key = Self::key(scope, id);
-        // Reads wait for nothing, so reads of different blocks (and of the
-        // same block) overlap each other and every writer. The file read is
-        // the one the index named when the read began: it was complete
-        // before it was indexed, nothing writes that name again, and its
-        // size and digest are checked. The index generation is compared
-        // again below, so a read that raced a replacement or an eviction is
-        // discarded rather than believed.
-        let (size, generation) = {
-            let state = self.state.load();
-            let entry = state.entries.get(&key)?;
-            self.touch(entry);
-            if !entry.disk {
-                return None;
-            }
-            (entry.size, entry.generation)
-        };
+        let read = self.disk_read(Self::key(scope, id))?;
+        self.read_indexed(read, id, policy)
+    }
+
+    // An absent file cannot yield a hit. A later insertion is available to
+    // subsequent reads. A hit still needs the generation check after I/O.
+    pub(crate) fn disk_read(&self, key: CacheKey) -> Option<DiskRead> {
+        let state = self.state.load();
+        let entry = state.entries.get(&key)?;
+        self.touch(entry);
+        entry.disk.then_some(DiskRead {
+            key,
+            size: entry.size,
+            generation: entry.generation,
+        })
+    }
+
+    pub(crate) fn read_indexed(
+        &self,
+        read: DiskRead,
+        id: &BlockId,
+        policy: IntegrityPolicy,
+    ) -> Option<Vec<u8>> {
+        // No writer reuses this name. Check size and content, then discard
+        // the result if eviction or replacement raced the queued read.
+        let DiskRead {
+            key,
+            size,
+            generation,
+        } = read;
         let bytes = read_checked(
             &self.root,
             &file_name(&key, generation),
@@ -2158,6 +2178,27 @@ mod tests {
             assert_eq!(cache.usage(), (0, 0, 0));
         }
     }
+    #[test]
+    fn queued_disk_read_discards_an_invalidated_generation_and_preserves_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = cfg(dir.path());
+        config.memory_bytes = 0;
+        let cache = LocalCache::new(config).unwrap();
+        let scope = scope("queued");
+        let id = BlockId("block".into());
+        let policy = IntegrityPolicy::Opaque;
+        let key = LocalCache::key(&scope, &id);
+        assert!(cache.disk_read(key).is_none());
+        cache.insert(&scope, &id, b"data", policy).unwrap();
+        let queued = cache.disk_read(key).unwrap();
+        cache.invalidate(&scope, &id);
+        assert!(cache.disk_read(key).is_none());
+        cache.insert(&scope, &id, b"data", policy).unwrap();
+        assert_eq!(cache.read_indexed(queued, &id, policy), None);
+        assert_eq!(cache.get_disk(&scope, &id, policy), Some(b"data".to_vec()));
+        audit(&cache, dir.path());
+    }
+
     #[test]
     fn quarantine_leaves_an_entry_whose_file_is_another_generation() {
         let dir = tempfile::tempdir().unwrap();

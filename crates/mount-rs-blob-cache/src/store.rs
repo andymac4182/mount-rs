@@ -399,7 +399,8 @@ impl CachedBlockStore {
         }
         self.pending.clear();
     }
-    async fn disk_get(&self, scope: &Arc<CacheScope>, id: &BlockId) -> Option<Vec<u8>> {
+    async fn disk_get(&self, key: &CacheKey, id: &BlockId) -> Option<Vec<u8>> {
+        let read = self.cache.disk_read(*key)?;
         let deadline = self
             .distributed
             .as_ref()
@@ -408,12 +409,11 @@ impl CachedBlockStore {
         timeout(deadline, async {
             let permit = self.cache.io_permit().await.ok()?;
             let cache = self.cache.clone();
-            let scope = scope.clone();
             let id = id.clone();
             let policy = self.policy;
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                cache.get_disk(&scope, &id, policy)
+                cache.read_indexed(read, &id, policy)
             })
             .await
             .ok()
@@ -492,7 +492,7 @@ impl CachedBlockStore {
         id: &BlockId,
         read: impl FnOnce(Cow<'_, [u8]>) -> Result<T>,
     ) -> Result<T> {
-        let bytes = if let Some(d) = &self.distributed {
+        if let Some(d) = &self.distributed {
             let _permit = d
                 .misses
                 .clone()
@@ -511,34 +511,34 @@ impl CachedBlockStore {
             if let Some(bytes) = self.memory_hit(&scope, id, &key) {
                 return read(Cow::Borrowed(&bytes));
             }
-            self.fetch(&scope, id, &key).await?
+            self.fetch(&scope, id, &key, read).await
         } else {
             // get() probes RAM when the future is created. It may not be
             // polled until another caller has populated the cache.
             if let Some(bytes) = self.memory_hit(&scope, id, &key) {
                 return read(Cow::Borrowed(&bytes));
             }
-            self.fetch(&scope, id, &key).await?
-        };
-        read(Cow::Owned(bytes))
+            self.fetch(&scope, id, &key, read).await
+        }
     }
 
-    async fn fetch(
+    async fn fetch<T>(
         &self,
         scope: &Arc<CacheScope>,
         id: &BlockId,
         key: &CacheKey,
-    ) -> Result<Vec<u8>> {
-        if let Some(bytes) = self.disk_get(scope, id).await {
+        read: impl FnOnce(Cow<'_, [u8]>) -> Result<T>,
+    ) -> Result<T> {
+        if let Some(bytes) = self.disk_get(key, id).await {
             self.metrics.local_hit(bytes.len());
             if let Some(d) = &self.distributed {
                 d.touch(&self.cache, scope, id, key);
             }
-            return Ok(bytes);
+            return read(Cow::Owned(bytes));
         }
         if self.dirty() {
             self.metrics.backing_fetches.fetch_add(1, Ordering::Relaxed);
-            return self.backing.get(id).await;
+            return read(Cow::Owned(self.backing.get(id).await?));
         }
         if let Some(d) = &self.distributed {
             let peer_result = timeout(d.config.deadline, async {
@@ -579,7 +579,9 @@ impl CachedBlockStore {
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 self.fill(scope, id, Arc::from(bytes.as_ref()), None).await;
                 d.touch(&self.cache, scope, id, key);
-                return Ok(bytes.to_vec());
+                // Keep the verified transfer charged until the synchronous
+                // read finishes. A range only copies the requested slice.
+                return read(Cow::Borrowed(&bytes));
             }
         }
         self.metrics.backing_fetches.fetch_add(1, Ordering::Relaxed);
@@ -598,7 +600,7 @@ impl CachedBlockStore {
                 );
             }
         }
-        Ok(bytes)
+        read(Cow::Owned(bytes))
     }
 }
 impl Drop for CachedBlockStore {
@@ -873,6 +875,35 @@ mod tests {
         ));
         (dir, cache, store)
     }
+    #[tokio::test]
+    async fn unindexed_miss_reaches_backing_on_first_poll_even_with_no_disk_permits() {
+        let backing = Backing::new();
+        let id = backing.put(b"payload").await.unwrap();
+        let (_dir, cache, store) = fixture(backing.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        let all = cache
+            .io_permits
+            .clone()
+            .acquire_many_owned(cache.io_permits.available_permits().try_into().unwrap())
+            .await
+            .unwrap();
+        let mut result = store.get(&id);
+        // Backing::get counts a read, then sleeps. No timing threshold is needed.
+        let first =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(result.as_mut().poll(cx))).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+        let bytes = match first {
+            std::task::Poll::Pending => result.await,
+            std::task::Poll::Ready(bytes) => bytes,
+        }
+        .unwrap();
+        assert_eq!(bytes, b"payload");
+        assert_eq!(store.metrics().snapshot().maintenance_dropped, 1);
+        drop(all);
+        assert_eq!(store.get(&id).await.unwrap(), b"payload");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn a_ram_fill_before_first_poll_satisfies_a_pending_get() {
         let backing = Backing::new();
@@ -1728,6 +1759,54 @@ mod tests {
         }
         assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
     }
+    #[tokio::test]
+    async fn first_peer_read_borrows_verified_bytes_and_preserves_range_errors() {
+        let backing = Backing::new();
+        let payload: Vec<_> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let id = backing.put(&payload).await.unwrap();
+        let (_dir, cache, mut store) = fixture(backing.clone());
+        let peer = Arc::new(TestPeer {
+            bytes: Some(payload.clone()),
+            calls: AtomicU64::new(0),
+        });
+        let runtime = runtime(peer.clone());
+        Arc::get_mut(&mut store).unwrap().distributed = Some(runtime.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        let (scope, fingerprint) = store.current_hashed().unwrap();
+        let key = LocalCache::key_hashed(&fingerprint, &id);
+        // Charging a full block leaves insufficient budget for a second
+        // full block, keeping optional disk writes out of this range fixture.
+        let _charge = cache.reserve_pending(payload.len()).unwrap();
+        assert!(cache.reserve_pending(payload.len()).is_none());
+        let mut range = [0; 17];
+        store
+            .read_miss(scope.clone(), key, &id, |bytes| {
+                assert!(matches!(bytes, Cow::Borrowed(_)));
+                copy_block_range(&bytes, 177, &mut range)
+            })
+            .await
+            .unwrap();
+        assert_eq!(&range[..], &payload[177..194]);
+        cache.invalidate(&scope, &id);
+        range.fill(19);
+        let err = store
+            .read_into(&id, payload.len() - 16, &mut range)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Eio);
+        assert_eq!(range, [19; 17]);
+        cache.invalidate(&scope, &id);
+        store.read_into(&id, 4079, &mut range).await.unwrap();
+        assert_eq!(&range[..], &payload[4079..]);
+        cache.invalidate(&scope, &id);
+        assert_eq!(store.get(&id).await.unwrap(), payload);
+        assert_eq!(peer.calls.load(Ordering::Relaxed), 4);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        let metrics = store.metrics().snapshot();
+        assert_eq!((metrics.peer_hits, metrics.hit_bytes), (4, 4 * 4096));
+        runtime.shutdown().await;
+    }
+
     #[tokio::test]
     async fn corrupt_peer_content_falls_back_and_opaque_peer_content_is_usable() {
         for policy in [IntegrityPolicy::Sha256Prefixed, IntegrityPolicy::Opaque] {

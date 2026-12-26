@@ -382,9 +382,8 @@ async fn execute(
     if request.method() == Method::PUT
         && let Some(path) = write_file_path(request.headers())?
     {
-        // A whole-file write: one request that reaches the driver's own
-        // `write_file`, instead of an open, a write and a close that each
-        // publish on their own.
+        // Publish once. Passing ownership also lets the block cache
+        // keep an exact single-block body without copying it.
         if request.headers().contains_key("x-mount-handle")
             || request.headers().contains_key("x-mount-position")
         {
@@ -394,7 +393,7 @@ async fn execute(
         let bytes = body(request.into_body(), MAX_IO.min(max_request_bytes)).await?;
         let started = timings.map(|_| tokio::time::Instant::now());
         session
-            .with_driver(|driver| async move { driver.write_file(&path, &bytes).await })
+            .with_driver(|driver| async move { driver.write_file_owned(&path, bytes).await })
             .await?;
         if let Some((counters, start)) = timings.zip(started) {
             counters.write.record(start);
@@ -530,6 +529,52 @@ mod tests {
         assert_eq!(data.as_ptr(), ptr);
         assert_eq!(data.len(), MAX_IO);
         assert!(data.iter().all(|b| *b == 42));
+    }
+
+    #[tokio::test]
+    async fn whole_file_put_shares_request_allocation_with_block_cache() {
+        use mount_rs_sdk::{BlockCacheOptions, Filesystem, SplitOptions, SplitRuntimeOptions};
+
+        let fs = Arc::new(
+            Filesystem::split_with_runtime(
+                SplitOptions::memory("session-write", MAX_IO),
+                SplitRuntimeOptions {
+                    block_cache: Some(BlockCacheOptions {
+                        max_bytes: MAX_IO,
+                        max_entries: 1,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let registry = VolumeSessions::new(fs.clone(), 1, 2, Duration::from_secs(60)).unwrap();
+        let token = registry.create("alice").await.unwrap();
+        let input = Bytes::from(vec![42; MAX_IO]);
+        let ptr = input.as_ptr();
+        let request = Request::put("/handles")
+            .header(SESSION_HEADER, token.to_wire())
+            .header(WRITE_FILE_HEADER, "/one")
+            .body(response(StatusCode::OK, input).into_body())
+            .unwrap();
+        let result = execute(request, &registry, "alice", MAX_IO, None)
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::NO_CONTENT);
+
+        let snapshot = fs
+            .driver()
+            .try_cached_file_snapshot("/one", MAX_IO)
+            .unwrap()
+            .expect("one complete cached block");
+        assert_eq!(snapshot.bytes.len(), 1);
+        let block = snapshot.bytes[0].as_ref();
+        assert_eq!(block.as_ptr(), ptr);
+        assert_eq!(block.len(), MAX_IO);
+        assert!(block.iter().all(|&b| b == 42));
+        registry.close().await.unwrap();
+        fs.shutdown().await.unwrap();
     }
 
     #[test]
