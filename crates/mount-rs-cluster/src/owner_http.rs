@@ -270,7 +270,7 @@ impl OwnerHttpHandler {
         let body = StreamBody::new(futures_util::stream::try_unfold(
             recv,
             |mut recv| async move {
-                match recv.0.recv_chunk().await {
+                match recv.0.recv_owned_chunk().await {
                     Ok(Some(chunk)) => Ok(Some((Frame::data(chunk.into_bytes()), recv))),
                     Ok(None) => Ok(None),
                     Err(error) => Err(Box::new(error) as BoxError),

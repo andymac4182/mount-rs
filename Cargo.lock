@@ -1108,7 +1108,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.9"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=8c80680b32e697ea36454d4847f91fc7262b3c4f#8c80680b32e697ea36454d4847f91fc7262b3c4f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1121,7 +1121,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.12"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=8c80680b32e697ea36454d4847f91fc7262b3c4f#8c80680b32e697ea36454d4847f91fc7262b3c4f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1723,7 +1723,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-http"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=8c80680b32e697ea36454d4847f91fc7262b3c4f#8c80680b32e697ea36454d4847f91fc7262b3c4f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
 dependencies = [
  "bytes",
  "http",
@@ -1732,7 +1732,7 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=8c80680b32e697ea36454d4847f91fc7262b3c4f#8c80680b32e697ea36454d4847f91fc7262b3c4f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
 dependencies = [
  "quinn",
  "tokio",
@@ -1741,8 +1741,11 @@ dependencies = [
 [[package]]
 name = "mesh-transport"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=8c80680b32e697ea36454d4847f91fc7262b3c4f#8c80680b32e697ea36454d4847f91fc7262b3c4f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
 dependencies = [
+ "bytes",
+ "h3",
+ "mesh-http",
  "quinn",
  "rustix",
  "thiserror 2.0.20",

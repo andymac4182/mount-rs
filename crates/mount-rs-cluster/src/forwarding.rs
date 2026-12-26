@@ -605,10 +605,12 @@ impl IngressForwarder {
             lookup.begin_read();
         }
         timings.route_cache_misses.fetch_add(1, Ordering::Relaxed);
-        let lookup_start = trace.map(|_| Instant::now());
+        // Charge the registry round trip against its observation's TTL,
+        // but not time spent waiting for a different caller's turn.
+        let lookup_start = Instant::now();
         let result = self.registry.lookup(volume).await;
-        if let (Some(trace), Some(start)) = (trace, lookup_start) {
-            trace.record(Stage::RegistryLookup, start);
+        if let Some(trace) = trace {
+            trace.record(Stage::RegistryLookup, lookup_start);
         }
         let Some(route) = result.map_err(|_| ForwardError::RouteUnavailable)? else {
             // Only a confirmed empty GETRANGE can answer queued callers.
@@ -621,57 +623,52 @@ impl IngressForwarder {
         if self.peers.route_pin(&route).is_none() {
             return Err(ForwardError::UntrustedRoute);
         }
-        let entry = self.routes.insert(
-            &route,
-            started + self.options.route_cache_ttl,
+        use crate::route_cache::Publication;
+        match self.routes.publish(
+            route,
+            lookup_start + self.options.route_cache_ttl,
             self.options.max_cached_routes,
-        );
-        if self.options.refresh_active_routes {
-            self.schedule_refresh(&route, &entry);
+        ) {
+            Publication::Inserted(entry) => {
+                if self.options.refresh_active_routes {
+                    self.schedule_refresh(lookup_start, &entry);
+                }
+                Ok((entry, RouteSource::Registry))
+            }
+            Publication::Superseded(entry) => Ok((entry, RouteSource::SharedLookup)),
         }
-        Ok((entry, RouteSource::Registry))
     }
-    fn schedule_refresh(&self, route: &VolumeRoute, entry: &Arc<crate::route_cache::CachedRoute>) {
+    fn schedule_refresh(&self, started: Instant, entry: &Arc<crate::route_cache::CachedRoute>) {
         use std::hash::{DefaultHasher, Hash, Hasher};
+        let route = &entry.route;
         let mut hash = DefaultHasher::new();
         route.volume.hash(&mut hash);
         let ttl = self.options.route_cache_ttl;
         let idle = ttl * self.options.refresh_idle_ttls;
         let interval = ttl.mul_f64(0.6 + (hash.finish() % 201) as f64 / 1000.0);
-        let entry = Arc::downgrade(entry);
         let cache = Arc::downgrade(&self.routes);
         let registry = self.registry.clone();
         let counters = self.body_failures.clone();
         let (Ok(key), Ok(expected)) = (registry.key(&route.volume), route.encode()) else {
             return;
         };
-        let route = route.clone();
+        let entry = Arc::downgrade(entry);
         tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(interval).await;
-                let (Some(entry), Some(cache)) = (entry.upgrade(), cache.upgrade()) else {
-                    return;
-                };
-                let started = Instant::now();
-                if !cache.can_refresh(&entry, started, idle) {
-                    return;
-                }
-                counters
-                    .background_route_lookups
-                    .fetch_add(1, Ordering::Relaxed);
-                match registry.matches_record(&key, expected.as_bytes()).await {
-                    Ok(true) => {
-                        if !entry.confirm(started, ttl) {
-                            return;
-                        }
-                    }
-                    Ok(false) => {
-                        cache.discard_entry(&route, &entry);
-                        return;
-                    }
-                    Err(_) => return,
-                }
-            }
+            crate::route_cache::RouteCache::refresh_while_active(
+                cache,
+                entry,
+                started,
+                interval,
+                ttl,
+                idle,
+                || async {
+                    counters
+                        .background_route_lookups
+                        .fetch_add(1, Ordering::Relaxed);
+                    registry.matches_record(&key, expected.as_bytes()).await
+                },
+            )
+            .await;
         });
     }
     async fn invalidate(&self, route: &VolumeRoute) {
@@ -747,7 +744,7 @@ impl IngressForwarder {
                     connection.closed
                 })
         {
-            self.routes.discard_entry(&entry.route, &entry);
+            self.routes.discard_entry(&entry);
             (entry, _) = timeout_at(deadline, self.route(volume, timings, trace.as_ref()))
                 .await
                 .map_err(|_| ForwardError::RouteUnavailable)??;
@@ -995,7 +992,7 @@ impl IngressForwarder {
                 match state
                     .recv
                     .0
-                    .recv_chunk_until(Instant::now() + state.idle)
+                    .recv_owned_chunk_until(Instant::now() + state.idle)
                     .await
                 {
                     Ok(Some(chunk)) => {
@@ -1709,7 +1706,7 @@ mod route_lookup_tests {
             if change == "publish" {
                 forwarder
                     .routes
-                    .insert(&moved, Instant::now() + Duration::from_secs(5), 1);
+                    .insert(moved.clone(), Instant::now() + Duration::from_secs(5), 1);
             }
             if change == "unchanged" {
                 assert!(matches!(early.await, Err(ForwardError::RouteUnavailable)));
@@ -1721,6 +1718,69 @@ mod route_lookup_tests {
             let expected = if change == "publish" { 1 } else { 2 };
             assert_eq!(lookups.load(Ordering::SeqCst), expected, "{change}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_queued_lookup_gets_its_own_ttl_when_the_registry_recovers() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (answer, held) = tokio::sync::watch::channel(None);
+        let (forwarder, first, _) = test_forwarder(registry(lookups.clone(), held).await);
+        let timings = TimingCounters::default();
+        let gate = forwarder.route_lookups.join("volume").unwrap();
+        let turn = gate.turn().lock().await;
+        let mut waiting = Vec::new();
+        // A preceding caller stalls and then cancels. No queued caller
+        // has dispatched its own registry GETRANGE yet.
+        tokio::time::pause();
+        for _ in 0..8 {
+            let mut call = Box::pin(forwarder.route("volume", &timings, None));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            waiting.push(call);
+        }
+        tokio::time::advance(forwarder.options.route_cache_ttl + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        assert_eq!(lookups.load(Ordering::SeqCst), 0);
+        answer.send(Some(first.encode().unwrap())).unwrap();
+        drop(turn);
+        for answer in futures_util::future::join_all(waiting).await {
+            assert_eq!(answer.unwrap().0.route, first);
+        }
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(timings.snapshot().route_cache_coalesced_hits, 7);
+    }
+
+    #[tokio::test]
+    async fn a_delayed_registry_reply_never_returns_an_owner_behind_the_cached_fence() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let (answer, held) = tokio::sync::watch::channel(None);
+        let (forwarder, first, moved) = test_forwarder(registry(lookups.clone(), held).await);
+        let timings = TimingCounters::default();
+        let mut waiting = Box::pin(forwarder.route("volume", &timings, None));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lookups.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // The coalescing table can fill. A second, unshared read publishes
+        // the successor while the first Redis response is still in transit.
+        let current =
+            forwarder
+                .routes
+                .insert(moved.clone(), Instant::now() + Duration::from_secs(5), 1);
+        answer.send(Some(first.encode().unwrap())).unwrap();
+        let (chosen, source) = waiting.await.unwrap();
+        assert!(matches!(source, RouteSource::SharedLookup));
+        assert!(Arc::ptr_eq(&chosen, &current));
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(
+            &current,
+            &forwarder.routes.get("volume", Instant::now()).unwrap()
+        ));
+        assert_eq!(chosen.route, moved);
     }
 
     #[tokio::test]
@@ -1784,7 +1844,7 @@ mod route_lookup_tests {
 
         // A late peer response can renew an expired entry while a caller
         // waits. It did not observe Redis, so the caller must still check.
-        forwarder.routes.insert(&first, Instant::now(), 1);
+        forwarder.routes.insert(first.clone(), Instant::now(), 1);
         let lookup = forwarder.route_lookups.join("volume").unwrap();
         let turn = lookup.turn().lock().await;
         let mut waiting = Box::pin(forwarder.forward(request()));

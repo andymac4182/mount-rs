@@ -22,7 +22,8 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response};
-use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded};
+use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
+use mesh_transport::h3_body;
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
@@ -37,21 +38,16 @@ use crate::{
     tls::TlsIdentity,
 };
 
+pub use mesh_transport::flow::{
+    DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_STREAM_BODY_BYTES,
+    DEFAULT_PEER_STREAMS_PER_CONNECTION,
+};
+
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
 
-/// The default maximum body bytes counted for one request direction.
-pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
-
-/// The default maximum body bytes counted across one HTTP/3 connection.
-pub const DEFAULT_PEER_CONNECTION_BODY_BYTES: usize = 8 * 1024 * 1024;
-
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
-
-/// The default number of simultaneously admitted request streams per peer
-/// connection.
-pub const DEFAULT_PEER_STREAMS_PER_CONNECTION: usize = 128;
 
 /// The default number of distinct destinations retained by a client pool.
 pub const DEFAULT_PEER_DESTINATIONS: usize = 32;
@@ -263,9 +259,12 @@ impl PeerTransportLimits {
         Ok(())
     }
 
-    fn connection_window(&self) -> Result<quinn::VarInt, PeerTransportError> {
-        mesh_transport::flow::connection_window(self.max_connection_body_bytes)
-            .map_err(|_| PeerTransportError::InvalidLimits)
+    fn windows(&self) -> mesh_transport::flow::PeerWindows {
+        mesh_transport::flow::PeerWindows {
+            stream_bytes: self.max_stream_body_bytes,
+            connection_bytes: self.max_connection_body_bytes,
+            streams: self.max_streams_per_connection,
+        }
     }
 
     /// Set the initial H3 stream counts and byte windows, preserving idle settings.
@@ -276,27 +275,10 @@ impl PeerTransportLimits {
         transport: &mut quinn::TransportConfig,
     ) -> Result<(), PeerTransportError> {
         self.validate()?;
-        let window = self.connection_window()?;
-        let stream_window = mesh_transport::flow::peer_stream_window(
-            self.max_stream_body_bytes,
-            self.max_connection_body_bytes,
-            self.max_streams_per_connection,
-        )
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
-        let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
-        transport
-            .max_concurrent_bidi_streams(streams)
-            .max_concurrent_uni_streams(quinn::VarInt::from_u32(16))
-            .stream_receive_window(stream_window)
-            .receive_window(window)
-            .send_window(window.into_inner());
-        // Match peer_stream_window's framing profile. Explicit stream
-        // limits and small connection budgets must keep their full initial
-        // allowance even if the peer cannot negotiate shared credit.
-        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION
-            && self.max_stream_body_bytes == DEFAULT_PEER_STREAM_BODY_BYTES
-            && self.max_connection_body_bytes >= DEFAULT_PEER_CONNECTION_BODY_BYTES
+        if self
+            .windows()
+            .apply_initial(transport)
+            .map_err(|_| PeerTransportError::InvalidLimits)?
         {
             transport.share_stream_receive_window();
         }
@@ -770,6 +752,17 @@ struct StreamLease {
     _permit: OwnedSemaphorePermit,
 }
 
+impl From<h3_body::Error> for PeerTransportError {
+    fn from(error: h3_body::Error) -> Self {
+        match error {
+            h3_body::Error::Timeout => Self::Timeout,
+            h3_body::Error::Limit(error) => error.into(),
+            h3_body::Error::Client(error) => classify_client_stream_error(error),
+            h3_body::Error::Server(error) => Self::H3(error.to_string()),
+        }
+    }
+}
+
 impl From<LimitExceeded> for PeerTransportError {
     fn from(error: LimitExceeded) -> Self {
         match error {
@@ -867,17 +860,10 @@ fn configure_quic_connection(
     connection: &quinn::Connection,
     limits: &PeerTransportLimits,
 ) -> Result<(), PeerTransportError> {
-    let window = limits.connection_window()?;
-    let streams = quinn::VarInt::from_u64(limits.max_streams_per_connection as u64)
-        .map_err(|_| PeerTransportError::InvalidLimits)?;
-    let uni_streams = quinn::VarInt::from_u64(16).map_err(|_| PeerTransportError::InvalidLimits)?;
-    // Keep live limits consistent with the initial transport configuration.
-    // Changing this after the handshake cannot reclaim advertised credit.
-    connection.set_receive_window(window);
-    connection.set_send_window(window.into_inner());
-    connection.set_max_concurrent_bi_streams(streams);
-    connection.set_max_concurrent_uni_streams(uni_streams);
-    Ok(())
+    limits
+        .windows()
+        .apply_live(connection)
+        .map_err(|_| PeerTransportError::InvalidLimits)
 }
 
 /// Server-side stream with a request body and response body on the same
@@ -943,13 +929,14 @@ impl PeerServerStream {
 
     /// Send one bounded response body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        send_server_chunk(
+        h3_body::server::send_chunk_until(
             self.inner.as_mut().expect("peer server stream is present"),
             &self.budget,
-            self.idle_timeout,
+            Instant::now() + self.idle_timeout,
             chunk,
         )
         .await
+        .map_err(PeerTransportError::from)
     }
 
     /// Send one logical body as bounded HTTP/3 body chunks.
@@ -959,13 +946,14 @@ impl PeerServerStream {
     /// chunk limit.  The peer record decoder reassembles records across these
     /// arbitrary HTTP/3 chunk boundaries.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        send_server_chunks(
+        h3_body::server::send_body_until(
             self.inner.as_mut().expect("peer server stream is present"),
             &self.budget,
-            self.idle_timeout,
-            bytes,
+            Instant::now() + self.idle_timeout,
+            Body::Borrowed(bytes),
         )
         .await
+        .map_err(PeerTransportError::from)
     }
 
     /// Send one already bounded response body chunk.
@@ -990,12 +978,14 @@ impl PeerServerStream {
 
     /// Receive one bounded request body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        recv_server_chunk(
+        h3_body::server::recv_chunk_until(
             self.inner.as_mut().expect("peer server stream is present"),
             &self.budget,
-            self.idle_timeout,
+            Instant::now() + self.idle_timeout,
         )
         .await
+        .map(|chunk| chunk.map(PeerBodyChunk))
+        .map_err(PeerTransportError::from)
     }
 
     /// Cancel both directions of this stream.
@@ -1033,7 +1023,14 @@ impl PeerServerSend {
 
     /// Send one bounded response body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        send_server_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await
+        h3_body::server::send_chunk_until(
+            &mut self.inner,
+            &self.budget,
+            Instant::now() + self.idle_timeout,
+            chunk,
+        )
+        .await
+        .map_err(PeerTransportError::from)
     }
 
     /// Send one logical body as bounded HTTP/3 body chunks.
@@ -1057,17 +1054,18 @@ impl PeerServerSend {
     }
 
     /// Send owned or borrowed bytes under one absolute deadline. Owned
-    /// frames retain their backing allocation through backpressure. After
-    /// cancellation H3 can retain a pending write until the sender drops.
-    /// Bound and charge the full allocation behind owned input until its
-    /// last slice drops. For unbounded input use the borrowed form. Drop
-    /// this send half after cancelling a pending write.
+    /// frames retain their backing allocation through backpressure. Bound
+    /// and charge that allocation until its last slice drops. For unbounded
+    /// input use the borrowed form. Cancelling a pending DATA write resets
+    /// this send direction. Discard the sender after cancellation.
     pub async fn send_body_until(
         &mut self,
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        send_server_chunks_until(&mut self.inner, &self.budget, deadline, body).await
+        h3_body::server::send_body_until(&mut self.inner, &self.budget, deadline, body)
+            .await
+            .map_err(PeerTransportError::from)
     }
 
     /// Send a bounded owned response body using the stream idle deadline.
@@ -1121,7 +1119,26 @@ impl PeerServerRecv {
 
     /// Receive one bounded request body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        recv_server_chunk(&mut self.inner, &self.budget, self.idle_timeout).await
+        h3_body::server::recv_chunk_until(
+            &mut self.inner,
+            &self.budget,
+            Instant::now() + self.idle_timeout,
+        )
+        .await
+        .map(|chunk| chunk.map(PeerBodyChunk))
+        .map_err(PeerTransportError::from)
+    }
+
+    /// Receive one request chunk with an inline reservation. Use this when
+    /// transferring its bytes directly to the application without cloning.
+    pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+        h3_body::server::recv_owned_chunk_until(
+            &mut self.inner,
+            &self.budget,
+            Instant::now() + self.idle_timeout,
+        )
+        .await
+        .map_err(PeerTransportError::from)
     }
 
     /// Receive one bounded request body chunk under an absolute deadline
@@ -1135,7 +1152,10 @@ impl PeerServerRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        recv_server_chunk_until(&mut self.inner, &self.budget, deadline).await
+        h3_body::server::recv_chunk_until(&mut self.inner, &self.budget, deadline)
+            .await
+            .map(|chunk| chunk.map(PeerBodyChunk))
+            .map_err(PeerTransportError::from)
     }
 
     /// Ask the peer to stop sending the request body.
@@ -1143,125 +1163,6 @@ impl PeerServerRecv {
         self.inner
             .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
     }
-}
-
-async fn send_server_chunk<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    send_server_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
-}
-
-/// Write one bounded body chunk against an already-created absolute deadline.
-///
-/// The deadline belongs to the caller's operation.  It is never recomputed
-/// here, so a multi-chunk body cannot renew its own bound one physical write
-/// at a time.  An elapsed deadline cancels the stream before returning.
-async fn send_server_chunk_until<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    if chunk.len() > budget.max_chunk_bytes() {
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        return Err(PeerTransportError::ChunkTooLarge {
-            observed: chunk.len(),
-            maximum: budget.max_chunk_bytes(),
-        });
-    }
-    let charge = budget.reserve(chunk.len())?;
-    let result = match timeout_at(deadline, stream.send_data(chunk)).await {
-        Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string())),
-        Err(_) => {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-            Err(PeerTransportError::Timeout)
-        }
-    };
-    drop(charge);
-    result
-}
-
-async fn send_server_chunks<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    bytes: &[u8],
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    send_server_chunks_until(
-        stream,
-        budget,
-        Instant::now() + idle_timeout,
-        Body::Borrowed(bytes),
-    )
-    .await
-}
-
-/// Write one logical body as bounded chunks that all share one absolute
-/// deadline.  The deadline is created once by the caller, so the total wall
-/// clock cost of the body cannot grow with its chunk count.
-async fn send_server_chunks_until<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    bytes: Body<'_>,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
-        send_server_chunk_until(stream, budget, deadline, chunk).await?;
-    }
-    Ok(())
-}
-
-async fn recv_server_chunk<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
-    recv_server_chunk_until(stream, budget, Instant::now() + idle_timeout).await
-}
-
-/// Read one bounded request body chunk against an absolute deadline.
-async fn recv_server_chunk_until<S>(
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
-    let chunk = match timeout_at(deadline, stream.recv_data()).await {
-        Ok(result) => result.map_err(|error| PeerTransportError::H3(error.to_string()))?,
-        Err(_) => {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-            return Err(PeerTransportError::Timeout);
-        }
-    };
-    let Some(chunk) = chunk else {
-        return Ok(None);
-    };
-    let received = budget.receive(chunk).inspect_err(|error| {
-        if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-        }
-    })?;
-    Ok(Some(PeerBodyChunk(received)))
 }
 
 /// Client-side request/response stream before splitting its directions.
@@ -1305,13 +1206,14 @@ impl PeerClientStream {
 
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        let result = send_client_chunk(
+        let result = h3_body::client::send_chunk_until(
             self.inner.as_mut().expect("peer client stream is present"),
             &self.budget,
-            self.idle_timeout,
+            Instant::now() + self.idle_timeout,
             chunk,
         )
-        .await;
+        .await
+        .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1322,13 +1224,14 @@ impl PeerClientStream {
     /// chunk limit.  The peer record decoder reassembles records across these
     /// arbitrary HTTP/3 chunk boundaries.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        let result = send_client_chunks(
+        let result = h3_body::client::send_body_until(
             self.inner.as_mut().expect("peer client stream is present"),
             &self.budget,
-            self.idle_timeout,
-            bytes,
+            Instant::now() + self.idle_timeout,
+            Body::Borrowed(bytes),
         )
-        .await;
+        .await
+        .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1369,12 +1272,14 @@ impl PeerClientStream {
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = recv_client_chunk(
+        let result = h3_body::client::recv_chunk_until(
             self.inner.as_mut().expect("peer client stream is present"),
             &self.budget,
-            self.idle_timeout,
+            Instant::now() + self.idle_timeout,
         )
-        .await;
+        .await
+        .map(|chunk| chunk.map(PeerBodyChunk))
+        .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1398,8 +1303,14 @@ pub struct PeerClientSend {
 impl PeerClientSend {
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        let result =
-            send_client_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await;
+        let result = h3_body::client::send_chunk_until(
+            &mut self.inner,
+            &self.budget,
+            Instant::now() + self.idle_timeout,
+            chunk,
+        )
+        .await
+        .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1428,17 +1339,19 @@ impl PeerClientSend {
     }
 
     /// Send owned or borrowed bytes under one absolute deadline. Owned
-    /// frames retain their backing allocation through backpressure. After
-    /// cancellation H3 can retain a pending write until the sender drops.
-    /// Bound and charge the full allocation behind owned input until its
-    /// last slice drops. For unbounded input use the borrowed form. Drop
-    /// this send half after cancelling a pending write.
+    /// frames retain their backing allocation through backpressure. Bound
+    /// and charge that allocation until its last slice drops. For unbounded
+    /// input use the borrowed form. Cancelling a pending DATA write resets
+    /// this send direction. Discard the sender after cancellation.
     pub async fn send_body_until(
         &mut self,
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, body).await;
+        let result =
+            h3_body::client::send_body_until(&mut self.inner, &self.budget, deadline, body)
+                .await
+                .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1495,7 +1408,27 @@ impl PeerClientRecv {
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = recv_client_chunk(&mut self.inner, &self.budget, self.idle_timeout).await;
+        let result = h3_body::client::recv_chunk_until(
+            &mut self.inner,
+            &self.budget,
+            Instant::now() + self.idle_timeout,
+        )
+        .await
+        .map(|chunk| chunk.map(PeerBodyChunk))
+        .map_err(PeerTransportError::from);
+        self._connection.observe_stream_result(result)
+    }
+
+    /// Receive one response chunk with an inline reservation under the
+    /// caller's absolute deadline, as in [`Self::recv_chunk_until`].
+    pub async fn recv_owned_chunk_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+        let result =
+            h3_body::client::recv_owned_chunk_until(&mut self.inner, &self.budget, deadline)
+                .await
+                .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1514,7 +1447,10 @@ impl PeerClientRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
+        let result = h3_body::client::recv_chunk_until(&mut self.inner, &self.budget, deadline)
+            .await
+            .map(|chunk| chunk.map(PeerBodyChunk))
+            .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1523,121 +1459,6 @@ impl PeerClientRecv {
         self.inner
             .stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
     }
-}
-
-async fn send_client_chunk<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    send_client_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
-}
-
-/// Write one bounded request body chunk against an already-created absolute
-/// deadline.  See [`send_server_chunk_until`] for the shared contract.
-async fn send_client_chunk_until<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    if chunk.len() > budget.max_chunk_bytes() {
-        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-        return Err(PeerTransportError::ChunkTooLarge {
-            observed: chunk.len(),
-            maximum: budget.max_chunk_bytes(),
-        });
-    }
-    let charge = budget.reserve(chunk.len())?;
-    let result = match timeout_at(deadline, stream.send_data(chunk)).await {
-        Ok(result) => result.map_err(classify_client_stream_error),
-        Err(_) => {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-            Err(PeerTransportError::Timeout)
-        }
-    };
-    drop(charge);
-    result
-}
-
-async fn send_client_chunks<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    bytes: &[u8],
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    send_client_chunks_until(
-        stream,
-        budget,
-        Instant::now() + idle_timeout,
-        Body::Borrowed(bytes),
-    )
-    .await
-}
-
-/// Write one logical request body as bounded chunks that all share one
-/// absolute deadline created by the caller.
-async fn send_client_chunks_until<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    bytes: Body<'_>,
-) -> Result<(), PeerTransportError>
-where
-    S: h3::quic::SendStream<Bytes>,
-{
-    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
-        send_client_chunk_until(stream, budget, deadline, chunk).await?;
-    }
-    Ok(())
-}
-
-async fn recv_client_chunk<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
-    recv_client_chunk_until(stream, budget, Instant::now() + idle_timeout).await
-}
-
-/// Read one bounded response body chunk against an absolute deadline.
-async fn recv_client_chunk_until<S>(
-    stream: &mut h3::client::RequestStream<S, Bytes>,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-) -> Result<Option<PeerBodyChunk>, PeerTransportError>
-where
-    S: h3::quic::RecvStream,
-{
-    let chunk = match timeout_at(deadline, stream.recv_data()).await {
-        Ok(result) => result.map_err(classify_client_stream_error)?,
-        Err(_) => {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-            return Err(PeerTransportError::Timeout);
-        }
-    };
-    let Some(chunk) = chunk else {
-        return Ok(None);
-    };
-    let received = budget.receive(chunk).inspect_err(|error| {
-        if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
-        }
-    })?;
-    Ok(Some(PeerBodyChunk(received)))
 }
 
 struct ClientConnection {
