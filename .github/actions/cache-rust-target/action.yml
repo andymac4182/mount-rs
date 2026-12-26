@@ -1,0 +1,25 @@
+name: Cache the job's Rust dependencies
+description: Share one Cargo target between Cargo, cargo-shared and the dependency cache
+runs:
+  using: composite
+  steps:
+    - name: Select the job's Cargo target
+      id: target
+      shell: bash
+      run: |
+        export CARGO_TARGET_DIR="$RUNNER_TEMP/mount-rs-$GITHUB_JOB-target"
+        # Keep the dependency cache small. Assertions, overflow checks and
+        # the release profile used for native packages are unchanged.
+        {
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+          echo 'CARGO_PROFILE_DEV_DEBUG=0'
+          echo 'CARGO_PROFILE_TEST_DEBUG=0'
+        } >> "$GITHUB_ENV"
+        # rust-cache v2.7.8 joins the target onto the workspace directory,
+        # even if the target was absolute. Supply a workspace-relative path.
+        python3 -I -c 'import os; print("relative=" + os.path.relpath(os.environ["CARGO_TARGET_DIR"]))' >> "$GITHUB_OUTPUT"
+    - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      with:
+        workspaces: . -> ${{ steps.target.outputs.relative }}
+        # Branch builds can restore main's dependencies without each saving a copy.
+        save-if: ${{ github.ref == 'refs/heads/main' }}

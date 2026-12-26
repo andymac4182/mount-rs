@@ -337,9 +337,28 @@ function parseBackendOutput(raw, {commands, expected, backend, seed}) {
   return {status: 'PASS', backend, seed, operationCount: commands.length};
 }
 
+// Each case still gets its own process and filesystem. Resolve the executable
+// once per suite so the 30 default cases don't all take Cargo's build lock.
+function buildTraceOracle() {
+  const build = execFileSync(cargoShared, [
+    'build', '--quiet', '--locked', '--example', 'trace_oracle',
+    '--message-format=json,json-render-diagnostics',
+  ], {cwd: repo, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024});
+  for (const line of build.trim().split('\n')) {
+    const item = JSON.parse(line);
+    if (item.reason === 'compiler-artifact' && item.target.name === 'trace_oracle'
+        && item.target.kind.includes('example') && item.executable) {
+      return item.executable;
+    }
+  }
+  throw new Error('Cargo did not return the trace_oracle executable');
+}
+
+let traceOracle;
 function runBackend(backend, seed, commands, expected) {
   try {
-    const output = execFileSync(cargoShared, ['run', '--quiet', '--locked', '--example', 'trace_oracle', '--', backend], {
+    traceOracle ??= buildTraceOracle();
+    const output = execFileSync(traceOracle, [backend], {
       cwd: repo,
       input: `${commands.map(command => JSON.stringify(command)).join('\n')}\n`,
       encoding: 'utf8',

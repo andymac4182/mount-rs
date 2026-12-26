@@ -1621,19 +1621,35 @@ mod tests {
 
     mod reads;
 
+    // Only LIST reports the fixture timestamp. Reads, writes and deletes
+    // still go to the same in-memory object store.
     #[derive(Debug)]
-    struct PreEpochListStore {
+    struct FixedListTimeStore {
         inner: Arc<InMemory>,
+        modified: SystemTime,
     }
 
-    impl std::fmt::Display for PreEpochListStore {
+    fn store_with_list_time(
+        prefix: &str,
+        modified: SystemTime,
+    ) -> (ObjectStoreBlockStore, Arc<InMemory>) {
+        let inner = Arc::new(InMemory::new());
+        let listing = FixedListTimeStore {
+            inner: inner.clone(),
+            modified,
+        };
+        let blocks = ObjectStoreBlockStore::new(Arc::new(listing), prefix, false).unwrap();
+        (blocks, inner)
+    }
+
+    impl std::fmt::Display for FixedListTimeStore {
         fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("PreEpochListStore")
+            formatter.write_str("FixedListTimeStore")
         }
     }
 
     #[async_trait]
-    impl ObjectStore for PreEpochListStore {
+    impl ObjectStore for FixedListTimeStore {
         async fn put_opts(
             &self,
             location: &ObjectPath,
@@ -1667,12 +1683,12 @@ mod tests {
             &self,
             prefix: Option<&ObjectPath>,
         ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            let modified = self.modified;
             self.inner
                 .list(prefix)
-                .map(|object| {
+                .map(move |object| {
                     object.map(|mut meta| {
-                        meta.last_modified =
-                            (UNIX_EPOCH - std::time::Duration::from_secs(1)).into();
+                        meta.last_modified = modified.into();
                         meta
                     })
                 })
@@ -2783,7 +2799,9 @@ mod tests {
 
     #[tokio::test]
     async fn reconciliation_protects_live_and_recent_blocks_then_deletes_old_blocks() {
-        let (first, _, _) = stores().await;
+        // The same object is recent with a 60s grace and old with a 1s grace.
+        let (first, _) =
+            store_with_list_time("vol-a/blocks", SystemTime::now() - Duration::from_secs(10));
         let id = first.put(b"reconcile me").await.unwrap();
         let live = BTreeSet::from([id.clone()]);
 
@@ -2804,7 +2822,6 @@ mod tests {
         assert_eq!(recent.deleted, 0);
         assert_eq!(first.get(&id).await.unwrap(), b"reconcile me");
 
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let deleted = first
             .reconcile(&BTreeSet::new(), std::time::Duration::from_secs(1))
             .await
@@ -2815,15 +2832,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconciliation_retains_a_block_with_an_invalid_pre_epoch_timestamp() {
-        let backing = Arc::new(InMemory::new());
-        let store = ObjectStoreBlockStore::new(
-            Arc::new(PreEpochListStore {
-                inner: backing.clone(),
-            }),
-            "blocks",
-            false,
-        )
-        .unwrap();
+        let (store, backing) = store_with_list_time("blocks", UNIX_EPOCH - Duration::from_secs(1));
         let id = store.put(b"cannot establish age").await.unwrap();
         let report = store
             .reconcile(&BTreeSet::new(), std::time::Duration::from_secs(1))
@@ -2840,9 +2849,8 @@ mod tests {
 
     #[tokio::test]
     async fn reconciliation_only_deletes_old_direct_valid_ids_in_its_scope() {
-        let object_store = Arc::new(InMemory::new());
-        let store =
-            ObjectStoreBlockStore::new(object_store.clone(), "vol-a/blocks", false).unwrap();
+        let (store, object_store) =
+            store_with_list_time("vol-a/blocks", SystemTime::now() - Duration::from_secs(10));
         let live_id = store.put(b"live").await.unwrap();
         let dead_id = store.put(b"dead").await.unwrap();
         let nested = ObjectPath::from(format!("vol-a/blocks/nested/{}", block_id(b"nested")));
@@ -2856,10 +2864,6 @@ mod tests {
                 .unwrap();
         }
 
-        // The in-memory store timestamps objects at millisecond precision.
-        // Let every object age past a 1ms grace so the path/live decisions are
-        // exercised rather than the recent-object guard.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let report = store
             .reconcile(
                 &BTreeSet::from([live_id.clone()]),

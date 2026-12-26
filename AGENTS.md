@@ -17,3 +17,11 @@ Do not create or commit a worktree-local `target/` directory. If a command
 needs a built binary, use the active `$CARGO_TARGET_DIR` rather than assuming
 `$PWD/target`. Existing scripts that deliberately set a dedicated target for
 an isolated or bounded gate should keep doing so.
+
+## Working in a large checkout
+
+Scope a known Rust symbol to its crate first, for example
+`rg -F -g '*.rs' 'fn send_body_until(' vendor/tunnel-transport`.
+Expand to the workspace for cross-crate callers. Coordinate builds so one
+Cargo process writes each target directory at a time. Keep full suite logs
+outside the checkout and inspect the failed test names before rerunning.

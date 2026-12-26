@@ -10,7 +10,10 @@ import re
 import sys
 
 ROOTS = ["src", "apps", "bindings", "crates", "filesystems", "providers", "transports", "vendor"]
-TYPES = r"\b(TurnCell|ParkCell|TurnLock|TurnGate|DrainGate|AsyncGate|Mutex|RwLock)\b"
+LOCK_NAMES = ("TurnCell", "ParkCell", "TurnLock", "TurnGate", "DrainGate", "AsyncGate", "Mutex", "RwLock")
+STD_NAMES = ("Mutex", "RwLock", "Condvar", "parking_lot")
+TYPES = re.compile(r"\b(" + "|".join(LOCK_NAMES) + r")\b")
+STD = re.compile(r"\b(" + "|".join(STD_NAMES) + r")\b")
 # The types' own definitions, and quinn's `Turn<T>` cell.
 DEFINING = {"src/turn_cell.rs", "src/park_cell.rs", "src/turn_gate.rs", "src/drain_gate.rs"}
 QUINN_TURN = re.compile(r"\bTurn<")
@@ -39,9 +42,9 @@ def crate_of(path):
     return "/".join(parts[:2]) if parts[0] != "src" else "mount-rs-core"
 
 
-def production_lines(path):
+def production_lines(source):
     """Lines of the file up to the first test module at the top level."""
-    lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+    lines = source.splitlines()
     for index, line in enumerate(lines):
         if TEST_MOD.match(line) and not line.startswith(" "):
             following = lines[index + 1] if index + 1 < len(lines) else ""
@@ -52,7 +55,7 @@ def production_lines(path):
 
 def lock_type(path, kind):
     quinn = path.startswith("vendor/quinn-proto") and QUINN_TURN.search(kind)
-    return bool(re.search(TYPES, kind) or quinn)
+    return bool(TYPES.search(kind) or quinn)
 
 
 def test_only_files():
@@ -63,15 +66,21 @@ def test_only_files():
             for name in files:
                 if not name.endswith(".rs"):
                     continue
-                lines = open(os.path.join(directory, name), encoding="utf-8", errors="replace").read().splitlines()
+                with open(os.path.join(directory, name), encoding="utf-8", errors="replace") as file:
+                    source = file.read()
+                if '#[path = "' not in source:
+                    continue
+                lines = source.splitlines()
                 for index, line in enumerate(lines[:-1]):
+                    if not TEST_MOD.match(line):
+                        continue
                     target = re.match(r'\s*#\[path = "([^"]+)"\]', lines[index + 1])
-                    if TEST_MOD.match(line) and target:
+                    if target:
                         found.add(os.path.normpath(os.path.join(directory, target.group(1))))
     return found
 
 
-def fields():
+def production_files():
     test_only = test_only_files()
     for root in ROOTS:
         for directory, names, files in os.walk(root):
@@ -80,76 +89,77 @@ def fields():
                 if not name.endswith(".rs") or name.endswith("_tests.rs") or name == "tests.rs":
                     continue
                 path = os.path.join(directory, name)
-                if path in DEFINING:
-                    continue
                 if path in test_only:
                     continue
-                owner = "?"
-                previous = ""
-                for number, line in enumerate(production_lines(path), 1):
-                    gated, previous = TEST_MOD.match(previous), line
-                    if gated:
-                        continue
-                    found = STRUCT.match(line)
-                    if found:
-                        owner = found.group(1)
-                        kind = found.group(2) or ""
-                        # A tuple struct that wraps a lock.
-                        if lock_type(path, kind):
-                            yield crate_of(path), path, number, owner, "0", kind.strip("();")
-                        continue
-                    # A type alias that hides a lock from the field that uses it.
-                    found = ALIAS.match(line)
-                    if found:
-                        if lock_type(path, found.group(2)):
-                            yield crate_of(path), path, number, "type", found.group(1), found.group(2)
-                        continue
-                    found = VARIANT.match(line)
-                    if found and found.group(1)[0].isupper() and lock_type(path, found.group(2)):
-                        yield crate_of(path), path, number, "variant", found.group(1), found.group(2)
-                        continue
-                    found = STATIC.match(line)
-                    holder = "static"
-                    if not found and re.match(r"    (?! )", line):
-                        found, holder = FIELD.match(line), owner
-                    if not found:
-                        continue
-                    kind = found.group(2)
-                    # A value in a struct literal, or a borrowed parameter.
-                    if re.search(r"::\w+\(|\w\(\w", kind) or kind.startswith("&"):
-                        continue
-                    if lock_type(path, kind):
-                        yield crate_of(path), path, number, holder, found.group(1), kind
+                with open(path, encoding="utf-8", errors="replace") as file:
+                    source = file.read()
+                # Check whole files for literal names before parsing their lines.
+                # Keep the word boundaries and test exclusions in the line scanners.
+                has_fields = path not in DEFINING and (
+                    any(token in source for token in LOCK_NAMES)
+                    or (path.startswith("vendor/quinn-proto") and "Turn<" in source)
+                )
+                has_std = any(token in source for token in STD_NAMES)
+                if has_fields or has_std:
+                    yield path, production_lines(source), has_fields, has_std
 
 
-STD = re.compile(r"\b(Mutex|RwLock|Condvar|parking_lot)\b")
+def fields(path, lines):
+    owner = "?"
+    previous = ""
+    for number, line in enumerate(lines, 1):
+        gated, previous = TEST_MOD.match(previous), line
+        if gated:
+            continue
+        found = STRUCT.match(line)
+        if found:
+            owner = found.group(1)
+            kind = found.group(2) or ""
+            # A tuple struct that wraps a lock.
+            if lock_type(path, kind):
+                yield crate_of(path), path, number, owner, "0", kind.strip("();")
+            continue
+        # A type alias that hides a lock from the field that uses it.
+        found = ALIAS.match(line)
+        if found:
+            if lock_type(path, found.group(2)):
+                yield crate_of(path), path, number, "type", found.group(1), found.group(2)
+            continue
+        found = VARIANT.match(line)
+        if found and found.group(1)[0].isupper() and lock_type(path, found.group(2)):
+            yield crate_of(path), path, number, "variant", found.group(1), found.group(2)
+            continue
+        found = STATIC.match(line)
+        holder = "static"
+        if not found and re.match(r"    (?! )", line):
+            found, holder = FIELD.match(line), owner
+        if not found:
+            continue
+        kind = found.group(2)
+        # A value in a struct literal, or a borrowed parameter.
+        if re.search(r"::\w+\(|\w\(\w", kind) or kind.startswith("&"):
+            continue
+        if lock_type(path, kind):
+            yield crate_of(path), path, number, holder, found.group(1), kind
 
 
-def std_mentions():
+def std_mentions(path, lines):
     """Every production line that names a standard or third-party lock at all.
 
     This does not depend on the line being a field, a static, an alias or a
     variant, so it also catches a local variable, an argument or a renamed
     import. Production code is meant to hold none.
     """
-    test_only = test_only_files()
-    for root in ROOTS:
-        for directory, names, files in os.walk(root):
-            names[:] = [n for n in names if n not in ("tests", "benches", "examples", "target", "node_modules")]
-            for name in files:
-                path = os.path.join(directory, name)
-                if not name.endswith(".rs") or name.endswith("_tests.rs") or name == "tests.rs" or path in test_only:
-                    continue
-                gated = False
-                for number, line in enumerate(production_lines(path), 1):
-                    code = line.split("//")[0]
-                    if TEST_MOD.match(line):
-                        gated = True
-                    elif gated:
-                        # A test-only item runs to the end of its statement.
-                        gated = not code.rstrip().endswith((";", "{", "}"))
-                    elif STD.search(code):
-                        yield path, number, line.strip()
+    gated = False
+    for number, line in enumerate(lines, 1):
+        code = line.split("//")[0]
+        if TEST_MOD.match(line):
+            gated = True
+        elif gated:
+            # A test-only item runs to the end of its statement.
+            gated = not code.rstrip().endswith((";", "{", "}"))
+        elif STD.search(code):
+            yield path, number, line.strip()
 
 
 def main():
@@ -165,7 +175,13 @@ def main():
         for crate in cells[1].split(","):
             named.setdefault(crate.strip(), set()).update(words)
     missing = handles = 0
-    rows = sorted(fields())
+    rows, mentions = [], []
+    for path, lines, has_fields, has_std in production_files():
+        if has_fields:
+            rows.extend(fields(path, lines))
+        if has_std:
+            mentions.extend(std_mentions(path, lines))
+    rows.sort()
     for crate, path, number, owner, field, kind in rows:
         words = named.get(crate, set())
         handle = HANDLES.get((crate, f"{owner}.{field}"))
@@ -179,7 +195,6 @@ def main():
         f"\n{len(rows)} lock fields: {len(rows) - missing - handles} named in a row for their crate in "
         f"docs/production-readiness.md, {handles} second handles to a named lock, {missing} missing"
     )
-    mentions = list(std_mentions())
     for path, number, line in mentions:
         print(f"STD     {path}:{number}  {line}")
     print(f"{len(mentions)} production lines name a standard or third-party lock")

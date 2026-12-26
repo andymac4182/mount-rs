@@ -7,6 +7,7 @@
 //! replacement for the independent metadata/block-store integrations.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound;
@@ -20,7 +21,7 @@ use mount_rs_core::driver::{FileHandle, FsDriver};
 use mount_rs_core::error::{ErrorCode, FsError, Result, backend_error};
 use mount_rs_core::handle::{OpenFlags, checked_position};
 use mount_rs_core::park_cell::ParkCell;
-use mount_rs_core::path::{basename, dirname, is_path_inside, normalize_path, split_path};
+use mount_rs_core::path::{dirname, is_path_inside, normalize_path, split_path};
 use mount_rs_core::turn_gate::TurnGate;
 use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, now_ms,
@@ -591,11 +592,18 @@ struct KvDirectoryHandle<S> {
     fd: u64,
 }
 
+fn representable_segment(segment: &str) -> bool {
+    !matches!(segment, "" | "." | "..")
+        && !segment.contains(KEY_SEPARATOR)
+        && !segment.contains(['/', '?'])
+        && !segment.ends_with('$')
+}
+
 fn key_of(path: &str, syscall: &str) -> Result<String> {
     let normalized = normalize_path(path);
     let segments = split_path(&normalized);
     for segment in &segments {
-        if segment.contains(KEY_SEPARATOR) || segment.contains('?') || segment.ends_with('$') {
+        if !representable_segment(segment) {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_syscall(syscall)
                 .with_path(normalized)
@@ -621,7 +629,69 @@ fn prefix_of(key: &str) -> String {
 }
 
 fn representable_key(key: &str) -> bool {
-    key_of(&path_of(key), "scandir").is_ok_and(|canonical| canonical == key)
+    // Only the root has an empty key. Check other keys without allocating
+    // a path and converting it back to the same key for every listing.
+    key.is_empty() || key.split(KEY_SEPARATOR).all(representable_segment)
+}
+
+fn directory_entries(
+    parent_path: &str,
+    prefix: &str,
+    keys: &[String],
+    empty_directories: &[Arc<str>],
+    max_entries: usize,
+) -> Result<Vec<DirEntry>> {
+    let children = keys.iter().filter_map(|key| {
+        let relative = key.strip_prefix(prefix)?;
+        if relative.is_empty() {
+            return None;
+        }
+        Some(match relative.split_once(KEY_SEPARATOR) {
+            Some((name, _)) => (name, FileType::Directory),
+            None => (relative, FileType::File),
+        })
+    });
+    // Stored paths are canonical. For a root child the part before '/' is empty.
+    let parent = parent_path.trim_end_matches('/');
+    let local = empty_directories.iter().filter_map(|path| {
+        let (dir, name) = path.rsplit_once('/')?;
+        (dir == parent).then_some((name, FileType::Directory))
+    });
+
+    // Keep the provider's first-seen order. A direct key always shadows
+    // the directory implied by its descendants, even if it arrives later.
+    let mut entries: Vec<(&str, FileType)> = Vec::new();
+    let mut positions: HashMap<&str, usize> = HashMap::new();
+    for (name, file_type) in children.chain(local) {
+        match positions.entry(name) {
+            Entry::Occupied(position) => {
+                if file_type == FileType::File {
+                    entries[*position.get()].1 = file_type;
+                }
+            }
+            Entry::Vacant(position) => {
+                if entries.len() == max_entries {
+                    return Err(FsError::new(ErrorCode::Eoverflow)
+                        .with_syscall("scandir")
+                        .with_path(parent_path)
+                        .with_message("directory exceeds the configured entry limit"));
+                }
+                position.insert(entries.len());
+                entries.push((name, file_type));
+            }
+        }
+    }
+
+    // Free the index before allocating the full directory records.
+    drop(positions);
+    Ok(entries
+        .into_iter()
+        .map(|(name, file_type)| DirEntry {
+            name: name.to_owned(),
+            parent_path: parent_path.to_owned(),
+            file_type,
+        })
+        .collect())
 }
 
 fn resize_bytes(data: &mut Vec<u8>, length: u64, syscall: &str) -> Result<()> {
@@ -906,27 +976,28 @@ where
         Ok(value)
     }
 
-    async fn keys_under(
+    async fn keys_under<'a>(
         &self,
         key: &str,
-        scope: &mut Scope,
+        scope: &'a mut Scope,
         syscall: &str,
         path: &str,
-    ) -> Result<Vec<String>> {
-        if let Some(value) = scope.keys.get(key) {
-            return Ok(value.clone());
-        }
-        let prefix = prefix_of(key);
-        let value = self
-            .store
-            .get_keys(key)
-            .await
-            .map_err(|error| self.store_error(error, syscall, path))?
-            .into_iter()
-            .filter(|entry| entry.starts_with(&prefix) && representable_key(entry))
-            .collect::<Vec<_>>();
-        scope.keys.insert(key.to_owned(), value.clone());
-        Ok(value)
+    ) -> Result<&'a [String]> {
+        Ok(match scope.keys.entry(key.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let prefix = prefix_of(key);
+                let keys = self
+                    .store
+                    .get_keys(key)
+                    .await
+                    .map_err(|error| self.store_error(error, syscall, path))?
+                    .into_iter()
+                    .filter(|key| key.starts_with(&prefix) && representable_key(key))
+                    .collect();
+                entry.insert(keys)
+            }
+        })
     }
 
     async fn keys_under_bounded(
@@ -955,6 +1026,60 @@ where
                 .filter(|entry| representable_key(entry))
                 .collect(),
         ))
+    }
+
+    async fn read_directory(
+        &self,
+        path: &str,
+        max_entries: Option<usize>,
+    ) -> Result<Vec<DirEntry>> {
+        let parent_path = normalize_path(path);
+        if max_entries == Some(0) {
+            return Err(FsError::new(ErrorCode::Einval)
+                .with_syscall("scandir")
+                .with_path(&parent_path)
+                .with_message("directory entry limit must be positive"));
+        }
+        let mut scope = Scope::default();
+        match self.lookup(&parent_path, "scandir", &mut scope).await? {
+            Kind::Missing => {
+                return Err(FsError::new(ErrorCode::Enoent)
+                    .with_syscall("scandir")
+                    .with_path(&parent_path));
+            }
+            Kind::File => {
+                return Err(FsError::new(ErrorCode::Enotdir)
+                    .with_syscall("scandir")
+                    .with_path(&parent_path));
+            }
+            Kind::Directory => {}
+        }
+
+        let base = key_of(&parent_path, "scandir")?;
+        let bounded;
+        let keys = if let Some(limit) = max_entries {
+            bounded = self
+                .keys_under_bounded(&base, limit, "scandir", &parent_path)
+                .await?
+                .ok_or_else(|| {
+                    FsError::enotsup("scandir")
+                        .with_path(&parent_path)
+                        .with_message("provider does not expose bounded key enumeration")
+                })?;
+            bounded.as_slice()
+        } else {
+            self.keys_under(&base, &mut scope, "scandir", &parent_path)
+                .await?
+        };
+
+        let empty_directories = members_below(&self.tables.load().empty_directories, &parent_path);
+        directory_entries(
+            &parent_path,
+            &prefix_of(&base),
+            keys,
+            &empty_directories,
+            max_entries.unwrap_or(usize::MAX),
+        )
     }
 
     async fn read_value(&self, path: &str, syscall: &str) -> Result<Vec<u8>> {
@@ -1288,188 +1413,11 @@ where
     }
 
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
-        let parent_path = normalize_path(path);
-        let mut scope = Scope::default();
-        match self
-            .inner
-            .lookup(&parent_path, "scandir", &mut scope)
-            .await?
-        {
-            Kind::Missing => {
-                return Err(FsError::new(ErrorCode::Enoent)
-                    .with_syscall("scandir")
-                    .with_path(&parent_path));
-            }
-            Kind::File => {
-                return Err(FsError::new(ErrorCode::Enotdir)
-                    .with_syscall("scandir")
-                    .with_path(&parent_path));
-            }
-            Kind::Directory => {}
-        }
-
-        let base = key_of(&parent_path, "scandir")?;
-        let prefix = prefix_of(&base);
-        let keys = self
-            .inner
-            .keys_under(&base, &mut scope, "scandir", &parent_path)
-            .await?;
-        let mut entries: Vec<(String, bool)> = Vec::new();
-        for key in keys {
-            if !key.starts_with(&prefix) {
-                continue;
-            }
-            let relative = &key[prefix.len()..];
-            if relative.is_empty() {
-                continue;
-            }
-            let (name, is_directory) = match relative.find(KEY_SEPARATOR) {
-                Some(index) => (&relative[..index], true),
-                None => (relative, false),
-            };
-            if let Some((_, current_directory)) =
-                entries.iter_mut().find(|(entry, _)| entry == name)
-            {
-                if !is_directory {
-                    *current_directory = false;
-                }
-            } else {
-                entries.push((name.to_owned(), is_directory));
-            }
-        }
-
-        let empty_directories =
-            members_below(&self.inner.tables.load().empty_directories, &parent_path);
-        for directory in empty_directories
-            .iter()
-            .filter(|directory| dirname(directory) == parent_path)
-        {
-            let name = basename(directory);
-            if !entries.iter().any(|(entry, _)| entry == &name) {
-                entries.push((name, true));
-            }
-        }
-
-        Ok(entries
-            .into_iter()
-            .map(|(name, directory)| DirEntry {
-                name,
-                parent_path: parent_path.clone(),
-                file_type: if directory {
-                    FileType::Directory
-                } else {
-                    FileType::File
-                },
-            })
-            .collect())
+        self.inner.read_directory(path, None).await
     }
 
     async fn readdir_bounded(&self, path: &str, max_entries: usize) -> Result<Vec<DirEntry>> {
-        let parent_path = normalize_path(path);
-        if max_entries == 0 {
-            return Err(FsError::new(ErrorCode::Einval)
-                .with_syscall("scandir")
-                .with_path(&parent_path)
-                .with_message("directory entry limit must be positive"));
-        }
-        let mut scope = Scope::default();
-        match self
-            .inner
-            .lookup(&parent_path, "scandir", &mut scope)
-            .await?
-        {
-            Kind::Missing => {
-                return Err(FsError::new(ErrorCode::Enoent)
-                    .with_syscall("scandir")
-                    .with_path(&parent_path));
-            }
-            Kind::File => {
-                return Err(FsError::new(ErrorCode::Enotdir)
-                    .with_syscall("scandir")
-                    .with_path(&parent_path));
-            }
-            Kind::Directory => {}
-        }
-
-        let base = key_of(&parent_path, "scandir")?;
-        let prefix = prefix_of(&base);
-        let Some(keys) = self
-            .inner
-            .keys_under_bounded(&base, max_entries, "scandir", &parent_path)
-            .await?
-        else {
-            return Err(FsError::enotsup("scandir")
-                .with_path(&parent_path)
-                .with_message("provider does not expose bounded key enumeration"));
-        };
-        if keys.len() > max_entries {
-            return Err(FsError::new(ErrorCode::Eoverflow)
-                .with_syscall("scandir")
-                .with_path(&parent_path)
-                .with_message("directory exceeds the configured entry limit"));
-        }
-
-        let mut entries: Vec<(String, bool)> = Vec::new();
-        for key in keys {
-            if !key.starts_with(&prefix) {
-                continue;
-            }
-            let relative = &key[prefix.len()..];
-            if relative.is_empty() {
-                continue;
-            }
-            let (name, is_directory) = match relative.find(KEY_SEPARATOR) {
-                Some(index) => (&relative[..index], true),
-                None => (relative, false),
-            };
-            if let Some((_, current_directory)) =
-                entries.iter_mut().find(|(entry, _)| entry == name)
-            {
-                if !is_directory {
-                    *current_directory = false;
-                }
-            } else {
-                if entries.len() == max_entries {
-                    return Err(FsError::new(ErrorCode::Eoverflow)
-                        .with_syscall("scandir")
-                        .with_path(&parent_path)
-                        .with_message("directory exceeds the configured entry limit"));
-                }
-                entries.push((name.to_owned(), is_directory));
-            }
-        }
-
-        let empty_directories =
-            members_below(&self.inner.tables.load().empty_directories, &parent_path);
-        for directory in empty_directories
-            .iter()
-            .filter(|directory| dirname(directory) == parent_path)
-        {
-            let name = basename(directory);
-            if entries.iter().any(|(entry, _)| entry == &name) {
-                continue;
-            }
-            if entries.len() == max_entries {
-                return Err(FsError::new(ErrorCode::Eoverflow)
-                    .with_syscall("scandir")
-                    .with_path(&parent_path)
-                    .with_message("directory exceeds the configured entry limit"));
-            }
-            entries.push((name, true));
-        }
-
-        Ok(entries
-            .into_iter()
-            .map(|(name, directory)| DirEntry {
-                name,
-                parent_path: parent_path.clone(),
-                file_type: if directory {
-                    FileType::Directory
-                } else {
-                    FileType::File
-                },
-            })
-            .collect())
+        self.inner.read_directory(path, Some(max_entries)).await
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
@@ -1728,7 +1676,7 @@ where
                 if !key.starts_with(&prefix) {
                     continue;
                 }
-                let child = path_of(&key);
+                let child = path_of(key);
                 let destination = normalize_path(&format!("{to}{}", &child[from.len()..]));
                 self.inner.move_value(&child, &destination).await?;
             }
@@ -2279,6 +2227,52 @@ mod tests {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("the in-memory store never waits"),
         }
+    }
+
+    #[test]
+    fn representable_keys_match_the_path_round_trip() {
+        let pieces = [
+            "", "é", "雪", ".", "..", "/", ":", "?", "$", "x$y", "$:", ":/",
+        ];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let key = format!("{a}{b}{c}");
+                    let round_trip = key_of(&path_of(&key), "scandir");
+                    assert_eq!(
+                        representable_key(&key),
+                        round_trip.is_ok_and(|canonical| canonical == key),
+                        "{key:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn listing_keeps_first_seen_order_when_a_direct_key_follows_a_descendant() {
+        let keys = [
+            "a:z:child",
+            "a:b",
+            "a:z",
+            "a:b:child",
+            "a:a:y",
+            "a:a:x",
+            "a:z",
+        ]
+        .map(String::from);
+        let entries = directory_entries("/a", "a:", &keys, &[], 3).expect("listing");
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| (e.name.as_str(), e.file_type))
+                .collect::<Vec<_>>(),
+            [
+                ("z", FileType::File),
+                ("b", FileType::File),
+                ("a", FileType::Directory)
+            ]
+        );
     }
 
     fn open_seeded() -> (Store, KeyValueFs<Store>, Arc<dyn FileHandle>) {

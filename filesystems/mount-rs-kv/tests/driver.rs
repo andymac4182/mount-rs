@@ -410,6 +410,40 @@ async fn small_keyspaces_preserve_immediate_children_and_fail_closed_bounds() {
 }
 
 #[tokio::test]
+async fn local_directories_share_the_entry_limit_with_distinct_provider_names() {
+    let (store, fs) = setup();
+    for path in ["/a", "/a/c", "/a/c/child", "/a/z", "/a/b"] {
+        fs.mkdir(path, Default::default()).await.expect("mkdir");
+    }
+    store.put("a:z", b"direct");
+    store.put("a:b:child", b"descendant");
+
+    assert_eq!(
+        fs.readdir_bounded("/a", 2)
+            .await
+            .expect_err("local c overflows the provider's two entries")
+            .code,
+        ErrorCode::Eoverflow
+    );
+    let entries = fs.readdir_bounded("/a", 3).await.expect("exact bound");
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.file_type))
+            .collect::<Vec<_>>(),
+        [
+            ("b", FileType::Directory),
+            ("z", FileType::File),
+            ("c", FileType::Directory)
+        ]
+    );
+    assert!(entries.iter().all(|entry| entry.parent_path == "/a"));
+    let entries = fs.readdir("/a").await.expect("unbounded listing");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2].name, "c");
+}
+
+#[tokio::test]
 async fn empty_directories_are_process_local() {
     let (store, fs) = setup();
     fs.mkdir("/empty", Default::default()).await.expect("mkdir");
@@ -1302,5 +1336,56 @@ async fn cursor_writes_racing_on_one_handle_each_land_at_their_own_offset() {
             .filter(|byte| **byte == task as u8 + 1)
             .count();
         assert_eq!(landed, WRITES, "task {task} lost cursor writes");
+    }
+}
+
+/// Measures an in-memory provider, key filtering and directory construction.
+/// Seeding is outside the timed region.
+///
+/// `./scripts/cargo-shared test --locked --release -p mount-rs-kv --test driver benchmark_directory_listing -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "benchmark: wide and nested key listings"]
+async fn benchmark_directory_listing() {
+    for (shape, count, nested) in [
+        ("small", 8, false),
+        ("wide", 1_000, false),
+        ("wide", 10_000, false),
+        ("nested", 10_000, true),
+    ] {
+        let (store, fs) = setup();
+        for index in 0..count {
+            let name = if nested {
+                format!("sub:leaf{index:05}")
+            } else {
+                format!("file{index:05}")
+            };
+            store.put(&name, b"x");
+        }
+
+        for bounded in [false, true] {
+            let mut samples = Vec::new();
+            let batch = if count < 100 { 1_000 } else { 1 };
+            for run in 0..10 {
+                let start = std::time::Instant::now();
+                for _ in 0..batch {
+                    let entries = if bounded {
+                        fs.readdir_bounded("/", count).await
+                    } else {
+                        fs.readdir("/").await
+                    }
+                    .expect("listing");
+                    assert_eq!(entries.len(), if nested { 1 } else { count });
+                    std::hint::black_box(entries);
+                }
+                if run != 0 {
+                    samples.push(start.elapsed() / batch);
+                }
+            }
+            samples.sort_unstable();
+            println!(
+                "{shape} keys={count} bounded={bounded} median={:?}",
+                samples[samples.len() / 2]
+            );
+        }
     }
 }
