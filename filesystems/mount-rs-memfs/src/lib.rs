@@ -659,13 +659,18 @@ impl MemoryFs {
         }
     }
 
-    // Namespace operations and snapshots can observe multiple nodes.
-    fn lock(&self) -> Result<ParkCellGuard<'_, MemoryState>> {
-        let mut state = self.state_guard()?;
+    // Namespace mutations and snapshots must reconcile every active
+    // access clock before changing bindings or observing all file stats.
+    fn retire_all(&self, state: &mut MemoryState) {
         while state.history.active != 0 {
             let index = state.history.active.trailing_zeros() as usize;
-            self.retire(&mut state, index);
+            self.retire(state, index);
         }
+    }
+
+    fn lock(&self) -> Result<ParkCellGuard<'_, MemoryState>> {
+        let mut state = self.state_guard()?;
+        self.retire_all(&mut state);
         Ok(state)
     }
 
@@ -673,15 +678,35 @@ impl MemoryFs {
     // handle must not undo all the promotion work of independent readers.
     fn lock_inode(&self, inode: u64) -> Result<ParkCellGuard<'_, MemoryState>> {
         let mut state = self.state_guard()?;
+        self.retire_inode(&mut state, inode);
+        Ok(state)
+    }
+
+    fn retire_inode(&self, state: &mut MemoryState, inode: u64) {
         let index = view_index(inode);
         if state.history.active & (1 << index) != 0 {
             let slot = &self.inner.1.get().expect("active views").slots[index];
             let same = slot.load().as_ref().is_some_and(|v| v.stats.ino == inode);
             if same {
-                self.retire(&mut state, index);
+                self.retire(state, index);
             }
         }
-        Ok(state)
+    }
+
+    // The state guard fixes the inode binding and data, but a published
+    // regular file keeps its current access time in the view until retired.
+    // A hard link or a followed symlink may have a different path spelling.
+    fn observed_stat(&self, state: &MemoryState, inode: u64, syscall: &str) -> Result<Stats> {
+        let index = view_index(inode);
+        if state.history.active & (1 << index) != 0 {
+            let slot = &self.inner.1.get().expect("active views").slots[index];
+            let published = slot.load();
+            let view = published.as_ref().expect("published file");
+            if view.stats.ino == inode {
+                return Ok(view.stats().expect("active inode"));
+            }
+        }
+        Self::stat_locked(state, inode, syscall)
     }
 
     fn path_stat(&self, path: &str, follow: bool, syscall: &str) -> Result<Stats> {
@@ -1106,7 +1131,11 @@ impl MemoryFs {
 
     /// Resolve or create the inode without constructing a handle. In
     /// particular, whole-file replacement never needs an open reference.
+    /// Without truncation, opening an existing file only changes descriptor
+    /// accounting, even with create set. Retire before the first mutation
+    /// under the same guard that resolved the path.
     fn prepare_open(
+        &self,
         state: &mut MemoryState,
         normalized: &str,
         parsed: OpenFlags,
@@ -1149,6 +1178,7 @@ impl MemoryFs {
                     .with_path(entry.path));
             }
             if parsed.truncate && kind != FileType::Directory {
+                self.retire_all(state);
                 Self::resize(state, node, 0, "truncate")?;
                 if let Some(node) = state.nodes.get_mut(&node) {
                     node.mtime_ms = now_ms();
@@ -1162,6 +1192,7 @@ impl MemoryFs {
                     .with_syscall("open")
                     .with_path(entry.path));
             }
+            self.retire_all(state);
             let node = Self::create_node_owned(
                 state,
                 S_IFREG | (mode & !umask & 0o7777),
@@ -1191,7 +1222,7 @@ impl MemoryFs {
             append: false,
             exclusive: false,
         };
-        let inode = Self::prepare_open(&mut state, &normalized, flags, 0o666, None)?;
+        let inode = self.prepare_open(&mut state, &normalized, flags, 0o666, None)?;
         let node = state
             .nodes
             .get_mut(&inode)
@@ -1223,7 +1254,7 @@ impl MemoryFs {
                 .with_syscall("open")
                 .with_path(&normalized)
         })?;
-        let node = Self::prepare_open(state, &normalized, parsed, mode, create_owner)?;
+        let node = self.prepare_open(state, &normalized, parsed, mode, create_owner)?;
         state.next_fd = next;
         state.nodes.get_mut(&node).expect("opened inode").opens += 1;
         let handle = Arc::new(MemoryHandle {
@@ -1822,13 +1853,13 @@ impl FsDriver for MemoryFs {
     }
 
     async fn guarded_read(&self, request: GuardedRead) -> Result<GuardedReadResult> {
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         match request {
             GuardedRead::Stat { target } => {
                 let inode = Self::check_path_guard(&state, &target, "stat")?;
-                Ok(GuardedReadResult::Stat(Self::stat_locked(
-                    &state, inode, "stat",
-                )?))
+                Ok(GuardedReadResult::Stat(
+                    self.observed_stat(&state, inode, "stat")?,
+                ))
             }
             GuardedRead::Lookup { parent, name } => {
                 let inode = Self::check_path_guard(&state, &parent, "lookup")?;
@@ -1862,7 +1893,7 @@ impl FsDriver for MemoryFs {
                 };
                 Ok(GuardedReadResult::Lookup {
                     parent: parent_stats,
-                    child: Self::stat_locked(&state, child, "lookup")?,
+                    child: self.observed_stat(&state, child, "lookup")?,
                 })
             }
             GuardedRead::Readdir {
@@ -1904,6 +1935,10 @@ impl FsDriver for MemoryFs {
                 let entries = children
                     .into_iter()
                     .map(|(name, child)| {
+                        // Freeze only clocks in this listing. Earlier rows
+                        // then stay valid through the final row, even when
+                        // two names refer to the same inode.
+                        self.retire_inode(&mut state, child);
                         Ok(GuardedDirectoryEntry {
                             name,
                             stats: Self::stat_locked(&state, child, "scandir")?,
@@ -1932,7 +1967,10 @@ impl FsDriver for MemoryFs {
     }
 
     async fn guarded_mutation(&self, request: GuardedMutation) -> Result<GuardedMutationResult> {
-        let mut state = self.lock()?;
+        let mut state = match &request {
+            GuardedMutation::Open { .. } => self.state_guard()?,
+            _ => self.lock()?,
+        };
         match request {
             GuardedMutation::Setattr { target, change } => {
                 Self::apply_guarded_setattr(&mut state, &target, change)?;
@@ -2235,9 +2273,9 @@ impl FsDriver for MemoryFs {
 
     async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
         let (stats, data) = {
-            let state = self.lock()?;
+            let state = self.state_guard()?;
             let id = Self::resolve(&state, path, true, "stat")?;
-            let stats = Self::stat_locked(&state, id, "stat")?;
+            let stats = self.observed_stat(&state, id, "stat")?;
             let data = stats.is_file().then(|| Arc::clone(&state.nodes[&id].data));
             (stats, data)
         };
@@ -2253,7 +2291,7 @@ impl FsDriver for MemoryFs {
     }
 
     async fn statfs(&self, path: &str) -> Result<StatsFs> {
-        let state = self.lock()?;
+        let state = self.state_guard()?;
         Self::resolve(&state, path, true, "statfs")?;
         const BLOCKS: u64 = 1024 * 1024;
         const FILES: u64 = 1024 * 1024;
@@ -2304,7 +2342,7 @@ impl FsDriver for MemoryFs {
         if !flags.create {
             return Ok(None);
         }
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         self.open_flags_locked(&mut state, path, flags, mode, Some((uid, gid)))
             .map(|(handle, _)| Some(handle))
     }
@@ -2315,7 +2353,7 @@ impl FsDriver for MemoryFs {
         parsed: OpenFlags,
         mode: u32,
     ) -> Result<Arc<dyn FileHandle>> {
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         self.open_flags_locked(&mut state, path, parsed, mode, None)
             .map(|(handle, _identity)| handle)
     }
@@ -2507,7 +2545,7 @@ impl FsDriver for MemoryFs {
     }
 
     async fn readlink(&self, path: &str) -> Result<String> {
-        let state = self.lock()?;
+        let state = self.state_guard()?;
         let node = Self::resolve(&state, path, false, "readlink")?;
         let target = state
             .nodes
@@ -2662,7 +2700,9 @@ impl MemoryFs {
                 .with_path(normalize_path(path))
                 .with_message("directory entry limit must be positive"));
         }
-        let mut state = self.lock()?;
+        // The only mutable field here is a directory access time.
+        // Entries expose file types, never regular-file access times.
+        let mut state = self.state_guard()?;
         let node_id = Self::resolve(&state, path, true, "scandir")?;
         let node = state
             .nodes

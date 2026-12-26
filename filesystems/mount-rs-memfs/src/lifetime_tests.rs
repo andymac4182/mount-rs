@@ -1071,3 +1071,200 @@ fn range_view_retention_boundary_and_last_queued_owner_release() {
         "retired cache held the old allocation"
     );
 }
+
+fn guarded_path(fs: &MemoryFs, path: &str) -> PathGuard {
+    PathGuard {
+        path: path.into(),
+        identity: PathIdentity::from_stats(&run(fs.lstat(path)).unwrap()).unwrap(),
+    }
+}
+
+#[test]
+fn read_only_namespace_queries_keep_views_and_observe_live_access_times() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", b"original")).unwrap();
+    run(fs.symlink("/file", "/link")).unwrap();
+    run(fs.utimes("/file", -1, 7)).unwrap();
+    run(fs.utimes("/", -2, 9)).unwrap();
+    let reader = run(fs.open("/file", "r", 0)).unwrap();
+    let target = guarded_path(&fs, "/file");
+    let view = view_of(&fs, target.identity.ino).unwrap();
+    let (_, observed) = reader.try_read_range_at_with_stat("/file", 0, 8).unwrap();
+    assert_ne!(observed.atime_ms, -1);
+    assert_eq!(fs.state_guard().unwrap().nodes[&observed.ino].atime_ms, -1);
+
+    run(fs.statfs("/link")).unwrap();
+    assert_eq!(run(fs.readlink("/link")).unwrap(), "/file");
+    assert_eq!(run(fs.readdir("/")).unwrap().len(), 2);
+    let page = DirectoryPage {
+        after: None,
+        exclude_prefix: None,
+        limit: 1,
+    };
+    let (entries, more) = run(fs.readdir_page_bounded("/", 2, page)).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(more);
+    assert_ne!(run(fs.lstat("/")).unwrap().atime_ms, -2);
+    let (stats, tag) = run(fs.stat_with_content_tag("/link")).unwrap();
+    assert_eq!(observed, stats);
+    assert!(tag.is_some());
+    let GuardedReadResult::Stat(stats) =
+        run(fs.guarded_read(GuardedRead::Stat { target })).unwrap()
+    else {
+        panic!("expected guarded stat")
+    };
+    assert_eq!(stats, observed);
+    let GuardedReadResult::Lookup { child, .. } = run(fs.guarded_read(GuardedRead::Lookup {
+        parent: guarded_path(&fs, "/"),
+        name: "file".into(),
+    }))
+    .unwrap() else {
+        panic!("expected guarded lookup")
+    };
+    assert_eq!(child, observed);
+    assert!(Arc::ptr_eq(&view, &view_of(&fs, observed.ino).unwrap()));
+    let restored = MemoryFs::from_snapshot(&fs.snapshot_bytes().unwrap()).unwrap();
+    assert_eq!(run(restored.stat("/link")).unwrap(), observed);
+}
+
+#[test]
+fn guarded_listing_freezes_only_its_children_and_preserves_colliding_slots() {
+    let fs = MemoryFs::empty();
+    run(fs.mkdir("/d", MkdirOptions::default())).unwrap();
+    run(fs.write_file("/d/file", b"inside")).unwrap();
+    run(fs.link("/d/file", "/d/alias")).unwrap();
+    run(fs.write_file("/other", b"outside")).unwrap();
+    let other_id = run(fs.lstat("/other")).unwrap().ino;
+    fs.lock().unwrap().next_ino = other_id + VIEW_COUNT as u64;
+    run(fs.write_file("/d/collision", b"cold")).unwrap();
+    run(fs.utimes("/d/file", -1, 5)).unwrap();
+    let inside = run(fs.open("/d/file", "r", 0)).unwrap();
+    let other = run(fs.open("/other", "r", 0)).unwrap();
+    let initial = run(fs.lstat("/other")).unwrap();
+    let warm = view_of(&fs, other_id).unwrap();
+    let collision = run(fs.lstat("/d/collision")).unwrap();
+    assert_eq!(view_index(collision.ino), view_index(other_id));
+    assert_eq!(
+        run(fs.stat_with_content_tag("/d/collision")).unwrap().0,
+        collision
+    );
+    run(fs.lstat("/d/file")).unwrap();
+    let (_, accessed) = inside.try_read_range_at_with_stat("/d/file", 0, 6).unwrap();
+    assert_ne!(accessed.atime_ms, -1);
+    let list = |max_entries| {
+        run(fs.guarded_read(GuardedRead::Readdir {
+            directory: guarded_path(&fs, "/d"),
+            max_entries,
+        }))
+    };
+    assert_eq!(list(2).unwrap_err().code, ErrorCode::Eoverflow);
+    assert!(inside.try_live_stat("/d/file").is_some());
+    let GuardedReadResult::Directory { entries, .. } = list(3).unwrap() else {
+        panic!("expected guarded listing")
+    };
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].stats, accessed);
+    assert_eq!(entries[1].stats, accessed);
+    assert_eq!(entries[2].stats, collision);
+    assert_eq!(run(fs.lstat("/d/alias")).unwrap(), accessed);
+    assert_eq!(other.try_live_stat("/other"), Some(initial));
+    assert!(Arc::ptr_eq(&warm, &view_of(&fs, other_id).unwrap()));
+}
+
+#[test]
+fn open_defers_retirement_until_pin_write_or_truncate() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"old")).unwrap();
+    run(fs.write_file("/b", b"other")).unwrap();
+    run(fs.utimes("/a", -1, 2)).unwrap();
+    let live = run(fs.open("/a", "r", 0)).unwrap();
+    let other = run(fs.open("/b", "r", 0)).unwrap();
+    let b = run(fs.lstat("/b")).unwrap();
+    let target = guarded_path(&fs, "/a");
+    let (_, accessed) = live.try_read_range_at_with_stat("/a", 0, 3).unwrap();
+    let writer = run(fs.open("/a", "r+", 0)).unwrap();
+    let open = |flags| {
+        let GuardedMutationResult::Opened { handle, .. } =
+            run(fs.guarded_mutation(GuardedMutation::Open {
+                parent: guarded_path(&fs, "/"),
+                name: "a".into(),
+                observed: ObservedEntry::Identity(target.identity),
+                flags,
+                mode: 0,
+            }))
+            .unwrap()
+        else {
+            panic!("expected guarded open")
+        };
+        handle
+    };
+    let pinned = open(OpenFlags::READ_ONLY);
+    assert_eq!(pinned.try_live_stat("/a"), Some(accessed.clone()));
+    assert_eq!(run(pinned.pin_read_version()).unwrap(), Some(accessed));
+    run(fs.lstat("/a")).unwrap();
+    assert_eq!(run(writer.write(b"new", Some(0))).unwrap(), 3);
+    assert!(live.try_live_stat("/a").is_none());
+    assert_eq!(other.try_live_stat("/b"), Some(b));
+    run(fs.lstat("/a")).unwrap();
+    let (queued, _) = live.try_read_range_at_with_stat("/a", 0, 3).unwrap();
+    let truncated = open(OpenFlags {
+        write: true,
+        truncate: true,
+        ..OpenFlags::READ_ONLY
+    });
+    assert!(live.try_live_stat("/a").is_none());
+    assert_eq!(run(truncated.stat()).unwrap().size, 0);
+    assert_eq!(queued.as_ref(), b"new");
+    let mut out = [0; 3];
+    assert_eq!(run(pinned.read(&mut out, Some(0))).unwrap(), 3);
+    assert_eq!(&out, b"old");
+}
+
+#[test]
+fn create_capable_open_retires_only_when_it_changes_a_file_or_name() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/existing", b"old")).unwrap();
+    run(fs.symlink("/existing", "/link")).unwrap();
+    run(fs.utimes("/existing", -13, 7)).unwrap();
+    let live = run(fs.open("/existing", "r", 0)).unwrap();
+    let target = guarded_path(&fs, "/existing");
+    let (_, observed) = live.try_read_range_at_with_stat("/existing", 0, 3).unwrap();
+    let read_create = OpenFlags {
+        create: true,
+        ..OpenFlags::READ_ONLY
+    };
+    let maybe = run(fs.try_open_with_create_owner("/link", read_create, 0o644, 47, 63))
+        .unwrap()
+        .unwrap();
+    let GuardedMutationResult::Opened { handle: append, .. } =
+        run(fs.guarded_mutation(GuardedMutation::Open {
+            parent: guarded_path(&fs, "/"),
+            name: "existing".into(),
+            observed: ObservedEntry::Identity(target.identity),
+            flags: OpenFlags::parse("a", "/existing").unwrap(),
+            mode: 0o600,
+        }))
+        .unwrap()
+    else {
+        panic!("expected guarded open")
+    };
+    // Exclusive create fails before mutation and leaves the same clock live.
+    assert!(matches!(run(fs.open("/existing", "wx", 0)), Err(e) if e.code == ErrorCode::Eexist));
+    assert_eq!(live.try_live_stat("/existing"), Some(observed.clone()));
+    assert_eq!(maybe.try_live_stat("/existing"), Some(observed.clone()));
+    assert_eq!(append.try_live_stat("/existing"), Some(observed.clone()));
+    let created = run(fs.try_open_with_create_owner("/new", read_create, 0o644, 47, 63))
+        .unwrap()
+        .unwrap();
+    let owner = run(created.stat()).unwrap();
+    assert_eq!((owner.uid, owner.gid), (47, 63));
+    assert!(live.try_live_stat("/existing").is_none());
+    assert_eq!(run(fs.lstat("/existing")).unwrap(), observed);
+    let truncated = run(fs.open("/link", "w", 0)).unwrap();
+    assert!(live.try_live_stat("/existing").is_none());
+    assert_eq!(run(truncated.stat()).unwrap().size, 0);
+    assert_eq!(
+        run(fs.lstat("/existing")).unwrap().atime_ms,
+        observed.atime_ms
+    );
+}
