@@ -58,10 +58,17 @@ Cluster and a replicated pair failing over are not tested.
 Enable `http3` to use `mount_rs_cluster::transport`, the local copy of agentuplink
 `tunnel-transport` based on `626ba9365b5d3e1faf8265f0b6ff50cc9111b749`.
 Healthy checkout reads the peer’s atomically published connection slot. A missing or superseded connection enters per-destination dial coordination.
-The root Cargo patches pin h3 0.0.8, h3-quinn 0.0.10 and quinn-proto 0.11.17 to
-the same revision. The explicit quinn-proto version constraint prevents a newer
-registry release silently bypassing the patch. Downstream workspaces must carry
-the same root patches; Cargo ignores patches declared inside dependencies.
+The root Cargo patches pin h3 0.0.9 and h3-quinn 0.0.12 to Agent Uplink
+`3e33e94a` and select the local quinn-proto 0.11.18. The peer adapter
+requires its shared receive window extension. Downstream workspaces must
+carry all three root patches because Cargo ignores patches inside dependencies.
+
+The default peer connection keeps its 8 MiB payload budget. Upgrade both
+ends for progress with 127 paused readers. A legacy sender can still block
+its direction. The shared-credit policy is for fixed counts up to 128
+streams. It adapts future loans to the shortest observed round trip.
+Custom dense profiles and multiple simultaneous links need separate
+capacity measurements. The 8 MiB limit applies per connection.
 
 Reviewed patch purposes: validated remote GOAWAY and unresolved-request
 cancellation/accounting; cancellation-safe Quinn receive adapters; immediate

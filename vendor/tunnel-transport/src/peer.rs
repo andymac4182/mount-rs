@@ -268,7 +268,7 @@ impl PeerTransportLimits {
             .map_err(|_| PeerTransportError::InvalidLimits)
     }
 
-    /// Set the initial byte windows without changing Quinn's other settings.
+    /// Set the initial H3 stream counts and byte windows, preserving idle settings.
     /// Call before creating the endpoint. QUIC cannot retract credit that was
     /// already advertised to the peer during the handshake.
     pub fn apply_connection_windows(
@@ -277,12 +277,25 @@ impl PeerTransportLimits {
     ) -> Result<(), PeerTransportError> {
         self.validate()?;
         let window = self.connection_window()?;
-        let stream_window = mesh_transport::flow::stream_window(self.max_stream_body_bytes)
+        let stream_window = mesh_transport::flow::peer_stream_window(
+            self.max_stream_body_bytes,
+            self.max_connection_body_bytes,
+            self.max_streams_per_connection,
+        )
+        .map_err(|_| PeerTransportError::InvalidLimits)?;
+        let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
             .map_err(|_| PeerTransportError::InvalidLimits)?;
         transport
+            .max_concurrent_bidi_streams(streams)
+            .max_concurrent_uni_streams(quinn::VarInt::from_u32(16))
             .stream_receive_window(stream_window)
             .receive_window(window)
             .send_window(window.into_inner());
+        // A growing stream offer cannot spend credit priced for a fixed
+        // handshake count. Leave denser profiles on ordinary QUIC limits.
+        if self.max_streams_per_connection <= DEFAULT_PEER_STREAMS_PER_CONNECTION {
+            transport.share_stream_receive_window();
+        }
         Ok(())
     }
 
@@ -291,16 +304,7 @@ impl PeerTransportLimits {
         self.apply_connection_windows(&mut transport)?;
         let idle_timeout = quinn::IdleTimeout::try_from(self.idle_timeout)
             .map_err(|_| PeerTransportError::InvalidLimits)?;
-        let streams = quinn::VarInt::from_u64(self.max_streams_per_connection as u64)
-            .map_err(|_| PeerTransportError::InvalidLimits)?;
-        // `configure_quic_connection` already uses 16 for H3 control/QPACK
-        // unidirectional streams.  Advertise that same bounded value during
-        // the handshake instead of briefly exposing Quinn's default of 100.
-        let uni_streams = quinn::VarInt::from_u32(16);
-        transport
-            .max_idle_timeout(Some(idle_timeout))
-            .max_concurrent_bidi_streams(streams)
-            .max_concurrent_uni_streams(uni_streams);
+        transport.max_idle_timeout(Some(idle_timeout));
         Ok(Arc::new(transport))
     }
 }
@@ -1212,7 +1216,7 @@ async fn send_server_chunks_until<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bytes.chunks(budget.max_chunk_bytes()) {
+    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
         send_server_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
@@ -1588,7 +1592,7 @@ async fn send_client_chunks_until<S>(
 where
     S: h3::quic::SendStream<Bytes>,
 {
-    for chunk in bytes.chunks(budget.max_chunk_bytes()) {
+    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
         send_client_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
