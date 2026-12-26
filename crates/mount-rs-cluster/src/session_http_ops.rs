@@ -304,17 +304,16 @@ fn write_file_path(headers: &http::HeaderMap) -> Result<Option<String>> {
 }
 async fn body(mut body: HttpBody, limit: usize) -> Result<Vec<u8>> {
     tokio::time::timeout(Duration::from_secs(5), async move {
-        let mut bytes = Vec::new();
+        let mut bytes = mesh_http::BoundedBody::new(limit);
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| invalid())?;
-            if let Some(data) = frame.data_ref() {
-                if data.len() > limit - bytes.len() {
-                    return Err(FsError::new(ErrorCode::Efbig).with_syscall("session"));
-                }
-                bytes.extend_from_slice(data);
+            if let Ok(data) = frame.into_data() {
+                bytes
+                    .push_detached(data)
+                    .map_err(|_| FsError::new(ErrorCode::Efbig).with_syscall("session"))?;
             }
         }
-        Ok(bytes)
+        Ok(bytes.into_vec())
     })
     .await
     .map_err(|_| FsError::new(ErrorCode::Eintr).with_syscall("session"))?
@@ -477,8 +476,7 @@ async fn execute(
             if count > length {
                 return Err(FsError::new(ErrorCode::Eio).with_syscall("read"));
             }
-            buffer.truncate(count);
-            let mut response = response(StatusCode::OK, buffer.into());
+            let mut response = response(StatusCode::OK, read_payload(buffer, count));
             response.headers_mut().insert(
                 http::header::CONTENT_TYPE,
                 "application/octet-stream".parse().unwrap(),
@@ -507,9 +505,45 @@ async fn execute(
     result
 }
 
+// A short final read can be queued behind a slow client. Keep the returned
+// bytes without retaining a maximum-sized request buffer for a tiny tail.
+fn read_payload(mut buffer: Vec<u8>, count: usize) -> Bytes {
+    if count == 0 {
+        return Bytes::new();
+    }
+    buffer.truncate(count);
+    if buffer.capacity() >= 16 * 1024 && count < buffer.capacity() / 4 {
+        return Bytes::from(buffer.into_boxed_slice());
+    }
+    Bytes::from(buffer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn single_owned_request_reuses_its_allocation() {
+        let input = Bytes::from(vec![42; MAX_IO]);
+        let ptr = input.as_ptr();
+        let request = response(StatusCode::OK, input).into_body();
+        let data = body(request, MAX_IO).await.unwrap();
+        assert_eq!(data.as_ptr(), ptr);
+        assert_eq!(data.len(), MAX_IO);
+        assert!(data.iter().all(|b| *b == 42));
+    }
+
+    #[test]
+    fn short_read_releases_backing_storage_and_full_read_reuses_it() {
+        let full = vec![7; MAX_IO];
+        let ptr = full.as_ptr();
+        assert_eq!(read_payload(full, MAX_IO).as_ptr(), ptr);
+        for count in [0, 1, 63, MAX_IO / 4 - 1] {
+            let data = Vec::from(read_payload(vec![7; MAX_IO], count));
+            assert_eq!(data, vec![7; count]);
+            assert_eq!(data.capacity(), count);
+        }
+    }
+
     #[test]
     fn metadata_response_limit_rejects_without_partial_success() {
         assert!(json("small").is_ok());
