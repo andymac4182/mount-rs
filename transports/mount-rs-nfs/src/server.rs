@@ -9,7 +9,7 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -607,7 +607,6 @@ where
     } = runtime;
     let peer_name = peer.ip().to_string();
     let mut reader = reader;
-    let permits = Arc::new(Semaphore::new(max_in_flight.max(1)));
     let stop = Arc::new(Notify::new());
     let mut workers = JoinSet::new();
     let replies = Arc::new(ReplyWriter::new(
@@ -718,7 +717,7 @@ where
                     workers.shutdown().await;
                     return;
                 }
-                permit = permits.clone().acquire_owned() => match permit {
+                permit = replies.reserve() => match permit {
                     Ok(permit) => permit,
                     Err(error) => {
                         report_once(
@@ -737,7 +736,6 @@ where
             };
             let session = session.clone();
             let v4_session = v4_session.clone();
-            let replies = replies.clone();
             let peer = peer_name.clone();
             let error_peer = peer_name.clone();
             let hooks = hooks.clone();
@@ -770,16 +768,31 @@ where
                     }
                 };
                 trace.stage("socket_queue", format_args!("{rpc}"));
-                replies
-                    .send(QueuedReply {
-                        framed,
-                        trace,
-                        rpc,
-                        _permit: permit,
-                    })
-                    .await;
+                permit.send(framed, trace, rpc).await;
             });
         }
+    }
+}
+
+/// A single request's in-flight slot, attached to its connection.
+struct ReplyPermit<W> {
+    writer: Arc<ReplyWriter<W>>,
+    permit: OwnedSemaphorePermit,
+}
+
+impl<W> ReplyPermit<W>
+where
+    W: AsyncWrite + Send + Sync + Unpin + 'static,
+{
+    async fn send(self, framed: Vec<u8>, trace: RequestTrace, rpc: String) {
+        self.writer
+            .enqueue(QueuedReply {
+                framed,
+                trace,
+                rpc,
+                _permit: self.permit,
+            })
+            .await;
     }
 }
 
@@ -799,19 +812,17 @@ const REPLY_BATCH: usize = 16;
 
 /// The write half of a connection, shared by its calls without a lock.
 ///
-/// Record frames from concurrent calls must not interleave. Each call puts
-/// its framed reply on a queue and then tries to take the write half, which
-/// sits in an atomic slot. The call that gets it writes everything queued,
-/// its own reply and those of calls that found the slot empty, then puts the
-/// write half back. A call that finds the slot empty returns at once: the
-/// holder writes its reply for it. Nobody waits for the write half, and a
-/// lone call writes its own reply without handing it to another task.
+/// Record frames from concurrent calls must not interleave. The first
+/// sender drains all published replies. Other senders leave their frames
+/// with it. The count and the socket slot together transfer ownership.
 ///
-/// The queue is bounded by the in-flight limit. A queued reply holds its
-/// call's permit, so there are never more queued replies than permits and
-/// the queue never makes a sender wait.
+/// Every queued frame owns one of this connection's in-flight permits
+/// through flush or cancellation. That bounds the queue at max_in_flight
+/// without a second semaphore and its waiter lock on every dequeue.
 struct ReplyWriter<W> {
-    queue: mpsc::Sender<QueuedReply>,
+    permits: Arc<Semaphore>,
+    queue: mpsc::UnboundedSender<QueuedReply>,
+    pending: AtomicUsize,
     /// `Some` while no call is writing.
     idle: ArcSwapOption<ReplySocket<W>>,
     hooks: NfsServerHooks,
@@ -823,7 +834,7 @@ struct ReplyWriter<W> {
 /// What the writing call owns: the write half and the queue's receiving end.
 struct ReplySocket<W> {
     writer: W,
-    queued: mpsc::Receiver<QueuedReply>,
+    queued: mpsc::UnboundedReceiver<QueuedReply>,
     batch: Vec<QueuedReply>,
 }
 
@@ -839,9 +850,11 @@ where
         peer: String,
         stop: Arc<Notify>,
     ) -> Self {
-        let (queue, queued) = mpsc::channel(max_in_flight);
+        let (queue, queued) = mpsc::unbounded_channel();
         Self {
+            permits: Arc::new(Semaphore::new(max_in_flight)),
             queue,
+            pending: AtomicUsize::new(0),
             idle: ArcSwapOption::from_pointee(ReplySocket {
                 writer,
                 queued,
@@ -855,54 +868,69 @@ where
         }
     }
 
-    /// Queue `reply` and write the queue unless another call is doing so.
-    async fn send(&self, reply: QueuedReply) {
-        if let Err(mpsc::error::SendError(mut unsent)) = self.queue.send(reply).await {
-            // A write failed and its call dropped the socket, having
-            // reported the failure; the connection is closing.
-            unsent
-                .trace
-                .finish(format_args!("{} outcome=writer_stopped", unsent.rpc));
+    /// Reserve before dispatch. Only this reservation can submit a reply,
+    /// and it cannot be reused or moved to another connection's queue.
+    async fn reserve(self: &Arc<Self>) -> Result<ReplyPermit<W>, tokio::sync::AcquireError> {
+        let permit = Arc::clone(&self.permits).acquire_owned().await?;
+        Ok(ReplyPermit {
+            writer: Arc::clone(self),
+            permit,
+        })
+    }
+
+    async fn enqueue(&self, reply: QueuedReply) {
+        debug_assert!(Arc::ptr_eq(reply._permit.semaphore(), &self.permits));
+        debug_assert_eq!(reply._permit.num_permits(), 1);
+        // The zero-to-one sender takes the socket and writes its frame
+        // directly. Every other sender publishes to the queue synchronously,
+        // without an await between counting its frame and handing it over.
+        if self.pending.fetch_add(1, Ordering::AcqRel) != 0 {
+            if let Err(mpsc::error::SendError(mut unsent)) = self.queue.send(reply) {
+                // The writer failed or was cancelled and dropped the receiver.
+                self.pending.fetch_sub(1, Ordering::AcqRel);
+                unsent
+                    .trace
+                    .finish(format_args!("{} outcome=writer_stopped", unsent.rpc));
+            }
             return;
         }
+        let mut first = Some(reply);
         loop {
-            let Some(mut socket) = self.idle.swap(None) else {
-                // Another call holds the socket. It looks at the queue again
-                // after putting the socket back, so it will see this reply.
-                return;
-            };
+            let mut socket = self
+                .idle
+                .swap(None)
+                .expect("the first sender owns the socket");
             let owned = Arc::get_mut(&mut socket).expect("a taken socket has one owner");
-            let mut wrote = false;
-            loop {
-                while owned.batch.len() < REPLY_BATCH
-                    && let Ok(reply) = owned.queued.try_recv()
-                {
-                    owned.batch.push(reply);
-                }
-                if owned.batch.is_empty() {
-                    break;
-                }
-                wrote = true;
+            let written = loop {
+                let count = if let Some(frame) = first.take() {
+                    owned.batch.push(frame);
+                    1
+                } else {
+                    // An arriving sender can be preempted just after counting
+                    // its frame. Wait for a publication, not a full batch.
+                    let limit = self.pending.load(Ordering::Acquire).min(REPLY_BATCH);
+                    owned.queued.recv_many(&mut owned.batch, limit).await
+                };
+                debug_assert_ne!(count, 0);
                 if !self.write_batch(owned).await {
-                    // Dropping the socket closes the queue: later senders
-                    // fail, and the replies still queued are discarded.
+                    // Dropping the receiver discards queued frames and their
+                    // permits. The positive count keeps late senders off the
+                    // missing socket and on the closed queue's error path.
                     return;
                 }
-            }
+                if self.pending.load(Ordering::Acquire) == count {
+                    break count;
+                }
+                // Only this writer subtracts while the receiver is live.
+                // Other replies remain, so keep the socket and drain them.
+                self.pending.fetch_sub(count, Ordering::AcqRel);
+            };
+            // Publish the socket before making a zero count observable.
+            // A concurrent sender either saw us active (so we continue)
+            // or becomes the next writer and finds the socket ready.
             self.idle.store(Some(socket));
-            // A reply queued while this call held the socket was left by a
-            // sender that found the slot empty and returned. Its frame holds
-            // queue capacity until it is received, so look once more now
-            // that the socket is back; a sender that queues after this check
-            // finds the socket itself.
-            if self.queue.capacity() == self.queue.max_capacity() {
+            if self.pending.fetch_sub(written, Ordering::AcqRel) == written {
                 return;
-            }
-            if !wrote {
-                // A sender has reserved its place but not yet stored its
-                // reply. It takes the socket itself when it has; give it
-                // the chance instead of spinning.
-                tokio::task::yield_now().await;
             }
         }
     }
@@ -1588,6 +1616,41 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelling_a_blocked_writer_releases_all_queued_reply_slots() {
+        let (writer, mut peer) = tokio::io::duplex(1);
+        let replies = Arc::new(ReplyWriter::new(
+            writer,
+            2,
+            NfsServerHooks::default(),
+            Arc::new(AtomicBool::new(false)),
+            "127.0.0.1".to_owned(),
+            Arc::new(Notify::new()),
+        ));
+        let send = |permit: ReplyPermit<tokio::io::DuplexStream>| {
+            permit.send(vec![1; 128], RequestTrace::new("nfs", "rpc"), String::new())
+        };
+        let first = tokio::spawn(send(replies.reserve().await.unwrap()));
+        let wait = Duration::from_secs(2);
+        timeout(wait, peer.read_u8()).await.unwrap().unwrap();
+        // One active writer and one frame left in its queue fill both slots.
+        timeout(wait, send(replies.reserve().await.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(replies.permits.available_permits(), 0);
+        assert_eq!(replies.pending.load(Ordering::Acquire), 2);
+        assert!(replies.permits.try_acquire().is_err());
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(replies.queue.is_closed());
+        assert_eq!(replies.permits.available_permits(), 2);
+        // A late worker that missed shutdown must release its slot too.
+        timeout(wait, send(replies.reserve().await.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(replies.permits.available_permits(), 2);
+    }
+
     /// Many calls hand replies to one connection's writer at once. Every
     /// frame reaches the socket whole and exactly once, and none is left
     /// queued when the last call returns: a call that finds another one
@@ -1612,11 +1675,9 @@ mod tests {
                 "127.0.0.1".to_owned(),
                 Arc::new(Notify::new()),
             ));
-            let permits = Arc::new(Semaphore::new(IN_FLIGHT));
             let tasks = (0..TASKS)
                 .map(|task| {
                     let replies = Arc::clone(&replies);
-                    let permits = Arc::clone(&permits);
                     tokio::spawn(async move {
                         for sequence in 0..PER_TASK {
                             let id = task * PER_TASK + sequence;
@@ -1624,14 +1685,15 @@ mod tests {
                             // another is not mistaken for a whole one.
                             let words = 1 + (id as usize * 7) % 190;
                             let body = id.to_be_bytes().repeat(words);
-                            let permit = permits.clone().acquire_owned().await.unwrap();
                             replies
-                                .send(QueuedReply {
-                                    framed: frame_record(&body).unwrap(),
-                                    trace: RequestTrace::new("nfs", "rpc"),
-                                    rpc: String::new(),
-                                    _permit: permit,
-                                })
+                                .reserve()
+                                .await
+                                .unwrap()
+                                .send(
+                                    frame_record(&body).unwrap(),
+                                    RequestTrace::new("nfs", "rpc"),
+                                    String::new(),
+                                )
                                 .await;
                             if sequence % 64 == 0 {
                                 tokio::task::yield_now().await;
@@ -1648,7 +1710,8 @@ mod tests {
             }
             // No call is running any more, so nothing may still be queued
             // and every in-flight slot must be free again.
-            assert_eq!(permits.available_permits(), IN_FLIGHT);
+            assert_eq!(replies.permits.available_permits(), IN_FLIGHT);
+            assert_eq!(replies.pending.load(Ordering::Acquire), 0);
             assert!(replies.idle.load().is_some(), "the socket was put back");
             let written = written.lock().unwrap();
             let mut seen = vec![false; (TASKS * PER_TASK) as usize];
