@@ -540,7 +540,7 @@ async fn own_connection(
             // individually before the following barrier.
             job
         } else {
-            let first = if let Some(first) = barrier.take() {
+            let mut first = if let Some(first) = barrier.take() {
                 first
             } else if let Some(first) = jobs.recv().await {
                 first
@@ -550,8 +550,27 @@ async fn own_connection(
             if first.reply.is_closed() || first.deadline <= Instant::now() {
                 continue;
             }
-            if window > 1
-                && matches!(first.request, Request::Lookup(_))
+            let may_pipeline = window > 1 && matches!(first.request, Request::Lookup(_));
+            if may_pipeline && kept.is_none() {
+                // Dial on the first caller's deadline before draining the queue.
+                // A failed dial affects only that caller. A successful one can
+                // include adjacent lookups that arrived during the handshake.
+                let result = tokio::select! {
+                    biased;
+                    _ = first.reply.closed() => continue,
+                    result = timeout_at(first.deadline, connect(&config)) => {
+                        result.unwrap_or_else(|_| Err(error()))
+                    }
+                };
+                match result {
+                    Ok(stream) => kept = Some(stream),
+                    Err(cause) => {
+                        let _ = first.reply.send(Err(cause));
+                        continue;
+                    }
+                }
+            }
+            if may_pipeline
                 && !jobs.is_empty()
                 && let Some(stream) = kept.take()
             {
@@ -1949,7 +1968,7 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    async fn warm_directory() -> (Arc<RedisDiscovery>, tokio::net::TcpListener, TcpStream) {
+    async fn cold_directory() -> (Arc<RedisDiscovery>, tokio::net::TcpListener) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let d = RedisDiscovery::new(
             loopback(
@@ -1961,6 +1980,11 @@ mod tests {
             DiscoveryMode::Directory,
         )
         .unwrap();
+        (d, listener)
+    }
+
+    async fn warm_directory() -> (Arc<RedisDiscovery>, tokio::net::TcpListener, TcpStream) {
+        let (d, listener) = cold_directory().await;
         let server = async {
             let (mut stream, _) = listener.accept().await.unwrap();
             expect_frame(&mut stream, b"*1\r\n$4\r\nPING\r\n").await;
@@ -2160,6 +2184,41 @@ mod tests {
             reply,
         });
         (expected_lookup(d, &s, &id), receiver)
+    }
+
+    #[tokio::test]
+    async fn ready_lookups_pipeline_on_the_first_connection_and_after_reconnect() {
+        timeout(Duration::from_secs(5), async {
+            let (d, listener) = cold_directory().await;
+            for _ in 0..2 {
+                let end = Instant::now() + d.config.deadline;
+                let (a, first) = queue_lookup(&d, "first", end);
+                let (_, expired) = queue_lookup(&d, "expired", Instant::now());
+                let (b, last) = queue_lookup(&d, "last", end);
+                let (mut stream, _) = listener.accept().await.unwrap();
+                // Both live MGETs must arrive before the first reply.
+                expect_frame(&mut stream, &a).await;
+                expect_frame(&mut stream, &b).await;
+                assert!(expired.await.is_err());
+                stream.write_all(&[HIT_A, HIT_B].concat()).await.unwrap();
+                assert!(matches!(
+                    first.await.unwrap().unwrap(),
+                    Reply::Holders(p) if p == [PeerId("a".into())]
+                ));
+                assert!(matches!(
+                    last.await.unwrap().unwrap(),
+                    Reply::Holders(p) if p == [PeerId("b".into())]
+                ));
+
+                // Retire the stream at an unambiguous exchange boundary.
+                let (c, disconnected) = queue_lookup(&d, "disconnect", end);
+                expect_frame(&mut stream, &c).await;
+                drop(stream);
+                assert!(disconnected.await.unwrap().is_err());
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
