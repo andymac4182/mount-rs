@@ -101,6 +101,6 @@ tempfile = "3"
 # vendored at 0.11.18 (required by quinn 0.11.12) with the same MAX_STREAMS
 # fix; see vendor/quinn-proto/UPSTREAM_PATCH.md.
 [patch.crates-io]
-h3 = { git = "https://github.com/andymac4182/agentuplink.git", rev = "eba1f591e2b2b94a6e3e7134de2210fe3871b905" }
-h3-quinn = { git = "https://github.com/andymac4182/agentuplink.git", rev = "eba1f591e2b2b94a6e3e7134de2210fe3871b905" }
+h3 = { git = "https://github.com/andymac4182/agentuplink.git", rev = "8c80680b32e697ea36454d4847f91fc7262b3c4f" }
+h3-quinn = { git = "https://github.com/andymac4182/agentuplink.git", rev = "8c80680b32e697ea36454d4847f91fc7262b3c4f" }
 quinn-proto = { path = "vendor/quinn-proto" }
