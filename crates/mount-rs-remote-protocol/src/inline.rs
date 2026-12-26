@@ -30,15 +30,26 @@ pub fn encode(data: &[u8]) -> Result<String, FrameError> {
 }
 
 pub fn decode(data: &str) -> Result<Vec<u8>, FrameError> {
-    // Check before allocating. Different decoded lengths can have the same
-    // padded length, so also enforce the exact limit after decoding.
-    if data.len() > MAX_BYTES.div_ceil(3) * 4 {
+    // STANDARD requires padded quads. Size the buffer for the exact
+    // payload so a whole-file writer can keep the allocation even for
+    // one or two padding bytes. Leave validation to the same decoder.
+    if !data.len().is_multiple_of(4) || data.len() > MAX_BYTES.div_ceil(3) * 4 {
         return Err(FrameError::InvalidLength);
     }
-    let bytes = STANDARD
-        .decode(data)
+    let padding = if data.ends_with("==") {
+        2
+    } else {
+        usize::from(data.ends_with('='))
+    };
+    let len = data.len() / 4 * 3 - padding;
+    if len > MAX_BYTES {
+        return Err(FrameError::InvalidLength);
+    }
+    let mut bytes = vec![0; len];
+    let written = STANDARD
+        .decode_slice(data, &mut bytes)
         .map_err(|_| FrameError::InvalidLength)?;
-    if bytes.len() > MAX_BYTES {
+    if written != len {
         return Err(FrameError::InvalidLength);
     }
     Ok(bytes)
@@ -47,6 +58,27 @@ pub fn decode(data: &str) -> Result<Vec<u8>, FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_inline_writes_have_exact_capacity() {
+        for size in (0..=96).chain([4095, 4096, 4097, MAX_BYTES - 2, MAX_BYTES - 1, MAX_BYTES]) {
+            let data = vec![0xfb; size];
+            let encoded = STANDARD.encode(&data);
+            let decoded = decode(&encoded).unwrap();
+            assert_eq!(decoded, data);
+            assert_eq!(decoded.capacity(), size);
+        }
+    }
+
+    #[test]
+    fn sizing_does_not_replace_standard_padding_and_suffix_checks() {
+        for value in [
+            "=", "==", "===", "====", "A===", "AA=A", "AA==", "AAA=", "AAAA", "AAB=", "AB==",
+            "AA==AA==", "AAAA==", "AA_T", "AA==\n",
+        ] {
+            assert_eq!(decode(value).ok(), STANDARD.decode(value).ok(), "{value:?}");
+        }
+    }
 
     #[test]
     fn limits_cover_both_encoded_and_decoded_lengths() {

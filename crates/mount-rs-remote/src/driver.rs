@@ -16,6 +16,50 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
+// Serialize hot controls directly into the outgoing body. The matching
+// owner operations live in mount-rs-cluster/src/session_http_ops.rs.
+#[derive(serde::Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub(super) enum Control<'a> {
+    Capabilities,
+    Open {
+        path: &'a str,
+        flags: OpenFlags,
+        mode: u32,
+    },
+    Read {
+        handle: u64,
+        length: usize,
+        position: Option<u64>,
+    },
+    Stat {
+        handle: u64,
+    },
+    Truncate {
+        handle: u64,
+        length: u64,
+    },
+    Sync {
+        handle: u64,
+        data_only: bool,
+    },
+    Close {
+        handle: u64,
+    },
+}
+
+#[derive(serde::Serialize)]
+struct PathOperation<T> {
+    operation: &'static str,
+    request: T,
+}
+
+#[derive(serde::Serialize)]
+struct NamedPath<'a> {
+    action: &'static str,
+    path: &'a str,
+}
+
 #[derive(Clone)]
 pub struct RemoteFs {
     session: Arc<RemoteSession>,
@@ -99,13 +143,15 @@ impl RemoteFs {
     pub async fn shutdown(&self) -> Result<()> {
         self.session.close().await
     }
-    async fn path(&self, request: Value) -> Result<ReplyBody> {
-        // Direct assignment moves the request tree without serializing it again.
-        let mut operation = json!({"operation":"path"});
-        operation["request"] = request;
-        self.session.control_bytes(&operation).await
+    async fn path(&self, request: impl serde::Serialize) -> Result<ReplyBody> {
+        self.session
+            .control_bytes(&PathOperation {
+                operation: "path",
+                request,
+            })
+            .await
     }
-    async fn metadata<T: DeserializeOwned>(&self, request: Value) -> Result<T> {
+    async fn metadata<T: DeserializeOwned>(&self, request: impl serde::Serialize) -> Result<T> {
         decode(&self.session, &self.path(request).await?)
     }
     async fn mutate(&self, request: Value) -> Result<()> {
@@ -164,7 +210,7 @@ impl RemoteHandle {
         }
         Ok(())
     }
-    async fn mutation(&self, operation: Value) -> Result<()> {
+    async fn mutation(&self, operation: Control<'_>) -> Result<()> {
         self.check_open()?;
         empty(&self.session, self.session.control_bytes(&operation).await?)
     }
@@ -186,7 +232,13 @@ impl FileHandle for RemoteHandle {
                 .read_at_headers(self.id, length, position)
                 .await?
         } else {
-            self.session.control_bytes(&json!({"operation":"read","handle":self.id,"length":length,"position":position})).await?
+            self.session
+                .control_bytes(&Control::Read {
+                    handle: self.id,
+                    length,
+                    position,
+                })
+                .await?
         };
         if bytes.len() > length {
             return Err(self.session.protocol_error());
@@ -210,21 +262,30 @@ impl FileHandle for RemoteHandle {
             &self.session,
             &self
                 .session
-                .control_bytes(&json!({"operation":"stat","handle":self.id}))
+                .control_bytes(&Control::Stat { handle: self.id })
                 .await?,
         )
     }
     async fn truncate(&self, length: u64) -> Result<()> {
-        self.mutation(json!({"operation":"truncate","handle":self.id,"length":length}))
-            .await
+        self.mutation(Control::Truncate {
+            handle: self.id,
+            length,
+        })
+        .await
     }
     async fn sync(&self) -> Result<()> {
-        self.mutation(json!({"operation":"sync","handle":self.id,"data_only":false}))
-            .await
+        self.mutation(Control::Sync {
+            handle: self.id,
+            data_only: false,
+        })
+        .await
     }
     async fn datasync(&self) -> Result<()> {
-        self.mutation(json!({"operation":"sync","handle":self.id,"data_only":true}))
-            .await
+        self.mutation(Control::Sync {
+            handle: self.id,
+            data_only: true,
+        })
+        .await
     }
     async fn close(&self) -> Result<()> {
         use std::sync::atomic::Ordering;
@@ -243,7 +304,7 @@ impl FileHandle for RemoteHandle {
         let _reopen = Reopen(&self.state);
         match self
             .session
-            .control_bytes(&json!({"operation":"close","handle":self.id}))
+            .control_bytes(&Control::Close { handle: self.id })
             .await
         {
             Ok(bytes) => empty(&self.session, bytes)?,
@@ -274,9 +335,7 @@ impl FsDriver for RemoteFs {
     ) -> Result<Arc<dyn FileHandle>> {
         let bytes = self
             .session
-            .control_bytes(&json!({"operation":"open","path":path,"mode":mode,
-            "flags":{"read":flags.read,"write":flags.write,"create":flags.create,
-            "truncate":flags.truncate,"append":flags.append,"exclusive":flags.exclusive}}))
+            .control_bytes(&Control::Open { path, flags, mode })
             .await?;
         let reply: Value = decode(&self.session, &bytes)?;
         let id = reply
@@ -286,6 +345,15 @@ impl FsDriver for RemoteFs {
             .ok_or_else(|| self.session.protocol_error())?;
         Ok(Arc::new(RemoteHandle::new(self.session.clone(), id)))
     }
+    async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        if self.session.can_write_file(data.len()) {
+            return self
+                .session
+                .put_file(path, std::borrow::Cow::Owned(data))
+                .await;
+        }
+        mount_rs_core::driver::write_file_through_handle(self, path, &data).await
+    }
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         if self.session.write_file(path, data).await? {
             return Ok(());
@@ -293,20 +361,39 @@ impl FsDriver for RemoteFs {
         mount_rs_core::driver::write_file_through_handle(self, path, data).await
     }
     async fn stat(&self, path: &str) -> Result<Stats> {
-        self.metadata(json!({"action":"stat","path":path})).await
+        self.metadata(NamedPath {
+            action: "stat",
+            path,
+        })
+        .await
     }
     async fn lstat(&self, path: &str) -> Result<Stats> {
-        self.metadata(json!({"action":"lstat","path":path})).await
+        self.metadata(NamedPath {
+            action: "lstat",
+            path,
+        })
+        .await
     }
     async fn statfs(&self, path: &str) -> Result<StatsFs> {
-        self.metadata(json!({"action":"statfs","path":path})).await
+        self.metadata(NamedPath {
+            action: "statfs",
+            path,
+        })
+        .await
     }
     async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
-        self.metadata(json!({"action":"readdir","path":path})).await
+        self.metadata(NamedPath {
+            action: "readdir",
+            path,
+        })
+        .await
     }
     async fn readlink(&self, path: &str) -> Result<String> {
-        self.metadata(json!({"action":"readlink","path":path}))
-            .await
+        self.metadata(NamedPath {
+            action: "readlink",
+            path,
+        })
+        .await
     }
     async fn mkdir(&self, path: &str, options: MkdirOptions) -> Result<Option<String>> {
         self.metadata(
@@ -377,6 +464,81 @@ impl FsDriver for RemoteFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_control_bodies_keep_the_owner_contract() {
+        fn check(request: impl serde::Serialize, expected: Value) {
+            let bytes = serde_json::to_vec(&request).unwrap();
+            // Admission is based on the encoded byte length. Object field
+            // order may differ, but escaping, lengths and values must match.
+            assert_eq!(bytes.len(), serde_json::to_vec(&expected).unwrap().len());
+            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+        }
+
+        let path = "/a b%é\\\"\n";
+        let flags = OpenFlags::parse("a+", path).unwrap();
+        check(
+            Control::Open {
+                path,
+                flags,
+                mode: 0o666,
+            },
+            json!({"operation":"open","path":path,"mode":0o666,
+            "flags":{"read":flags.read,"write":flags.write,"create":flags.create,
+            "truncate":flags.truncate,"append":flags.append,"exclusive":flags.exclusive}}),
+        );
+        for position in [None, Some(0), Some(u64::MAX)] {
+            check(
+                Control::Read {
+                    handle: u64::MAX,
+                    length: MAX_IO,
+                    position,
+                },
+                json!({"operation":"read","handle":u64::MAX,"length":MAX_IO,"position":position}),
+            );
+        }
+        check(Control::Capabilities, json!({"operation":"capabilities"}));
+        check(
+            Control::Stat { handle: 5 },
+            json!({"operation":"stat","handle":5}),
+        );
+        check(
+            Control::Truncate {
+                handle: 5,
+                length: 0,
+            },
+            json!({"operation":"truncate","handle":5,"length":0}),
+        );
+        check(
+            Control::Close { handle: 5 },
+            json!({"operation":"close","handle":5}),
+        );
+        for data_only in [true, false] {
+            check(
+                Control::Sync {
+                    handle: 5,
+                    data_only,
+                },
+                json!({"operation":"sync","handle":5,"data_only":data_only}),
+            );
+        }
+        for action in ["stat", "lstat", "statfs", "readdir", "readlink"] {
+            check(
+                PathOperation {
+                    operation: "path",
+                    request: NamedPath { action, path },
+                },
+                json!({"operation":"path","request":{"action":action,"path":path}}),
+            );
+        }
+        check(
+            PathOperation {
+                operation: "path",
+                request: json!({"action":"unlink","path":path}),
+            },
+            json!({"operation":"path","request":{"action":"unlink","path":path}}),
+        );
+    }
+
     /// The handle has no lock: what orders a call against a close is the
     /// owner's per-handle gate. So this runs against the real owner session
     /// and checks what a caller of close relies on. When any close returns
@@ -933,6 +1095,13 @@ mod tests {
         assert!(remote.session.write_file(odd, b"first").await.unwrap());
         remote.write_file(odd, b"second!").await.unwrap();
         assert_eq!(read_back(odd, 7).await, b"second!");
+        let requests = remote.diagnostics().response_headers;
+        remote
+            .write_file_owned(odd, vec![11; MAX_IO])
+            .await
+            .unwrap();
+        assert_eq!(remote.diagnostics().response_headers, requests + 1);
+        assert_eq!(read_back(odd, MAX_IO).await, vec![11; MAX_IO]);
         remote.write_file(odd, b"").await.unwrap();
         assert_eq!(remote.stat(odd).await.unwrap().size, 0);
         // More than one request can carry: nothing is sent that way, and the
@@ -945,6 +1114,11 @@ mod tests {
         );
         remote.write_file("/large", &large).await.unwrap();
         assert_eq!(read_back("/large", MAX_IO + 4).await, large);
+        remote
+            .write_file_owned("/large", vec![8; MAX_IO + 1])
+            .await
+            .unwrap();
+        assert_eq!(read_back("/large", MAX_IO + 1).await, vec![8; MAX_IO + 1]);
         // An owner that does not offer it gets the handle sequence too.
         remote
             .session
@@ -953,6 +1127,11 @@ mod tests {
         assert!(!remote.session.write_file("/old", b"old").await.unwrap());
         remote.write_file("/old", b"old owner").await.unwrap();
         assert_eq!(read_back("/old", 9).await, b"old owner");
+        remote
+            .write_file_owned("/old", b"fallback".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(read_back("/old", 8).await, b"fallback");
         // Errors come back as the driver's own.
         remote
             .session

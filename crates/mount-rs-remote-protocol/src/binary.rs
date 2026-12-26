@@ -1,7 +1,6 @@
 //! Negotiated v2 envelope. Header admission is separate from body allocation.
 //! All integers are big endian; reserved bytes must be zero. One envelope per stream.
 use crate::{FrameError, Message, WireError};
-use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const VERSION: u16 = crate::PROTOCOL_VERSION;
@@ -174,11 +173,21 @@ pub enum Incoming {
 
 // A capped writer rejects oversized JSON while serializing, without constructing
 // a giant serialized body first. It applies to all generic v2 control operations.
-struct Capped(Vec<u8>, usize);
+const MAX_CONTROL_FRAME: usize = HEADER_BYTES + MAX_CONTROL_BYTES;
+struct Capped(Vec<u8>);
 impl std::io::Write for Capped {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        if b.len() > self.1.saturating_sub(self.0.len()) {
+        let len = self.0.len();
+        if b.len() > MAX_CONTROL_FRAME - len {
             return Err(std::io::Error::other("control limit"));
+        }
+        if b.len() > self.0.capacity() - len {
+            // serde_json can hand over an entire base64 string in one
+            // fragment. Leave room for its closing quote and envelope.
+            let target = (self.0.capacity() * 2)
+                .max(len + b.len() + 64)
+                .min(MAX_CONTROL_FRAME);
+            self.0.reserve_exact(target - len);
         }
         self.0.extend_from_slice(b);
         Ok(b.len())
@@ -186,11 +195,6 @@ impl std::io::Write for Capped {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-fn json<T: Serialize>(value: &T) -> Result<Vec<u8>, FrameError> {
-    let mut out = Capped(Vec::new(), MAX_CONTROL_BYTES);
-    serde_json::to_writer(&mut out, value)?;
-    Ok(out.0)
 }
 async fn emit<W: AsyncWrite + Unpin>(
     w: &mut W,
@@ -211,8 +215,16 @@ pub async fn write_control<W: AsyncWrite + Unpin>(
     w: &mut W,
     message: &Message,
 ) -> Result<(), FrameError> {
-    let b = json(message)?;
-    emit(w, Header::new(Kind::Control, 0, b.len(), 0, 0)?, &b, &[]).await
+    // Complete the capped serialization before the first write. Reserving
+    // the header here avoids a second stream write for every control.
+    let mut frame = Capped(Vec::with_capacity(HEADER_BYTES + 192));
+    frame.0.resize(HEADER_BYTES, 0);
+    serde_json::to_writer(&mut frame, message)?;
+    let length = frame.0.len() - HEADER_BYTES;
+    let header = Header::new(Kind::Control, 0, length, 0, 0)?;
+    frame.0[..HEADER_BYTES].copy_from_slice(&header.encode()?);
+    w.write_all(&frame.0).await?;
+    Ok(())
 }
 pub async fn read_control<R: AsyncRead + Unpin>(r: &mut R) -> Result<Message, FrameError> {
     let h = Header::read(r).await?;
@@ -238,19 +250,21 @@ pub async fn write_request<W: AsyncWrite + Unpin, D: AsRef<str>>(
     };
     let control_len = IO_PREFIX_BYTES + drive.len();
     let header = Header::new(kind, id, control_len, payload, count)?;
-    let mut metadata = [0; MAX_IO_CONTROL_BYTES];
+    // Submit the whole prefix together. Keep large write payloads separate
+    // so the writer still receives the original caller's slice.
+    let mut prefix = [0; HEADER_BYTES + MAX_IO_CONTROL_BYTES];
+    prefix[..HEADER_BYTES].copy_from_slice(&header.encode()?);
+    let metadata = &mut prefix[HEADER_BYTES..];
     metadata[0] = drive.len() as u8;
     metadata[1] = u8::from(request.position.is_some());
     metadata[2..10].copy_from_slice(&request.handle.to_be_bytes());
     metadata[10..18].copy_from_slice(&request.position.unwrap_or(0).to_be_bytes());
     metadata[18..control_len].copy_from_slice(drive);
-    emit(
-        w,
-        header,
-        &metadata[..control_len],
-        data.unwrap_or_default(),
-    )
-    .await
+    w.write_all(&prefix[..HEADER_BYTES + control_len]).await?;
+    if let Some(data) = data {
+        w.write_all(data).await?;
+    }
+    Ok(())
 }
 
 /// Read typed I/O metadata into bounded inline storage, leaving raw payload unread.

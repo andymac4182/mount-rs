@@ -32,13 +32,19 @@ unsafe impl GlobalAlloc for Counting {
 }
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
-struct Sink;
+#[derive(Default)]
+struct Sink {
+    writes: usize,
+    last: usize,
+}
 impl AsyncWrite for Sink {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _: &mut Context<'_>,
         b: &[u8],
     ) -> Poll<std::io::Result<usize>> {
+        self.writes += 1;
+        self.last = std::hint::black_box(b).as_ptr() as usize;
         Poll::Ready(Ok(b.len()))
     }
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -72,9 +78,11 @@ fn io_metadata_encode_and_read_body_allocate_nothing() {
     ready(binary::write_request(&mut encoded, 7, &request, 1024, None)).unwrap();
     let mut input = encoded.as_slice();
     let header = ready(Header::read(&mut input)).unwrap();
+    let mut sink = Sink::default();
     let (result, encode) =
-        count(|| ready(binary::write_request(&mut Sink, 7, &request, 1024, None)));
+        count(|| ready(binary::write_request(&mut sink, 7, &request, 1024, None)));
     result.unwrap();
+    assert_eq!(sink.writes, 1);
     let (result, decode) = count(|| ready(binary::read_body(&mut input, header)));
     result.unwrap();
     assert_eq!(
@@ -92,6 +100,19 @@ fn write_metadata_helper_allocates_nothing_and_leaves_raw_payload_unread() {
         position: None,
     };
     let payload = [23; 4096];
+    let mut sink = Sink::default();
+    let (result, encode) = count(|| {
+        ready(binary::write_request(
+            &mut sink,
+            1,
+            &request,
+            0,
+            Some(&payload),
+        ))
+    });
+    result.unwrap();
+    assert_eq!((encode, sink.writes), (0, 2));
+    assert_eq!(sink.last, payload.as_ptr() as usize);
     let mut bytes = Vec::new();
     ready(binary::write_request(
         &mut bytes,
@@ -112,4 +133,53 @@ fn write_metadata_helper_allocates_nothing_and_leaves_raw_payload_unread() {
     let (result, allocations) = count(|| ready(binary::read_body(&mut reader, h)));
     result.unwrap();
     assert_eq!(allocations, 1, "only the owned raw payload allocates");
+}
+
+#[test]
+fn controls_keep_the_json_wire_bytes_in_a_single_write() {
+    use mount_rs_remote_protocol::{Message, Operation, OperationName, inline};
+    let stat = Operation {
+        name: OperationName::Stat,
+        body: serde_json::json!({"path":"/one"}),
+    };
+    let write = Operation {
+        name: OperationName::Write,
+        body: serde_json::json!({"path":"/one","data_base64": inline::encode(&[0x75; inline::MAX_BYTES]).unwrap()}),
+    };
+    for (operation, max_allocations) in [(stat, 1), (write, 2)] {
+        let message = Message::Request {
+            request_id: 3,
+            drive_id: "drive".into(),
+            operation,
+        };
+        let mut sink = Sink::default();
+        let (result, allocations) = count(|| ready(binary::write_control(&mut sink, &message)));
+        result.unwrap();
+        assert_eq!(sink.writes, 1);
+        assert!(allocations <= max_allocations, "{allocations} allocations");
+        let mut frame = Vec::new();
+        ready(binary::write_control(&mut frame, &message)).unwrap();
+        let mut input = frame.as_slice();
+        let header = ready(Header::read(&mut input)).unwrap();
+        assert_eq!(
+            header,
+            Header::new(binary::Kind::Control, 0, input.len(), 0, 0).unwrap()
+        );
+        assert_eq!(input, serde_json::to_vec(&message).unwrap());
+    }
+}
+
+#[test]
+fn header_does_not_count_against_control_body_limit() {
+    use mount_rs_remote_protocol::Message;
+    let message = |size: usize| Message::Response {
+        request_id: 1,
+        result: Ok(serde_json::Value::String("a".repeat(size))),
+    };
+    let room = binary::MAX_CONTROL_BYTES - serde_json::to_vec(&message(0)).unwrap().len();
+    let mut sink = Sink::default();
+    ready(binary::write_control(&mut sink, &message(room))).unwrap();
+    assert_eq!(sink.writes, 1);
+    assert!(ready(binary::write_control(&mut sink, &message(room + 1))).is_err());
+    assert_eq!(sink.writes, 1, "oversized frame reached the writer");
 }

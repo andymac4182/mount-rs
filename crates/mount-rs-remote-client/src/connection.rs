@@ -171,7 +171,7 @@ pub struct RemoteConnection {
     renew_lock: TurnGate,
     next_id: AtomicU64,
     cleanup_runtime: tokio::runtime::Handle,
-    dropped_handles: OnceLock<tokio::sync::mpsc::Sender<(String, u64)>>,
+    dropped_handles: OnceLock<tokio::sync::mpsc::Sender<(Arc<str>, u64)>>,
     closed: AtomicBool,
 }
 
@@ -238,12 +238,12 @@ impl RemoteConnection {
     /// A positioned read can be cancelled without invalidating the session,
     /// but dropping its last handle still needs to free the server slot.
     /// Only one task per affected connection drains this bounded queue.
-    pub(crate) fn abandon_handle(self: &Arc<Self>, drive: String, id: u64) {
+    pub(crate) fn abandon_handle(self: &Arc<Self>, drive: Arc<str>, id: u64) {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
         let sender = self.dropped_handles.get_or_init(|| {
-            let (sender, mut receiver) = tokio::sync::mpsc::channel::<(String, u64)>(
+            let (sender, mut receiver) = tokio::sync::mpsc::channel::<(Arc<str>, u64)>(
                 mount_rs_remote_protocol::MAX_SESSION_HANDLES,
             );
             // The last handle can drop on a synchronous mount thread or a

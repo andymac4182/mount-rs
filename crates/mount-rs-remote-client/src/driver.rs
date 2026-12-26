@@ -21,7 +21,7 @@ const MAX_DIRECTORY_ENTRIES: usize = 4096;
 
 pub struct RemoteFsDriver {
     connection: Arc<RemoteConnection>,
-    drive_id: String,
+    drive_id: Arc<str>,
     capabilities: Capabilities,
     guarded_reads: bool,
     guarded_mutations: bool,
@@ -64,7 +64,7 @@ impl RemoteFsDriver {
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
-            drive_id,
+            drive_id: drive_id.into(),
             capabilities,
             guarded_reads,
             guarded_mutations,
@@ -85,7 +85,7 @@ impl RemoteFsDriver {
     fn handle(&self, id: u64) -> Arc<dyn FileHandle> {
         Arc::new(RemoteHandle {
             connection: Arc::clone(&self.connection),
-            drive_id: self.drive_id.clone(),
+            drive_id: Arc::clone(&self.drive_id),
             id,
             closed: AtomicBool::new(false),
         })
@@ -159,7 +159,7 @@ fn fs_error(error: ClientError) -> FsError {
 
 struct RemoteHandle {
     connection: Arc<RemoteConnection>,
-    drive_id: String,
+    drive_id: Arc<str>,
     id: u64,
     /// Set by close before it sends. A call that reaches the server after
     /// the close finds the handle gone and gets `EBADF` there; one that is
@@ -173,7 +173,7 @@ impl Drop for RemoteHandle {
     fn drop(&mut self) {
         if !*self.closed.get_mut() {
             self.connection
-                .abandon_handle(std::mem::take(&mut self.drive_id), self.id);
+                .abandon_handle(Arc::clone(&self.drive_id), self.id);
         }
     }
 }
@@ -619,6 +619,29 @@ mod tests {
             self.writes.lock().unwrap().push(data.len());
             Ok(data.len())
         }
+    }
+
+    #[tokio::test]
+    async fn open_handles_share_the_drive_name_until_the_last_close() {
+        let transport = Arc::new(FakeTransport::default());
+        let connection = RemoteConnection::from_transport(transport.clone());
+        let driver = RemoteFsDriver::new(connection, "drive".into())
+            .await
+            .unwrap();
+        let name = Arc::downgrade(&driver.drive_id);
+        let handle = driver.open("/one", "r", 0).await.unwrap();
+        drop(driver);
+        assert_eq!(name.upgrade().as_deref(), Some("drive"));
+        let mut buffer = [0; 3];
+        assert_eq!(handle.read(&mut buffer, Some(0)).await.unwrap(), 3);
+        assert_eq!(&buffer, b"abc");
+        handle.close().await.unwrap();
+        drop(handle);
+        assert!(name.upgrade().is_none());
+        assert_eq!(
+            transport.seen.lock().unwrap().last().unwrap().name,
+            OperationName::HandleClose
+        );
     }
 
     #[tokio::test]

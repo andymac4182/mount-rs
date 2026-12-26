@@ -2985,7 +2985,14 @@ async fn read_body_or_spill(
             stream.frame = data;
             return Ok(UploadSource::Stream(stream));
         }
-        if let Some(length) = expected_bytes {
+        if bytes.is_empty()
+            && !data.is_empty()
+            && (expected_bytes == Some(total) || (expected_bytes.is_none() && body.is_end_stream()))
+        {
+            // Even after receiving the declared length we must still poll
+            // through EOF for later errors, trailers and excess data.
+            bytes = take_upload_frame(data);
+        } else if let Some(length) = expected_bytes {
             append_upload(&mut bytes, &data, length.min(config.max_request_bytes));
         } else {
             append_bounded(&mut bytes, &data, config.max_request_bytes);
@@ -2995,6 +3002,12 @@ async fn read_body_or_spill(
         return Err(upload_length_mismatch());
     }
     Ok(UploadSource::Whole(bytes))
+}
+
+// Take an exact, uniquely owned allocation without copying. Subranges
+// must not retain an entire receive slab or its flow-control reservation.
+fn take_upload_frame(data: Bytes) -> Vec<u8> {
+    Vec::from(data).into_boxed_slice().into_vec()
 }
 
 // Keep the admission permit from the start of the request. A client
@@ -3110,8 +3123,19 @@ impl StreamedUpload {
         // remaining we have to validate all trailing frames and EOF.
         while !self.finished && self.pending.len() < buffer {
             if !self.frame.is_empty() {
-                let count = self.frame.len().min(buffer - self.pending.len());
-                append_upload(&mut self.pending, &self.frame.split_to(count), remaining);
+                if self.pending.capacity() == 0 && self.frame.len() == remaining {
+                    self.pending = take_upload_frame(std::mem::take(&mut self.frame));
+                } else {
+                    let count = self.frame.len().min(buffer - self.pending.len());
+                    append_upload(&mut self.pending, &self.frame[..count], remaining);
+                    if count == self.frame.len() {
+                        // Return credit before awaiting another frame.
+                        self.frame = Bytes::new();
+                    } else {
+                        // No second owner is needed for a synchronous copy.
+                        bytes::Buf::advance(&mut self.frame, count);
+                    }
+                }
                 continue;
             }
             let Some(frame) = next_upload_frame(&mut self.body, config).await? else {
@@ -4711,6 +4735,40 @@ impl HttpBodyTrait for OrderedResponseBody {
     }
 }
 
+// A ready frame needs no registration on the server-wide shutdown queue.
+// Construct Notified before checking the flag: notify_waiters also reaches
+// futures created but not yet polled. A send already monitors the receiver,
+// while a driver read needs its own disconnect notification.
+async fn download_step<F: Future>(
+    control: &RuntimeControl,
+    watch_receiver: Option<&tokio::sync::mpsc::Sender<Result<Bytes, BoxError>>>,
+    work: F,
+) -> Option<F::Output> {
+    let shutdown = control.shutdown.notified();
+    let disconnected = async {
+        match watch_receiver {
+            Some(sender) => sender.closed().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(shutdown, disconnected, work);
+    std::future::poll_fn(|cx| {
+        if control.closing.load(Ordering::Acquire) != 0
+            || watch_receiver.is_some_and(|s| s.is_closed())
+        {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(output));
+        }
+        if shutdown.as_mut().poll(cx).is_ready() || disconnected.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
 /// Errors go through the same bounded queue as data. A client can stop
 /// reading just before an error as easily as before another data frame.
 async fn send_response_frame(
@@ -4720,22 +4778,15 @@ async fn send_response_frame(
     timeout: Duration,
     kill: Option<&ConnectionKill>,
 ) -> bool {
-    let notified = control.shutdown.notified();
-    tokio::pin!(notified);
-    notified.as_mut().enable();
-    if control.closing.load(Ordering::Acquire) != 0 {
-        return false;
-    }
-    tokio::select! {
-        _ = notified => false,
-        result = tokio::time::timeout(timeout, sender.send(frame)) => match result {
-            Ok(sent) => sent.is_ok(),
-            Err(_) => {
-                if let Some(kill) = kill {
-                    kill.0.notify_one();
-                }
-                false
+    let send = tokio::time::timeout(timeout, sender.send(frame));
+    match download_step(control, None, send).await {
+        None => false,
+        Some(Ok(sent)) => sent.is_ok(),
+        Some(Err(_)) => {
+            if let Some(kill) = kill {
+                kill.0.notify_one();
             }
+            false
         }
     }
 }
@@ -4776,28 +4827,27 @@ fn stream_file(
             if buffer.is_empty() || (buffer.len() >= 16 * 1024 && wanted < buffer.len() / 4) {
                 buffer = vec![0_u8; wanted];
             }
-            let notified = control.shutdown.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if control.closing.load(Ordering::Acquire) != 0 {
-                break;
-            }
-            let read_result = tokio::select! {
-                _ = notified => break,
-                _ = sender.closed() => break,
-                result = tokio::time::timeout(
-                    progress_timeout, handle.read(&mut buffer[..wanted], Some(position))
-                ) => match result {
-                    Ok(result) => result,
-                    Err(_) => {
-                        // The headers have already gone out. Report a body
-                        // error instead of letting a truncated GET look complete.
-                        failure = Some(Box::new(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut, "HTTP file read timed out",
-                        )));
-                        break;
-                    }
-                },
+            let read_result = match download_step(
+                &control,
+                Some(&sender),
+                tokio::time::timeout(
+                    progress_timeout,
+                    handle.read(&mut buffer[..wanted], Some(position)),
+                ),
+            )
+            .await
+            {
+                None => break,
+                Some(Ok(result)) => result,
+                Some(Err(_)) => {
+                    // The headers have already gone out. Report a body
+                    // error instead of letting a truncated GET look complete.
+                    failure = Some(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP file read timed out",
+                    )));
+                    break;
+                }
             };
             match read_result {
                 Ok(0) => {
@@ -5381,6 +5431,80 @@ mod tests {
                 assert_eq!(response.unwrap().status(), StatusCode::OK);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn complete_upload_frames_reuse_storage_without_holding_a_larger_owner() {
+        let server = HttpServer::unbound(
+            DriveRegistry::new(),
+            HttpServerOptions {
+                max_request_bytes: 4096,
+                ..HttpServerOptions::default()
+            },
+        );
+        let config = &server.state.config;
+        for declared in [None, Some(4096)] {
+            let data = Bytes::from(vec![42; 4096]);
+            let ptr = data.as_ptr();
+            let UploadSource::Whole(bytes) = read_body_or_spill(full_body(data), declared, config)
+                .await
+                .unwrap()
+            else {
+                panic!("unexpected spill")
+            };
+            assert_eq!(bytes.as_ptr(), ptr);
+            assert_eq!(bytes.len(), 4096);
+        }
+        let slice = Bytes::from(vec![9; 64 * 1024]).slice(123..127);
+        let UploadSource::Whole(bytes) = read_body_or_spill(full_body(slice), Some(4), config)
+            .await
+            .unwrap()
+        else {
+            panic!("unexpected spill")
+        };
+        assert_eq!(bytes, [9; 4]);
+        assert_eq!(bytes.capacity(), 4);
+
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let mut stream = StreamedUpload::new(
+            Vec::new(),
+            OrderedResponseBody { receiver }.boxed_unsync(),
+            Some(4097),
+        );
+        let first = Bytes::from(vec![21; 4096]);
+        let ptr = first.as_ptr();
+        sender.try_send(Ok(first)).unwrap();
+        sender.try_send(Ok(Bytes::from_static(b"z"))).unwrap();
+        drop(sender);
+        let piece = stream.next_piece(config).await.unwrap().unwrap();
+        assert_eq!(piece.as_ptr(), ptr);
+        assert_eq!(piece.len(), 4096);
+        assert_eq!(stream.next_piece(config).await.unwrap().unwrap(), b"z");
+        assert!(stream.next_piece(config).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn upload_releases_the_frame_before_waiting_for_eof_or_late_error() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let config = &server.state.config;
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let backing = Bytes::from(vec![7; 64 * 1024]);
+        sender.try_send(Ok(backing.slice(200..204))).unwrap();
+        let upload = read_body_or_spill(
+            OrderedResponseBody { receiver }.boxed_unsync(),
+            Some(4),
+            config,
+        );
+        tokio::pin!(upload);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(upload.as_mut().poll(cx).is_pending())).await
+        );
+        assert!(backing.is_unique(), "retained the receive slab until EOF");
+        sender
+            .try_send(Err(std::io::Error::other("late frame error").into()))
+            .unwrap();
+        drop(sender);
+        assert!(upload.await.is_err());
     }
 
     #[tokio::test]
@@ -6019,6 +6143,57 @@ mod tests {
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, BoxError>>(1);
         drop(OrderedResponseBody { receiver });
         assert!(sender.send(Ok(Bytes::new())).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn ready_downloads_skip_waiter_registration_but_blocked_reads_observe_shutdown() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let control = &server.state.config.control;
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        let waker = handoff_waker::on_clone(1, || panic!("registered on a ready download"));
+        let mut cx = Context::from_waker(&waker);
+        for peer in [None, Some(&sender)] {
+            let mut ready = std::pin::pin!(download_step(control, peer, std::future::ready(42)));
+            assert_eq!(ready.as_mut().poll(&mut cx), Poll::Ready(Some(42)));
+        }
+
+        // This shutdown happens after the initial check but before the
+        // first poll of the notification. No other wake is forthcoming.
+        let read = std::future::poll_fn(|_| {
+            control.closing.store(1, Ordering::Release);
+            control.shutdown.notify_waiters();
+            Poll::<usize>::Pending
+        });
+        let mut blocked = std::pin::pin!(download_step(control, Some(&sender), read));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert_eq!(blocked.as_mut().poll(&mut cx), Poll::Ready(None));
+    }
+
+    #[tokio::test]
+    async fn reader_drop_wakes_a_pending_download_and_cancels_before_another_poll() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let control = &server.state.config.control;
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let mut first = true;
+        let read = std::future::poll_fn(|_| {
+            assert!(std::mem::take(&mut first), "polled read after disconnect");
+            Poll::<usize>::Pending
+        });
+        let mut blocked = std::pin::pin!(download_step(control, Some(&sender), read));
+        #[derive(Default)]
+        struct Wakes(AtomicUsize);
+        impl std::task::Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let wakes = Arc::new(Wakes::default());
+        let waker = std::task::Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(blocked.as_mut().poll(&mut cx).is_pending());
+        drop(receiver);
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
+        assert_eq!(blocked.as_mut().poll(&mut cx), Poll::Ready(None));
     }
 
     #[tokio::test(start_paused = true)]

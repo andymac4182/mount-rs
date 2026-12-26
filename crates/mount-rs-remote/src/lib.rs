@@ -8,6 +8,7 @@ use reqwest::{
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
 };
 use std::{
+    borrow::Cow,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -195,6 +196,38 @@ async fn receive(mut response: reqwest::Response) -> Result<ReplyBody> {
     }
     Err(unknown())
 }
+// The session path header deliberately accepts only unreserved bytes and
+// slashes. Keep ordinary paths to one copy. A precise size also lets the
+// header retain the String allocation without excess capacity.
+fn file_path_header(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-._~".contains(&b);
+    let Some(first) = path.bytes().position(|b| !plain(b)) else {
+        return path.to_owned();
+    };
+    // All preceding bytes are ASCII, so this is a UTF-8 boundary.
+    let (prefix, rest) = path.split_at(first);
+    let escapes = rest.bytes().filter(|&b| !plain(b)).count();
+    let mut encoded = String::with_capacity(path.len() + 2 * escapes);
+    encoded.push_str(prefix);
+    for b in rest.bytes() {
+        if plain(b) {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push('%');
+            encoded.push(char::from(HEX[usize::from(b >> 4)]));
+            encoded.push(char::from(HEX[usize::from(b & 15)]));
+        }
+    }
+    encoded
+}
+
+fn file_body(bytes: Cow<'_, [u8]>) -> reqwest::Body {
+    // An owned slice can have arbitrarily large spare capacity. Bound the
+    // allocation retained by an in-flight request to the actual payload.
+    bytes.into_owned().into_boxed_slice().into_vec().into()
+}
+
 struct PendingRequest<'a> {
     uncertain: &'a AtomicBool,
     completed: bool,
@@ -457,9 +490,7 @@ impl RemoteSession {
     }
     /// Opt-in experimental positional-read transport; requires server support.
     pub async fn enable_header_reads(&self) -> Result<()> {
-        let reply = self
-            .control_bytes(&serde_json::json!({"operation":"capabilities"}))
-            .await?;
+        let reply = self.control_bytes(&driver::Control::Capabilities).await?;
         let value: serde_json::Value =
             serde_json::from_slice(&reply).map_err(|_| self.protocol_error())?;
         if value
@@ -496,7 +527,7 @@ impl RemoteSession {
     pub async fn control(&self, operation: &serde_json::Value) -> Result<Vec<u8>> {
         self.control_bytes(operation).await.map(ReplyBody::into_vec)
     }
-    async fn control_bytes(&self, operation: &serde_json::Value) -> Result<ReplyBody> {
+    async fn control_bytes(&self, operation: &impl serde::Serialize) -> Result<ReplyBody> {
         self.admitted()?;
         let bytes = serde_json::to_vec(operation).map_err(|_| invalid())?;
         if bytes.len() > 8192 {
@@ -543,38 +574,34 @@ impl RemoteSession {
     /// owner does not offer that, or the bytes do not fit in one request, and
     /// nothing was sent: the caller writes through a handle instead.
     pub async fn write_file(&self, path: &str, bytes: &[u8]) -> Result<bool> {
-        if !self.whole_file_writes.load(Ordering::Relaxed) || bytes.len() > self.max_io_bytes() {
+        if !self.can_write_file(bytes.len()) {
             return Ok(false);
         }
+        self.put_file(path, Cow::Borrowed(bytes)).await?;
+        Ok(true)
+    }
+    fn can_write_file(&self, len: usize) -> bool {
+        self.whole_file_writes.load(Ordering::Relaxed) && len <= self.max_io_bytes()
+    }
+    async fn put_file(&self, path: &str, bytes: Cow<'_, [u8]>) -> Result<()> {
         self.admitted()?;
-        // Percent-encode everything a header value or a decoder could trip on.
-        let mut encoded = String::with_capacity(path.len());
-        for byte in path.bytes() {
-            if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-                encoded.push(char::from(byte));
-            } else {
-                encoded.push_str(&format!("%{byte:02X}"));
-            }
-        }
         let request = self
             .client
             .put(self.handles.clone())
             .header("x-mount-session", self.token.clone())
-            .header("x-mount-write-file", encoded)
-            .body(bytes.to_vec());
+            .header("x-mount-write-file", file_path_header(path))
+            .body(file_body(bytes));
         let reply = self.send(request, &[204]).await?;
         if !reply.is_empty() {
             return Err(self.protocol_error());
         }
-        Ok(true)
+        Ok(())
     }
     pub(crate) fn max_io_bytes(&self) -> usize {
         self.max_io_bytes.load(Ordering::Relaxed)
     }
     pub async fn capabilities(&self) -> Result<(Capabilities, bool)> {
-        let bytes = self
-            .control_bytes(&serde_json::json!({"operation":"capabilities"}))
-            .await?;
+        let bytes = self.control_bytes(&driver::Control::Capabilities).await?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| self.protocol_error())?;
         let max_io_bytes = value
@@ -661,6 +688,40 @@ fn error_code(value: &str) -> Option<ErrorCode> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn whole_file_header_preserves_escaping_for_every_ascii_byte_and_utf8() {
+        use std::fmt::Write;
+        let ascii: String = (0..=127u8).map(char::from).collect();
+        for path in ["", "/Ab1-._~/plain", "/a b%é\\\"\n", "🦀/文件", &ascii] {
+            let mut previous = String::new();
+            for b in path.bytes() {
+                if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+                    previous.push(char::from(b));
+                } else {
+                    write!(&mut previous, "%{b:02X}").unwrap();
+                }
+            }
+            assert_eq!(file_path_header(path), previous);
+        }
+    }
+
+    #[test]
+    fn exact_owned_file_body_reuses_the_supplied_allocation() {
+        let data = vec![0x75; MAX_IO];
+        let address = data.as_ptr();
+        let body = file_body(Cow::Owned(data));
+        let payload = body.as_bytes().unwrap();
+        assert_eq!(payload.as_ptr(), address);
+        assert_eq!(payload.len(), MAX_IO);
+        let mut oversized = Vec::with_capacity(MAX_IO * 4);
+        oversized.extend_from_slice(b"abc");
+        let body = file_body(Cow::Owned(oversized));
+        assert_eq!(body.as_bytes().unwrap(), b"abc");
+        let data = b"def".to_vec();
+        let body = file_body(Cow::Borrowed(&data));
+        assert_eq!(body.as_bytes().unwrap(), data);
+    }
+
     async fn read_request(stream: &mut tokio::net::TcpStream) {
         use tokio::io::AsyncReadExt;
         tokio::time::timeout(Duration::from_secs(2), async {

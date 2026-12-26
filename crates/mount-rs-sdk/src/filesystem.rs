@@ -35,6 +35,7 @@ pub enum FilesystemKind {
 }
 
 /// A Rust SDK filesystem and its provider cleanup lifecycle.
+#[derive(Clone)]
 pub struct Filesystem {
     inner: FilesystemInner,
 }
@@ -49,12 +50,15 @@ pub trait BlockStoreDecorator: Send + Sync {
     ) -> Result<Arc<dyn BlockStore>>;
 }
 
+// Session path operations and opens request a driver repeatedly. Allocate
+// its shared wrapper once per filesystem and reuse it across those calls.
+#[derive(Clone)]
 enum FilesystemInner {
-    Memory(MemoryFs),
-    Host(HostFs),
-    Sqlite(SqliteFs),
+    Memory(Arc<MemoryFs>),
+    Host(Arc<HostFs>),
+    Sqlite(Arc<SqliteFs>),
     Split(
-        ChunkedFs<ErasedMetadataStore, ErasedBlockStore>,
+        Arc<ChunkedFs<ErasedMetadataStore, ErasedBlockStore>>,
         StorageResources,
     ),
 }
@@ -63,21 +67,21 @@ impl Filesystem {
     /// Construct a volatile in-memory filesystem.
     pub fn memory(options: MemoryOptions) -> Self {
         Self {
-            inner: FilesystemInner::Memory(MemoryFs::new(options)),
+            inner: FilesystemInner::Memory(Arc::new(MemoryFs::new(options))),
         }
     }
 
     /// Construct a host-backed filesystem rooted at `root`.
     pub fn host(root: impl AsRef<Path>, options: HostFsOptions) -> Self {
         Self {
-            inner: FilesystemInner::Host(HostFs::with_options(root, options)),
+            inner: FilesystemInner::Host(Arc::new(HostFs::with_options(root, options))),
         }
     }
 
     /// Open a durable SQLite-backed filesystem.
     pub async fn sqlite(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
-            inner: FilesystemInner::Sqlite(open_sqlite(path).await?),
+            inner: FilesystemInner::Sqlite(Arc::new(open_sqlite(path).await?)),
         })
     }
 
@@ -88,7 +92,7 @@ impl Filesystem {
     ) -> Result<Self> {
         let store = mount_rs_sqlite::SqliteStore::open_with_pool(path, pool)?;
         Ok(Self {
-            inner: FilesystemInner::Sqlite(SqliteFs::open(store).await?),
+            inner: FilesystemInner::Sqlite(Arc::new(SqliteFs::open(store).await?)),
         })
     }
 
@@ -280,7 +284,7 @@ impl Filesystem {
                     return Err(error);
                 }
                 Ok(Self {
-                    inner: FilesystemInner::Split(driver, resources),
+                    inner: FilesystemInner::Split(Arc::new(driver), resources),
                 })
             }
             Err(error) => {
@@ -499,10 +503,10 @@ impl Filesystem {
     /// shut down.
     pub fn driver(&self) -> Arc<dyn FsDriver> {
         match &self.inner {
-            FilesystemInner::Memory(driver) => Arc::new(driver.clone()),
-            FilesystemInner::Host(driver) => Arc::new(driver.clone()),
-            FilesystemInner::Sqlite(driver) => Arc::new(driver.clone()),
-            FilesystemInner::Split(driver, _) => Arc::new(driver.clone()),
+            FilesystemInner::Memory(driver) => driver.clone(),
+            FilesystemInner::Host(driver) => driver.clone(),
+            FilesystemInner::Sqlite(driver) => driver.clone(),
+            FilesystemInner::Split(driver, _) => driver.clone(),
         }
     }
 
@@ -687,20 +691,6 @@ fn validate_concurrent_split_options(options: &SplitOptions) -> Result<()> {
     Ok(())
 }
 
-impl Clone for Filesystem {
-    fn clone(&self) -> Self {
-        let inner = match &self.inner {
-            FilesystemInner::Memory(driver) => FilesystemInner::Memory(driver.clone()),
-            FilesystemInner::Host(driver) => FilesystemInner::Host(driver.clone()),
-            FilesystemInner::Sqlite(driver) => FilesystemInner::Sqlite(driver.clone()),
-            FilesystemInner::Split(driver, resources) => {
-                FilesystemInner::Split(driver.clone(), resources.clone())
-            }
-        };
-        Self { inner }
-    }
-}
-
 /// Owner-serving policies applied by the `split_with_*` runtime constructors.
 struct RuntimeSetup {
     runtime: SplitRuntimeOptions,
@@ -744,6 +734,27 @@ impl RuntimeSetup {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn driver_access_reuses_storage_across_filesystem_clones() {
+        let split = Filesystem::split(SplitOptions::memory("sdk-driver-share", 4096))
+            .await
+            .unwrap();
+        for fs in [Filesystem::memory(MemoryOptions::default()), split] {
+            let other = fs.clone();
+            let driver = fs.driver();
+            assert!(Arc::ptr_eq(&driver, &fs.driver()));
+            assert!(Arc::ptr_eq(&driver, &other.driver()));
+            let weak = Arc::downgrade(&driver);
+            driver.write_file("/one", b"abc").await.unwrap();
+            drop(driver);
+            drop(other);
+            assert_eq!(fs.driver().stat("/one").await.unwrap().size, 3);
+            fs.shutdown().await.unwrap();
+            drop(fs);
+            assert!(weak.upgrade().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn inode_options_reject_incompatible_modes_before_opening_storage() {

@@ -406,13 +406,34 @@ impl SessionHandles {
         }
         let (data, eof) = prefix?;
         let data_base64 = inline::encode(&data).map_err(|_| error("EIO"))?;
-        if eof {
-            encode(OpenReadResult::Complete(data_base64))
+        let result = if eof {
+            OpenReadResult::Complete(data_base64)
         } else {
-            encode(OpenReadResult::More {
+            OpenReadResult::More {
                 handle: std::num::NonZeroU64::new(id).ok_or_else(|| error("EIO"))?,
                 data_base64,
-            })
+            }
+        };
+        Ok(open_read_value(result))
+    }
+}
+
+// Converting a serializable string through to_value copies it. Move the
+// encoded prefix into the response, retaining the protocol's exact shape.
+fn open_read_value(result: OpenReadResult) -> Value {
+    match result {
+        OpenReadResult::Complete(data) => {
+            let mut value = Value::Object(Default::default());
+            value["complete"] = Value::String(data);
+            value
+        }
+        OpenReadResult::More {
+            handle,
+            data_base64,
+        } => {
+            let mut value = serde_json::json!({"more":{"handle":handle}});
+            value["more"]["data_base64"] = Value::String(data_base64);
+            value
         }
     }
 }
@@ -1227,6 +1248,34 @@ fn validate_guarded_mutation(request: &mount_rs_core::GuardedMutation) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn open_read_preserves_the_wire_format_and_prefix_allocation() {
+        for complete in [true, false] {
+            let encoded = inline::encode(&[0xfb; inline::MAX_BYTES]).unwrap();
+            let ptr = encoded.as_ptr();
+            let result = if complete {
+                OpenReadResult::Complete(encoded)
+            } else {
+                OpenReadResult::More {
+                    handle: std::num::NonZeroU64::new(u64::MAX).unwrap(),
+                    data_base64: encoded,
+                }
+            };
+            let expected = encode(&result).unwrap();
+            let value = open_read_value(result);
+            assert_eq!(
+                serde_json::to_vec(&value).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            let prefix = if complete {
+                &value["complete"]
+            } else {
+                &value["more"]["data_base64"]
+            };
+            assert_eq!(prefix.as_str().unwrap().as_ptr(), ptr);
+        }
+    }
+
     struct CountedHandle(Arc<AtomicUsize>);
     #[async_trait::async_trait]
     impl FileHandle for CountedHandle {
