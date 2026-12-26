@@ -364,6 +364,7 @@ impl Connection {
             stats: ConnectionStats::default(),
             version,
         };
+        this.streams.shared_stream_credit = this.config.shared_stream_credit;
         if path_validated {
             this.on_path_validated();
         }
@@ -1549,6 +1550,9 @@ impl Connection {
             };
             let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
             self.path.rtt.update(ack_delay, rtt);
+            if self.streams.shared_stream_credit {
+                self.streams.update_loan_limit(self.path.rtt.min());
+            }
             if self.path.first_packet_after_rtt_sample.is_none() {
                 self.path.first_packet_after_rtt_sample =
                     Some((space, self.spaces[space].next_packet_number));
