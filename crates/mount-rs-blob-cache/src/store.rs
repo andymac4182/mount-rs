@@ -56,6 +56,50 @@ struct Maintenance {
     bytes: Arc<[u8]>,
     _reservation: Arc<PendingReservation>,
 }
+// All in-flight placements share this immutable context. Each task owns
+// its Maintenance until both PUTs and the local advertisement finish.
+struct Placer {
+    discovery: Arc<dyn Discovery>,
+    transport: Arc<dyn PeerTransport>,
+    local: PeerId,
+}
+
+impl Placer {
+    fn targets(candidates: Vec<PeerId>, local: &PeerId) -> [Option<PeerId>; 2] {
+        // Preserve the first two distinct non-local peers even when a
+        // custom discovery returns duplicates or more than two choices.
+        let mut peers = candidates.into_iter().filter(|peer| peer != local);
+        let first = peers.next();
+        let second = peers.find(|peer| Some(peer) != first.as_ref());
+        [first, second]
+    }
+
+    async fn put(&self, item: &Maintenance, target: Option<PeerId>) {
+        if let Some(peer) = target
+            && self
+                .transport
+                .put_shared(&peer, &item.scope, &item.id, item.bytes.clone())
+                .await
+                .is_ok()
+        {
+            let _ = self
+                .discovery
+                .advertise_placement(&item.scope, &item.id, &peer)
+                .await;
+        }
+    }
+
+    async fn place(&self, item: &Maintenance) {
+        let [first, second] =
+            Self::targets(self.discovery.placement(&item.scope, &item.id), &self.local);
+        let _ = tokio::join!(
+            self.put(item, first),
+            self.put(item, second),
+            self.discovery
+                .advertise_placement(&item.scope, &item.id, &self.local)
+        );
+    }
+}
 type Advertisement = (Arc<CacheScope>, BlockId);
 /// Bounded placement workers and miss budget shared by all server drives.
 pub struct DistributedRuntime {
@@ -99,9 +143,11 @@ impl DistributedRuntime {
             mpsc::channel::<Advertisement>(config.maintenance_capacity);
         let advertisement_period = discovery.advertisement_refresh_interval();
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        let d = discovery.clone();
-        let t = transport.clone();
-        let p = local.clone();
+        let placer = Arc::new(Placer {
+            discovery: discovery.clone(),
+            transport: transport.clone(),
+            local: local.clone(),
+        });
         let deadline = config.deadline;
         let placement_concurrency = config.placement_concurrency;
         let heartbeat_period = discovery
@@ -109,6 +155,8 @@ impl DistributedRuntime {
             .max(Duration::from_millis(100));
         let worker = tokio::spawn(async move {
             let mut placements = tokio::task::JoinSet::new();
+            let d = &placer.discovery;
+            let p = &placer.local;
             let batch_size = d.advertisement_batch_size().clamp(1, hints.max_capacity());
             let mut pending = Vec::with_capacity(batch_size);
             let mut heartbeat = tokio::time::interval(heartbeat_period);
@@ -119,36 +167,19 @@ impl DistributedRuntime {
                     _=placements.join_next(), if !placements.is_empty()=>{}
                     item=receiver.recv(), if placements.len()<placement_concurrency=>{
                         let Some(item)=item else {break};
-                        let d=d.clone(); let t=t.clone(); let p=p.clone();
+                        let placer = placer.clone();
                         placements.spawn(async move {
-                            let _=timeout(deadline,async {
-                                let targets=distributed::unique(d.placement(&item.scope,&item.id),&p,2);
-                                let put=|target: PeerId| {
-                                    let d=d.clone(); let t=t.clone(); let scope=item.scope.clone();
-                                    let id=item.id.clone(); let bytes=item.bytes.clone();
-                                    async move {
-                                        if t.put_shared(&target,&scope,&id,bytes).await.is_ok() {
-                                            let _=d.advertise(&scope,&id,&target).await;
-                                        }
-                                    }
-                                };
-                                let mut targets=targets.into_iter();
-                                let first_target=targets.next(); let second_target=targets.next();
-                                let first=async {if let Some(target)=first_target{put(target).await;}};
-                                let second=async {if let Some(target)=second_target{put(target).await;}};
-                                let _=tokio::join!(first,second,d.advertise(&item.scope,&item.id,&p));
-                            }).await;
-                            drop(item);
+                            let _ = timeout(deadline, placer.place(&item)).await;
                         });
                     }
                     // recv_many waits only for the first hint, then takes ready
                     // hints in FIFO order. Revisit heartbeat and stop every batch.
                     n = hints.recv_many(&mut pending, batch_size) => {
                         if n == 0 { break; }
-                        let _ = timeout(deadline, d.advertise_batch(&pending, &p)).await;
+                        let _ = timeout(deadline, d.advertise_batch(&pending, p)).await;
                         pending.clear();
                     }
-                    _=heartbeat.tick()=>{let _=timeout(deadline,d.heartbeat(&p)).await;}
+                    _=heartbeat.tick()=>{let _=timeout(deadline,d.heartbeat(p)).await;}
                 }
             }
         });
@@ -1371,6 +1402,177 @@ mod tests {
         .await
         .unwrap();
     }
+    // Keep the replica acknowledgment separate from the local placement.
+    // The first block in the burst fails on every remote peer.
+    #[derive(Default)]
+    struct ReplicaLog(Mutex<BTreeSet<(PeerId, BlockId)>>);
+
+    #[async_trait]
+    impl PeerTransport for ReplicaLog {
+        async fn get(&self, _: &PeerId, _: &CacheScope, _: &BlockId) -> Result<Option<Vec<u8>>> {
+            unreachable!("the fixture only writes blocks")
+        }
+
+        async fn put(
+            &self,
+            peer: &PeerId,
+            _: &CacheScope,
+            id: &BlockId,
+            bytes: &[u8],
+        ) -> Result<()> {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            if bytes == [0] {
+                return Err(error());
+            }
+            assert!(self.0.lock().unwrap().insert((peer.clone(), id.clone())));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn redis_placements_from_flush_only_advertise_completed_replicas() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Instant, sleep_until, timeout_at};
+
+        fn frame(key: &str, peer: &PeerId) -> Vec<u8> {
+            format!(
+                "*5\r\n$3\r\nSET\r\n${}\r\n{key}\r\n${}\r\n{}\r\n$2\r\nPX\r\n$5\r\n30000\r\n",
+                key.len(),
+                peer.0.len(),
+                peer.0
+            )
+            .into_bytes()
+        }
+
+        timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = PeerId("here".into());
+            let d = RedisDiscovery::new(
+                RedisConfig {
+                    address: listener.local_addr().unwrap().to_string(),
+                    username: None,
+                    password: None,
+                    namespace: "dir".into(),
+                    ttl: Duration::from_secs(30),
+                    deadline: Duration::from_secs(2),
+                    max_reply_bytes: 1024,
+                    tls: None,
+                },
+                vec![local.clone(), PeerId("east".into()), PeerId("west".into())],
+                3,
+                DiscoveryMode::Directory,
+            )
+            .unwrap();
+            let peers = Arc::new(ReplicaLog::default());
+            let runtime = DistributedRuntime::new(
+                d.clone(),
+                peers.clone(),
+                local.clone(),
+                DistributedConfig::default(),
+            )
+            .unwrap();
+            let (_dir, cache, mut store) = fixture(Backing::new());
+            Arc::get_mut(&mut store).unwrap().distributed = Some(runtime.clone());
+            store.prepare_concurrent_backing().await.unwrap();
+            let scope = store.current().unwrap();
+            let (mut redis, _) = listener.accept().await.unwrap();
+            redis.set_nodelay(true).unwrap();
+            let heartbeat = frame(
+                &format!("dir:node:{}", digest(&[local.0.as_bytes()])),
+                &local,
+            );
+            let mut seen = vec![0; heartbeat.len()];
+            redis.read_exact(&mut seen).await.unwrap();
+            assert_eq!(seen, heartbeat);
+            redis.write_all(b"+OK\r\n").await.unwrap();
+
+            for blocks in [1_u8, 16] {
+                let mut expected = BTreeMap::new();
+                for index in 0..blocks {
+                    let value = if blocks == 1 { 255 } else { index };
+                    let id = store.put(&[value]).await.unwrap();
+                    let wire = |p: &PeerId| {
+                        frame(
+                            &format!(
+                                "dir:blob:{}:{}:{}",
+                                scope.digest(),
+                                digest(&[id.0.as_bytes()]),
+                                digest(&[p.0.as_bytes()])
+                            ),
+                            p,
+                        )
+                    };
+                    expected.insert(wire(&local), None);
+                    for p in d.placement(&scope, &id) {
+                        if p != local && value != 0 {
+                            expected.insert(wire(&p), Some((p, id.clone())));
+                        }
+                    }
+                }
+                let commands = expected.len();
+                let size = expected.first_key_value().unwrap().0.len();
+                let mut buffer = vec![0; commands * size];
+                let mut received = 0;
+                let mut replied = 0;
+                let mut groups = Vec::new();
+                assert!(peers.0.lock().unwrap().is_empty());
+                // Only the normal flush and worker drive the Redis owner.
+                let started = Instant::now();
+                store.flush().await.unwrap();
+                while replied < commands {
+                    let end = (replied + 1) * size;
+                    redis.read_exact(&mut buffer[received..end]).await.unwrap();
+                    received = end;
+                    // Simulate one 3 ms reply wait, counting all complete
+                    // SETs that arrive without an acknowledgment.
+                    let due = Instant::now() + Duration::from_millis(3);
+                    while received < buffer.len() {
+                        let Ok(n) = timeout_at(due, redis.read(&mut buffer[received..])).await
+                        else {
+                            break;
+                        };
+                        let n = n.unwrap();
+                        assert!(n > 0);
+                        received += n;
+                    }
+                    let complete = received / size;
+                    for wire in buffer[replied * size..complete * size].chunks_exact(size) {
+                        if let Some(replica) =
+                            expected.remove(wire).expect("unexpected or repeated hint")
+                        {
+                            assert!(peers.0.lock().unwrap().remove(&replica));
+                        }
+                    }
+                    let n = complete - replied;
+                    assert!((1..=12).contains(&n));
+                    groups.push(n);
+                    sleep_until(due).await;
+                    redis.write_all(&b"+OK\r\n".repeat(n)).await.unwrap();
+                    replied = complete;
+                }
+                eprintln!(
+                    "flush blocks={blocks} SETs={commands} groups={groups:?} elapsed={:?}",
+                    started.elapsed()
+                );
+                assert!(expected.is_empty());
+                assert!(peers.0.lock().unwrap().is_empty());
+
+                // An extra advertisement for a failed PUT would arrive
+                // instead of the independently submitted heartbeat.
+                let (answer, ()) = tokio::join!(d.heartbeat(&local), async {
+                    redis.read_exact(&mut seen).await.unwrap();
+                    assert_eq!(seen, heartbeat);
+                    redis.write_all(b"+OK\r\n").await.unwrap();
+                });
+                answer.unwrap();
+            }
+            runtime.shutdown().await;
+            cache.shutdown().await;
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn hundred_simultaneous_cold_reads_coalesce_to_one_backing_get() {
         let backing = Backing::new();
@@ -1586,6 +1788,25 @@ mod tests {
         );
         drop(held);
     }
+    #[test]
+    fn two_placement_targets_preserve_discovery_order_and_skip_duplicates() {
+        let local = PeerId("here".into());
+        for length in 0..=5 {
+            for mut n in 0..4_usize.pow(length) {
+                let candidates = (0..length)
+                    .map(|_| {
+                        let peer = PeerId(["here", "a", "b", "c"][n % 4].into());
+                        n /= 4;
+                        peer
+                    })
+                    .collect::<Vec<_>>();
+                let expected = distributed::unique(candidates.clone(), &local, 2);
+                let targets = Placer::targets(candidates, &local);
+                assert!(targets.into_iter().flatten().eq(expected));
+            }
+        }
+    }
+
     struct OrderedPeers;
     #[async_trait]
     impl Discovery for OrderedPeers {

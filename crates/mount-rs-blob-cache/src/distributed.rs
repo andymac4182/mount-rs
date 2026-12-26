@@ -28,12 +28,21 @@ pub trait Discovery: Send + Sync {
     async fn locate(&self, scope: &CacheScope, id: &BlockId) -> Result<Vec<PeerId>>;
     fn placement(&self, scope: &CacheScope, id: &BlockId) -> Vec<PeerId>;
     async fn advertise(&self, scope: &CacheScope, id: &BlockId, peer: &PeerId) -> Result<()>;
+    /// Best-effort placement only. Redis can group these once each peer PUT
+    /// has succeeded. Direct advertisements keep independent outcomes.
+    fn advertise_placement<'a>(
+        &'a self,
+        scope: &'a CacheScope,
+        id: &'a BlockId,
+        peer: &'a PeerId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        self.advertise(scope, id, peer)
+    }
     /// Maximum number of already queued local hints to refresh together.
     fn advertisement_batch_size(&self) -> usize {
         1
     }
-    /// Only best-effort local refreshes share a deadline and failure.
-    /// Placement advertisements still follow their individual peer writes.
+    /// One caller can also group a batch of ready local refreshes.
     async fn advertise_batch(
         &self,
         hints: &[(Arc<CacheScope>, BlockId)],
@@ -276,12 +285,16 @@ fn hint_key(scope: &CacheScope, id: &BlockId) -> HintKey {
 enum Request {
     Command(Vec<String>),
     Lookup(String),
+    Placement {
+        key: Box<HintKey>,
+        peer_index: usize,
+    },
     Hints {
         keys: Box<[HintKey]>,
         peer_index: usize,
     },
 }
-/// A single caller owns every reply in an exchange.
+/// A single caller waits on each exchange.
 struct Exchange {
     request: Request,
     /// When the caller stops waiting, counted from when it asked.
@@ -477,8 +490,54 @@ async fn lookup_pipeline(
     Some(stream)
 }
 
-/// One stream owner, preserving FIFO. Any non-lookup is a barrier. Never
-/// pipeline unrelated writes or replay one after a failed exchange.
+/// Only maintenance hints can share this exchange. A failed batch is
+/// discarded, never retried. The caller keeps any following barrier.
+async fn placement_pipeline(
+    config: &RedisConfig,
+    stream: Option<Connection>,
+    peers: &[PeerId],
+    writes: &mut VecDeque<Exchange>,
+    bytes: &mut Vec<u8>,
+) -> Option<Connection> {
+    let keep_live = |writes: &mut VecDeque<Exchange>| {
+        let now = Instant::now();
+        writes.retain(|job| !job.reply.is_closed() && job.deadline > now);
+    };
+    keep_live(writes);
+    let Some(deadline) = writes.iter().map(|job| job.deadline).min() else {
+        return stream;
+    };
+    let mut stream = match stream {
+        Some(stream) => stream,
+        None => {
+            let stream = tokio::select! {
+                biased;
+                _ = abandoned(writes) => return None,
+                result = timeout_at(deadline, connect(config)) => result.ok()?.ok()?,
+            };
+            // A dial may outlive one placement while the others still need it.
+            keep_live(writes);
+            if writes.is_empty() {
+                return Some(stream);
+            }
+            stream
+        }
+    };
+    encode_placements(bytes, config, writes, peers).ok()?;
+    let count = writes.len();
+    tokio::select! {
+        biased;
+        _ = abandoned(writes) => return None,
+        result = timeout_at(deadline, send_hints(&mut stream, bytes, count, config, deadline)) => result.ok()?.ok()?,
+    }
+    for job in writes.drain(..) {
+        let _ = job.reply.send(Ok(Reply::Acknowledged));
+    }
+    Some(stream)
+}
+
+/// One stream owner, preserving FIFO. Only adjacent reads or adjacent
+/// best-effort placements may overlap. Never replay a failed write.
 async fn own_connection(
     config: Arc<RedisConfig>,
     fallback: Arc<FixedDiscovery>,
@@ -489,13 +548,20 @@ async fn own_connection(
     let mut kept: Option<Connection> = None;
     let mut hint_bytes = Vec::new();
     let mut pending = VecDeque::new();
+    // The next job of a different kind starts a fresh window, even if we
+    // discovered it while draining ready jobs of the previous kind.
+    let mut barrier: Option<Exchange> = None;
     loop {
         let job = if let Some(job) = pending.pop_front() {
-            // A barrier or a read from an interrupted batch. Always handle
-            // it individually before taking anything else from the queue.
+            // Serve any remaining reads from an interrupted batch
+            // individually before the following barrier.
             job
         } else {
-            let Some(first) = jobs.recv().await else {
+            let first = if let Some(first) = barrier.take() {
+                first
+            } else if let Some(first) = jobs.recv().await {
+                first
+            } else {
                 break;
             };
             if first.reply.is_closed() || first.deadline <= Instant::now() {
@@ -507,7 +573,6 @@ async fn own_connection(
                 && let Some(stream) = kept.take()
             {
                 pending.push_back(first);
-                let mut barrier = None;
                 for _ in 1..window {
                     let Ok(next) = jobs.try_recv() else { break };
                     if !matches!(next.request, Request::Lookup(_)) {
@@ -521,11 +586,36 @@ async fn own_connection(
                 } else {
                     Some(stream)
                 };
-                pending.extend(barrier);
                 continue;
             }
             first
         };
+        if matches!(job.request, Request::Placement { .. }) && !jobs.is_empty() {
+            debug_assert!(pending.is_empty() && barrier.is_none());
+            for _ in 1..REDIS_HINT_BATCH {
+                let Ok(next) = jobs.try_recv() else { break };
+                if !matches!(next.request, Request::Placement { .. }) {
+                    barrier = Some(next);
+                    break;
+                }
+                pending.push_back(next);
+            }
+            // Do not allocate a ready queue or wait for a batch when the
+            // next job is a barrier. Send one ready placement immediately.
+            if !pending.is_empty() {
+                pending.push_front(job);
+                kept = placement_pipeline(
+                    &config,
+                    kept.take(),
+                    &directory.fallback.peers,
+                    &mut pending,
+                    &mut hint_bytes,
+                )
+                .await;
+                pending.clear();
+                continue;
+            }
+        }
         let Exchange {
             request,
             deadline,
@@ -619,40 +709,58 @@ async fn exchange(
             directory_reply(&mut stream, config.max_reply_bytes, directory).await?
         }
         Request::Hints { keys, peer_index } => {
-            // Only plain SET PX is sent here. Every reply must be exactly +OK.
-            const OK: &[u8] = b"+OK\r\n";
-            if config.max_reply_bytes < OK.len() {
-                return Err(error());
-            }
             let peer = &directory.fallback.peers[*peer_index];
             encode_hints(hint_bytes, config, keys, peer)?;
-            if Instant::now() >= deadline {
-                return Err(error());
-            }
-            stream.write_all(hint_bytes).await.map_err(|_| error())?;
-            stream.flush().await.map_err(|_| error())?;
-            let mut replies = [0; REDIS_HINT_BATCH * OK.len()];
-            let end = keys.len() * OK.len();
-            let mut offset = 0;
-            while offset < end {
-                let n = stream
-                    .read(&mut replies[offset..end])
-                    .await
-                    .map_err(|_| error())?;
-                if n == 0
-                    || replies[offset..offset + n]
-                        .iter()
-                        .enumerate()
-                        .any(|(i, &byte)| byte != OK[(offset + i) % OK.len()])
-                {
-                    return Err(error());
-                }
-                offset += n;
-            }
+            send_hints(&mut stream, hint_bytes, keys.len(), config, deadline).await?;
+            Reply::Acknowledged
+        }
+        Request::Placement { key, peer_index } => {
+            let peer = &directory.fallback.peers[*peer_index];
+            encode_hints(hint_bytes, config, std::slice::from_ref(key.as_ref()), peer)?;
+            send_hints(&mut stream, hint_bytes, 1, config, deadline).await?;
             Reply::Acknowledged
         }
     };
     Ok((response, stream))
+}
+
+async fn send_hints(
+    stream: &mut Connection,
+    bytes: &[u8],
+    count: usize,
+    config: &RedisConfig,
+    deadline: Instant,
+) -> Result<()> {
+    debug_assert!((1..=REDIS_HINT_BATCH).contains(&count));
+    // Only plain SET PX is sent here. Every reply must be exactly +OK.
+    const OK: &[u8] = b"+OK\r\n";
+    if config.max_reply_bytes < OK.len() {
+        return Err(error());
+    }
+    if Instant::now() >= deadline {
+        return Err(error());
+    }
+    stream.write_all(bytes).await.map_err(|_| error())?;
+    stream.flush().await.map_err(|_| error())?;
+    let mut replies = [0; REDIS_HINT_BATCH * OK.len()];
+    let end = count * OK.len();
+    let mut offset = 0;
+    while offset < end {
+        let n = stream
+            .read(&mut replies[offset..end])
+            .await
+            .map_err(|_| error())?;
+        if n == 0
+            || replies[offset..offset + n]
+                .iter()
+                .enumerate()
+                .any(|(i, &byte)| byte != OK[(offset + i) % OK.len()])
+        {
+            return Err(error());
+        }
+        offset += n;
+    }
+    Ok(())
 }
 impl RedisDiscovery {
     pub fn new(
@@ -821,6 +929,30 @@ impl Discovery for RedisDiscovery {
         .await?;
         Ok(())
     }
+    fn advertise_placement<'a>(
+        &'a self,
+        scope: &'a CacheScope,
+        id: &'a BlockId,
+        peer: &'a PeerId,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let peer_index = self
+                .fallback
+                .peers
+                .binary_search(peer)
+                .map_err(|_| error())?;
+            let deadline = Instant::now() + self.config.deadline;
+            self.request(
+                Request::Placement {
+                    key: Box::new(hint_key(scope, id)),
+                    peer_index,
+                },
+                deadline,
+            )
+            .await?;
+            Ok(())
+        })
+    }
     fn advertisement_batch_size(&self) -> usize {
         REDIS_HINT_BATCH
     }
@@ -857,22 +989,46 @@ impl Discovery for RedisDiscovery {
         Ok(())
     }
 }
-fn encode_hints(
-    bytes: &mut Vec<u8>,
-    config: &RedisConfig,
-    keys: &[HintKey],
-    peer: &PeerId,
-) -> Result<()> {
-    use std::io::Write;
-    let ((scope, block), rest) = keys.split_first().ok_or_else(error)?;
-    let namespace = &config.namespace;
-    let peer = &peer.0;
-    let key_len = namespace.len() + ":blob:".len() + 3 * 64 + 2;
-    let ttl = config.ttl.as_millis();
+
+// Only the 129-byte scope and block pair varies for this peer in a batch.
+// Keep offsets into this batch's own buffer, never a cache across calls.
+struct HintTemplate {
+    prefix: std::ops::Range<usize>,
+    suffix: std::ops::Range<usize>,
+}
+
+impl HintTemplate {
+    fn append(&self, bytes: &mut Vec<u8>, (scope, block): &HintKey) -> Result<()> {
+        use std::io::Write;
+        bytes.extend_from_within(self.prefix.clone());
+        write!(bytes, "{scope:x}:{block:x}").map_err(|_| error())?;
+        bytes.extend_from_within(self.suffix.clone());
+        Ok(())
+    }
+}
+
+fn hint_key_len(config: &RedisConfig) -> usize {
+    config.namespace.len() + ":blob:".len() + 3 * 64 + 2
+}
+
+fn hint_bound(config: &RedisConfig, peer: &PeerId) -> usize {
     // SET + PX, RESP framing, two four-digit bulk lengths and up to eight
     // TTL digits add at most 53 bytes to the key and peer per command.
-    bytes.clear();
-    bytes.reserve_exact(keys.len() * (key_len + peer.len() + 53));
+    hint_key_len(config) + peer.0.len() + 53
+}
+
+fn append_hint(
+    bytes: &mut Vec<u8>,
+    config: &RedisConfig,
+    (scope, block): &HintKey,
+    peer: &PeerId,
+) -> Result<HintTemplate> {
+    use std::io::Write;
+    let namespace = &config.namespace;
+    let peer = &peer.0;
+    let key_len = hint_key_len(config);
+    let ttl = config.ttl.as_millis();
+    let start = bytes.len();
     write!(bytes, "*5\r\n$3\r\nSET\r\n${key_len}\r\n{namespace}:blob:").map_err(|_| error())?;
     let prefix_end = bytes.len();
     write!(bytes, "{scope:x}:{block:x}").map_err(|_| error())?;
@@ -885,11 +1041,64 @@ fn encode_hints(
         ttl.ilog10() + 1
     )
     .map_err(|_| error())?;
-    let end = bytes.len();
-    for (scope, block) in rest {
-        bytes.extend_from_within(..prefix_end);
-        write!(bytes, "{scope:x}:{block:x}").map_err(|_| error())?;
-        bytes.extend_from_within(suffix_start..end);
+    Ok(HintTemplate {
+        prefix: start..prefix_end,
+        suffix: suffix_start..bytes.len(),
+    })
+}
+
+fn encode_placements(
+    bytes: &mut Vec<u8>,
+    config: &RedisConfig,
+    writes: &VecDeque<Exchange>,
+    peers: &[PeerId],
+) -> Result<()> {
+    debug_assert!((1..=REDIS_HINT_BATCH).contains(&writes.len()));
+    let hints = writes.iter().map(|job| match &job.request {
+        Request::Placement { key, peer_index } => (key.as_ref(), *peer_index),
+        _ => unreachable!("only ready placements share this exchange"),
+    });
+    bytes.clear();
+    bytes.reserve_exact(
+        hints
+            .clone()
+            .map(|(_, i)| hint_bound(config, &peers[i]))
+            .sum(),
+    );
+
+    // Preserve FIFO even when the same peer reappears after other peers.
+    // At most 16 distinct templates can occur. No extra heap storage.
+    let mut templates: [Option<(usize, HintTemplate)>; REDIS_HINT_BATCH] =
+        [const { None }; REDIS_HINT_BATCH];
+    let mut used = 0;
+    for (key, index) in hints {
+        if let Some((_, template)) = templates[..used]
+            .iter()
+            .flatten()
+            .find(|(i, _)| *i == index)
+        {
+            template.append(bytes, key)?;
+        } else {
+            let template = append_hint(bytes, config, key, &peers[index])?;
+            templates[used] = Some((index, template));
+            used += 1;
+        }
+    }
+    Ok(())
+}
+
+fn encode_hints(
+    bytes: &mut Vec<u8>,
+    config: &RedisConfig,
+    keys: &[HintKey],
+    peer: &PeerId,
+) -> Result<()> {
+    let (first, rest) = keys.split_first().ok_or_else(error)?;
+    bytes.clear();
+    bytes.reserve_exact(keys.len() * hint_bound(config, peer));
+    let template = append_hint(bytes, config, first, peer)?;
+    for key in rest {
+        template.append(bytes, key)?;
     }
     Ok(())
 }
@@ -1695,6 +1904,180 @@ mod tests {
         let (pong, stream) = tokio::join!(d.command(vec!["PING".into()]), server);
         assert!(matches!(pong.unwrap(), Reply::Text(s) if s == "PONG"));
         (d, listener, stream)
+    }
+
+    fn placement_wire(d: &RedisDiscovery, scope: &CacheScope, id: &BlockId, p: &PeerId) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let key = d.key(scope, id, p);
+        encode(&mut bytes, &["SET", &key, &p.0, "PX", "1000"]).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn repeated_placement_peers_keep_fifo_and_reuse_the_reserved_frame() {
+        let mut config = loopback("127.0.0.1:1".into(), Duration::from_secs(1));
+        config.namespace = "n:\r\nβ".into();
+        let d = RedisDiscovery::new(
+            config,
+            vec![
+                PeerId("a".into()),
+                PeerId("b\r\nγ".into()),
+                PeerId("x".repeat(1024)),
+            ],
+            1,
+            DiscoveryMode::Directory,
+        )
+        .unwrap();
+        let peers = &d.fallback.peers;
+        let s = scope();
+        let mut bytes = Vec::new();
+        for distinct in [3, 1] {
+            let mut jobs = VecDeque::new();
+            let mut expected = Vec::new();
+            for n in 0..REDIS_HINT_BATCH {
+                let peer_index = n % distinct;
+                let id = BlockId(format!("id-{n}"));
+                let (reply, _) = oneshot::channel();
+                jobs.push_back(Exchange {
+                    request: Request::Placement {
+                        key: Box::new(hint_key(&s, &id)),
+                        peer_index,
+                    },
+                    deadline: Instant::now() + Duration::from_secs(1),
+                    reply,
+                });
+                expected.extend(placement_wire(&d, &s, &id, &peers[peer_index]));
+            }
+            encode_placements(&mut bytes, &d.config, &jobs, peers).unwrap();
+            assert_eq!(bytes, expected);
+            let ptr = bytes.as_ptr();
+            encode_placements(&mut bytes, &d.config, &jobs, peers).unwrap();
+            assert_eq!(bytes, expected);
+            assert_eq!(ptr, bytes.as_ptr());
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_placements_share_one_write_up_to_the_limit_and_stop_at_a_lookup() {
+        timeout(Duration::from_secs(5), async {
+            let (d, _listener, mut stream) = warm_directory().await;
+            let s = scope();
+            let keys = (0..REDIS_HINT_BATCH + 3)
+                .map(|i| BlockId(i.to_string()))
+                .collect::<Vec<_>>();
+            let peers = &d.fallback.peers;
+            let mut replies = Vec::new();
+            let mut expected = Vec::new();
+            // Queue the real placement calls before yielding to the socket owner.
+            for (i, id) in keys.iter().enumerate() {
+                let p = &peers[i % peers.len()];
+                let mut send = d.advertise_placement(&s, id, p);
+                std::future::poll_fn(|cx| {
+                    assert!(send.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                if i != REDIS_HINT_BATCH + 1 {
+                    expected.push(placement_wire(&d, &s, id, p));
+                    replies.push(send);
+                }
+            }
+            let (lookup, read) =
+                queue_lookup(&d, "barrier", Instant::now() + Duration::from_secs(3));
+            let (second, read2) =
+                queue_lookup(&d, "after", Instant::now() + Duration::from_secs(3));
+            let last = BlockId("last".into());
+            let (tail, ()) = tokio::join!(biased;
+                d.advertise_placement(&s, &last, &peers[0]),
+                async {
+                    // Withhold all acknowledgments until the whole group arrives.
+                    for group in expected.chunks(REDIS_HINT_BATCH) {
+                        expect_frame(&mut stream, &group.concat()).await;
+                        let acks = b"+OK\r\n".repeat(group.len());
+                        stream.write_all(&acks[..2]).await.unwrap();
+                        tokio::task::yield_now().await;
+                        stream.write_all(&acks[2..]).await.unwrap();
+                    }
+                    expect_frame(&mut stream, &lookup).await;
+                    expect_frame(&mut stream, &second).await;
+                    stream.write_all(HIT_B).await.unwrap();
+                    stream.write_all(HIT_A).await.unwrap();
+                    expect_frame(&mut stream, &placement_wire(&d, &s, &last, &peers[0])).await;
+                    stream.write_all(b"+OK\r\n").await.unwrap();
+                }
+            );
+            for send in replies {
+                send.await.unwrap();
+            }
+            for (reply, expected) in [(read, "b"), (read2, "a")] {
+                let Reply::Holders(peers) = reply.await.unwrap().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(peers, [PeerId(expected.into())]);
+            }
+            tail.unwrap();
+            assert!(
+                d.advertise_placement(&s, &last, &PeerId("other".into()))
+                    .await
+                    .is_err()
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn singleton_placement_requires_ok_and_never_replays_before_a_barrier() {
+        timeout(Duration::from_secs(5), async {
+            let (d, listener, mut first) = warm_directory().await;
+            let s = scope();
+            let id = BlockId("single".into());
+            let peer = &d.fallback.peers[0];
+            let (placed, ping, ()) = tokio::join!(biased;
+                d.advertise_placement(&s, &id, peer),
+                d.command(vec!["PING".into()]),
+                async {
+                    expect_frame(&mut first, &placement_wire(&d,&s,&id,peer)).await;
+                    first.write_all(b":1\r\n").await.unwrap();
+                    let (mut next, _) = listener.accept().await.unwrap();
+                    expect_frame(&mut next, b"*1\r\n$4\r\nPING\r\n").await;
+                    next.write_all(b"+PONG\r\n").await.unwrap();
+                }
+            );
+            assert!(placed.is_err());
+            assert!(matches!(ping, Ok(Reply::Text(v)) if v == "PONG"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn broken_placement_acks_retire_the_stream_and_leave_direct_commands_alone() {
+        timeout(Duration::from_secs(5), async {
+            let (d, listener, mut first) = warm_directory().await;
+            let s = scope();
+            let id = BlockId("placed".into());
+            let independent = BlockId("direct".into());
+            let peers = &d.fallback.peers;
+            let (one, two, direct, ()) = tokio::join!(biased;
+                d.advertise_placement(&s, &id, &peers[0]),
+                d.advertise_placement(&s, &id, &peers[1]),
+                d.advertise(&s, &independent, &peers[0]),
+                async {
+                    for p in peers {
+                        expect_frame(&mut first, &placement_wire(&d, &s, &id, p)).await;
+                    }
+                    first.write_all(b"+OK\r\n:1\r\n").await.unwrap();
+                    let (mut next, _) = listener.accept().await.unwrap();
+                    expect_frame(&mut next, &placement_wire(&d, &s, &independent, &peers[0])).await;
+                    next.write_all(b"+OK\r\n").await.unwrap();
+                }
+            );
+            assert!(one.is_err() && two.is_err());
+            direct.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     fn queue_lookup(
