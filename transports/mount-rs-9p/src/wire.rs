@@ -74,7 +74,7 @@ impl<'a> P9Reader<'a> {
         self.remaining() == 0
     }
 
-    fn truncated(&self, what: &str, count: usize) -> P9Error {
+    fn truncated(&self, what: impl fmt::Display, count: usize) -> P9Error {
         P9Error::at(
             format!(
                 "truncated {what}: need {count} bytes, {} left",
@@ -96,19 +96,31 @@ impl<'a> P9Reader<'a> {
         self.inner.u32().ok_or_else(|| self.truncated(what, 4))
     }
 
-    pub fn u64(&mut self, what: &str) -> Result<u64, P9Error> {
+    pub(crate) fn u64_with_label(
+        &mut self,
+        what: impl fmt::Display + Copy,
+    ) -> Result<u64, P9Error> {
         self.inner.u64().ok_or_else(|| self.truncated(what, 8))
+    }
+
+    pub fn u64(&mut self, what: &str) -> Result<u64, P9Error> {
+        self.u64_with_label(what)
     }
 
     pub fn string(&mut self, what: &str) -> Result<String, P9Error> {
         self.string_max(P9_MAX_STRING, what)
     }
 
-    pub fn string_max(&mut self, max: usize, what: &str) -> Result<String, P9Error> {
-        let length =
-            self.inner
-                .u16()
-                .ok_or_else(|| self.truncated(&format!("{what} length"), 2))? as usize;
+    pub(crate) fn string_with_label(
+        &mut self,
+        max: usize,
+        what: impl fmt::Display + Copy,
+    ) -> Result<String, P9Error> {
+        let length = self
+            .inner
+            .u16()
+            .ok_or_else(|| self.truncated(format_args!("{what} length"), 2))?
+            as usize;
         if length > max {
             return Err(P9Error::at(
                 format!("{what} is {length} bytes, over the {max}-byte limit"),
@@ -122,21 +134,32 @@ impl<'a> P9Reader<'a> {
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
-    pub fn qid(&mut self, what: &str) -> Result<P9Qid, P9Error> {
+    pub fn string_max(&mut self, max: usize, what: &str) -> Result<String, P9Error> {
+        self.string_with_label(max, what)
+    }
+
+    pub(crate) fn qid_with_label(
+        &mut self,
+        what: impl fmt::Display + Copy,
+    ) -> Result<P9Qid, P9Error> {
         Ok(P9Qid {
             type_: self
                 .inner
                 .u8()
-                .ok_or_else(|| self.truncated(&format!("{what} type"), 1))?,
+                .ok_or_else(|| self.truncated(format_args!("{what} type"), 1))?,
             version: self
                 .inner
                 .u32()
-                .ok_or_else(|| self.truncated(&format!("{what} version"), 4))?,
+                .ok_or_else(|| self.truncated(format_args!("{what} version"), 4))?,
             path: self
                 .inner
                 .u64()
-                .ok_or_else(|| self.truncated(&format!("{what} path"), 8))?,
+                .ok_or_else(|| self.truncated(format_args!("{what} path"), 8))?,
         })
+    }
+
+    pub fn qid(&mut self, what: &str) -> Result<P9Qid, P9Error> {
+        self.qid_with_label(what)
     }
 
     pub fn blob(&mut self, what: &str) -> Result<Vec<u8>, P9Error> {
@@ -144,10 +167,11 @@ impl<'a> P9Reader<'a> {
     }
 
     pub fn blob_max(&mut self, max: usize, what: &str) -> Result<Vec<u8>, P9Error> {
-        let length =
-            self.inner
-                .u32()
-                .ok_or_else(|| self.truncated(&format!("{what} count"), 4))? as usize;
+        let length = self
+            .inner
+            .u32()
+            .ok_or_else(|| self.truncated(format_args!("{what} count"), 4))?
+            as usize;
         if length > max {
             return Err(P9Error::at(
                 format!("{what} is {length} bytes, over the {max}-byte limit"),

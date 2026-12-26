@@ -91,8 +91,8 @@ fn write_time(writer: &mut P9Writer, value: P9Time) {
 
 fn read_time(reader: &mut P9Reader<'_>, what: &str) -> Result<P9Time, P9Error> {
     Ok(P9Time {
-        sec: reader.u64(&format!("{what}_sec"))?,
-        nsec: reader.u64(&format!("{what}_nsec"))?,
+        sec: reader.u64_with_label(format_args!("{what}_sec"))?,
+        nsec: reader.u64_with_label(format_args!("{what}_nsec"))?,
     })
 }
 
@@ -258,7 +258,7 @@ pub fn read_twalk(reader: &mut P9Reader<'_>) -> Result<Twalk, P9Error> {
     let count = read_element_count(reader, "nwname")?;
     let mut wnames = Vec::with_capacity(count);
     for index in 0..count {
-        wnames.push(reader.string(&format!("wname[{index}]"))?);
+        wnames.push(reader.string_with_label(P9_MAX_STRING, format_args!("wname[{index}]"))?);
     }
     Ok(Twalk {
         fid,
@@ -277,7 +277,7 @@ pub fn read_rwalk(reader: &mut P9Reader<'_>) -> Result<Rwalk, P9Error> {
     let count = read_element_count(reader, "nwqid")?;
     let mut wqids = Vec::with_capacity(count);
     for index in 0..count {
-        wqids.push(reader.qid(&format!("wqid[{index}]"))?);
+        wqids.push(reader.qid_with_label(format_args!("wqid[{index}]"))?);
     }
     Ok(Rwalk { wqids })
 }
@@ -1406,6 +1406,51 @@ mod tests {
         assert_eq!(header.tag, P9_NOTAG);
         assert_eq!(value.version, P9_VERSION_DOTL);
         assert_eq!(value.msize, 8192);
+    }
+
+    #[test]
+    fn indexed_diagnostic_labels_are_preserved() {
+        let mut writer = P9Writer::new(64);
+        write_twalk(
+            &mut writer,
+            &Twalk {
+                fid: 1,
+                newfid: 2,
+                wnames: vec!["one".to_owned(), "two".to_owned()],
+            },
+        )
+        .unwrap();
+        let mut body = writer.bytes();
+        body.pop();
+        let mut reader = P9Reader::new(&body);
+        let error = read_twalk(&mut reader).unwrap_err();
+        assert_eq!(error.message, "truncated wname[1]: need 3 bytes, 2 left");
+
+        let qid = P9Qid {
+            type_: P9_QTFILE,
+            version: 0,
+            path: 1,
+        };
+        let mut writer = P9Writer::new(32);
+        write_rwalk(
+            &mut writer,
+            &Rwalk {
+                wqids: vec![qid, qid],
+            },
+        )
+        .unwrap();
+        let mut body = writer.bytes();
+        body.pop();
+        let mut reader = P9Reader::new(&body);
+        let error = read_rwalk(&mut reader).unwrap_err();
+        assert_eq!(
+            error.message,
+            "truncated wqid[1] path: need 8 bytes, 7 left"
+        );
+
+        let mut reader = P9Reader::new(&[0; 8]);
+        let error = read_time(&mut reader, "mtime").unwrap_err();
+        assert_eq!(error.message, "truncated mtime_nsec: need 8 bytes, 0 left");
     }
 
     #[test]
