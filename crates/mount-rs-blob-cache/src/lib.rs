@@ -28,7 +28,11 @@ pub struct CacheScope {
 }
 impl CacheScope {
     pub fn digest(&self) -> String {
-        digest(&[
+        format!("{:x}", self.raw_digest())
+    }
+
+    fn raw_digest(&self) -> sha2::digest::Output<Sha256> {
+        raw_digest(&[
             self.identity.cluster.as_bytes(),
             self.identity.partition.as_bytes(),
             self.identity.drive.as_bytes(),
@@ -37,12 +41,15 @@ impl CacheScope {
     }
 }
 pub(crate) fn digest(parts: &[&[u8]]) -> String {
+    format!("{:x}", raw_digest(parts))
+}
+fn raw_digest(parts: &[&[u8]]) -> sha2::digest::Output<Sha256> {
     let mut h = Sha256::new();
     for p in parts {
         h.update((p.len() as u64).to_be_bytes());
         h.update(p);
     }
-    format!("{:x}", h.finalize())
+    h.finalize()
 }
 pub(crate) fn error() -> FsError {
     FsError::new(ErrorCode::Eio).with_syscall("blob cache")

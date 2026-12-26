@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mount_rs_core::storage::{BlockId, BlockReconcileReport, BlockStore, ConcurrentBackingId};
+use mount_rs_core::storage::{
+    BlockId, BlockRead, BlockReconcileReport, BlockStore, ConcurrentBackingId,
+};
 use mount_rs_core::{ErrorCode, FsError, Result};
 use mount_rs_object_store_blocks::{
     ObjectStoreBlockStore, generate_private_qualification_prefix, prepare_configured_backing_id,
@@ -196,6 +198,18 @@ impl BlockStore for R2BlockStore {
         self.0.get(id).await
     }
 
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        self.0.read_into(id, offset, buffer).await
+    }
+
+    fn read_batch_size(&self) -> usize {
+        self.0.read_batch_size()
+    }
+
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        self.0.read_batch(reads).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.0.flush().await
     }
@@ -314,6 +328,31 @@ mod qualification_tests {
             secret_access_key: "qualification-test-secret".to_owned(),
             state_key: "qualification/state.json".to_owned(),
         }
+    }
+
+    #[tokio::test]
+    async fn range_batches_preserve_each_destination_and_the_provider_limit() {
+        let store = R2BlockStore::new(Arc::new(InMemory::new()), "unit/blocks", false).unwrap();
+        assert_eq!(store.read_batch_size(), store.0.read_batch_size());
+        let id = store.put(b"abcdef").await.unwrap();
+        let (mut tail, mut head) = ([0; 2], [0; 3]);
+        store
+            .read_batch(&mut [
+                BlockRead {
+                    id: &id,
+                    offset: 4,
+                    buffer: &mut tail,
+                },
+                BlockRead {
+                    id: &id,
+                    offset: 0,
+                    buffer: &mut head,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(&tail, b"ef");
+        assert_eq!(&head, b"abc");
     }
 
     #[test]

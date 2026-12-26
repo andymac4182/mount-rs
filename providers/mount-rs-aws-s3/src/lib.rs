@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mount_rs_core::storage::{BlockId, BlockReconcileReport, BlockStore, ConcurrentBackingId};
+use mount_rs_core::storage::{
+    BlockId, BlockRead, BlockReconcileReport, BlockStore, ConcurrentBackingId,
+};
 use mount_rs_core::{FsError, Result};
 use mount_rs_object_store_blocks::{
     ObjectStoreBlockStore, ObjectStoreBlockStoreStats, prepare_configured_backing_id,
@@ -166,6 +168,18 @@ impl BlockStore for AwsS3BlockStore {
         self.0.get(id).await
     }
 
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        self.0.read_into(id, offset, buffer).await
+    }
+
+    fn read_batch_size(&self) -> usize {
+        self.0.read_batch_size()
+    }
+
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        self.0.read_batch(reads).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.0.flush().await
     }
@@ -275,6 +289,17 @@ mod tests {
     use super::*;
     use mount_rs_core::storage::{BlockStore, ConcurrentBackingId};
     use object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn range_reads_use_the_object_store_cache_and_batch_size() {
+        let store = AwsS3BlockStore::new(Arc::new(InMemory::new()), "unit/blocks", false).unwrap();
+        assert_eq!(store.read_batch_size(), store.0.read_batch_size());
+        let id = store.put(b"abcdef").await.unwrap();
+        let mut bytes = [0; 3];
+        store.read_into(&id, 2, &mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"cde");
+        assert_eq!(store.stats().cache_hits, 1);
+    }
 
     #[tokio::test]
     async fn configured_aws_wrapper_path_claims_a_stable_prefix_identity() {

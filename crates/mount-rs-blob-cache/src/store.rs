@@ -1,8 +1,9 @@
 use crate::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
-use mount_rs_core::storage::{BlockReconcileReport, BlockStore};
+use mount_rs_core::storage::{BlockReconcileReport, BlockStore, copy_block_range};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
     sync::{
         Arc,
@@ -55,10 +56,7 @@ struct Maintenance {
     bytes: Arc<[u8]>,
     _reservation: Arc<PendingReservation>,
 }
-struct Advertisement {
-    scope: Arc<CacheScope>,
-    id: BlockId,
-}
+type Advertisement = (Arc<CacheScope>, BlockId);
 /// Bounded placement workers and miss budget shared by all server drives.
 pub struct DistributedRuntime {
     discovery: Arc<dyn Discovery>,
@@ -111,6 +109,8 @@ impl DistributedRuntime {
             .max(Duration::from_millis(100));
         let worker = tokio::spawn(async move {
             let mut placements = tokio::task::JoinSet::new();
+            let batch_size = d.advertisement_batch_size().clamp(1, hints.max_capacity());
+            let mut pending = Vec::with_capacity(batch_size);
             let mut heartbeat = tokio::time::interval(heartbeat_period);
             heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -141,7 +141,13 @@ impl DistributedRuntime {
                             drop(item);
                         });
                     }
-                    hint=hints.recv()=>{let Some(hint)=hint else{break};let _=timeout(deadline,d.advertise(&hint.scope,&hint.id,&p)).await;}
+                    // recv_many waits only for the first hint, then takes ready
+                    // hints in FIFO order. Revisit heartbeat and stop every batch.
+                    n = hints.recv_many(&mut pending, batch_size) => {
+                        if n == 0 { break; }
+                        let _ = timeout(deadline, d.advertise_batch(&pending, &p)).await;
+                        pending.clear();
+                    }
                     _=heartbeat.tick()=>{let _=timeout(deadline,d.heartbeat(&p)).await;}
                 }
             }
@@ -168,10 +174,7 @@ impl DistributedRuntime {
         if let Some(period) = self.advertisement_period
             && cache.should_advertise_key(key, period)
         {
-            let _ = self.advertisements.try_send(Advertisement {
-                scope: scope.clone(),
-                id: id.clone(),
-            });
+            let _ = self.advertisements.try_send((scope.clone(), id.clone()));
         }
     }
     fn enqueue(
@@ -436,28 +439,69 @@ impl CachedBlockStore {
             }
         });
     }
-    async fn fetch(&self, scope: &Arc<CacheScope>, id: &BlockId) -> Result<Vec<u8>> {
-        if let Some(bytes) = self.cache.get_memory(scope, id, self.policy) {
-            self.metrics.local_hit(bytes.len());
-            if let Some(d) = &self.distributed {
-                d.touch(
-                    &self.cache,
-                    scope,
-                    id,
-                    &LocalCache::key_hashed(&LocalCache::scope_hash(scope), id),
-                );
-            }
-            return Ok(bytes);
+    fn memory_hit(
+        &self,
+        scope: &Arc<CacheScope>,
+        id: &BlockId,
+        key: &CacheKey,
+    ) -> Option<Arc<[u8]>> {
+        let bytes = self.cache.get_memory_shared_hashed(key)?;
+        // Count the full immutable block even when the caller only wants a range.
+        self.metrics.local_hit(bytes.len());
+        if let Some(d) = &self.distributed {
+            d.touch(&self.cache, scope, id, key);
         }
+        Some(bytes)
+    }
+
+    async fn read_miss<T>(
+        &self,
+        scope: Arc<CacheScope>,
+        key: CacheKey,
+        id: &BlockId,
+        read: impl FnOnce(Cow<'_, [u8]>) -> Result<T>,
+    ) -> Result<T> {
+        let bytes = if let Some(d) = &self.distributed {
+            let _permit = d
+                .misses
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| error())?;
+            // With no room to share, this miss fetches on its own.
+            let flight = d
+                .flights
+                .join(digest(&[scope.digest().as_bytes(), id.0.as_bytes()]));
+            let _turn = match &flight {
+                Some(flight) => Some(flight.turn().lock().await),
+                None => None,
+            };
+            // A concurrent reader may have filled RAM while we waited.
+            if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+                return read(Cow::Borrowed(&bytes));
+            }
+            self.fetch(&scope, id, &key).await?
+        } else {
+            // get() probes RAM when the future is created. It may not be
+            // polled until another caller has populated the cache.
+            if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+                return read(Cow::Borrowed(&bytes));
+            }
+            self.fetch(&scope, id, &key).await?
+        };
+        read(Cow::Owned(bytes))
+    }
+
+    async fn fetch(
+        &self,
+        scope: &Arc<CacheScope>,
+        id: &BlockId,
+        key: &CacheKey,
+    ) -> Result<Vec<u8>> {
         if let Some(bytes) = self.disk_get(scope, id).await {
             self.metrics.local_hit(bytes.len());
             if let Some(d) = &self.distributed {
-                d.touch(
-                    &self.cache,
-                    scope,
-                    id,
-                    &LocalCache::key_hashed(&LocalCache::scope_hash(scope), id),
-                );
+                d.touch(&self.cache, scope, id, key);
             }
             return Ok(bytes);
         }
@@ -503,12 +547,7 @@ impl CachedBlockStore {
                     .hit_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 self.fill(scope, id, Arc::from(bytes.as_ref()), None).await;
-                d.touch(
-                    &self.cache,
-                    scope,
-                    id,
-                    &LocalCache::key_hashed(&LocalCache::scope_hash(scope), id),
-                );
+                d.touch(&self.cache, scope, id, key);
                 return Ok(bytes.to_vec());
             }
         }
@@ -609,34 +648,26 @@ impl BlockStore for CachedBlockStore {
             return self.backing.get(id);
         };
         let key = LocalCache::key_hashed(&fingerprint, id);
-        if let Some(bytes) = self.cache.get_memory_hashed(&key) {
-            self.metrics.local_hit(bytes.len());
-            if let Some(d) = &self.distributed {
-                d.touch(&self.cache, &scope, id, &key);
-            }
-            // The hit future holds only the ready result, not the cold-path state machine.
-            return Box::pin(std::future::ready(Ok(bytes)));
+        if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+            return Box::pin(std::future::ready(Ok(bytes.to_vec())));
         }
-        Box::pin(async move {
-            if let Some(d) = &self.distributed {
-                let _permit = d
-                    .misses
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| error())?;
-                // With no room to share, this miss fetches on its own.
-                let flight = d
-                    .flights
-                    .join(digest(&[scope.digest().as_bytes(), id.0.as_bytes()]));
-                let _turn = match &flight {
-                    Some(flight) => Some(flight.turn().lock().await),
-                    None => None,
-                };
-                return self.fetch(&scope, id).await;
-            }
-            self.fetch(&scope, id).await
-        })
+        Box::pin(self.read_miss(scope, key, id, |bytes| Ok(bytes.into_owned())))
+    }
+
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        let Some((scope, fingerprint)) = self.current_hashed() else {
+            let bytes = self.backing.get(id).await?;
+            return copy_block_range(&bytes, offset, buffer);
+        };
+        let key = LocalCache::key_hashed(&fingerprint, id);
+        if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+            return copy_block_range(&bytes, offset, buffer);
+        }
+        // Keep the disk, peer and backing futures out of the RAM-hit allocation.
+        Box::pin(self.read_miss(scope, key, id, |bytes| {
+            copy_block_range(&bytes, offset, buffer)
+        }))
+        .await
     }
     async fn flush(&self) -> Result<()> {
         // A flush does not wait for puts and puts do not wait for it. The
@@ -811,6 +842,111 @@ mod tests {
         ));
         (dir, cache, store)
     }
+    #[tokio::test]
+    async fn a_ram_fill_before_first_poll_satisfies_a_pending_get() {
+        let backing = Backing::new();
+        let (_dir, cache, store) = fixture(backing.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        let id = backing.put(b"ready").await.unwrap();
+        let pending = store.get(&id);
+        cache
+            .insert_memory_shared(
+                &store.current().unwrap(),
+                &id,
+                Arc::from(b"ready".as_slice()),
+                store.policy,
+            )
+            .unwrap();
+        assert_eq!(pending.await.unwrap(), b"ready");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        assert_eq!(store.metrics().snapshot().local_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn ram_ranges_count_full_blocks_and_respect_deactivation() {
+        let backing = Backing::new();
+        let (_dir, cache, store) = fixture(backing.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        let id = backing.put(b"abcdefgh").await.unwrap();
+        cache
+            .insert_memory_shared(
+                &store.current().unwrap(),
+                &id,
+                Arc::from(b"abcdefgh".as_slice()),
+                store.policy,
+            )
+            .unwrap();
+
+        let mut bytes = [0; 3];
+        store.read_into(&id, 2, &mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"cde");
+        store.read_into(&id, 8, &mut []).await.unwrap();
+        for offset in [6, usize::MAX] {
+            let err = store.read_into(&id, offset, &mut bytes).await.unwrap_err();
+            assert_eq!(err.code, ErrorCode::Eio);
+            assert_eq!(&bytes, b"cde");
+        }
+        let stats = store.metrics().snapshot();
+        assert_eq!((stats.local_hits, stats.hit_bytes), (4, 32));
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+
+        store
+            .verify_concurrent_backing(ConcurrentBackingId::from_bytes([2; 16]).unwrap())
+            .await
+            .unwrap_err();
+        backing.delete(&id).await.unwrap();
+        store.read_into(&id, 2, &mut bytes).await.unwrap_err();
+        assert_eq!(&bytes, b"cde");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(store.metrics().snapshot().local_hits, 4);
+    }
+
+    #[tokio::test]
+    async fn range_misses_verify_the_whole_block_and_skip_oversized_fills() {
+        let backing = Backing::new();
+        let (_dir, cache, store) = fixture(backing.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        let payload = vec![42; cache.max_blob_bytes() + 1];
+        let id = backing.put(&payload).await.unwrap();
+        let mut bytes = [0; 2];
+        store.read_into(&id, 0, &mut bytes).await.unwrap();
+        assert_eq!(bytes, [42; 2]);
+        assert_eq!(cache.usage().2, 0);
+
+        backing.bytes.lock().unwrap().get_mut(&id).unwrap()[payload.len() - 1] ^= 1;
+        bytes.fill(7);
+        let err = store.read_into(&id, 0, &mut bytes).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Eio);
+        assert_eq!(bytes, [7; 2]);
+        assert_eq!(store.metrics().snapshot().backing_fetches, 2);
+    }
+
+    #[tokio::test]
+    async fn concurrent_range_misses_share_the_fill_and_count_the_waiters_hit() {
+        let backing = Backing::new();
+        let id = backing.put(b"abcdefgh").await.unwrap();
+        let (_dir, _cache, mut store) = fixture(backing.clone());
+        let runtime = runtime(Arc::new(TestPeer {
+            bytes: None,
+            calls: AtomicU64::new(0),
+        }));
+        Arc::get_mut(&mut store).unwrap().distributed = Some(runtime.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        let (mut start, mut end) = ([0; 2], [0; 3]);
+        let (a, b) = tokio::join!(
+            store.read_into(&id, 0, &mut start),
+            store.read_into(&id, 5, &mut end),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(&start, b"ab");
+        assert_eq!(&end, b"fgh");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+        let stats = store.metrics().snapshot();
+        assert_eq!((stats.local_hits, stats.hit_bytes), (1, 8));
+        runtime.shutdown().await;
+    }
+
     #[tokio::test]
     async fn write_admission_waits_for_flush_without_forcing_extra_barriers() {
         let backing = Backing::new();
@@ -1138,6 +1274,102 @@ mod tests {
             DistributedConfig::default(),
         )
         .unwrap()
+    }
+    #[tokio::test]
+    async fn redis_refreshes_only_ready_hints_in_bounded_fifo_batches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn frame(key: &str) -> String {
+            format!(
+                "*5\r\n$3\r\nSET\r\n${}\r\n{key}\r\n$4\r\nself\r\n$2\r\nPX\r\n$5\r\n30000\r\n",
+                key.len()
+            )
+        }
+        timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = PeerId("self".into());
+            let d = RedisDiscovery::new(
+                RedisConfig {
+                    address: listener.local_addr().unwrap().to_string(),
+                    username: None,
+                    password: None,
+                    namespace: "dir".into(),
+                    ttl: Duration::from_secs(30),
+                    deadline: Duration::from_secs(2),
+                    max_reply_bytes: 6,
+                    tls: None,
+                },
+                vec![local.clone()],
+                1,
+                DiscoveryMode::Directory,
+            )
+            .unwrap();
+            let limit = d.advertisement_batch_size();
+            assert_eq!(limit, 16);
+            let runtime = DistributedRuntime::new(
+                d.clone(),
+                Arc::new(TestPeer {
+                    bytes: None,
+                    calls: AtomicU64::new(0),
+                }),
+                local.clone(),
+                DistributedConfig {
+                    deadline: Duration::from_secs(2),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            // Hold the first heartbeat while filling the existing queue.
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let holder = digest(&[local.0.as_bytes()]);
+            let heartbeat = frame(&format!("dir:node:{holder}"));
+            let mut seen = vec![0; heartbeat.len()];
+            stream.read_exact(&mut seen).await.unwrap();
+            assert_eq!(seen, heartbeat.as_bytes());
+            let scope = Arc::new(CacheScope {
+                identity: ScopeIdentity {
+                    cluster: "c".into(),
+                    partition: "p".into(),
+                    drive: "d".into(),
+                },
+                backing: ConcurrentBackingId::from_bytes([1; 16]).unwrap(),
+            });
+            let mut expected = Vec::new();
+            for n in 0..=limit {
+                let id = BlockId(format!("block-{n}"));
+                expected.push(frame(&format!(
+                    "dir:blob:{}:{}:{holder}",
+                    scope.digest(),
+                    digest(&[id.0.as_bytes()])
+                )));
+                runtime
+                    .advertisements
+                    .try_send((scope.clone(), id))
+                    .unwrap();
+            }
+            stream.write_all(b"+OK\r\n").await.unwrap();
+            for group in expected.chunks(limit) {
+                // Withhold every reply until the entire group arrives. The final
+                // singleton must go through without waiting to fill another batch.
+                let wire = group.concat();
+                seen.resize(wire.len(), 0);
+                stream.read_exact(&mut seen).await.unwrap();
+                assert_eq!(seen, wire.as_bytes());
+                let replies = b"+OK\r\n".repeat(group.len());
+                stream.write_all(&replies[..2]).await.unwrap();
+                tokio::task::yield_now().await;
+                stream.write_all(&replies[2..]).await.unwrap();
+            }
+            let next = tokio::spawn(async move { d.heartbeat(&local).await });
+            seen.resize(heartbeat.len(), 0);
+            stream.read_exact(&mut seen).await.unwrap();
+            assert_eq!(seen, heartbeat.as_bytes());
+            stream.write_all(b"+OK\r\n").await.unwrap();
+            next.await.unwrap().unwrap();
+            runtime.shutdown().await;
+        })
+        .await
+        .unwrap();
     }
     #[tokio::test]
     async fn hundred_simultaneous_cold_reads_coalesce_to_one_backing_get() {

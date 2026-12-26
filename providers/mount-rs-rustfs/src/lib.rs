@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use mount_rs_core::storage::{BlockId, BlockReconcileReport, BlockStore};
+use mount_rs_core::storage::{BlockId, BlockRead, BlockReconcileReport, BlockStore};
 use mount_rs_core::{FsError, Result, backend_error};
 use mount_rs_object_store_blocks::{
     ObjectStoreBlockStore, generate_private_qualification_prefix, prepare_configured_backing_id,
@@ -361,6 +361,18 @@ impl BlockStore for RustFsBlockStore {
         self.blocks.get(id).await
     }
 
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        self.blocks.read_into(id, offset, buffer).await
+    }
+
+    fn read_batch_size(&self) -> usize {
+        self.blocks.read_batch_size()
+    }
+
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        self.blocks.read_batch(reads).await
+    }
+
     async fn flush(&self) -> Result<()> {
         self.blocks.flush().await
     }
@@ -376,4 +388,17 @@ impl BlockStore for RustFsBlockStore {
     ) -> Result<BlockReconcileReport> {
         self.blocks.reconcile(live, grace).await
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn range_reads_preserve_the_provider_limit_and_bounds_checks() {
+    use object_store::memory::InMemory;
+    let store = RustFsBlockStore::new(Arc::new(InMemory::new()), "unit/blocks", false).unwrap();
+    assert_eq!(store.read_batch_size(), store.blocks.read_batch_size());
+    let id = store.put(b"abc").await.unwrap();
+    let mut bytes = [7; 2];
+    let error = store.read_into(&id, 2, &mut bytes).await.unwrap_err();
+    assert_eq!(error.code, mount_rs_core::ErrorCode::Eio);
+    assert_eq!(bytes, [7; 2]);
 }
