@@ -59,7 +59,7 @@ Enable `http3` to use `mount_rs_cluster::transport`, the local copy of agentupli
 `tunnel-transport` based on `626ba9365b5d3e1faf8265f0b6ff50cc9111b749`.
 Healthy checkout reads the peer’s atomically published connection slot. A missing or superseded connection enters per-destination dial coordination.
 The root Cargo patches pin h3 0.0.9 and h3-quinn 0.0.12 to Agent Uplink
-`3e33e94a` and select the local quinn-proto 0.11.18. The peer adapter
+`eba1f591` and select the local quinn-proto 0.11.18. The peer adapter
 requires its shared receive window extension. Downstream workspaces must
 carry all three root patches because Cargo ignores patches inside dependencies.
 
@@ -67,10 +67,14 @@ The default peer connection keeps its 8 MiB payload budget. With 128
 request slots and 16 unidirectional slots the initial wire allowance is
 50,639 bytes per stream. On matching peers the sender bounds outstanding
 data by what the receiver has consumed and the shortest observed RTT.
+New and partially drained streams share a bounded read-ahead allowance.
 A drained response can remain open without tying up a large grant.
+Dropping a sender with a partial HEADERS or DATA frame resets that stream.
+Older senders can end a partial frame with FIN and fail sibling streams.
+Upgrade sending peers on both sides before relying on this behavior.
 See the [Quinn patch](../../vendor/quinn-proto/UPSTREAM_PATCH.md).
 
-Upgrade both ends before relying on progress with 127 paused readers.
+The 127-reader tests use bounded 16 KiB writes on matching peers.
 Legacy uploaders can exhaust their own body allowance with 127 stalled
 uploads plus one 64 KiB write. Use at most 126 stalled uploads or 32 KiB
 pending writes during migration. The policy requires a 256 KiB stream body,

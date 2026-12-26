@@ -35,6 +35,8 @@ enum Case {
     Responses(bool),
     Timing(u64),
     PausedBulk,
+    DroppedHead,
+    Dropped(bool),
 }
 
 // The loopback fixture uses the same peer setup as m7_peer_goaway. Apply
@@ -136,7 +138,7 @@ impl Pair {
         match case {
             Case::Requests(_) => self.client.send_chunk(data).await,
             Case::Responses(_) => self.server.send_chunk(data).await,
-            Case::Timing(_) | Case::PausedBulk => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }
@@ -189,7 +191,7 @@ async fn stalled(
                 let chunk = match case {
                     Case::Requests(_) => pair.server.recv_chunk().await?,
                     Case::Responses(_) => pair.client.recv_chunk().await?,
-                    Case::Timing(_) | Case::PausedBulk => unreachable!(),
+                    _ => unreachable!(),
                 }
                 .ok_or("early end of held stream")?;
                 assert_eq!(chunk.as_bytes(), &WRITE[received..received + chunk.len()]);
@@ -325,12 +327,104 @@ async fn paused_bulk(
     Ok(())
 }
 
+// Whoever sends goes away in the middle of a write that the unread stream
+// can't take whole. That ends its own stream and nothing else on the link.
+async fn dropped_write(
+    response: bool,
+    link: &PeerConnectionHandle,
+    stats: &PeerServerDiagnostics,
+    accepted: &mut mpsc::Receiver<PeerServerStream>,
+) -> TestResult {
+    exchange(link, WRITE).await?;
+    let connection = one_connection(stats).connection_id;
+    let mut client = link.open(post("stall")).await?;
+    let mut server = accepted.recv().await.ok_or("listener stopped")?;
+    if response {
+        client.finish().await?;
+        assert!(server.recv_chunk().await?.is_none());
+        server.send_response(Response::new(())).await?;
+        assert_eq!(client.recv_response().await?.status(), StatusCode::OK);
+    }
+    let block = Bytes::from_static(&[7; 64 * 1024]);
+    let sending = async {
+        for _ in 0..(8 * 1024 * 1024 / block.len()) {
+            if response {
+                server.send_chunk(block.clone()).await?;
+            } else {
+                client.send_chunk(block.clone()).await?;
+            }
+        }
+        Ok::<_, PeerTransportError>(())
+    };
+    assert!(
+        timeout(Duration::from_millis(300), sending).await.is_err(),
+        "an unread stream took the whole body"
+    );
+    // Drop only the half that was sending, then read what did arrive.
+    let ended = timeout(Duration::from_secs(5), async {
+        if response {
+            drop(server);
+            while client.recv_chunk().await?.is_some() {}
+        } else {
+            let (sender, _receiver) = client.split();
+            drop(sender);
+            while server.recv_chunk().await?.is_some() {}
+        }
+        Ok::<_, PeerTransportError>(())
+    })
+    .await?;
+    assert!(ended.is_err(), "half a body looked like a whole one");
+    exchange(link, WRITE).await?;
+    assert_eq!(one_connection(stats).connection_id, connection);
+    Ok(())
+}
+
+// An unfinished HEADERS frame must be reset on drop. The custom body
+// window leaves a valid response header pending until the client reads.
+async fn dropped_head(
+    link: &PeerConnectionHandle,
+    stats: &PeerServerDiagnostics,
+    accepted: &mut mpsc::Receiver<PeerServerStream>,
+) -> TestResult {
+    let mut client = link.open(post("stall")).await?;
+    client.finish().await?;
+    let mut server = accepted.recv().await.ok_or("listener stopped")?;
+    assert!(server.recv_chunk().await?.is_none());
+    let connection = one_connection(stats).connection_id;
+    let response = Response::builder()
+        .header("x-fixture", "x".repeat(8 * 1024))
+        .body(())?;
+    assert!(
+        timeout(Duration::from_millis(300), server.send_response(response))
+            .await
+            .is_err()
+    );
+    drop(server);
+    assert!(
+        timeout(Duration::from_secs(5), client.recv_response())
+            .await?
+            .is_err()
+    );
+    exchange(link, &WRITE[..256]).await?;
+    assert_eq!(one_connection(stats).connection_id, connection);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_response_head_leaves_the_link_open() -> TestResult {
+    run(Case::DroppedHead).await
+}
+
 async fn run(case: Case) -> TestResult {
-    let limits = PeerTransportLimits::default();
+    let mut limits = PeerTransportLimits::default();
     assert_eq!(limits.max_streams_per_connection, UNREAD + 1);
     assert_eq!(limits.max_connection_body_bytes, 8 * 1024 * 1024);
     assert_eq!(limits.max_stream_body_bytes, 256 * 1024);
     assert_eq!(limits.max_chunk_bytes, 64 * 1024);
+    if matches!(case, Case::DroppedHead) {
+        limits.max_chunk_bytes = 1024;
+        limits.max_stream_body_bytes = 1024;
+    }
     let (endpoint, pins, client, ingress) = endpoints(&limits)?;
     let address = endpoint.local_addr()?;
     let delay = match case {
@@ -383,7 +477,17 @@ async fn run(case: Case) -> TestResult {
         let link = client.connect(destination).await?;
         match case {
             Case::Timing(rtt) => measure(&link, rtt).await,
+            Case::DroppedHead => {
+                let result = dropped_head(&link, &stats, &mut accepted).await;
+                finished.cancel();
+                result
+            }
             Case::PausedBulk => paused_bulk(&link, &stats, &finished).await,
+            Case::Dropped(response) => {
+                let result = dropped_write(response, &link, &stats, &mut accepted).await;
+                finished.cancel();
+                result
+            }
             _ => stalled(case, &link, &stats, &mut accepted, &finished).await,
         }
     };
@@ -413,6 +517,16 @@ async fn run(case: Case) -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_large_paused_then_quiet_response_leaves_room_for_a_sibling() -> TestResult {
     run(Case::PausedBulk).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_dropped_during_a_write_leaves_the_link_open() -> TestResult {
+    run(Case::Dropped(false)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_dropped_during_a_write_leaves_the_link_open() -> TestResult {
+    run(Case::Dropped(true)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

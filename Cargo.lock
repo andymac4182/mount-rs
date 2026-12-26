@@ -1108,7 +1108,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.9"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=3e33e94a09aab7d0b1890ec0d5f7d599293a532b#3e33e94a09aab7d0b1890ec0d5f7d599293a532b"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=eba1f591e2b2b94a6e3e7134de2210fe3871b905#eba1f591e2b2b94a6e3e7134de2210fe3871b905"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1121,7 +1121,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.12"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=3e33e94a09aab7d0b1890ec0d5f7d599293a532b#3e33e94a09aab7d0b1890ec0d5f7d599293a532b"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=eba1f591e2b2b94a6e3e7134de2210fe3871b905#eba1f591e2b2b94a6e3e7134de2210fe3871b905"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1723,7 +1723,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-http"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=3e33e94a09aab7d0b1890ec0d5f7d599293a532b#3e33e94a09aab7d0b1890ec0d5f7d599293a532b"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=eba1f591e2b2b94a6e3e7134de2210fe3871b905#eba1f591e2b2b94a6e3e7134de2210fe3871b905"
 dependencies = [
  "bytes",
  "http",
@@ -1732,7 +1732,7 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=3e33e94a09aab7d0b1890ec0d5f7d599293a532b#3e33e94a09aab7d0b1890ec0d5f7d599293a532b"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=eba1f591e2b2b94a6e3e7134de2210fe3871b905#eba1f591e2b2b94a6e3e7134de2210fe3871b905"
 dependencies = [
  "quinn",
  "tokio",
@@ -1741,7 +1741,7 @@ dependencies = [
 [[package]]
 name = "mesh-transport"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=3e33e94a09aab7d0b1890ec0d5f7d599293a532b#3e33e94a09aab7d0b1890ec0d5f7d599293a532b"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=eba1f591e2b2b94a6e3e7134de2210fe3871b905#eba1f591e2b2b94a6e3e7134de2210fe3871b905"
 dependencies = [
  "quinn",
  "rustix",

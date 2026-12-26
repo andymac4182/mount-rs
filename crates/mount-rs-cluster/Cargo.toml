@@ -13,7 +13,7 @@ peer-stream-timing = ["http3", "tunnel-transport/peer-stream-timing"]
 http3 = ["dep:mesh-http", "dep:tunnel-transport", "dep:quinn-proto", "dep:mount-rs-http", "dep:http", "dep:http-body-util", "dep:hyper", "dep:futures-util"]
 
 [dependencies]
-mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", rev = "3e33e94a09aab7d0b1890ec0d5f7d599293a532b", optional = true }
+mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", rev = "eba1f591e2b2b94a6e3e7134de2210fe3871b905", optional = true }
 arc-swap = "1.9"
 subtle = "2.6"
 getrandom = "0.3"
@@ -35,7 +35,7 @@ tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
-mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", rev = "3e33e94a09aab7d0b1890ec0d5f7d599293a532b" }
+mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", rev = "eba1f591e2b2b94a6e3e7134de2210fe3871b905" }
 mount-rs-remote = { path = "../mount-rs-remote", features = ["body-timing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
