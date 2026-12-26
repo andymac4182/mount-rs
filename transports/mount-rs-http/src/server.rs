@@ -595,10 +595,34 @@ impl RequestConfig {
     }
 }
 
-/// Stops one connection: set by a download whose client stopped reading and
-/// by a close that ran out of drain time.
+/// A stalled HTTP/1.1 response may stop its own connection. HTTP/2
+/// cancels one stream independently of other requests on the connection.
 #[derive(Clone)]
 struct ConnectionKill(Arc<Notify>);
+
+impl ConnectionKill {
+    fn for_protocol(http2: bool) -> Option<Self> {
+        (!http2).then(|| Self(Arc::new(Notify::new())))
+    }
+}
+
+/// Both protocols obey the server's final drain deadline. Losing the
+/// server handle alone does not request an abrupt stop.
+async fn connection_stop(kill: Option<&ConnectionKill>, stop_all: &mut watch::Receiver<bool>) {
+    let force = async {
+        let stop = stop_all.wait_for(|stop| *stop).await.is_ok();
+        if !stop {
+            std::future::pending::<()>().await;
+        }
+    };
+    match kill {
+        None => force.await,
+        Some(kill) => tokio::select! {
+            _ = kill.0.notified() => {}
+            _ = force => {}
+        },
+    }
+}
 
 #[derive(Clone)]
 struct RuntimeControl {
@@ -989,13 +1013,12 @@ impl HttpServer {
         let accept_failures = Arc::clone(&self.accept_failures);
         let connection_rejections = Arc::clone(&self.connection_rejections);
         async move {
+            // Shutdown is terminal. Keep one registration per accept loop
+            // across successful accepts, handovers and failed handovers.
+            let shutdown_notified = shutdown.notified();
+            tokio::pin!(shutdown_notified);
+            shutdown_notified.as_mut().enable();
             loop {
-                if closing.load(Ordering::Acquire) != 0 {
-                    break;
-                }
-                let shutdown_notified = shutdown.notified();
-                tokio::pin!(shutdown_notified);
-                shutdown_notified.as_mut().enable();
                 if closing.load(Ordering::Acquire) != 0 {
                     break;
                 }
@@ -1013,7 +1036,7 @@ impl HttpServer {
                         }
                         let slot = connection_slot(
                             &connection_permits, concurrent, state.config.request_timeout,
-                            shutdown_notified,
+                            shutdown_notified.as_mut(),
                         ).await;
                         if closing.load(Ordering::Acquire) != 0 {
                             break;
@@ -1026,7 +1049,7 @@ impl HttpServer {
                         let shutdown = Arc::clone(&shutdown);
                         let closing = Arc::clone(&closing);
                         let at_accept = counter.fetch_add(1, Ordering::AcqRel) + 1;
-                        let kill = Arc::new(Notify::new());
+                        let kill = ConnectionKill::for_protocol(http2_prior_knowledge);
                         let mut stop_all = stop_all.subscribe();
                         let guard = ConnectionGuard {
                             counter: Arc::clone(&counter),
@@ -1039,13 +1062,13 @@ impl HttpServer {
                             }
                             let _guard = guard;
                             let request_timeout = state.config.request_timeout;
-                            let request_kill = ConnectionKill(Arc::clone(&kill));
+                            let request_kill = kill.clone();
                             let service = service_fn(move |request: Request<Incoming>| {
                                 let mut request = request.map(|body| {
                                     body.map_err(|error| -> BoxError { Box::new(error) })
                                         .boxed_unsync()
                                 });
-                                if !http2_prior_knowledge {
+                                if let Some(request_kill) = &request_kill {
                                     // One HTTP/1.1 connection carries one
                                     // response at a time, so a stalled
                                     // download may take its connection down.
@@ -1083,18 +1106,7 @@ impl HttpServer {
                                     // Stopped alone, by a download whose
                                     // client stopped reading, or with every
                                     // other connection.
-                                    let killed = async {
-                                        tokio::select! {
-                                            _ = kill.notified() => {}
-                                            stop = async {
-                                                stop_all.wait_for(|stop| *stop).await.is_ok()
-                                            } => {
-                                                if !stop {
-                                                    std::future::pending::<()>().await;
-                                                }
-                                            }
-                                        }
-                                    };
+                                    let killed = connection_stop(kill.as_ref(), &mut stop_all);
                                     tokio::pin!(killed);
                                     tokio::select! {
                                         _ = &mut killed => {}
@@ -6955,6 +6967,34 @@ mod tests {
             .expect_err("the pending accept should have been dropped");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn one_shutdown_registration_survives_repeated_handover_timeouts() {
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.acquire().await.unwrap();
+        let shutdown = Notify::new();
+        let mut notified = std::pin::pin!(shutdown.notified());
+        notified.as_mut().enable();
+        let budget = Duration::from_millis(3);
+        for _ in 0..16 {
+            let before = tokio::time::Instant::now();
+            assert!(
+                connection_slot(&permits, true, budget, notified.as_mut())
+                    .await
+                    .is_none()
+            );
+            assert!(before.elapsed() >= budget);
+        }
+        shutdown.notify_waiters();
+        let before = tokio::time::Instant::now();
+        assert!(
+            connection_slot(&permits, true, budget, notified.as_mut())
+                .await
+                .is_none()
+        );
+        assert!(before.elapsed().is_zero());
+        drop(held);
+    }
+
     #[tokio::test]
     async fn shutdown_cancels_a_pending_connection_even_if_a_slot_opens() {
         let permits = Arc::new(Semaphore::new(1));
@@ -7124,6 +7164,38 @@ mod tests {
             .close()
             .await
             .expect("final close after drain release");
+    }
+
+    #[tokio::test]
+    async fn only_h1_needs_a_connection_kill_both_obey_the_server_stop() {
+        for h2 in [true, false] {
+            let kill = ConnectionKill::for_protocol(h2);
+            assert_eq!(kill.is_none(), h2);
+            let (stop, mut receiver) = watch::channel(false);
+            let mut waiting = std::pin::pin!(connection_stop(kill.as_ref(), &mut receiver));
+            tokio::select! {
+                biased;
+                () = &mut waiting => panic!("stopped before the drain deadline"),
+                () = std::future::ready(()) => {}
+            }
+            stop.send_replace(true);
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap();
+        }
+        let kill = ConnectionKill::for_protocol(false).unwrap();
+        let (stop, mut receiver) = watch::channel(false);
+        drop(stop);
+        let mut waiting = std::pin::pin!(connection_stop(Some(&kill), &mut receiver));
+        tokio::select! {
+            biased;
+            () = &mut waiting => panic!("dropping a sender alone stopped the connection"),
+            () = std::future::ready(()) => {}
+        }
+        kill.0.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
