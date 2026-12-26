@@ -1724,7 +1724,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-http"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=768a63f70f5b10b8fbec389b469976b994f7e3cd#768a63f70f5b10b8fbec389b469976b994f7e3cd"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=384d4b8448ac8c7b0f87b17e5a702ecd361756f1#384d4b8448ac8c7b0f87b17e5a702ecd361756f1"
 dependencies = [
  "bytes",
  "http",
@@ -1733,15 +1733,16 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=768a63f70f5b10b8fbec389b469976b994f7e3cd#768a63f70f5b10b8fbec389b469976b994f7e3cd"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=384d4b8448ac8c7b0f87b17e5a702ecd361756f1#384d4b8448ac8c7b0f87b17e5a702ecd361756f1"
 dependencies = [
  "quinn",
+ "tokio",
 ]
 
 [[package]]
 name = "mesh-transport"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=768a63f70f5b10b8fbec389b469976b994f7e3cd#768a63f70f5b10b8fbec389b469976b994f7e3cd"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=384d4b8448ac8c7b0f87b17e5a702ecd361756f1#384d4b8448ac8c7b0f87b17e5a702ecd361756f1"
 dependencies = [
  "quinn",
  "rustix",

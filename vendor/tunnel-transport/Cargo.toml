@@ -11,8 +11,8 @@ publish = false
 peer-stream-timing = []
 
 [dependencies]
-mesh-transport = { git = "https://github.com/andymac4182/agentuplink.git", rev = "768a63f70f5b10b8fbec389b469976b994f7e3cd" }
-mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", rev = "768a63f70f5b10b8fbec389b469976b994f7e3cd" }
+mesh-transport = { git = "https://github.com/andymac4182/agentuplink.git", rev = "384d4b8448ac8c7b0f87b17e5a702ecd361756f1" }
+mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", rev = "384d4b8448ac8c7b0f87b17e5a702ecd361756f1" }
 arc-swap = "1.9"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.10.1"
@@ -36,7 +36,7 @@ tracing = "0.1.41"
 x509-parser = "0.17.0"
 
 [dev-dependencies]
-mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", rev = "768a63f70f5b10b8fbec389b469976b994f7e3cd", features = ["quic"] }
+mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", rev = "384d4b8448ac8c7b0f87b17e5a702ecd361756f1", features = ["quic", "listener"] }
 # HTTP/2 client, streamed bodies and body collection for the M6-C193
 # turnover tests; all already in Cargo.lock.
 futures-util = "0.3"
