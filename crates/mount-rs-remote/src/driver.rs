@@ -6,7 +6,7 @@
 //! or owner-side idle expiry rather than spawning untracked cleanup tasks.
 #[cfg(test)]
 use super::MAX_IO;
-use super::RemoteSession;
+use super::{RemoteSession, ReplyBody};
 use async_trait::async_trait;
 use mount_rs_core::{
     Capabilities, DirEntry, ErrorCode, FileHandle, FsDriver, FsError, MkdirOptions, OpenFlags,
@@ -99,9 +99,9 @@ impl RemoteFs {
     pub async fn shutdown(&self) -> Result<()> {
         self.session.close().await
     }
-    async fn path(&self, request: Value) -> Result<Vec<u8>> {
+    async fn path(&self, request: Value) -> Result<ReplyBody> {
         self.session
-            .control(&json!({"operation":"path","request":request}))
+            .control_bytes(&json!({"operation":"path","request":request}))
             .await
     }
     async fn metadata<T: DeserializeOwned>(&self, request: Value) -> Result<T> {
@@ -114,7 +114,7 @@ impl RemoteFs {
 fn decode<T: DeserializeOwned>(session: &RemoteSession, bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| session.protocol_error())
 }
-fn empty(session: &RemoteSession, bytes: Vec<u8>) -> Result<()> {
+fn empty(session: &RemoteSession, bytes: ReplyBody) -> Result<()> {
     if bytes.is_empty() {
         Ok(())
     } else {
@@ -165,7 +165,7 @@ impl RemoteHandle {
     }
     async fn mutation(&self, operation: Value) -> Result<()> {
         self.check_open()?;
-        empty(&self.session, self.session.control(&operation).await?)
+        empty(&self.session, self.session.control_bytes(&operation).await?)
     }
 }
 #[async_trait]
@@ -185,7 +185,7 @@ impl FileHandle for RemoteHandle {
                 .read_at_headers(self.id, length, position)
                 .await?
         } else {
-            self.session.control(&json!({"operation":"read","handle":self.id,"length":length,"position":position})).await?
+            self.session.control_bytes(&json!({"operation":"read","handle":self.id,"length":length,"position":position})).await?
         };
         if bytes.len() > length {
             return Err(self.session.protocol_error());
@@ -209,7 +209,7 @@ impl FileHandle for RemoteHandle {
             &self.session,
             &self
                 .session
-                .control(&json!({"operation":"stat","handle":self.id}))
+                .control_bytes(&json!({"operation":"stat","handle":self.id}))
                 .await?,
         )
     }
@@ -242,7 +242,7 @@ impl FileHandle for RemoteHandle {
         let _reopen = Reopen(&self.state);
         match self
             .session
-            .control(&json!({"operation":"close","handle":self.id}))
+            .control_bytes(&json!({"operation":"close","handle":self.id}))
             .await
         {
             Ok(bytes) => empty(&self.session, bytes)?,
@@ -273,7 +273,7 @@ impl FsDriver for RemoteFs {
     ) -> Result<Arc<dyn FileHandle>> {
         let bytes = self
             .session
-            .control(&json!({"operation":"open","path":path,"mode":mode,
+            .control_bytes(&json!({"operation":"open","path":path,"mode":mode,
             "flags":{"read":flags.read,"write":flags.write,"create":flags.create,
             "truncate":flags.truncate,"append":flags.append,"exclusive":flags.exclusive}}))
             .await?;
@@ -566,6 +566,42 @@ mod tests {
         let body = json!({"protocol_version":1,"session":"a".repeat(64),"idle_timeout_ms":60000});
         owner_reply(&mut stream, "201 Created", &body.to_string()).await;
     }
+    #[tokio::test]
+    async fn partial_and_overlong_replies_leave_the_read_buffer_untouched() {
+        use tokio::io::AsyncWriteExt;
+        for reply in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde",
+            "HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\nabc",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let owner = tokio::spawn(async move {
+                owner_session(&listener).await;
+                let (mut stream, _) = listener.accept().await.unwrap();
+                owner_request(&mut stream).await;
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let session = RemoteSession::connect(
+                &endpoint,
+                "volume",
+                &"s".repeat(32),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+            let handle = RemoteHandle::new(Arc::new(session), 7);
+            let mut buffer = [0xa5; 4];
+            assert_eq!(
+                handle.read(&mut buffer, None).await.unwrap_err().code,
+                ErrorCode::Eio
+            );
+            assert_eq!(buffer, [0xa5; 4]);
+            assert_eq!(handle.session.admitted().unwrap_err().code, ErrorCode::Eio);
+            within(owner).await.unwrap();
+        }
+    }
+
     /// The next request, which must be a close of handle 7.
     async fn owner_close(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
         let (mut stream, _) = listener.accept().await.unwrap();

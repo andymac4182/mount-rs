@@ -379,6 +379,14 @@ pub struct IngressForwarder {
     body_failures: Arc<BodyFailures>,
     protocol_observer: Option<PeerProtocolObserver>,
 }
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RouteSource {
+    Cached,
+    SharedLookup,
+    Registry,
+}
+
 impl IngressForwarder {
     /// Forward with a membership that stays as given. To change it while
     /// the server runs, build the forwarder with [`Self::with_membership`].
@@ -529,14 +537,13 @@ impl IngressForwarder {
                 .load(Ordering::Relaxed),
         }
     }
-    /// The volume's route, and whether it came from the cache rather than
-    /// from Redis just now.
+    /// The volume's route and whether this request participated in discovery.
     async fn route(
         &self,
         volume: &str,
         timings: &TimingCounters,
         trace: Option<&ForwardRequestTrace>,
-    ) -> Result<(Arc<crate::route_cache::CachedRoute>, bool), ForwardError> {
+    ) -> Result<(Arc<crate::route_cache::CachedRoute>, RouteSource), ForwardError> {
         let started = Instant::now();
         let cached = if self.options.refresh_active_routes {
             self.routes.get_active(volume, started)
@@ -545,7 +552,7 @@ impl IngressForwarder {
         };
         if let Some(route) = cached {
             timings.route_cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Ok((route, true));
+            return Ok((route, RouteSource::Cached));
         }
         // Coalesce concurrent discovery for one volume. Cancellation drops
         // the caller's turn and its share; neither is held by a lock.
@@ -579,7 +586,14 @@ impl IngressForwarder {
             timings
                 .route_cache_coalesced_hits
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok((route, true));
+            // A newly published route came from the lookup we waited on.
+            // An earlier entry can also reappear through a concurrent renewal.
+            let source = if route.published_after(started) {
+                RouteSource::SharedLookup
+            } else {
+                RouteSource::Cached
+            };
+            return Ok((route, source));
         }
         timings.route_cache_misses.fetch_add(1, Ordering::Relaxed);
         let lookup_start = trace.map(|_| Instant::now());
@@ -601,7 +615,7 @@ impl IngressForwarder {
         if self.options.refresh_active_routes {
             self.schedule_refresh(&route, &entry);
         }
-        Ok((entry, false))
+        Ok((entry, RouteSource::Registry))
     }
     fn schedule_refresh(&self, route: &VolumeRoute, entry: &Arc<crate::route_cache::CachedRoute>) {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -698,7 +712,7 @@ impl IngressForwarder {
             .filter(|volume| identifier(volume))
             .ok_or(ForwardError::InvalidRequest)?;
         let route_start = Instant::now();
-        let (mut entry, cached) = timeout_at(deadline, self.route(volume, timings, trace.as_ref()))
+        let (mut entry, source) = timeout_at(deadline, self.route(volume, timings, trace.as_ref()))
             .await
             .map_err(|_| ForwardError::RouteUnavailable)??;
         // A cached route whose owner has no live connection may name a server
@@ -706,16 +720,20 @@ impl IngressForwarder {
         // handshake timeout. An owner that stopped cleanly has withdrawn its
         // route, so read the route again before dialing.
         let client = self.next_client();
-        if cached
+        // No connection is expected while the first caller is still dialing.
+        // A known closed connection still warrants rechecking the owner.
+        if source != RouteSource::Registry
             && client
                 .pool_stats_for(&PeerDestination::new(
                     entry.route.address,
                     entry.route.tls_server_name.clone(),
                 ))
                 .await
-                .is_none_or(|connection| connection.closed)
+                .map_or(source == RouteSource::Cached, |connection| {
+                    connection.closed
+                })
         {
-            self.routes.invalidate(&entry.route);
+            self.routes.discard_entry(&entry.route, &entry);
             (entry, _) = timeout_at(deadline, self.route(volume, timings, trace.as_ref()))
                 .await
                 .map_err(|_| ForwardError::RouteUnavailable)??;
@@ -744,7 +762,7 @@ impl IngressForwarder {
             return Err(ForwardError::IncompatiblePeer);
         };
         let (mut parts, mut body) = request.into_parts();
-        strip_connection_headers(&mut parts.headers);
+        mesh_http::strip_connection_headers(&mut parts.headers);
         parts.headers.remove("host");
         parts.headers.remove("x-mount-peer-timing");
         if trace.is_some() {
@@ -834,7 +852,10 @@ impl IngressForwarder {
                     send.0
                         .as_mut()
                         .unwrap()
-                        .send_chunked_until(&bytes, Instant::now() + idle)
+                        .send_body_until(
+                            tunnel_transport::PeerSendBody::Owned(bytes),
+                            Instant::now() + idle,
+                        )
                         .await
                         .map_err(|_| ForwardError::OutcomeUnknown)?;
                     uploading.advanced();
@@ -942,7 +963,7 @@ impl IngressForwarder {
                 .await
                 .map_err(|_| ForwardError::OutcomeUnknown)?;
         }
-        strip_connection_headers(&mut parts.headers);
+        mesh_http::strip_connection_headers(&mut parts.headers);
         parts.headers.remove(ROUTE_HEADER);
         parts.headers.remove(HOP_HEADER);
         parts.headers.remove(PEER_PROTOCOL_HEADER);
@@ -1024,28 +1045,6 @@ impl IngressForwarder {
     }
 }
 
-fn strip_connection_headers(headers: &mut HeaderMap) {
-    let nominated: Vec<String> = headers
-        .get_all("connection")
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(',').map(|part| part.trim().to_owned()))
-        .collect();
-    for name in nominated {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "transfer-encoding",
-        "upgrade",
-        "te",
-        "trailer",
-    ] {
-        headers.remove(name);
-    }
-}
 struct CancelSend(Option<PeerClientSend>);
 impl Drop for CancelSend {
     fn drop(&mut self) {
@@ -1523,9 +1522,8 @@ mod route_lookup_tests {
     /// A registry that counts route lookups and answers none of them until
     /// told, so every caller that is going to ask has asked.
     async fn registry(
-        record: String,
         lookups: Arc<AtomicUsize>,
-        answer: tokio::sync::watch::Receiver<bool>,
+        answer: tokio::sync::watch::Receiver<Option<String>>,
     ) -> RedisRouteRegistry {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1537,7 +1535,8 @@ mod route_lookup_tests {
                 let mut answer = answer;
                 while let Some(lookup) = queued.recv().await {
                     let reply = if lookup {
-                        answer.wait_for(|go| *go).await.unwrap();
+                        let answer = answer.wait_for(Option::is_some).await.unwrap();
+                        let record = answer.as_ref().unwrap();
                         format!("${}\r\n{record}\r\n", record.len())
                     } else {
                         "+OK\r\n".to_owned()
@@ -1578,68 +1577,118 @@ mod route_lookup_tests {
             tls_server_name: "localhost".into(),
             pin: SpkiSha256::from_bytes([7; 32]),
         };
-        let route = VolumeRoute {
+        let successor = TrustedPeer {
+            node: "successor".into(),
+            address: "127.0.0.1:4444".parse().unwrap(),
+            pin: SpkiSha256::from_bytes([8; 32]),
+            ..peer.clone()
+        };
+        // Stop just before the dial. No client has a warm connection, but
+        // every caller goes through the full pre-dial discovery decision.
+        let next = PeerProtocolRange::SUPPORTED.max + 1;
+        let route = |peer: &TrustedPeer, fence| VolumeRoute {
             volume: "volume".into(),
             node: peer.node.clone(),
             boot: peer.boot.clone(),
             registration: "registration".into(),
-            fence: 1,
+            fence,
             address: peer.address,
             tls_server_name: peer.tls_server_name.clone(),
-            protocols: crate::PeerProtocolRange::SUPPORTED,
+            protocols: PeerProtocolRange {
+                min: next,
+                max: next,
+            },
         };
+        let first = route(&peer, 1);
+        let moved = route(&successor, 2);
         let lookups = Arc::new(AtomicUsize::new(0));
-        let (answer, held) = tokio::sync::watch::channel(false);
-        let registry = registry(route.encode().unwrap(), lookups.clone(), held).await;
-        // The client is never dialled: only route discovery runs.
+        let (answer, held) = tokio::sync::watch::channel(None);
+        let registry = registry(lookups.clone(), held).await;
         let client = PeerClient::new(
             quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap(),
-            ApprovedPeerPins::new([peer.pin]).unwrap(),
+            ApprovedPeerPins::new([peer.pin, successor.pin]).unwrap(),
             PeerTransportLimits::default(),
         )
         .unwrap();
         let forwarder = IngressForwarder::new(
             registry,
-            Arc::new(PeerDirectory::new(vec![peer]).unwrap()),
+            Arc::new(PeerDirectory::new(vec![peer, successor]).unwrap()),
             Arc::new(client),
             ForwardOptions {
                 route_cache_ttl: Duration::from_secs(5),
+                refresh_active_routes: false,
                 ..ForwardOptions::default()
             },
         )
         .unwrap();
-        let timings = Arc::new(TimingCounters::default());
-        let mut callers = tokio::task::JoinSet::new();
+        let request = || {
+            Request::get("/v1/drives/volume/fs/data")
+                .body(
+                    http_body_util::Empty::new()
+                        .map_err(|never| match never {})
+                        .boxed_unsync(),
+                )
+                .unwrap()
+        };
+        let mut callers = Vec::new();
         for _ in 0..CALLERS {
-            let forwarder = forwarder.clone();
-            let timings = timings.clone();
-            callers.spawn(async move {
-                forwarder
-                    .route("volume", &timings, None)
-                    .await
-                    .map(|(entry, _)| entry.route.clone())
-            });
+            let mut caller = Box::pin(forwarder.forward(request()));
+            // Each request misses the cache before the first reply arrives.
+            assert!(futures_util::poll!(&mut caller).is_pending());
+            callers.push(caller);
         }
-        // The registry holds its answer, so a caller that does not wait for
-        // the first one's lookup sends its own in this window.
-        let window = std::time::Instant::now() + Duration::from_millis(150);
-        while lookups.load(Ordering::SeqCst) < CALLERS && std::time::Instant::now() < window {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        answer.send(true).unwrap();
-        while let Some(found) = callers.join_next().await {
-            assert_eq!(found.unwrap().unwrap(), route);
+        answer.send(Some(first.encode().unwrap())).unwrap();
+        for response in futures_util::future::join_all(callers).await {
+            assert!(matches!(response, Err(ForwardError::IncompatiblePeer)));
         }
         assert_eq!(
             lookups.load(Ordering::SeqCst),
             1,
             "callers for one cold route each asked the registry"
         );
-        assert_eq!(timings.route_cache_misses.load(Ordering::Relaxed), 1);
+        let timings = forwarder.diagnostics().reads;
+        assert_eq!(timings.route_cache_misses, 1);
+        assert_eq!(timings.route_cache_coalesced_hits, CALLERS as u64 - 1);
+
+        // The next independent call finds an old route and no connection.
+        // It must check Redis again, both on handoff and on withdrawal.
+        answer.send(Some(moved.encode().unwrap())).unwrap();
+        assert!(matches!(
+            forwarder.forward(request()).await,
+            Err(ForwardError::IncompatiblePeer)
+        ));
+        assert_eq!(lookups.load(Ordering::SeqCst), 2);
         assert_eq!(
-            timings.route_cache_coalesced_hits.load(Ordering::Relaxed),
-            CALLERS as u64 - 1
+            forwarder
+                .routes
+                .get("volume", Instant::now())
+                .unwrap()
+                .route,
+            moved
         );
+        answer.send(Some(String::new())).unwrap();
+        assert!(matches!(
+            forwarder.forward(request()).await,
+            Err(ForwardError::RouteUnavailable)
+        ));
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
+        assert!(forwarder.routes.get("volume", Instant::now()).is_none());
+
+        // A late peer response can renew an expired entry while a caller
+        // waits. It did not observe Redis, so the caller must still check.
+        forwarder.routes.insert(&first, Instant::now(), 1);
+        let lookup = forwarder.route_lookups.join("volume").unwrap();
+        let turn = lookup.turn().lock().await;
+        let mut waiting = Box::pin(forwarder.forward(request()));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let now = Instant::now();
+        forwarder
+            .routes
+            .renew(&first, now, now, Duration::from_secs(5));
+        assert!(forwarder.routes.get("volume", now).is_some());
+        drop(turn);
+        assert!(matches!(waiting.await, Err(ForwardError::RouteUnavailable)));
+        assert_eq!(lookups.load(Ordering::SeqCst), 4);
     }
 }
 

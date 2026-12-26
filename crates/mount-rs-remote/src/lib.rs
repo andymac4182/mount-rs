@@ -1,6 +1,7 @@
 //! Client transport for the public session endpoint. No Redis, TiDB or block
 //! provider configuration is accepted. Explicit shutdown is required; abandoned
 //! sessions rely on the server's bounded idle-expiry lifecycle.
+use mesh_http::BoundedBody as ReplyBody;
 use mount_rs_core::{Capabilities, ErrorCode, FsError, Result};
 use reqwest::{
     Client, Method, Url,
@@ -134,7 +135,7 @@ tokio::task_local! {
     pub static BODY_TIMING: std::cell::Cell<Option<BodyTiming>>;
 }
 
-async fn receive(mut response: reqwest::Response) -> Result<Vec<u8>> {
+async fn receive(mut response: reqwest::Response) -> Result<ReplyBody> {
     #[cfg(feature = "body-timing")]
     let started = Instant::now();
     #[cfg(feature = "body-timing")]
@@ -146,7 +147,7 @@ async fn receive(mut response: reqwest::Response) -> Result<Vec<u8>> {
         return Err(unknown());
     }
     let status = response.status();
-    let mut bytes = Vec::new();
+    let mut bytes = ReplyBody::new(MAX_REPLY);
     #[cfg(feature = "body-timing")]
     let mut inter_chunk = mount_rs_core::wait_timing::WaitTiming::default();
     loop {
@@ -164,9 +165,6 @@ async fn receive(mut response: reqwest::Response) -> Result<Vec<u8>> {
         let Some(chunk) = next.map_err(|_| unknown())? else {
             break;
         };
-        if chunk.len() > MAX_REPLY - bytes.len() {
-            return Err(unknown());
-        }
         #[cfg(feature = "body-timing")]
         if !chunk.is_empty() {
             let elapsed = started.elapsed();
@@ -175,7 +173,7 @@ async fn receive(mut response: reqwest::Response) -> Result<Vec<u8>> {
             timing.inter_chunk_pending_ns = inter_chunk.pending_ns;
             timing.inter_chunk_notified_ns = inter_chunk.notified_ns;
         }
-        bytes.extend_from_slice(&chunk);
+        bytes.push(chunk).map_err(|_| unknown())?;
     }
     #[cfg(feature = "body-timing")]
     {
@@ -343,7 +341,7 @@ impl RemoteSession {
         }
         Ok(())
     }
-    async fn send(&self, request: reqwest::RequestBuilder, expected: &[u16]) -> Result<Vec<u8>> {
+    async fn send(&self, request: reqwest::RequestBuilder, expected: &[u16]) -> Result<ReplyBody> {
         let mut pending = PendingRequest {
             uncertain: &self.uncertain,
             completed: false,
@@ -460,7 +458,7 @@ impl RemoteSession {
     /// Opt-in experimental positional-read transport; requires server support.
     pub async fn enable_header_reads(&self) -> Result<()> {
         let reply = self
-            .control(&serde_json::json!({"operation":"capabilities"}))
+            .control_bytes(&serde_json::json!({"operation":"capabilities"}))
             .await?;
         let value: serde_json::Value =
             serde_json::from_slice(&reply).map_err(|_| self.protocol_error())?;
@@ -474,7 +472,12 @@ impl RemoteSession {
         self.header_reads.store(true, Ordering::Release);
         Ok(())
     }
-    async fn read_at_headers(&self, handle: u64, length: usize, position: u64) -> Result<Vec<u8>> {
+    async fn read_at_headers(
+        &self,
+        handle: u64,
+        length: usize,
+        position: u64,
+    ) -> Result<ReplyBody> {
         self.admitted()?;
         if length > self.max_io_bytes() {
             return Err(FsError::new(ErrorCode::Efbig).with_syscall("read"));
@@ -491,6 +494,9 @@ impl RemoteSession {
         .await
     }
     pub async fn control(&self, operation: &serde_json::Value) -> Result<Vec<u8>> {
+        self.control_bytes(operation).await.map(ReplyBody::into_vec)
+    }
+    async fn control_bytes(&self, operation: &serde_json::Value) -> Result<ReplyBody> {
         self.admitted()?;
         let bytes = serde_json::to_vec(operation).map_err(|_| invalid())?;
         if bytes.len() > 8192 {
@@ -567,7 +573,7 @@ impl RemoteSession {
     }
     pub async fn capabilities(&self) -> Result<(Capabilities, bool)> {
         let bytes = self
-            .control(&serde_json::json!({"operation":"capabilities"}))
+            .control_bytes(&serde_json::json!({"operation":"capabilities"}))
             .await?;
         let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| self.protocol_error())?;
@@ -714,7 +720,7 @@ mod tests {
         let response = reqwest::get(url).await.unwrap();
         BODY_TIMING
             .scope(std::cell::Cell::new(None), async {
-                assert_eq!(receive(response).await.unwrap(), b"data");
+                assert_eq!(receive(response).await.unwrap()[..], *b"data");
                 let timing = BODY_TIMING.with(|slot| slot.get().unwrap());
                 assert!(timing.first_chunk.unwrap() <= timing.last_chunk.unwrap());
                 assert!(timing.last_chunk.unwrap() <= timing.end);
@@ -947,7 +953,10 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, b"original");
         remote.enable_header_reads().await.unwrap();
-        assert_eq!(remote.read_at_headers(handle, 3, 2).await.unwrap(), b"igi");
+        assert_eq!(
+            remote.read_at_headers(handle, 3, 2).await.unwrap()[..],
+            *b"igi"
+        );
         let cursor = remote
             .control(&serde_json::json!({"operation":"read", "handle":handle,
             "length":2,"position":null}))
@@ -976,7 +985,10 @@ mod tests {
             remote.send(payload_get, &[200]).await.unwrap_err().code,
             ErrorCode::Efbig
         );
-        assert_eq!(remote.read_at_headers(handle, 3, 2).await.unwrap(), b"igi");
+        assert_eq!(
+            remote.read_at_headers(handle, 3, 2).await.unwrap()[..],
+            *b"igi"
+        );
         assert_eq!(
             remote
                 .write(handle, &vec![0; 65537], None)

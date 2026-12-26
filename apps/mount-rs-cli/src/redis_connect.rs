@@ -369,6 +369,10 @@ async fn connect_sentinel(
 /// A client that trusts only `ca` when one is given, and the system roots
 /// otherwise.
 fn build_client(info: ConnectionInfo, ca: Option<Vec<u8>>) -> redis::RedisResult<redis::Client> {
+    // Multiplexed route lookups and renewals are small. Send a command
+    // immediately even when the preceding write is awaiting a TCP ACK.
+    let settings = info.tcp_settings().clone().set_nodelay(true);
+    let info = info.set_tcp_settings(settings);
     match ca {
         // With a CA, only that bundle is trusted for this connection.
         Some(root_cert) => redis::Client::build_with_tls(
@@ -459,6 +463,15 @@ mod tests {
     fn parse(url: &str, allow_plaintext: bool, has_ca: bool) -> Result<String, RedisUrlError> {
         CheckedRedisUrl::parse(url, allow_plaintext, has_ca)
             .map(|checked| checked.target().to_string())
+    }
+
+    #[test]
+    fn registry_clients_send_small_commands_without_waiting_for_an_ack() {
+        for url in ["redis://127.0.0.1/", "rediss://redis.internal/"] {
+            let checked = CheckedRedisUrl::parse(url, false, false).unwrap();
+            let client = build_client(checked.info, None).unwrap();
+            assert!(client.get_connection_info().tcp_settings().nodelay());
+        }
     }
 
     #[test]
@@ -737,6 +750,7 @@ mod tests {
         let tls = policy(true, false);
         let data = tls.client("10.0.0.5", 6380, &tls.data).unwrap();
         let info = data.get_connection_info();
+        assert!(info.tcp_settings().nodelay());
         assert!(matches!(
             info.addr(),
             ConnectionAddr::TcpTls { host, port: 6380, insecure: false, .. } if host == "10.0.0.5"
@@ -747,6 +761,7 @@ mod tests {
         // The sentinels get their own password and no database.
         let sentinel = tls.client("2001:db8::7", 26379, &tls.sentinel).unwrap();
         let info = sentinel.get_connection_info();
+        assert!(info.tcp_settings().nodelay());
         assert!(matches!(
             info.addr(),
             ConnectionAddr::TcpTls { host, port: 26379, .. } if host == "2001:db8::7"

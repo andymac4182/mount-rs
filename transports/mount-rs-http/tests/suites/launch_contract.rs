@@ -24,6 +24,9 @@ use tokio::net::TcpStream;
 
 use crate::serving::{Served, serve};
 
+#[path = "../support/loopback.rs"]
+mod loopback;
+
 const TOKEN: &str = "launch-secret";
 const RESERVED: &str = ".mount-rs-upload.";
 
@@ -189,7 +192,7 @@ fn bearer() -> String {
 }
 
 async fn put(server: &HttpServer, drive: &str, path: &str, body: Vec<u8>) -> reqwest::Response {
-    reqwest::Client::new()
+    loopback::client()
         .put(format!("{}/v1/drives/{drive}/fs/{path}", server.url()))
         .header(AUTHORIZATION, bearer())
         .body(body)
@@ -199,7 +202,7 @@ async fn put(server: &HttpServer, drive: &str, path: &str, body: Vec<u8>) -> req
 }
 
 async fn get(server: &HttpServer, route: &str) -> reqwest::Response {
-    reqwest::Client::new()
+    loopback::client()
         .get(format!("{}{route}", server.url()))
         .header(AUTHORIZATION, bearer())
         .send()
@@ -343,7 +346,7 @@ async fn a_drive_that_failed_closed_answers_503_and_takes_readiness_down() {
         ready.json::<Value>().await.unwrap(),
         json!({"status": "not_ready", "drives": 2, "failed": 1})
     );
-    let head = reqwest::Client::new()
+    let head = loopback::client()
         .head(format!("{}/readyz", server.url()))
         .send()
         .await
@@ -712,7 +715,7 @@ async fn a_failed_publication_removes_its_temporary_and_keeps_the_target() {
 async fn reserved_names_cannot_be_reached_listed_or_left_behind() {
     let driver = TestFs::new(false);
     let server = start(vec![("d", driver.clone())], HttpServerOptions::default()).await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let leftover = format!("{RESERVED}0123456789abcdef0123456789abcdef");
 
     // What a process killed mid-upload leaves: a sibling nobody renamed.
@@ -1151,7 +1154,7 @@ async fn an_unknown_drive_is_indistinguishable_from_a_wrong_token() {
         HttpServerOptions::default(),
     )
     .await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let answer = |method: reqwest::Method, drive: &str, route: &str, token: Option<&str>| {
         let mut request = client.request(
             method,
@@ -1200,7 +1203,7 @@ async fn an_unknown_operation_is_no_route_with_or_without_a_token() {
         HttpServerOptions::default(),
     )
     .await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let url = format!("{}/v1/drives/d/ops/chown", server.url());
     // Whatever the method, and before the token is looked at: the route
     // check comes before authentication, so this is not a 401 or a 405.
@@ -1261,7 +1264,7 @@ async fn the_metrics_listener_reports_what_the_server_did_and_no_path_or_token()
         .await
         .expect("metrics listener");
     let metrics_url = format!("http://{}/metrics", scraper.local_addr());
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let scrape = || async {
         let response = client.get(&metrics_url).send().await.expect("scrape");
         assert_eq!(response.status(), StatusCode::OK);
@@ -1455,7 +1458,7 @@ async fn a_drive_accepts_each_of_its_tokens_until_the_set_is_replaced() {
         crate::BEHIND_HANDLER,
     )
     .await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let with = |token: &str, route: &str| {
         client
             .get(format!("{}{route}", server.url()))
@@ -1534,7 +1537,7 @@ async fn the_bearer_scheme_is_matched_without_regard_to_case() {
         HttpServerOptions::default(),
     )
     .await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let status = |authorization: String| {
         let request = client
             .get(format!("{}/v1/drives/d/entries/", server.url()))
@@ -1671,7 +1674,7 @@ async fn an_unacceptable_listing_encoding_is_406_with_the_standard_body() {
         HttpServerOptions::default(),
     )
     .await;
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .get(format!("{}/v1/drives/d/entries/", server.url()))
         .header(AUTHORIZATION, bearer())
         .header("accept-encoding", "br, identity;q=0")
@@ -1723,7 +1726,7 @@ async fn a_request_refused_during_shutdown_is_503_with_the_standard_body() {
 async fn mkdir_takes_only_permission_bits_from_the_client() {
     let driver: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
     let server = start(vec![("d", driver.clone())], HttpServerOptions::default()).await;
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .post(format!("{}/v1/drives/d/ops/mkdir", server.url()))
         .header(AUTHORIZATION, bearer())
         // Setuid, setgid and sticky on top of rwx for all, and a file type.
@@ -1758,7 +1761,7 @@ fn is_generated_request_id(id: &str) -> bool {
 async fn every_response_carries_a_request_id_and_the_error_body_is_unchanged() {
     let driver: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
     let server = start(vec![("d", driver)], HttpServerOptions::default()).await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let mut seen = std::collections::BTreeSet::new();
 
     for route in ["/healthz", "/readyz", "/v1/drives", "/v1/drives/d/entries"] {
@@ -1806,7 +1809,7 @@ async fn every_response_carries_a_request_id_and_the_error_body_is_unchanged() {
 async fn a_safe_client_request_id_is_echoed_and_any_other_is_replaced() {
     let driver: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
     let server = start(vec![("d", driver)], HttpServerOptions::default()).await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let send = |values: Vec<String>| {
         let mut request = client.get(format!("{}/v1/drives/d/fs/missing", server.url()));
         for value in values {
@@ -1891,7 +1894,7 @@ async fn a_handler_is_given_the_request_id_the_response_carries() {
     let server = HttpServer::start_with_handler(handler.clone(), HttpServerOptions::default())
         .await
         .expect("HTTP server");
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let url = format!("{}/v1/drives/d/entries", server.url());
 
     let generated = client
@@ -2013,7 +2016,7 @@ async fn the_access_log_gets_one_record_per_request_without_paths_or_tokens() {
     let log = Arc::new(CollectingLog::default());
     let driver: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
     let server = start(vec![("d", driver)], logged_options(&log)).await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let mut seen = 0;
     let fs = "/v1/drives/{id}/fs/{path}";
 
@@ -2354,7 +2357,7 @@ async fn a_paginated_listing_returns_every_entry_once_in_name_order() {
         let (root, next) = page_of(&server, "/v1/drives/d/entries?limit=5").await;
         assert_eq!((root, next), (vec!["dir".to_owned()], None), "{kind}");
         let route = format!("{}/v1/drives/d/entries/dir?limit=3", server.url());
-        let client = reqwest::Client::new();
+        let client = loopback::client();
         let head = client
             .head(&route)
             .header(AUTHORIZATION, bearer())
@@ -2508,7 +2511,7 @@ async fn a_bad_limit_or_cursor_is_400_einval() {
     assert_eq!((names.len(), next), (0, None));
 
     // The checks keep their order: token before method, method before query.
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let unauthorized = client
         .get(format!("{}{route}?limit=0", server.url()))
         .send()
@@ -2536,7 +2539,7 @@ async fn a_page_is_compressed_like_any_listing() {
         .collect();
     make_files(driver.as_ref(), "/dir", &names).await;
     let server = start(vec![("d", driver)], HttpServerOptions::default()).await;
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .get(format!(
             "{}/v1/drives/d/entries/dir?limit=150",
             server.url()

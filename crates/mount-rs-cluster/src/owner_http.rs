@@ -360,7 +360,7 @@ impl OwnerHttpHandler {
             })?;
             if let Ok(bytes) = frame.into_data() {
                 let send_start = Instant::now();
-                send.0.as_mut().unwrap().send_chunked(&bytes).await?;
+                send.0.as_mut().unwrap().send_bytes(bytes).await?;
                 send_time += send_start.elapsed();
             }
         }

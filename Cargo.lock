@@ -1722,6 +1722,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "mesh-http"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=768a63f70f5b10b8fbec389b469976b994f7e3cd#768a63f70f5b10b8fbec389b469976b994f7e3cd"
+dependencies = [
+ "bytes",
+ "http",
+]
+
+[[package]]
+name = "mesh-test-support"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=768a63f70f5b10b8fbec389b469976b994f7e3cd#768a63f70f5b10b8fbec389b469976b994f7e3cd"
+dependencies = [
+ "quinn",
+]
+
+[[package]]
+name = "mesh-transport"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=768a63f70f5b10b8fbec389b469976b994f7e3cd#768a63f70f5b10b8fbec389b469976b994f7e3cd"
+dependencies = [
+ "quinn",
+ "rustix",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1886,6 +1914,8 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libc",
+ "mesh-http",
+ "mesh-test-support",
  "mount-rs-core",
  "mount-rs-http",
  "mount-rs-r2",
@@ -2234,6 +2264,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "http",
+ "mesh-http",
  "mount-rs-cluster",
  "mount-rs-core",
  "mount-rs-http",
@@ -4554,6 +4585,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mesh-http",
+ "mesh-test-support",
+ "mesh-transport",
  "mount-rs-core",
  "quinn",
  "rcgen 0.13.2",

@@ -497,3 +497,22 @@ percentiles still cannot be added or subtracted to reconstruct total p99.
 `route_lookup_wait_ns` is the registry/per-volume admission substage of route
 lookup, excluding the caller's Redis lookup. It is `None` for an immediate
 snapshot-cache hit. Do not add this substage to `route_ns`.
+
+### Latency and impaired routes
+
+Concurrent requests for the same volume share discovery while a cold
+connection is established. An expired or replaced registration must be
+checked again. A request never gains permission from a cached route and
+a write with an uncertain outcome is never replayed automatically.
+
+With `MOUNT_RS_REDIS_TEST_URL` set to a disposable local Redis, run the
+pinned-owner tests over authenticated HTTP/3.
+
+```sh
+./scripts/cargo-shared test --locked -p mount-rs-cluster --features http3 --test http3 mesh_bursts -- --ignored --test-threads=1 --nocapture
+```
+
+The loopback proxy introduces nominal RTTs of 0, 1, 3 and 10 ms. The
+impaired cases exercise periodic loss, a burst of lost packets, a reduced
+payload ceiling and reordering. Inspect the actual delay and packet counts
+in the log. These are correctness checks under simulated network conditions.

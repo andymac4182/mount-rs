@@ -22,6 +22,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
 
+#[path = "support/loopback.rs"]
+mod loopback;
+
 const MEMORY_TOKEN: &str = "memory-secret";
 const ALIAS_TOKEN: &str = "alias-secret";
 const SQLITE_TOKEN: &str = "sqlite-secret";
@@ -279,7 +282,7 @@ async fn observability_records_success_and_bounded_http_errors() {
     .await
     .expect("HTTP server");
 
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let base = server.url();
     let discovery = client
         .get(format!("{base}/v1/drives"))
@@ -342,7 +345,7 @@ async fn observability_records_request_timeout_as_http_error() {
     .await
     .expect("HTTP server");
 
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .put(format!("{}/v1/drives/memory/fs/slow", server.url()))
         .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
         .body("payload")
@@ -363,7 +366,7 @@ async fn observability_records_request_timeout_as_http_error() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_and_readiness_are_unauthenticated_and_bounded() {
     let server = test_server().await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let base = server.url();
 
     let health = client
@@ -422,7 +425,7 @@ async fn empty_registry_is_not_ready_but_is_healthy() {
     let server = HttpServer::start(DriveRegistry::new(), HttpServerOptions::default())
         .await
         .expect("HTTP server");
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let base = server.url();
 
     assert_eq!(
@@ -450,7 +453,7 @@ async fn empty_registry_is_not_ready_but_is_healthy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_http_exposes_isolated_memory_and_sqlite_drives() {
     let server = test_server().await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let base = server.url();
 
     let unauthenticated_discovery = client
@@ -878,7 +881,7 @@ async fn request_body_limit_is_enforced_without_unbounded_buffering() {
     )
     .await
     .expect("HTTP server");
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .put(format!("{}/v1/drives/memory/fs/too-large", server.url()))
         .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
         .body(vec![0_u8; 33])
@@ -916,7 +919,7 @@ async fn request_body_limit_is_enforced_without_unbounded_buffering() {
     assert!(raw_response.starts_with("HTTP/1.1 413"));
     assert!(raw_response.contains("\"code\":\"EFBIG\""));
 
-    let partial = reqwest::Client::new()
+    let partial = loopback::client()
         .get(format!(
             "{}/v1/drives/memory/fs/chunked-overflow",
             server.url()
@@ -1736,7 +1739,7 @@ fn chunked(body: &[u8], piece: usize) -> Vec<u8> {
 async fn uploads_larger_than_the_request_limit_stream_to_storage() {
     let (server, memory, sqlite, split) = streaming_server(Duration::from_secs(10), 1 << 20).await;
     let split: Arc<dyn FsDriver> = Arc::new(split);
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for (drive, driver) in [("memory", &memory), ("sqlite", &sqlite), ("split", &split)] {
         // Declared length above the request limit, then an overwrite.
         for size in [200_000_usize, 300_001] {
@@ -1798,7 +1801,7 @@ async fn an_upload_over_the_upload_limit_leaves_the_target_unchanged() {
     let (server, memory, sqlite, split) =
         streaming_server(Duration::from_secs(10), 64 * 1024).await;
     let split: Arc<dyn FsDriver> = Arc::new(split);
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for (drive, driver) in [("memory", &memory), ("sqlite", &sqlite), ("split", &split)] {
         driver.write_file("/keep", b"original").await.expect("seed");
         // Declared too large: refused before anything is written.
@@ -1944,7 +1947,7 @@ async fn a_split_store_publishes_a_streamed_upload_once() {
     let body: Vec<u8> = (0..SIZE).map(|index| (index * 7 % 249) as u8).collect();
 
     // Preconditions are checked once the body is stored, before publishing.
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .put(format!("{}/v1/drives/split/fs/doc", server.url()))
         .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
         .header(reqwest::header::IF_MATCH, "\"not-the-current-tag\"")
@@ -2009,7 +2012,7 @@ async fn directory_entry_limit_bounds_both_listing_routes() {
     )
     .await
     .expect("HTTP server");
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for name in ["one", "two", "three"] {
         let response = client
             .put(format!("{}/v1/drives/memory/fs/{name}", server.url()))
@@ -2068,7 +2071,7 @@ async fn small_pages_never_fall_back_to_unbounded_enumeration() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn small_pages_exclude_uploads_and_can_continue_after_the_last_entry_is_removed() {
     let (server, memory, sqlite, split) = streaming_server(Duration::from_secs(10), 65536).await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for (id, driver) in [
         ("memory", memory),
         ("sqlite", sqlite),
@@ -2139,7 +2142,7 @@ async fn default_limits_list_a_directory_of_a_hundred_thousand_files() {
     let server = HttpServer::start(registry, HttpServerOptions::default())
         .await
         .expect("HTTP server");
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for path in ["entries/big", "fs/big"] {
         let response = client
             .get(format!("{}/v1/drives/memory/{path}", server.url()))
@@ -2177,7 +2180,7 @@ async fn directory_response_byte_limit_bounds_serialized_metadata() {
     )
     .await
     .expect("HTTP server");
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let response = client
         .put(format!(
             "{}/v1/drives/memory/fs/a-long-enough-file-name",
@@ -2851,7 +2854,7 @@ async fn close_cancels_and_drains_a_blocked_stream_producer() {
     )
     .await
     .expect("HTTP server");
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .get(format!("{}/v1/drives/blocked-read/fs/file", server.url()))
         .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
         .send()
@@ -2891,7 +2894,7 @@ async fn timed_out_close_retains_state_for_a_repeat_attempt() {
     )
     .await
     .expect("HTTP server");
-    let response = reqwest::Client::new()
+    let response = loopback::client()
         .get(format!("{}/v1/drives/blocked-close/fs/file", server.url()))
         .header(AUTHORIZATION, bearer(MEMORY_TOKEN))
         .send()
@@ -2987,7 +2990,7 @@ async fn typed_metadata_reads_preserve_symlink_semantics_and_authentication() {
     let server = HttpServer::start(registry, HttpServerOptions::default())
         .await
         .unwrap();
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for operation in ["stat", "lstat", "statfs", "readlink"] {
         let url = format!("{}/v1/drives/memory/{operation}/link", server.url());
         assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
@@ -3143,7 +3146,7 @@ async fn get_headers_and_ranges_use_open_inode_after_path_replacement() {
         let server = HttpServer::start(registry, HttpServerOptions::default())
             .await
             .unwrap();
-        let mut request = reqwest::Client::new()
+        let mut request = loopback::client()
             .get(format!("{}/v1/drives/race/fs/file", server.url()))
             .bearer_auth(MEMORY_TOKEN)
             .timeout(Duration::from_secs(3));
@@ -3166,7 +3169,7 @@ async fn rejected_range_closes_the_handle_opened_for_representation_metadata() {
     // Built outside the deadline: in a workspace-wide build feature
     // unification gives reqwest the native root store, and loading the
     // system keychain has been measured at 0.4-5.2 s on macOS.
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     tokio::time::timeout(Duration::from_secs(5), async {
         for range in ["bytes=2-3", "not-a-range"] {
             let closed = Arc::new(AtomicUsize::new(0));
@@ -3208,7 +3211,7 @@ async fn rejected_range_closes_the_handle_opened_for_representation_metadata() {
 async fn negotiated_listing_head_preserves_encoded_length_over_http() {
     use std::io::Read;
     let server = test_server().await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     let url = format!("{}/v1/drives/memory/entries", server.url());
     let get = client
         .get(&url)
@@ -3292,7 +3295,7 @@ fn etag_of(response: &reqwest::Response) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn etags_change_with_content_and_answer_conditional_requests() {
     let (server, _split, _memory) = tagged_server().await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for drive in ["split", "memory"] {
         let url = format!("{}/v1/drives/{drive}/fs/file.txt", server.url());
         let put = |body: &'static str, condition: Option<(&'static str, String)>| {
@@ -3456,7 +3459,7 @@ async fn etags_change_with_content_and_answer_conditional_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_writes_conditioned_on_one_tag_have_one_winner() {
     let (server, split, memory) = tagged_server().await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
     for (drive, driver) in [("split", split), ("memory", memory)] {
         let url = format!("{}/v1/drives/{drive}/fs/race.txt", server.url());
         let base = client

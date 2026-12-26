@@ -6630,6 +6630,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_listens_report_the_port_of_the_listener_that_was_kept() {
         const LISTENS: usize = 4;
+        // Each iteration must connect to the newly bound listener, even if
+        // the OS just handed out the same port again.
+        let client = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
         for _ in 0..200 {
             let server = Arc::new(HttpServer::new(
                 DriveRegistry::new(),
@@ -6664,7 +6672,9 @@ mod tests {
             drop(stream);
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
-                reqwest::get(format!("http://127.0.0.1:{}/missing", server.port())),
+                client
+                    .get(format!("http://127.0.0.1:{}/missing", server.port()))
+                    .send(),
             )
             .await
             .expect("the reported port did not serve a request")
@@ -6952,6 +6962,8 @@ mod tests {
         );
         server.listen().await.unwrap();
         let client = reqwest::Client::builder()
+            .tls_built_in_root_certs(false)
+            .no_proxy()
             .http2_prior_knowledge()
             .build()
             .unwrap();

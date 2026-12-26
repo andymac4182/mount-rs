@@ -1806,7 +1806,7 @@ async fn serve_clean_close_during_drain(
     }
     // The request is admitted and deliberately left unanswered: the client
     // keeps its stream lease for the whole of the planned close below.
-    admitted.notify_waiters();
+    admitted.notify_one();
     // Announce the planned close, give the client's driver time to observe the
     // GOAWAY frame, then end the connection with no error.
     let _ = timeout(CASE_TIMEOUT, h3_connection.shutdown(0)).await;
@@ -1894,7 +1894,7 @@ async fn serve_goaway_then_code_zero_on_signal(
         .await??
         .ok_or("code-zero-on-signal server ended before the first request")?;
     let (_request, _stream) = resolver.resolve_request().await?;
-    admitted.notify_waiters();
+    admitted.notify_one();
     let _ = timeout(CASE_TIMEOUT, h3_connection.shutdown(0)).await;
     timeout(CASE_TIMEOUT, close_now.notified())
         .await

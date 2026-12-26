@@ -1,6 +1,7 @@
 #![cfg(feature = "http3")]
 use bytes::Bytes;
 use http::{Request, Response};
+use mesh_test_support::peer_delay;
 use mount_rs_cluster::transport::*;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -44,7 +45,7 @@ fn peer(ca: &Identity, name: &str) -> Identity {
 
 #[tokio::test]
 async fn pooled_http3_filesystem_authorization_fencing_and_shutdown() {
-    run_case(false).await;
+    run_case(Scenario::Transport).await;
 }
 
 // Read only by the CLI ingress exercise, which needs Unix process control.
@@ -56,7 +57,30 @@ static DIRECT_WRITE_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
 async fn redis_discovery_forwards_filesystem_over_http3() {
-    run_case(true).await;
+    run_case(Scenario::Redis).await;
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Transport,
+    Redis,
+    PeerDelay(peer_delay::Profile),
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn delayed_mesh_bursts_reach_the_pinned_owner() {
+    for rtt_ms in [0, 1, 3, 10] {
+        run_case(Scenario::PeerDelay(peer_delay::Profile::Delay(rtt_ms))).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated MOUNT_RS_REDIS_TEST_URL"]
+async fn impaired_mesh_bursts_reach_the_pinned_owner() {
+    for profile in peer_delay::Profile::IMPAIRED {
+        run_case(Scenario::PeerDelay(profile)).await;
+    }
 }
 
 #[test]
@@ -92,8 +116,10 @@ fn membership_file_rejects_invalid_pins_and_ambiguous_nodes() {
     }
 }
 
-async fn run_case(with_redis: bool) {
-    let deadline = if std::env::var_os("MOUNT_RS_TEST_CLI_LOAD").is_some() {
+async fn run_case(scenario: Scenario) {
+    let deadline = if matches!(scenario, Scenario::PeerDelay(_)) {
+        15
+    } else if std::env::var_os("MOUNT_RS_TEST_CLI_LOAD").is_some() {
         900
     } else if std::env::var_os("MOUNT_RS_TEST_CLI_TIDB").is_some() {
         60
@@ -113,18 +139,22 @@ async fn run_case(with_redis: bool) {
         let ingress = peer(&ca, "ingress");
         let owner_pin = spki_sha256_from_der(owner.cert.der()).unwrap();
         let ingress_pin = spki_sha256_from_der(ingress.cert.der()).unwrap();
-        let config = load_peer_server_config_from_pem(
+        let limits = PeerTransportLimits {
+            drain_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mut transport = quinn::TransportConfig::default();
+        limits.apply_connection_windows(&mut transport).unwrap();
+        let transport = Arc::new(transport);
+        let mut config = load_peer_server_config_from_pem(
             owner.cert.pem().as_bytes(),
             owner.key.serialize_pem().as_bytes(),
             ca.cert.pem().as_bytes(),
         )
         .unwrap();
+        config.transport_config(Arc::clone(&transport));
         let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let address = endpoint.local_addr().unwrap();
-        let limits = PeerTransportLimits {
-            drain_timeout: Duration::from_secs(2),
-            ..Default::default()
-        };
         let cancel = CancellationToken::new();
         let membership = serde_json::json!([{
             "node": "ingress", "boot": "boot-a", "address": address,
@@ -161,14 +191,15 @@ async fn run_case(with_redis: bool) {
         let server = PeerServer::new(endpoint, pins, limits.clone(), policy, handler).unwrap();
         let server_task = tokio::spawn(server.serve(cancel.clone()));
         let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(
-            load_peer_client_config_from_pem(
-                ingress.cert.pem().as_bytes(),
-                ingress.key.serialize_pem().as_bytes(),
-                ca.cert.pem().as_bytes(),
-            )
-            .unwrap(),
-        );
+        let mut config = load_peer_client_config_from_pem(
+            ingress.cert.pem().as_bytes(),
+            ingress.key.serialize_pem().as_bytes(),
+            ca.cert.pem().as_bytes(),
+        )
+        .unwrap();
+        config.transport_config(Arc::clone(&transport));
+        endpoint.set_default_client_config(config);
+        let ingress_address = endpoint.local_addr().unwrap();
         let client = Arc::new(
             PeerClient::new(
                 endpoint,
@@ -233,20 +264,29 @@ async fn run_case(with_redis: bool) {
             .await
             .unwrap(),
         );
-        let config = load_peer_server_config_from_pem(
+        let mut config = load_peer_server_config_from_pem(
             owner.cert.pem().as_bytes(),
             owner.key.serialize_pem().as_bytes(),
             ca.cert.pem().as_bytes(),
         )
         .unwrap();
+        config.transport_config(Arc::clone(&transport));
         let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let owner_address = endpoint.local_addr().unwrap();
+        let (address, proxy) = match scenario {
+            Scenario::PeerDelay(profile) => {
+                let proxy = peer_delay::start_profile(ingress_address, owner_address, profile);
+                (proxy.address, Some(proxy))
+            }
+            _ => (owner_address, None),
+        };
         let route = mount_rs_cluster::VolumeRoute {
             volume: "volume".into(),
             node: "owner".into(),
             boot: "boot".into(),
             registration: "registration".into(),
             fence: filesystem.checked_owner_fence().await.unwrap(),
-            address: endpoint.local_addr().unwrap(),
+            address,
             tls_server_name: "localhost".into(),
             protocols: mount_rs_cluster::PeerProtocolRange::SUPPORTED,
         };
@@ -465,20 +505,19 @@ async fn run_case(with_redis: bool) {
             .1,
             data
         );
-        if with_redis {
+        if matches!(scenario, Scenario::Transport) {
+            filesystem.shutdown().await.unwrap();
+        } else {
             exercise_forwarder(
                 client.clone(),
                 filesystem.clone(),
-                &route,
-                owner_pin,
+                (&route, owner_pin),
+                scenario,
                 &data,
                 completion_gate.clone(),
                 (&ingress, &ca, &owner),
             )
             .await;
-        }
-        if !with_redis {
-            filesystem.shutdown().await.unwrap();
         }
         let lost = file_request(
             &client,
@@ -498,6 +537,9 @@ async fn run_case(with_redis: bool) {
         client.shutdown().await.unwrap();
         cancel.cancel();
         server_task.await.unwrap().unwrap();
+        if let Some(proxy) = proxy {
+            proxy.stop();
+        }
     })
     .await
     .expect("HTTP/3 test must finish within its deadline");
@@ -1379,11 +1421,57 @@ async fn exercise_cli_ingress(
     stop(child).await;
 }
 
+async fn delayed_bursts(
+    forwarder: &mount_rs_cluster::IngressForwarder,
+    initial: &[u8],
+    profile: peer_delay::Profile,
+) {
+    use http_body_util::BodyExt;
+    let rtt_ms = profile.rtt_ms();
+    let replacement: Vec<u8> = initial.iter().map(|byte| byte ^ 0xff).collect();
+    for wave in 0..4 {
+        if wave == 1 {
+            let response = forwarder
+                .forward(public_request("PUT", "secret-token", &replacement))
+                .await
+                .unwrap();
+            assert!(response.status().is_success());
+            response.into_body().collect().await.unwrap();
+        }
+        let expected = if wave == 0 { initial } else { &replacement };
+        let start = std::time::Instant::now();
+        let reads = (0..8).map(|_| async {
+            let response = forwarder
+                .forward(public_request("GET", "secret-token", &[]))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes.as_ref(), expected);
+        });
+        futures_util::future::join_all(reads).await;
+        let counters = forwarder.diagnostics();
+        let reads = counters.reads;
+        println!(
+            "MESH_BURST target_rtt_ms={rtt_ms} wave={wave} reads=8 bytes={} elapsed_ms={:.2} discovery_reads={} discovery_writes={} background_refreshes={} profile={profile:?}",
+            expected.len(),
+            start.elapsed().as_secs_f64() * 1e3,
+            reads.route_cache_misses,
+            counters.mutations.route_cache_misses,
+            counters.background_route_lookups
+        );
+        if wave == 0 {
+            assert_eq!(reads.route_cache_misses, 1);
+            assert_eq!(reads.route_cache_coalesced_hits, 7);
+        }
+    }
+}
+
 async fn exercise_forwarder(
     client: Arc<PeerClient>,
     filesystem: Arc<mount_rs_sdk::Filesystem>,
-    route: &mount_rs_cluster::VolumeRoute,
-    pin: SpkiSha256,
+    (route, pin): (&mount_rs_cluster::VolumeRoute, SpkiSha256),
+    scenario: Scenario,
     data: &[u8],
     completion_gate: Arc<CompletionGate>,
     certificates: (&Identity, &Identity, &Identity),
@@ -1411,7 +1499,9 @@ async fn exercise_forwarder(
     .await
     .unwrap();
     #[cfg(unix)]
-    if let Some(binary) = std::env::var_os("MOUNT_RS_TEST_INGRESS_BINARY") {
+    if matches!(scenario, Scenario::Redis)
+        && let Some(binary) = std::env::var_os("MOUNT_RS_TEST_INGRESS_BINARY")
+    {
         exercise_cli_ingress(binary, &namespace, route, pin, certificates).await;
     }
     #[cfg(not(unix))]
@@ -1430,6 +1520,15 @@ async fn exercise_forwarder(
     let options = ForwardOptions::default();
     let forwarder =
         IngressForwarder::new(registry.clone(), peers.clone(), client.clone(), options).unwrap();
+    if let Scenario::PeerDelay(profile) = scenario {
+        // The first wave needs both a route lookup and a fresh peer handshake.
+        let destination = PeerDestination::new(route.address, route.tls_server_name.clone());
+        client.close_peer(&destination).await.unwrap();
+        delayed_bursts(&forwarder, data, profile).await;
+        assert!(registration.withdraw().await.unwrap());
+        filesystem.shutdown().await.unwrap();
+        return;
+    }
     let response = forwarder
         .forward(public_request("PUT", "secret-token", data))
         .await

@@ -628,6 +628,7 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mesh_test_support::resp::{ParsedCommand, parse_command};
     use std::{
         net::SocketAddr,
         sync::atomic::{AtomicBool, AtomicU16},
@@ -654,9 +655,9 @@ mod tests {
     async fn read_command(
         stream: &mut tokio::net::TcpStream,
         buffer: &mut Vec<u8>,
-    ) -> Option<Vec<String>> {
+    ) -> Option<ParsedCommand> {
         loop {
-            if let Some((command, used)) = parse(buffer) {
+            if let Some((command, used)) = parse_command(buffer) {
                 buffer.drain(..used);
                 return Some(command);
             }
@@ -667,28 +668,6 @@ mod tests {
             }
             buffer.extend_from_slice(&chunk[..read]);
         }
-    }
-
-    fn line(buffer: &[u8], from: usize) -> Option<(&str, usize)> {
-        let end = buffer[from..].windows(2).position(|pair| pair == b"\r\n")? + from;
-        Some((std::str::from_utf8(&buffer[from..end]).ok()?, end + 2))
-    }
-
-    fn parse(buffer: &[u8]) -> Option<(Vec<String>, usize)> {
-        let (header, mut at) = line(buffer, 0)?;
-        let count: usize = header.strip_prefix('*')?.parse().ok()?;
-        let mut parts = Vec::new();
-        for _ in 0..count {
-            let (length, next) = line(buffer, at)?;
-            let length: usize = length.strip_prefix('$')?.parse().ok()?;
-            let end = next + length;
-            if buffer.len() < end + 2 {
-                return None;
-            }
-            parts.push(String::from_utf8_lossy(&buffer[next..end]).into_owned());
-            at = end + 2;
-        }
-        Some((parts, at))
     }
 
     async fn fake(behaviour: Arc<Behaviour>) -> SocketAddr {
@@ -707,7 +686,7 @@ mod tests {
                     let mut buffer = Vec::new();
                     while let Some(command) = read_command(&mut stream, &mut buffer).await {
                         let replica = behaviour.replica.load(Ordering::Relaxed);
-                        let reply = match command[0].to_ascii_uppercase().as_str() {
+                        let reply = match command.name.as_str() {
                             "SENTINEL" => match behaviour.names.load(Ordering::Relaxed) {
                                 0 => "*-1\r\n".to_owned(),
                                 port => {
@@ -918,6 +897,15 @@ mod tests {
         assert_eq!(manager.address(), None);
     }
 
+    // Skip only the idle interval. Resume the clock before issuing any
+    // command so the loopback I/O and the overdue check use real deadlines.
+    async fn let_check_become_overdue(manager: &SentinelManager) {
+        tokio::time::pause();
+        tokio::time::advance(CHECK_OVERDUE_AFTER + Duration::from_millis(100)).await;
+        tokio::time::resume();
+        assert!(manager.shared.check_overdue());
+    }
+
     #[tokio::test]
     async fn an_idle_connection_is_checked_before_it_is_used_again() {
         // A primary cut off from the sentinels: it still answers as a
@@ -931,7 +919,7 @@ mod tests {
         let manager = SentinelManager::new(primary_for(&[fake(sentinel.clone()).await]));
         assert_eq!(get(&manager).await.unwrap(), "old");
         sentinel.names.store(new_address.port(), Ordering::Relaxed);
-        tokio::time::sleep(CHECK_OVERDUE_AFTER + Duration::from_millis(100)).await;
+        let_check_become_overdue(&manager).await;
         // The first command after the pause already goes to the new one.
         assert_eq!(get(&manager).await.unwrap(), "new");
         assert_eq!(manager.connections(), 2);
@@ -946,7 +934,7 @@ mod tests {
         let manager = SentinelManager::new(primary_for(&[fake(stale).await]));
         assert_eq!(get(&manager).await.unwrap(), "demoted");
         demoted.replica.store(true, Ordering::Relaxed);
-        tokio::time::sleep(CHECK_OVERDUE_AFTER + Duration::from_millis(100)).await;
+        let_check_become_overdue(&manager).await;
         let error = get(&manager).await.unwrap_err();
         assert!(error.to_string().contains("master role"), "{error}");
         assert_eq!(manager.address(), None);
@@ -973,15 +961,22 @@ mod tests {
             }
         });
         let manager = SentinelManager::with_resolved(primary_for(&[silent_address]), resolved);
-        tokio::time::sleep(CHECK_OVERDUE_AFTER + Duration::from_millis(100)).await;
+        let_check_become_overdue(&manager).await;
         // No evidence against the connection: the command is sent on it,
         // after at most the overdue wait.
         let started = Instant::now();
         assert_eq!(get(&manager).await.unwrap(), "value");
+        // A silent sentinel cannot end the check early. An upper bound
+        // alone would also pass if the command skipped the wait entirely.
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() < OVERDUE_CHECK_WAIT + Duration::from_millis(400),
-            "{:?}",
-            started.elapsed()
+            !held.lock().await.is_empty(),
+            "the idle check never reached the silent sentinel"
+        );
+        assert!(elapsed >= OVERDUE_CHECK_WAIT / 2, "{elapsed:?}");
+        assert!(
+            elapsed < OVERDUE_CHECK_WAIT + Duration::from_millis(400),
+            "{elapsed:?}"
         );
         // The check is under way; the next command does not wait again.
         let started = Instant::now();

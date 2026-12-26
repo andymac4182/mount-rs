@@ -19,6 +19,11 @@ pub(crate) struct CachedRoute {
     expires: ArcSwap<Instant>,
 }
 impl CachedRoute {
+    // Renewal may extend expiry without a new registry lookup. Equal clock
+    // ticks cannot prove that this entry was created after the caller began.
+    pub(crate) fn published_after(&self, since: Instant) -> bool {
+        self.born > since
+    }
     pub(crate) fn can_refresh(&self, now: Instant, idle: Duration) -> bool {
         now < **self.expires.load()
             && now.saturating_duration_since(
@@ -95,28 +100,25 @@ impl RouteCache {
         entry
     }
     pub(crate) fn discard_entry(&self, route: &VolumeRoute, expected: &Arc<CachedRoute>) {
-        self.routes.rcu(|previous| {
-            let mut routes = (**previous).clone();
-            if routes
-                .get(&route.volume)
-                .is_some_and(|e| Arc::ptr_eq(e, expected))
-            {
-                routes.remove(&route.volume);
-            }
-            routes
-        });
+        self.remove_if(&route.volume, |entry| Arc::ptr_eq(entry, expected));
     }
     pub(crate) fn invalidate(&self, route: &VolumeRoute) {
-        self.routes.rcu(|previous| {
-            let mut routes = (**previous).clone();
-            if routes
-                .get(&route.volume)
-                .is_some_and(|entry| entry.route == *route)
-            {
-                routes.remove(&route.volume);
+        self.remove_if(&route.volume, |entry| entry.route == *route);
+    }
+
+    // Many in-flight requests can fail together. Copy the map only for a
+    // matching entry, rechecking against any concurrent publication.
+    fn remove_if(&self, volume: &str, matches: impl Fn(&Arc<CachedRoute>) -> bool) {
+        let mut current = self.routes.load();
+        while current.get(volume).is_some_and(&matches) {
+            let mut routes = (**current).clone();
+            routes.remove(volume);
+            let previous = self.routes.compare_and_swap(&*current, Arc::new(routes));
+            if Arc::ptr_eq(&current, &previous) {
+                break;
             }
-            routes
-        });
+            current = previous;
+        }
     }
 
     /// Renew only a still-present exact route after a trusted peer response.
@@ -191,6 +193,46 @@ mod tests {
         assert!(cache.get("shared", Instant::now()).is_none());
     }
     #[test]
+    fn late_failures_leave_missing_and_replaced_snapshots_untouched() {
+        let cache = RouteCache::default();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let old = route("volume".into(), 1);
+        let detached = cache.insert(&old, expiry, 2);
+        let replacement = cache.insert(&old, expiry, 2);
+        let snapshot = cache.routes.load_full();
+        cache.discard_entry(&old, &detached);
+        assert!(Arc::ptr_eq(&snapshot, &cache.routes.load_full()));
+        cache.discard_entry(&old, &replacement);
+        assert!(cache.get("volume", Instant::now()).is_none());
+
+        let absent = cache.routes.load_full();
+        cache.invalidate(&old);
+        assert!(Arc::ptr_eq(&absent, &cache.routes.load_full()));
+
+        cache.insert(&route("volume".into(), 2), expiry, 2);
+        let newer = cache.routes.load_full();
+        cache.invalidate(&old);
+        assert!(Arc::ptr_eq(&newer, &cache.routes.load_full()));
+    }
+
+    #[test]
+    fn concurrent_publication_is_checked_again_before_removal() {
+        let cache = RouteCache::default();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        let old = route("volume".into(), 1);
+        cache.insert(&old, expiry, 2);
+        // Force the snapshot to change between matching and publication.
+        cache.remove_if(&old.volume, |entry| {
+            if entry.route != old {
+                return false;
+            }
+            cache.insert(&route("volume".into(), 2), expiry, 2);
+            true
+        });
+        assert_eq!(cache.get("volume", Instant::now()).unwrap().route.fence, 2);
+    }
+
+    #[test]
     fn response_renewal_cannot_resurrect_or_replace_routes() {
         let cache = RouteCache::default();
         let now = Instant::now();
@@ -262,6 +304,21 @@ mod tests {
         assert!(!replacement.can_refresh(now + ttl / 2, ttl / 3));
         let expired = cache.insert(&route, now, 1);
         assert!(!expired.confirm(Instant::now(), ttl));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_later_insertion_counts_as_new_discovery() {
+        let cache = RouteCache::default();
+        let now = Instant::now();
+        let route = route("volume".into(), 1);
+        let ttl = Duration::from_secs(1);
+        let first = cache.insert(&route, now + ttl, 1);
+        assert!(!first.published_after(now));
+        tokio::time::advance(ttl / 2).await;
+        assert!(first.confirm(Instant::now(), ttl));
+        assert!(!first.published_after(now));
+        let second = cache.insert(&route, Instant::now() + ttl, 1);
+        assert!(second.published_after(now));
     }
 
     #[test]

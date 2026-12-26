@@ -472,10 +472,17 @@ async fn connect_forwarder(
     let membership = files.membership.clone();
     // One client per connection, each on its own UDP socket: the first on the
     // configured address, the rest on the same IP with a free port.
+    let limits = client_limits(&membership);
+    let mut windows = quinn::TransportConfig::default();
+    limits
+        .apply_connection_windows(&mut windows)
+        .map_err(|e| fail(&e))?;
+    let windows = Arc::new(windows);
     let mut peers = Vec::with_capacity(config.peer_connections);
     for index in 0..config.peer_connections {
-        let tls = load_peer_client_config_from_pem(&files.certificate, &files.key, &files.ca)
+        let mut tls = load_peer_client_config_from_pem(&files.certificate, &files.key, &files.ca)
             .map_err(|e| fail(&e))?;
+        tls.transport_config(windows.clone());
         let bind = if index == 0 {
             config.bind
         } else {
@@ -487,12 +494,8 @@ async fn connect_forwarder(
             // The membership's own pin set, so that a reload reaches every
             // client: new handshakes are checked against the new pins and
             // connections whose pin has gone are closed.
-            PeerClient::new_with_pin_provider(
-                endpoint,
-                membership.pins(),
-                client_limits(&membership),
-            )
-            .map_err(|e| fail(&e))?,
+            PeerClient::new_with_pin_provider(endpoint, membership.pins(), limits.clone())
+                .map_err(|e| fail(&e))?,
         ));
     }
     let registry = crate::redis_connect::connect_registry(config).await?;
@@ -739,8 +742,14 @@ pub(crate) async fn start_owner(
         .ok_or_else(|| {
             CliError::usage("owner identity is absent from the configured peer directory")
         })?;
-    let tls = load_peer_server_config_from_pem(&files.certificate, &files.key, &files.ca)
+    let limits = server_limits(&membership);
+    let mut windows = quinn::TransportConfig::default();
+    limits
+        .apply_connection_windows(&mut windows)
         .map_err(|e| fail(&e))?;
+    let mut tls = load_peer_server_config_from_pem(&files.certificate, &files.key, &files.ca)
+        .map_err(|e| fail(&e))?;
+    tls.transport_config(Arc::new(windows));
     let endpoint = quinn::Endpoint::server(tls, member.address).map_err(|e| fail(&e))?;
     let registry = crate::redis_connect::connect_registry(config).await?;
     let budget = mount_rs_cluster::SessionBudget::new(session_limits.max_sessions)?;
@@ -808,7 +817,6 @@ pub(crate) async fn start_owner(
     .await?;
     let reloader = files.reloader(config, &remote)?;
     let public = Arc::new(ClusterIngress::new(router.clone(), remote));
-    let limits = server_limits(&membership);
     // Both checks read the membership in force when they run: the pins at
     // every handshake and request, the policy at every request. A peer
     // removed or re-keyed by a reload is refused from then on.

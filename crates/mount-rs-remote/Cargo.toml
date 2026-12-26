@@ -11,6 +11,7 @@ body-timing = []
 
 [dependencies]
 async-trait = "0.1"
+mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", rev = "768a63f70f5b10b8fbec389b469976b994f7e3cd" }
 serde = "1"
 mount-rs-core = { path = "../.." }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }

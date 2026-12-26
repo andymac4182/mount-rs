@@ -37,6 +37,9 @@ use crate::openapi::{
 };
 use crate::serving::Served;
 
+#[path = "../support/loopback.rs"]
+mod loopback;
+
 const TOKEN: &str = "conformance-secret";
 const DOCUMENT: &str = include_str!("../../openapi.yaml");
 /// What the server says for a path that is no route.
@@ -370,7 +373,7 @@ impl Suite {
         Self {
             operations: operations(&doc),
             doc,
-            client: reqwest::Client::new(),
+            client: loopback::client(),
             produced: BTreeSet::new(),
             failures: Vec::new(),
         }
@@ -450,7 +453,7 @@ async fn the_document_and_the_server_have_the_same_routes_and_methods() {
         HttpServerOptions::default(),
     )
     .await;
-    let client = reqwest::Client::new();
+    let client = loopback::client();
 
     let mut paths = BTreeSet::from(["/".to_owned(), "/v1/drives/main".to_owned()]);
     for template in doc["paths"].as_object().expect("paths").keys() {
