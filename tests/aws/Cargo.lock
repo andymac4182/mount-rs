@@ -1513,6 +1513,7 @@ dependencies = [
 name = "mount-rs-memfs"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "mount-rs-core",
  "serde",

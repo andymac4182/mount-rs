@@ -10,6 +10,7 @@ readme = "README.md"
 keywords = ["filesystem", "memfs", "mount"]
 
 [dependencies]
+arc-swap = "1.9"
 async-trait = "0.1"
 mount-rs-core = { path = "../.." }
 serde = { version = "1", features = ["derive", "rc"] }

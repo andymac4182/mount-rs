@@ -4,11 +4,13 @@
 mod lifetime_tests;
 mod snapshot_json;
 
+use arc_swap::ArcSwapOption;
 use mount_rs_core::park_cell::{ParkCell, ParkCellGuard};
 use mount_rs_core::turn_cell::TurnCell;
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::hash::Hasher;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
@@ -116,6 +118,12 @@ impl FileData {
     }
 }
 
+impl AsRef<[u8]> for FileData {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl std::ops::Deref for FileData {
     type Target = [u8];
 
@@ -208,7 +216,136 @@ impl Node {
     }
 }
 
+// Publish immutable observations under the state guard. One slot per
+// inode keeps every hard link on the same access clock. Colliding inodes
+// stay on the normal guarded path until the incumbent retires.
+const VIEW_COUNT: usize = 128;
+const VIEW_TOTAL: usize = 1024 * 1024;
+const VIEW_PATH: usize = 128;
+const VIEW_BYTES: usize = 64 * 1024;
+const RETIRED: i64 = i64::MIN;
+
+struct ReadView {
+    path: [u8; VIEW_PATH],
+    len: usize,
+    followed: bool,
+    hint: Option<u8>,
+    stats: Stats,
+    data: Option<Arc<FileData>>,
+    atime: AtomicI64,
+}
+
+impl ReadView {
+    // An lstat of a regular file is also a valid stat. A following stat
+    // alone cannot attest that the last path component is not a symlink.
+    fn matches(&self, path: &str, follow: bool) -> bool {
+        (!self.followed || follow) && &self.path[..self.len] == path.as_bytes()
+    }
+
+    fn stats(&self) -> Option<Stats> {
+        let atime_ms = self.atime.load(Ordering::Acquire);
+        (atime_ms != RETIRED).then(|| Stats {
+            atime_ms,
+            ..self.stats.clone()
+        })
+    }
+
+    fn read(&self, buffer: &mut [u8], position: u64) -> Option<(usize, Stats)> {
+        let (part, stats) = self.range_at(position, buffer.len())?;
+        buffer[..part.len()].copy_from_slice(part);
+        Some((part.len(), stats))
+    }
+
+    fn range_at(&self, position: u64, limit: usize) -> Option<(&[u8], Stats)> {
+        self.range_in(self.data.as_ref()?, position, limit)
+    }
+
+    fn range_in<'a>(
+        &self,
+        data: &'a [u8],
+        position: u64,
+        limit: usize,
+    ) -> Option<(&'a [u8], Stats)> {
+        let mut stats = self.stats()?;
+        let now = now_ms();
+        // Most reads in a burst share one millisecond and need no write.
+        // A successful update linearizes before retirement. Never overwrite
+        // a retirement marker or lose the update to a concurrent snapshot.
+        if now != stats.atime_ms {
+            if now == RETIRED {
+                return None;
+            }
+            match self.atime.compare_exchange(
+                stats.atime_ms,
+                now,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {}
+                Err(current) if current == now => {}
+                Err(_) => return None,
+            }
+            stats.atime_ms = now;
+        }
+        let from = usize::try_from(position)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let count = limit.min(data.len() - from);
+        Some((&data[from..from + count], stats))
+    }
+}
+
+fn view_index(inode: u64) -> usize {
+    inode as usize % VIEW_COUNT
+}
+
+// Lazily allocated after the first reusable observation. The path hints
+// only nominate slots. A racing hint is harmless because the view itself
+// must attest the exact path and final symlink policy.
+struct ReadViews {
+    slots: [ArcSwapOption<ReadView>; VIEW_COUNT],
+    paths: [AtomicU8; 256],
+}
+
+impl ReadViews {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            slots: std::array::from_fn(|_| ArcSwapOption::empty()),
+            paths: std::array::from_fn(|_| AtomicU8::new(0)),
+        })
+    }
+
+    fn hints(path: &str) -> impl Iterator<Item = u8> {
+        let mut hash = DefaultHasher::new();
+        hash.write(path.as_bytes());
+        let start = hash.finish() as u8;
+        (0..8).map(move |offset| start.wrapping_add(offset))
+    }
+
+    fn stat(&self, path: &str, follow: bool) -> Option<Stats> {
+        for hint in Self::hints(path) {
+            let code = self.paths[hint as usize].load(Ordering::Relaxed);
+            if code != 0
+                && let Some(view) = self.slots[code as usize - 1].load().as_ref()
+                && view.matches(path, follow)
+            {
+                return view.stats();
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct ReadHistory {
+    seen: u128,
+    active: u128,
+    shared_bytes: usize,
+    spare: Vec<Arc<ReadView>>,
+}
+
 struct MemoryState {
+    history: ReadHistory,
     root: u64,
     next_ino: u64,
     next_fd: u64,
@@ -274,7 +411,7 @@ struct SnapshotNode {
 
 #[derive(Clone)]
 pub struct MemoryFs {
-    inner: Arc<ParkCell<MemoryState>>,
+    inner: Arc<(ParkCell<MemoryState>, OnceLock<Box<ReadViews>>)>,
 }
 
 fn validate_snapshot(snapshot: &Snapshot) -> Result<()> {
@@ -373,17 +510,21 @@ impl MemoryFs {
         let mut nodes = HashMap::new();
         nodes.insert(1, root);
         Self {
-            inner: Arc::new(ParkCell::new(MemoryState {
-                root: 1,
-                next_ino: 2,
-                next_fd: 3,
-                node_count: 1,
-                used_blocks: root_blocks,
-                uid: options.uid,
-                gid: options.gid,
-                umask: options.umask,
-                nodes,
-            })),
+            inner: Arc::new((
+                ParkCell::new(MemoryState {
+                    history: ReadHistory::default(),
+                    root: 1,
+                    next_ino: 2,
+                    next_fd: 3,
+                    node_count: 1,
+                    used_blocks: root_blocks,
+                    uid: options.uid,
+                    gid: options.gid,
+                    umask: options.umask,
+                    nodes,
+                }),
+                OnceLock::new(),
+            )),
         }
     }
 
@@ -469,24 +610,156 @@ impl MemoryFs {
             nodes.insert(restored.ino, restored);
         }
         Ok(Self {
-            inner: Arc::new(ParkCell::new(MemoryState {
-                root: snapshot.root,
-                next_ino: snapshot.next_ino.max(2),
-                next_fd: 3,
-                node_count,
-                used_blocks,
-                uid: snapshot.uid,
-                gid: snapshot.gid,
-                umask: snapshot.umask,
-                nodes,
-            })),
+            inner: Arc::new((
+                ParkCell::new(MemoryState {
+                    history: ReadHistory::default(),
+                    root: snapshot.root,
+                    next_ino: snapshot.next_ino.max(2),
+                    next_fd: 3,
+                    node_count,
+                    used_blocks,
+                    uid: snapshot.uid,
+                    gid: snapshot.gid,
+                    umask: snapshot.umask,
+                    nodes,
+                }),
+                OnceLock::new(),
+            )),
         })
     }
 
-    fn lock(&self) -> Result<ParkCellGuard<'_, MemoryState>> {
+    fn state_guard(&self) -> Result<ParkCellGuard<'_, MemoryState>> {
         self.inner
+            .0
             .lock()
             .map_err(|_| FsError::new(ErrorCode::Eio).with_message("filesystem lock poisoned"))
+    }
+
+    fn retire(&self, state: &mut MemoryState, index: usize) {
+        let views = self.inner.1.get().expect("active views");
+        let mut previous = views.slots[index].swap(None).expect("published file");
+        let access = previous.atime.swap(RETIRED, Ordering::AcqRel);
+        state
+            .nodes
+            .get_mut(&previous.stats.ino)
+            .expect("published inode")
+            .atime_ms = access;
+        if let Some(hint) = previous.hint {
+            views.paths[hint as usize].store(0, Ordering::Relaxed);
+        }
+        state.history.active &= !(1 << index);
+        if let Some(data) = &previous.data {
+            state.history.shared_bytes -= data.bytes.capacity();
+        }
+        // No spare holds file data. Outstanding readers can finish with
+        // their prior version without exposing it to later arrivals.
+        if let Some(spare) = Arc::get_mut(&mut previous) {
+            spare.data = None;
+            state.history.spare.push(previous);
+        }
+    }
+
+    // Namespace operations and snapshots can observe multiple nodes.
+    fn lock(&self) -> Result<ParkCellGuard<'_, MemoryState>> {
+        let mut state = self.state_guard()?;
+        while state.history.active != 0 {
+            let index = state.history.active.trailing_zeros() as usize;
+            self.retire(&mut state, index);
+        }
+        Ok(state)
+    }
+
+    // A handle only operates on its own inode. A slow read on an unrelated
+    // handle must not undo all the promotion work of independent readers.
+    fn lock_inode(&self, inode: u64) -> Result<ParkCellGuard<'_, MemoryState>> {
+        let mut state = self.state_guard()?;
+        let index = view_index(inode);
+        if state.history.active & (1 << index) != 0 {
+            let slot = &self.inner.1.get().expect("active views").slots[index];
+            let same = slot.load().as_ref().is_some_and(|v| v.stats.ino == inode);
+            if same {
+                self.retire(&mut state, index);
+            }
+        }
+        Ok(state)
+    }
+
+    fn path_stat(&self, path: &str, follow: bool, syscall: &str) -> Result<Stats> {
+        if path.len() <= VIEW_PATH
+            && let Some(views) = self.inner.1.get()
+            && let Some(stats) = views.stat(path, follow)
+        {
+            return Ok(stats);
+        }
+
+        let mut state = self.state_guard()?;
+        let inode = Self::resolve(&state, path, follow, syscall)?;
+        let index = view_index(inode);
+        let mask = 1u128 << index;
+        if state.history.active & mask != 0 {
+            let slot = &self.inner.1.get().expect("active views").slots[index];
+            {
+                let published = slot.load();
+                let view = published.as_ref().expect("published file");
+                if view.stats.ino != inode {
+                    return Self::stat_locked(&state, inode, syscall);
+                }
+                if follow || !view.followed || path.len() > VIEW_PATH {
+                    // A validated alias sees the active inode's current atime.
+                    return Ok(view.stats().expect("active inode"));
+                }
+            }
+            // A following observation may have come through a symlink.
+            // This lstat has now verified a regular-file name for the same
+            // inode. Promote it once, reconciling concurrent access times
+            // before republishing. Leave later nofollow aliases alone.
+            self.retire(&mut state, index);
+        }
+        let stats = Self::stat_locked(&state, inode, syscall)?;
+        if path.len() <= VIEW_PATH && stats.is_file() && stats.atime_ms != RETIRED {
+            if state.history.seen & mask != 0 || state.nodes[&inode].opens != 0 {
+                self.publish(&mut state, path, follow, &stats);
+            }
+            state.history.seen |= mask;
+        }
+        Ok(stats)
+    }
+
+    fn publish(&self, state: &mut MemoryState, path: &str, follow: bool, stats: &Stats) {
+        let views = self.inner.1.get_or_init(ReadViews::new);
+        let index = view_index(stats.ino);
+        let hint =
+            ReadViews::hints(path).find(|&h| views.paths[h as usize].load(Ordering::Relaxed) == 0);
+        let source = &state.nodes[&stats.ino].data;
+        let bytes = source.bytes.capacity();
+        let data = if bytes <= VIEW_BYTES && bytes <= VIEW_TOTAL - state.history.shared_bytes {
+            state.history.shared_bytes += bytes;
+            Some(Arc::clone(source))
+        } else {
+            None
+        };
+        let mut view = ReadView {
+            path: [0; VIEW_PATH],
+            len: path.len(),
+            followed: follow,
+            hint,
+            stats: stats.clone(),
+            data,
+            atime: AtomicI64::new(stats.atime_ms),
+        };
+        view.path[..path.len()].copy_from_slice(path.as_bytes());
+        let published = match state.history.spare.pop() {
+            Some(mut slot) => {
+                *Arc::get_mut(&mut slot).expect("private spare") = view;
+                slot
+            }
+            None => Arc::new(view),
+        };
+        state.history.active |= 1 << index;
+        views.slots[index].store(Some(published));
+        if let Some(hint) = hint {
+            views.paths[hint as usize].store(index as u8 + 1, Ordering::Relaxed);
+        }
     }
 
     fn create_node(
@@ -962,6 +1235,7 @@ impl MemoryFs {
             state: HandleState {
                 position: AtomicU64::new(0),
                 closed: AtomicBool::new(false),
+                pinned: AtomicBool::new(false),
                 version: TurnCell::default(),
             },
         });
@@ -1140,6 +1414,9 @@ impl MemoryFs {
 struct HandleState {
     position: AtomicU64,
     closed: AtomicBool,
+    // A pinned handle must use its own version. Pin and close both
+    // retire any prior view under the state guard before setting the flag.
+    pinned: AtomicBool,
     // Accessed only under the filesystem lock. Explicit close can
     // release a replaced buffer even while the caller keeps the handle.
     version: TurnCell<Option<Box<ReadVersion>>>,
@@ -1160,10 +1437,69 @@ struct MemoryHandle {
 }
 
 impl MemoryHandle {
+    fn open_view(&self, view: &ReadView) -> bool {
+        view.stats.ino == self.node
+            && !self.state.closed.load(Ordering::Acquire)
+            && !self.state.pinned.load(Ordering::Acquire)
+    }
+
+    fn live_stat(&self, path: &str) -> Option<Stats> {
+        let published = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
+        let view = published.as_ref()?;
+        if self.open_view(view) && view.matches(path, false) {
+            view.stats()
+        } else {
+            None
+        }
+    }
+
+    fn read_view(&self, buffer: &mut [u8], position: u64) -> Option<(usize, Stats)> {
+        let published = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
+        let view = published.as_ref()?;
+        if self.flags.read && self.open_view(view) {
+            if view.data.is_none() {
+                let state = self.fs.state_guard().ok()?;
+                return self.read_uncached_data(view, buffer, position, &state);
+            }
+            view.read(buffer, position)
+        } else {
+            None
+        }
+    }
+
+    // Metadata-only views cover large backing allocations and a full
+    // data budget. The ordinary read already needs the state guard here.
+    // Use the live node under that guard without repeatedly retiring and
+    // republishing the metadata or sharing a large backing allocation.
+    fn read_uncached_data(
+        &self,
+        view: &ReadView,
+        buffer: &mut [u8],
+        position: u64,
+        state: &MemoryState,
+    ) -> Option<(usize, Stats)> {
+        if !self.open_view(view) {
+            return None;
+        }
+        let data = &state.nodes.get(&self.node)?.data.bytes;
+        if data.capacity() <= VIEW_BYTES
+            && data.capacity() <= VIEW_TOTAL - state.history.shared_bytes
+        {
+            // Space has opened up. Let the ordinary read retire the
+            // metadata-only view so a subsequent stat can promote it.
+            return None;
+        }
+        // If a writer retired this view before we got the guard, range_in
+        // declines without touching either the buffer or the access time.
+        let (part, stats) = view.range_in(data, position, buffer.len())?;
+        buffer[..part.len()].copy_from_slice(part);
+        Some((part.len(), stats))
+    }
+
     fn open_state(&self, syscall: &str) -> Result<ParkCellGuard<'_, MemoryState>> {
         // Check and use the handle under one lock. A concurrent close
         // cannot reclaim an unlinked inode between the two steps.
-        let fs = self.fs.lock()?;
+        let fs = self.fs.lock_inode(self.node)?;
         if self.state.closed.load(Ordering::Relaxed) {
             return Err(FsError::new(ErrorCode::Ebadf)
                 .with_syscall(syscall)
@@ -1201,7 +1537,7 @@ impl MemoryHandle {
         if self.state.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let mut fs = self.fs.lock()?;
+        let mut fs = self.fs.lock_inode(self.node)?;
         if self.state.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -1244,10 +1580,16 @@ impl FileHandle for MemoryHandle {
                 data: Arc::clone(&node.data),
             })
         });
+        self.state.pinned.store(true, Ordering::Release);
         Ok(Some(version.stats.clone()))
     }
 
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
+        if let Some(offset) = position
+            && let Some((count, _)) = self.read_view(buffer, offset)
+        {
+            return Ok(count);
+        }
         let mut fs = self.begin(false, "read")?;
         let handle_position = self.state.position.load(Ordering::Relaxed);
         let node = fs.nodes.get_mut(&self.node).ok_or_else(|| {
@@ -1317,6 +1659,9 @@ impl FileHandle for MemoryHandle {
     }
 
     async fn stat(&self) -> Result<Stats> {
+        if let Some(stats) = self.live_stat(&self.path) {
+            return Ok(stats);
+        }
         let fs = self.open_state("fstat")?;
         if let Some(version) = self.state.version.lock_recovered().as_ref() {
             return Ok(version.stats.clone());
@@ -1342,6 +1687,82 @@ impl FileHandle for MemoryHandle {
             }
         };
         Ok(Some(data.content_tag()))
+    }
+
+    fn try_visit_read_at(
+        &self,
+        path: &str,
+        position: u64,
+        limit: usize,
+        receive: &mut dyn FnMut(&[u8], &Stats),
+    ) {
+        let Some(views) = self.fs.inner.1.get() else {
+            return;
+        };
+        let published = views.slots[view_index(self.node)].load();
+        if let Some(view) = published.as_ref()
+            && self.flags.read
+            && self.open_view(view)
+            && view.matches(path, false)
+            && let Some((part, stats)) = view.range_at(position, limit)
+        {
+            receive(part, &stats);
+        }
+    }
+
+    fn try_read_range_at_with_stat(
+        &self,
+        path: &str,
+        position: u64,
+        limit: usize,
+    ) -> Option<(mount_rs_core::ReadRange, Stats)> {
+        let published = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
+        let view = published.as_ref()?;
+        if !self.flags.read || !self.open_view(view) || !view.matches(path, false) {
+            return None;
+        }
+        let data = view.data.as_ref()?;
+        let start = usize::try_from(position)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        let len = limit.min(data.len() - start);
+        let retained = data.bytes.capacity();
+        // A queued partial read should not pin an entire large or formerly
+        // large file. Decline before updating atime so fallback reads once.
+        if len == 0 || retained > len.saturating_add(128) {
+            return None;
+        }
+        let range = mount_rs_core::ReadRange::from_shared(data.clone(), start, len, retained)?;
+        let (_, stats) = view.range_at(position, limit)?;
+        Some((range, stats))
+    }
+
+    fn try_read_into_at_with_stat(
+        &self,
+        path: &str,
+        position: u64,
+        output: &mut [u8],
+    ) -> Option<(usize, Stats)> {
+        let held = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
+        let view = held.as_ref()?;
+        if !self.flags.read || !self.open_view(view) || !view.matches(path, false) {
+            return None;
+        }
+        if view.data.is_some() {
+            return view.read(output, position);
+        }
+        // Fresh size alone certifies an empty read. Use the same atime
+        // transition and retirement check without acquiring the data guard.
+        if output.is_empty() || position >= view.stats.size {
+            let (_, stats) = view.range_in(&[], 0, 0)?;
+            return Some((0, stats));
+        }
+        let state = self.fs.inner.0.try_lock()?.ok()?;
+        self.read_uncached_data(view, output, position, &state)
+    }
+
+    fn try_live_stat(&self, path: &str) -> Option<Stats> {
+        self.live_stat(path)
     }
 
     async fn truncate(&self, length: u64) -> Result<()> {
@@ -1378,6 +1799,10 @@ impl FsDriver for MemoryFs {
             durable_writes: false,
             mknod: true,
         }
+    }
+
+    fn supports_live_handle_attributes(&self) -> bool {
+        true
     }
 
     fn supports_guarded_mutations(&self) -> bool {
@@ -1801,9 +2226,7 @@ impl FsDriver for MemoryFs {
     }
 
     async fn stat(&self, path: &str) -> Result<Stats> {
-        let state = self.lock()?;
-        let node = Self::resolve(&state, path, true, "stat")?;
-        Self::stat_locked(&state, node, "stat")
+        self.path_stat(path, true, "stat")
     }
 
     async fn stat_with_content_tag(&self, path: &str) -> Result<(Stats, Option<String>)> {
@@ -1822,9 +2245,7 @@ impl FsDriver for MemoryFs {
     }
 
     async fn lstat(&self, path: &str) -> Result<Stats> {
-        let state = self.lock()?;
-        let node = Self::resolve(&state, path, false, "lstat")?;
-        Self::stat_locked(&state, node, "lstat")
+        self.path_stat(path, false, "lstat")
     }
 
     async fn statfs(&self, path: &str) -> Result<StatsFs> {

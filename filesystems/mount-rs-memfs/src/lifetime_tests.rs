@@ -15,6 +15,166 @@ fn run<F: Future>(future: F) -> F::Output {
 }
 
 #[test]
+fn live_handle_visits_are_bounded_and_do_not_advance_the_cursor() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/data", b"abcdef")).unwrap();
+    let handle = run(fs.open("/data", "r", 0)).unwrap();
+    assert!(fs.supports_live_handle_attributes());
+    run(fs.utimes("/data", 1, 2)).unwrap();
+    run(fs.lstat("/data")).unwrap();
+    let before = run(fs.lstat("/data")).unwrap();
+    assert_eq!(handle.try_live_stat("/data"), Some(before.clone()));
+    for (offset, limit, expected) in [
+        (4, 9, &b"ef"[..]),
+        (u64::MAX, 3, b""),
+        (0, 0, b""),
+        (1, 2, b"bc"),
+    ] {
+        let mut observed = None;
+        handle.try_visit_read_at("/data", offset, limit, &mut |data, stats| {
+            assert_eq!(data, expected);
+            assert!(observed.replace(stats.clone()).is_none());
+        });
+        let observed = observed.unwrap();
+        assert_eq!(observed.size, 6);
+        assert_ne!(observed.atime_ms, before.atime_ms);
+        assert_eq!(observed, run(fs.lstat("/data")).unwrap());
+    }
+    let mut first = [0; 4];
+    assert_eq!(run(handle.read(&mut first, None)).unwrap(), 4);
+    assert_eq!(&first, b"abcd");
+
+    // The callback holds immutable bytes only. Retirement, replacement
+    // and a fresh observation must not change or block the current slice.
+    run(fs.lstat("/data")).unwrap();
+    run(fs.lstat("/data")).unwrap();
+    let mut calls = 0;
+    handle.try_visit_read_at("/data", 0, 4096, &mut |bytes, stats| {
+        run(fs.write_file("/data", b"next")).unwrap();
+        assert_eq!(bytes, b"abcdef");
+        assert_eq!(stats.size, 6);
+        calls += 1;
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(run(fs.lstat("/data")).unwrap().size, 4);
+}
+
+#[test]
+fn live_handle_misses_do_not_cross_inode_or_pin_boundaries() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/source", b"old")).unwrap();
+    run(fs.symlink("/source", "/link")).unwrap();
+    let file = run(fs.open("/source", "r", 0)).unwrap();
+    let pinned = run(fs.open("/source", "r", 0)).unwrap();
+    let assert_miss = |h: &dyn FileHandle, path: &str| {
+        assert!(h.try_live_stat(path).is_none());
+        h.try_visit_read_at(path, 0, 4, &mut |_, _| panic!("unexpected live read"));
+    };
+    run(fs.stat("/link")).unwrap();
+    run(fs.stat("/link")).unwrap();
+    assert_miss(file.as_ref(), "/link");
+    run(pinned.pin_read_version()).unwrap().unwrap();
+    run(fs.write_file("/source", b"new")).unwrap();
+    run(fs.lstat("/source")).unwrap();
+    run(fs.lstat("/source")).unwrap();
+    assert_miss(pinned.as_ref(), "/source");
+    let mut original = [0; 3];
+    run(pinned.read(&mut original, Some(0))).unwrap();
+    assert_eq!(&original, b"old");
+    run(fs.rename("/source", "/other")).unwrap();
+    run(fs.write_file("/source", b"replacement")).unwrap();
+    run(fs.lstat("/source")).unwrap();
+    run(fs.lstat("/source")).unwrap();
+    assert_miss(file.as_ref(), "/source");
+    run(file.close()).unwrap();
+    run(fs.lstat("/other")).unwrap();
+    run(fs.lstat("/other")).unwrap();
+    assert_miss(file.as_ref(), "/other");
+}
+
+#[test]
+fn live_handle_shared_range_survives_replacement_close_and_retirement() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/data", &[7; 4096])).unwrap();
+    let handle = run(fs.open("/data", "r+", 0)).unwrap();
+    run(fs.utimes("/data", 1, 2)).unwrap();
+    run(fs.lstat("/data")).unwrap();
+    let before = run(fs.lstat("/data")).unwrap();
+    let address = {
+        let state = fs.state_guard().unwrap();
+        state.nodes[&before.ino].data.bytes.as_ptr()
+    };
+    let (range, observed) = handle
+        .try_read_range_at_with_stat("/data", 1, 4096)
+        .unwrap();
+    assert_eq!(range.as_ptr(), address.wrapping_add(1));
+    assert_eq!(range.len(), 4095);
+    assert_eq!(range.retained_bytes(), 4096);
+    assert_ne!(observed.atime_ms, before.atime_ms);
+    assert_eq!(observed, run(fs.lstat("/data")).unwrap());
+    let other = range.clone();
+    assert_eq!(other.as_ptr(), range.as_ptr());
+    assert_eq!(run(handle.write(b"x", Some(3))).unwrap(), 1);
+    run(fs.unlink("/data")).unwrap();
+    run(fs.write_file("/data", b"replacement")).unwrap();
+    run(handle.close()).unwrap();
+    assert!(
+        handle
+            .try_read_range_at_with_stat("/data", 0, 4096)
+            .is_none()
+    );
+    drop(range);
+    assert_eq!(other.as_ref(), &[7; 4095]);
+}
+
+#[test]
+fn live_handle_shared_range_does_not_pin_large_backing_for_short_reads() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/data", &[7; 4096])).unwrap();
+    let handle = run(fs.open("/data", "r", 0)).unwrap();
+    run(fs.utimes("/data", 1, 2)).unwrap();
+    run(fs.lstat("/data")).unwrap();
+    let before = run(fs.lstat("/data")).unwrap();
+    for (position, limit) in [(0, 1), (4095, 4096), (0, 0), (u64::MAX, 4096)] {
+        assert!(
+            handle
+                .try_read_range_at_with_stat("/data", position, limit)
+                .is_none()
+        );
+    }
+    assert_eq!(run(fs.lstat("/data")).unwrap(), before);
+    run(fs.truncate("/data", 4)).unwrap();
+    run(fs.lstat("/data")).unwrap();
+    let small = run(fs.lstat("/data")).unwrap();
+    assert_eq!(small.size, 4);
+    let allocated = fs.state_guard().unwrap().nodes[&small.ino]
+        .data
+        .bytes
+        .capacity();
+    assert!(allocated > 4 + 128);
+    assert!(
+        handle
+            .try_read_range_at_with_stat("/data", 0, 4096)
+            .is_none()
+    );
+    assert_eq!(run(fs.lstat("/data")).unwrap(), small);
+}
+
+#[test]
+fn live_handle_read_range_checks_lengths_and_spare_capacity() {
+    let mut bytes = Vec::with_capacity(1024);
+    bytes.extend_from_slice(b"abcdefgh");
+    let capacity = bytes.capacity();
+    let owner = Arc::new(bytes);
+    let slice = mount_rs_core::ReadRange::new(owner.clone(), 3, 4).unwrap();
+    assert_eq!(slice.as_ref(), b"defg");
+    assert_eq!(slice.retained_bytes(), capacity);
+    assert!(mount_rs_core::ReadRange::new(owner.clone(), 5, 4).is_none());
+    assert!(mount_rs_core::ReadRange::new(owner.clone(), usize::MAX, 3).is_none());
+    assert!(mount_rs_core::ReadRange::from_shared(owner, 0, 3, 4).is_none());
+}
+
+#[test]
 fn walks_borrow_canonical_paths_and_preserve_rewritten_errors() {
     let fs = MemoryFs::empty();
     run(fs.mkdir("/β", MkdirOptions::default())).unwrap();
@@ -304,4 +464,610 @@ fn rename_over_an_open_file_and_racing_close_release_each_handle_once() {
     assert!(run(handle.stat()).unwrap_err().is(ErrorCode::Ebadf));
     run(other.close()).unwrap();
     assert!(!fs.lock().unwrap().nodes.contains_key(&ino));
+}
+
+fn only_view(fs: &MemoryFs) -> Option<Arc<ReadView>> {
+    fs.inner
+        .1
+        .get()?
+        .slots
+        .iter()
+        .find_map(|slot| slot.load_full())
+}
+
+fn view_of(fs: &MemoryFs, ino: u64) -> Option<Arc<ReadView>> {
+    fs.inner.1.get()?.slots[view_index(ino)]
+        .load_full()
+        .filter(|v| v.stats.ino == ino)
+}
+
+#[test]
+fn nofollow_observation_promotes_a_following_view_and_keeps_its_atime() {
+    for initial in ["/file", "/link"] {
+        let fs = MemoryFs::empty();
+        run(fs.write_file("/file", b"contents")).unwrap();
+        run(fs.symlink("/file", "/link")).unwrap();
+        let handle = run(fs.open("/file", "r", 0)).unwrap();
+        run(fs.utimes("/file", -11, 2)).unwrap();
+        let before = run(fs.stat(initial)).unwrap();
+        let old = view_of(&fs, before.ino).unwrap();
+        assert!(old.followed);
+        assert!(handle.try_live_stat("/file").is_none());
+        let mut buf = [0; 4];
+        assert_eq!(run(handle.read(&mut buf, Some(0))).unwrap(), 4);
+        assert_eq!(&buf, b"cont");
+        let accessed = old.stats().unwrap();
+        assert_ne!(accessed.atime_ms, before.atime_ms);
+        assert!(run(fs.lstat("/link")).unwrap().is_symbolic_link());
+        assert!(handle.try_live_stat("/link").is_none());
+        assert_eq!(run(fs.lstat("/file")).unwrap(), accessed);
+        assert!(old.stats().is_none());
+        assert_eq!(handle.try_live_stat("/file"), Some(accessed.clone()));
+        assert!(handle.try_live_stat("/link").is_none());
+        let current = view_of(&fs, before.ino).unwrap();
+        assert!(!current.followed);
+        assert_eq!(run(fs.stat("/link")).unwrap(), accessed);
+        assert!(Arc::ptr_eq(&current, &view_of(&fs, before.ino).unwrap()));
+        assert_eq!(handle.try_live_stat("/file"), Some(accessed));
+    }
+}
+#[test]
+fn shared_view_for_positioned_reads_reconciles_atime_before_snapshot() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/data", b"abcdef")).unwrap();
+    let handle = run(fs.open("/data", "r", 0)).unwrap();
+    run(fs.utimes("/data", -5, 17)).unwrap();
+    assert_eq!(run(fs.lstat("/data")).unwrap().atime_ms, -5);
+    let view = only_view(&fs).expect("warm after open");
+    let mut out = [0; 3];
+    assert_eq!(run(handle.read(&mut out, Some(2))).unwrap(), 3);
+    assert_eq!(&out, b"cde");
+    assert_eq!(run(handle.read(&mut out, Some(u64::MAX))).unwrap(), 0);
+    let stats = run(fs.lstat("/data")).unwrap();
+    assert!(stats.atime_ms >= 0);
+    assert_eq!(stats.mtime_ms, 17);
+    assert_eq!(run(handle.stat()).unwrap(), stats);
+    assert!(Arc::ptr_eq(&view, &only_view(&fs).unwrap()));
+    let snapshot = fs.snapshot_bytes().unwrap();
+    assert!(view.stats().is_none());
+    out.fill(9);
+    assert!(view.read(&mut out, 0).is_none());
+    assert_eq!(out, [9; 3]);
+    let restored = MemoryFs::from_snapshot(&snapshot).unwrap();
+    assert_eq!(run(restored.stat("/data")).unwrap(), stats);
+    assert_eq!(run(handle.read(&mut out, None)).unwrap(), 3);
+    assert_eq!(&out, b"abc");
+}
+
+#[test]
+fn views_do_not_cross_pins_rebinds_symlinks_or_close() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"initial")).unwrap();
+    run(fs.symlink("/a", "/alias")).unwrap();
+    let pinned = run(fs.open("/a", "r", 0)).unwrap();
+    let live = run(fs.open("/a", "r", 0)).unwrap();
+    let original = run(fs.lstat("/a")).unwrap();
+    let old = only_view(&fs).unwrap();
+    assert_eq!(run(pinned.pin_read_version()).unwrap().unwrap(), original);
+    run(fs.write_file("/a", b"changed")).unwrap();
+    assert!(old.stats().is_none());
+    assert_eq!(run(fs.stat("/alias")).unwrap().ino, original.ino);
+    assert!(run(fs.lstat("/alias")).unwrap().is_symbolic_link());
+    assert_eq!(run(fs.lstat("/a")).unwrap().ino, original.ino);
+    let mut out = [0; 7];
+    assert_eq!(run(pinned.read(&mut out, Some(0))).unwrap(), 7);
+    assert_eq!(&out, b"initial");
+    assert_eq!(run(pinned.stat()).unwrap(), original);
+    assert_eq!(run(live.read(&mut out, Some(0))).unwrap(), 7);
+    assert_eq!(&out, b"changed");
+    run(fs.unlink("/a")).unwrap();
+    run(fs.write_file("/a", b"rebound")).unwrap();
+    let replacement = run(fs.open("/a", "r", 0)).unwrap();
+    assert_ne!(run(fs.lstat("/a")).unwrap().ino, original.ino);
+    assert_eq!(run(live.read(&mut out, Some(0))).unwrap(), 7);
+    assert_eq!(&out, b"changed");
+    run(live.close()).unwrap();
+    run(fs.lstat("/a")).unwrap();
+    assert_eq!(
+        run(live.read(&mut out, Some(0))).unwrap_err().code,
+        ErrorCode::Ebadf
+    );
+    assert_eq!(run(replacement.read(&mut out, Some(0))).unwrap(), 7);
+    assert_eq!(&out, b"rebound");
+}
+
+#[test]
+fn views_bound_file_capacity_keep_full_timestamp_range_and_release_before_write() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", &vec![1; VIEW_BYTES + 1])).unwrap();
+    let handle = run(fs.open("/file", "r+", 0)).unwrap();
+    run(fs.lstat("/file")).unwrap();
+    assert!(only_view(&fs).as_ref().unwrap().data.is_none());
+    run(handle.truncate(1)).unwrap();
+    run(fs.lstat("/file")).unwrap();
+    assert!(only_view(&fs).as_ref().unwrap().data.is_none());
+    run(fs.utimes("/file", i64::MIN, 42)).unwrap();
+    assert_eq!(run(fs.lstat("/file")).unwrap().atime_ms, i64::MIN);
+    assert!(only_view(&fs).is_none());
+    run(fs.utimes("/file", 1, 42)).unwrap();
+    run(fs.write_file("/file", b"small")).unwrap();
+    let inode = run(fs.lstat("/file")).unwrap().ino;
+    let data = only_view(&fs)
+        .as_ref()
+        .unwrap()
+        .data
+        .as_ref()
+        .unwrap()
+        .bytes
+        .as_ptr();
+    run(handle.write(b"S", Some(0))).unwrap();
+    assert_eq!(fs.lock().unwrap().nodes[&inode].data.bytes.as_ptr(), data);
+    let path = format!("/{}", "a".repeat(VIEW_PATH));
+    run(fs.write_file(&path, b"ok")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(run(fs.lstat(&path)).unwrap().size, 2);
+    }
+    assert!(only_view(&fs).is_none());
+}
+
+#[test]
+fn direct_output_copies_once_and_preserves_unused_bytes_and_cursor() {
+    for size in [4096, VIEW_BYTES + 1] {
+        let fs = MemoryFs::empty();
+        let source = (0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        run(fs.write_file("/file", &source)).unwrap();
+        let handle = run(fs.open("/file", "r", 0)).unwrap();
+        run(fs.utimes("/file", -18, 34)).unwrap();
+        let initial = run(fs.lstat("/file")).unwrap();
+        let mut out = [0xff; 4096];
+        for (offset, count) in [
+            (0, 4096),
+            ((size - 257) as u64, 257),
+            (size as u64, 0),
+            (u64::MAX, 0),
+        ] {
+            out.fill(0xff);
+            let (n, observed) = handle
+                .try_read_into_at_with_stat("/file", offset, &mut out)
+                .unwrap();
+            assert_eq!(n, count);
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(size);
+            assert_eq!(&out[..n], &source[start..start + n]);
+            assert!(out[n..].iter().all(|&b| b == 0xff));
+            assert_ne!(observed.atime_ms, initial.atime_ms);
+            assert_eq!(observed, run(fs.lstat("/file")).unwrap());
+        }
+        assert_eq!(
+            handle
+                .try_read_into_at_with_stat("/file", 0, &mut [])
+                .unwrap()
+                .0,
+            0
+        );
+        assert_eq!(run(handle.read(&mut out, None)).unwrap(), out.len());
+        assert_eq!(&out[..], &source[..out.len()]);
+    }
+}
+
+#[test]
+fn direct_output_declines_busy_data_and_invalid_names_without_work() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", &vec![6; VIEW_BYTES + 1])).unwrap();
+    run(fs.symlink("/file", "/link")).unwrap();
+    let handle = run(fs.open("/file", "r", 0)).unwrap();
+    let pinned = run(fs.open("/file", "r", 0)).unwrap();
+    run(pinned.pin_read_version()).unwrap().unwrap();
+    run(fs.utimes("/file", -19, 42)).unwrap();
+    let initial = run(fs.lstat("/file")).unwrap();
+    let mut out = [0xee; 4];
+    let guard = fs.state_guard().unwrap();
+    for (h, path) in [(&handle, "/file"), (&handle, "/link"), (&pinned, "/file")] {
+        assert!(h.try_read_into_at_with_stat(path, 0, &mut out).is_none());
+    }
+    assert_eq!(out, [0xee; 4]);
+    assert_eq!(handle.try_live_stat("/file").unwrap(), initial);
+    // No access to the data allocation is needed at EOF.
+    let (n, observed) = handle
+        .try_read_into_at_with_stat("/file", initial.size, &mut out)
+        .unwrap();
+    assert_eq!(n, 0);
+    assert_ne!(observed.atime_ms, initial.atime_ms);
+    drop(guard);
+    run(fs.rename("/file", "/old")).unwrap();
+    run(fs.write_file("/file", b"new")).unwrap();
+    run(fs.lstat("/file")).unwrap();
+    assert!(
+        handle
+            .try_read_into_at_with_stat("/file", 0, &mut out)
+            .is_none()
+    );
+    run(handle.close()).unwrap();
+    run(fs.lstat("/old")).unwrap();
+    assert!(
+        handle
+            .try_read_into_at_with_stat("/old", 0, &mut out)
+            .is_none()
+    );
+    assert_eq!(out, [0xee; 4]);
+}
+#[test]
+fn large_positioned_reads_keep_the_metadata_view_and_fold_atime() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", &vec![3; VIEW_BYTES + 1])).unwrap();
+    let handle = run(fs.open("/file", "r", 0)).unwrap();
+    run(fs.utimes("/file", -23, 1)).unwrap();
+    let initial = run(fs.lstat("/file")).unwrap();
+    let view = view_of(&fs, initial.ino).unwrap();
+    assert!(view.data.is_none());
+    let mut out = [0xff; 4096];
+    for (offset, count) in [(2, 4096), (VIEW_BYTES as u64, 1), (u64::MAX, 0)] {
+        out.fill(0xff);
+        assert_eq!(run(handle.read(&mut out, Some(offset))).unwrap(), count);
+        assert!(out[..count].iter().all(|&b| b == 3));
+        assert!(out[count..].iter().all(|&b| b == 0xff));
+        assert!(Arc::ptr_eq(&view, &view_of(&fs, initial.ino).unwrap()));
+        assert_eq!(fs.state_guard().unwrap().history.shared_bytes, 0);
+    }
+    let after = run(fs.lstat("/file")).unwrap();
+    assert_ne!(after.atime_ms, initial.atime_ms);
+    assert_eq!(view.stats(), Some(after.clone()));
+    let restored = MemoryFs::from_snapshot(&fs.snapshot_bytes().unwrap()).unwrap();
+    assert!(view.stats().is_none());
+    assert_eq!(run(restored.lstat("/file")).unwrap(), after);
+}
+
+#[test]
+fn metadata_only_read_admits_data_after_capacity_returns() {
+    let fs = MemoryFs::empty();
+    let limit = VIEW_TOTAL / VIEW_BYTES;
+    let paths = (0..=limit).map(|i| format!("/f{i}")).collect::<Vec<_>>();
+    let handles = paths
+        .iter()
+        .map(|path| {
+            run(fs.write_file(path, &vec![4; VIEW_BYTES])).unwrap();
+            run(fs.open(path, "r+", 0)).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let ids = paths
+        .iter()
+        .map(|path| run(fs.lstat(path)).unwrap().ino)
+        .collect::<Vec<_>>();
+    let full = view_of(&fs, ids[limit]).unwrap();
+    assert!(full.data.is_none());
+    assert_eq!(fs.state_guard().unwrap().history.shared_bytes, VIEW_TOTAL);
+    let mut out = [0; 4];
+    assert_eq!(run(handles[limit].read(&mut out, Some(0))).unwrap(), 4);
+    assert_eq!(out, [4; 4]);
+    assert!(Arc::ptr_eq(&full, &view_of(&fs, ids[limit]).unwrap()));
+    assert_eq!(run(handles[0].write(b"y", Some(0))).unwrap(), 1);
+    assert_eq!(run(handles[limit].read(&mut out, Some(0))).unwrap(), 4);
+    assert_eq!(out, [4; 4]);
+    assert!(full.stats().is_none());
+    run(fs.lstat(&paths[limit])).unwrap();
+    assert!(view_of(&fs, ids[limit]).unwrap().data.is_some());
+    assert_eq!(fs.state_guard().unwrap().history.shared_bytes, VIEW_TOTAL);
+}
+
+#[test]
+fn large_ordinary_reads_do_not_cross_replacements_or_pins() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", &vec![5; VIEW_BYTES + 1])).unwrap();
+    let current = run(fs.open("/file", "r", 0)).unwrap();
+    let pinned = run(fs.open("/file", "r", 0)).unwrap();
+    run(pinned.pin_read_version()).unwrap().unwrap();
+    let initial = run(fs.lstat("/file")).unwrap();
+    let view = view_of(&fs, initial.ino).unwrap();
+    run(fs.write_file("/file", &vec![7; VIEW_BYTES + 1])).unwrap();
+    assert!(view.stats().is_none());
+    let mut out = [0; 4096];
+    for (h, expected) in [(&current, 7), (&pinned, 5)] {
+        run(fs.lstat("/file")).unwrap();
+        assert_eq!(run(h.read(&mut out, Some(1))).unwrap(), 4096);
+        assert_eq!(out, [expected; 4096]);
+    }
+    run(current.close()).unwrap();
+    run(fs.lstat("/file")).unwrap();
+    assert!(
+        run(current.read(&mut out, Some(0)))
+            .unwrap_err()
+            .is(ErrorCode::Ebadf)
+    );
+}
+#[test]
+fn published_views_do_not_tear_during_concurrent_replacements() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", &[3; 4096])).unwrap();
+    let handle = run(fs.open("/file", "r", 0)).unwrap();
+    let initial = run(fs.lstat("/file")).unwrap();
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| {
+                let mut out = [0; 4096];
+                start.wait();
+                for _ in 0..128 {
+                    assert_eq!(run(handle.read(&mut out, Some(0))).unwrap(), out.len());
+                    assert!(matches!(out[0], 3 | 4));
+                    assert!(out.iter().all(|&b| b == out[0]));
+                    assert_eq!(run(fs.lstat("/file")).unwrap().ino, initial.ino);
+                }
+            });
+        }
+        start.wait();
+        for i in 0..128 {
+            run(fs.write_file("/file", &[3 + i % 2; 4096])).unwrap();
+        }
+    });
+    let mut out = [0; 4096];
+    assert_eq!(run(handle.read(&mut out, Some(0))).unwrap(), out.len());
+    assert_eq!(out, [4; 4096]);
+}
+
+#[test]
+fn distinct_file_views_remain_warm_past_the_slot_limit() {
+    for width in [4usize, 32, 128, 192] {
+        let fs = MemoryFs::empty();
+        let paths = (0..width).map(|i| format!("/d{i:03}")).collect::<Vec<_>>();
+        let files = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                run(fs.write_file(path, &[i as u8; 4096])).unwrap();
+                run(fs.open(path, "r", 0)).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let ids = paths
+            .iter()
+            .map(|p| run(fs.lstat(p)).unwrap().ino)
+            .collect::<Vec<_>>();
+        let warm = width.min(VIEW_COUNT);
+        let views = ids
+            .iter()
+            .take(warm)
+            .map(|&ino| view_of(&fs, ino).unwrap())
+            .collect::<Vec<_>>();
+        for _ in 0..3 {
+            for i in (0..width).rev() {
+                let mut out = [0; 4096];
+                assert_eq!(run(files[i].read(&mut out, Some(0))).unwrap(), 4096);
+                assert_eq!(out, [i as u8; 4096]);
+                assert_eq!(run(fs.lstat(&paths[i])).unwrap().ino, ids[i]);
+            }
+        }
+        for (i, &ino) in ids.iter().enumerate() {
+            if i < warm {
+                assert!(Arc::ptr_eq(&views[i], &view_of(&fs, ino).unwrap()));
+            } else {
+                assert!(view_of(&fs, ino).is_none());
+            }
+        }
+        let state = fs.state_guard().unwrap();
+        assert_eq!(state.history.active.count_ones() as usize, warm);
+        assert_eq!(state.history.shared_bytes, warm * 4096);
+    }
+}
+
+#[test]
+fn alias_observes_access_and_partial_writes_only_retire_their_own_view() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"abc")).unwrap();
+    run(fs.write_file("/b", b"other")).unwrap();
+    run(fs.link("/a", "/alias")).unwrap();
+    run(fs.utimes("/a", -2, 17)).unwrap();
+    let first = run(fs.open("/a", "r+", 0)).unwrap();
+    let second = run(fs.open("/b", "r", 0)).unwrap();
+    let a = run(fs.lstat("/a")).unwrap().ino;
+    let b = run(fs.lstat("/b")).unwrap().ino;
+    let old = view_of(&fs, a).unwrap();
+    let other = view_of(&fs, b).unwrap();
+    let mut buf = [0; 3];
+    assert_eq!(run(first.read(&mut buf, Some(0))).unwrap(), 3);
+    let alias = run(fs.lstat("/alias")).unwrap();
+    assert_eq!(alias, run(fs.lstat("/a")).unwrap());
+    assert!(alias.atime_ms >= 0);
+    assert!(Arc::ptr_eq(&old, &view_of(&fs, a).unwrap()));
+    run(first.write(b"!", Some(1))).unwrap();
+    assert!(old.stats().is_none());
+    assert_eq!(&old.data.as_ref().unwrap().bytes, b"abc");
+    assert!(Arc::ptr_eq(&other, &view_of(&fs, b).unwrap()));
+    assert_eq!(run(second.read(&mut buf, Some(0))).unwrap(), 3);
+    assert_eq!(&buf, b"oth");
+    let live = run(fs.lstat("/alias")).unwrap();
+    let after = run(fs.lstat("/b")).unwrap();
+    let snapshot = MemoryFs::from_snapshot(&fs.snapshot_bytes().unwrap()).unwrap();
+    assert!(other.stats().is_none());
+    assert_eq!(run(snapshot.lstat("/a")).unwrap(), live);
+    assert_eq!(run(snapshot.lstat("/b")).unwrap(), after);
+    assert_eq!(run(snapshot.read_file("/alias")).unwrap(), b"a!c");
+    run(fs.rename("/b", "/a")).unwrap();
+    assert_eq!(run(fs.lstat("/a")).unwrap().ino, b);
+    assert_eq!(run(fs.lstat("/alias")).unwrap().ino, a);
+    assert_eq!(run(first.read(&mut buf, Some(0))).unwrap(), 3);
+    assert_eq!(&buf, b"a!c");
+}
+
+#[test]
+fn view_budget_charges_real_capacity_and_recycles_empty_spares() {
+    let fs = MemoryFs::empty();
+    let count = VIEW_TOTAL / VIEW_BYTES;
+    let mut paths = Vec::new();
+    let mut handles = Vec::new();
+    for i in 0..=count {
+        let path = format!("/p{i}");
+        run(fs.write_file(&path, &vec![i as u8; VIEW_BYTES])).unwrap();
+        handles.push(run(fs.open(&path, "r", 0)).unwrap());
+        paths.push(path);
+    }
+    for (i, path) in paths.iter().enumerate() {
+        let ino = run(fs.lstat(path)).unwrap().ino;
+        assert_eq!(view_of(&fs, ino).unwrap().data.is_some(), i < count);
+    }
+    assert_eq!(fs.state_guard().unwrap().history.shared_bytes, VIEW_TOTAL);
+    let mut buf = [0; 1];
+    assert_eq!(run(handles[count].read(&mut buf, Some(0))).unwrap(), 1);
+    assert_eq!(buf, [count as u8]);
+    let state = fs.lock().unwrap();
+    assert_eq!(state.history.shared_bytes, 0);
+    assert_eq!(state.history.active, 0);
+    assert!(state.history.spare.len() <= VIEW_COUNT);
+    assert!(state.history.spare.iter().all(|v| v.data.is_none()));
+}
+
+#[test]
+fn large_direct_reads_never_mix_bytes_and_attributes_across_replacements() {
+    let fs = MemoryFs::empty();
+    let small = VIEW_BYTES + 257;
+    let large = VIEW_BYTES + 4096;
+    run(fs.write_file_owned("/file", vec![0x21; small])).unwrap();
+    let handle = run(fs.open("/file", "r", 0)).unwrap();
+    let inode = run(fs.lstat("/file")).unwrap().ino;
+    let observe = |offset: usize| {
+        let mut out = [0xfc; 4096];
+        let observed = handle.try_read_into_at_with_stat("/file", offset as u64, &mut out);
+        let Some((n, stats)) = observed else {
+            assert_eq!(out, [0xfc; 4096]);
+            return false;
+        };
+        assert_eq!(stats.ino, inode);
+        let (size, expected) = if stats.size == small as u64 {
+            (small, 0x21)
+        } else {
+            assert_eq!(stats.size, large as u64);
+            (large, 0x8c)
+        };
+        assert_eq!(n, (size - offset).min(out.len()));
+        assert!(out[..n].iter().all(|&byte| byte == expected));
+        assert!(out[n..].iter().all(|&byte| byte == 0xfc));
+        true
+    };
+    assert!(observe(0));
+    assert!(observe(0));
+    let start = Barrier::new(4);
+    std::thread::scope(|threads| {
+        for _ in 0..3 {
+            threads.spawn(|| {
+                start.wait();
+                for i in 0..256 {
+                    observe(if i % 4 < 2 { 0 } else { VIEW_BYTES });
+                }
+            });
+        }
+        start.wait();
+        for i in 0..128 {
+            let (size, byte) = if i % 2 == 0 {
+                (small, 0x21)
+            } else {
+                (large, 0x8c)
+            };
+            run(fs.write_file_owned("/file", vec![byte; size])).unwrap();
+            let stat = run(fs.lstat("/file")).unwrap();
+            assert_eq!(stat.ino, inode);
+            assert_eq!(stat.size, size as u64);
+        }
+    });
+    assert!(observe(VIEW_BYTES));
+    assert!(observe(VIEW_BYTES));
+    let expected = run(fs.lstat("/file")).unwrap();
+    let restored = MemoryFs::from_snapshot(&fs.snapshot_bytes().unwrap()).unwrap();
+    assert_eq!(run(restored.lstat("/file")).unwrap(), expected);
+}
+
+#[test]
+fn range_view_inode_collision_cannot_route_an_old_handle_to_the_replacement() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"old!")).unwrap();
+    let first = run(fs.lstat("/a")).unwrap().ino;
+    // Skip unused IDs just as a create/unlink loop would.
+    fs.lock().unwrap().next_ino = first + VIEW_COUNT as u64;
+    run(fs.write_file("/b", b"next")).unwrap();
+    let old = run(fs.open("/a", "r+", 0)).unwrap();
+    let new = run(fs.open("/b", "r+", 0)).unwrap();
+    run(fs.utimes("/a", -11, 1)).unwrap();
+    run(fs.utimes("/b", -12, 2)).unwrap();
+    let a = run(fs.lstat("/a")).unwrap();
+    let b = run(fs.lstat("/b")).unwrap();
+    assert_ne!(a.ino, b.ino);
+    assert_eq!(view_index(a.ino), view_index(b.ino));
+    assert_eq!(a.atime_ms, -11);
+    assert_eq!(b.atime_ms, -12);
+    assert!(new.try_live_stat("/a").is_none());
+    assert!(new.try_read_range_at_with_stat("/a", 0, 4).is_none());
+    new.try_visit_read_at("/a", 0, 4, &mut |_, _| panic!("wrong inode"));
+    assert_eq!(run(new.write(b"N", Some(0))).unwrap(), 1);
+    assert_eq!(old.try_live_stat("/a"), Some(a));
+    run(fs.rename("/b", "/a")).unwrap();
+    let current = run(fs.lstat("/a")).unwrap();
+    assert_eq!(current.ino, b.ino);
+    assert_eq!(current.atime_ms, -12);
+    assert!(old.try_live_stat("/a").is_none());
+    assert!(old.try_read_range_at_with_stat("/a", 0, 4).is_none());
+    let mut buffer = [0; 4];
+    assert_eq!(run(old.read(&mut buffer, Some(0))).unwrap(), 4);
+    assert_eq!(&buffer, b"old!");
+    run(old.close()).unwrap();
+    assert_eq!(new.try_live_stat("/a"), Some(current));
+    let (range, stats) = new.try_read_range_at_with_stat("/a", 0, 4).unwrap();
+    assert_eq!(range.as_ref(), b"Next");
+    assert_eq!(stats.ino, b.ino);
+}
+
+#[test]
+fn range_view_late_visitor_cannot_undo_a_snapshot_or_an_explicit_alias_time() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", b"abc")).unwrap();
+    run(fs.link("/file", "/alias")).unwrap();
+    let handle = run(fs.open("/file", "r", 0)).unwrap();
+    run(fs.utimes("/alias", -1, 42)).unwrap();
+    let initial = run(fs.lstat("/file")).unwrap();
+    let old = view_of(&fs, initial.ino).unwrap();
+    let mut called = false;
+    handle.try_visit_read_at("/file", 0, 3, &mut |bytes, stats| {
+        assert!(!std::mem::replace(&mut called, true));
+        assert_ne!(stats.atime_ms, -1);
+        let snapshot = MemoryFs::from_snapshot(&fs.snapshot_bytes().unwrap()).unwrap();
+        assert_eq!(&run(snapshot.lstat("/alias")).unwrap(), stats);
+        run(fs.utimes("/alias", -55, 99)).unwrap();
+        let replacement = run(fs.lstat("/file")).unwrap();
+        assert_eq!((replacement.atime_ms, replacement.mtime_ms), (-55, 99));
+        assert!(old.range_at(0, 1).is_none());
+        assert_eq!(bytes, b"abc");
+    });
+    assert!(called);
+    let current = handle.try_live_stat("/file").unwrap();
+    assert_eq!((current.atime_ms, current.mtime_ms), (-55, 99));
+    let snapshot = MemoryFs::from_snapshot(&fs.snapshot_bytes().unwrap()).unwrap();
+    assert_eq!(run(snapshot.lstat("/alias")).unwrap(), current);
+}
+
+#[test]
+fn range_view_retention_boundary_and_last_queued_owner_release() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/data", vec![7; 4096])).unwrap();
+    let handle = run(fs.open("/data", "r", 0)).unwrap();
+    run(fs.utimes("/data", -33, 17)).unwrap();
+    let initial = run(fs.lstat("/data")).unwrap();
+    let old = Arc::downgrade(&fs.state_guard().unwrap().nodes[&initial.ino].data);
+    assert!(
+        handle
+            .try_read_range_at_with_stat("/data", 129, 4096)
+            .is_none()
+    );
+    assert_eq!(handle.try_live_stat("/data"), Some(initial));
+    let (range, accessed) = handle
+        .try_read_range_at_with_stat("/data", 128, 4096)
+        .unwrap();
+    assert_eq!(range.len(), 3968);
+    assert_eq!(range.retained_bytes(), 4096);
+    assert_ne!(accessed.atime_ms, -33);
+    let queued = range.clone();
+    run(fs.write_file("/data", b"replacement")).unwrap();
+    drop(range);
+    assert_eq!(fs.state_guard().unwrap().history.shared_bytes, 0);
+    assert!(old.upgrade().is_some());
+    assert_eq!(queued.as_ref(), &[7; 3968]);
+    drop(queued);
+    assert!(
+        old.upgrade().is_none(),
+        "retired cache held the old allocation"
+    );
 }

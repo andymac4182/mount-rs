@@ -174,6 +174,86 @@ pub enum GuardedReadResult {
     },
 }
 
+/// An immutable portion of an owned allocation. Cloning the range shares
+/// the bytes, including across a queued write or a later file replacement.
+#[derive(Clone)]
+pub struct ReadRange {
+    owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    range: std::ops::Range<usize>,
+    retained: usize,
+}
+
+impl ReadRange {
+    /// Keep `len` bytes starting at `offset`. Account for spare capacity,
+    /// including space left by a truncate.
+    pub fn new(owner: Arc<Vec<u8>>, offset: usize, len: usize) -> Option<Self> {
+        let retained = owner.capacity();
+        Self::from_shared(owner, offset, len, retained)
+    }
+
+    /// Share a custom owner without copying or allocating a wrapper.
+    /// Its slice must remain immutable and stable for the entire lifetime
+    /// of this range. Supply the full backing buffer capacity, which may
+    /// exceed the number of initialized bytes.
+    pub fn from_shared(
+        owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        offset: usize,
+        len: usize,
+        retained: usize,
+    ) -> Option<Self> {
+        let end = offset.checked_add(len)?;
+        let available = owner.as_ref().as_ref().len();
+        if end > available || retained < available {
+            return None;
+        }
+        Some(Self {
+            owner,
+            range: offset..end,
+            retained,
+        })
+    }
+
+    /// Number of bytes available in this range.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    /// Whether this range contains no data.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.range.is_empty()
+    }
+
+    /// Bytes in the entire backing buffer kept alive by this range.
+    pub fn retained_bytes(&self) -> usize {
+        self.retained
+    }
+}
+
+impl AsRef<[u8]> for ReadRange {
+    fn as_ref(&self) -> &[u8] {
+        &self.owner.as_ref().as_ref()[self.range.clone()]
+    }
+}
+
+impl std::ops::Deref for ReadRange {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_ref()
+    }
+}
+
+impl std::fmt::Debug for ReadRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRange")
+            .field("len", &self.range.len())
+            .field("retained", &self.retained)
+            .finish()
+    }
+}
+
 /// An open file handle. The buffer passed to `read` is owned by the caller;
 /// `position == None` uses and advances the handle cursor, while `Some` is an
 /// explicit positional operation.
@@ -182,6 +262,61 @@ pub trait FileHandle: Send + Sync {
     fn fd(&self) -> Option<u64> {
         None
     }
+    /// Try a positional read and fresh nofollow attributes from the same
+    /// open regular file. Only use when the driver opts in via
+    /// [`FsDriver::supports_live_handle_attributes`].
+    ///
+    /// On a hit call `receive` once with at most `limit` bytes and the
+    /// post-read attributes, even on an empty read. Do not advance the
+    /// cursor. Do not wait for I/O or hold an exclusive guard across
+    /// the callback. On a miss do nothing so the caller can use the async
+    /// path. Decline closed handles, pinned versions and final symlinks.
+    fn try_visit_read_at(
+        &self,
+        _path: &str,
+        _position: u64,
+        _limit: usize,
+        _receive: &mut dyn FnMut(&[u8], &Stats),
+    ) {
+    }
+
+    /// Try one live positional read into storage owned by the caller.
+    /// The same nofollow and driver opt-in rules as
+    /// [`Self::try_visit_read_at`] apply. Return the number of bytes
+    /// initialized at the start of `output`, at most its length, and the
+    /// corresponding post-read attributes. Do not wait, move the cursor
+    /// or change the output or the file on a miss.
+    fn try_read_into_at_with_stat(
+        &self,
+        _path: &str,
+        _position: u64,
+        _output: &mut [u8],
+    ) -> Option<(usize, Stats)> {
+        None
+    }
+
+    /// Try a positional read backed by an immutable, independently owned
+    /// range. Report the actual backing capacity, limit bytes returned to
+    /// `limit` and leave the cursor untouched. The nofollow path, returned
+    /// bytes and post-read attributes must describe the same open live file.
+    /// Do not wait for I/O or change state on a miss. Callers must check
+    /// [`FsDriver::supports_live_handle_attributes`] first.
+    fn try_read_range_at_with_stat(
+        &self,
+        _path: &str,
+        _position: u64,
+        _limit: usize,
+    ) -> Option<(ReadRange, Stats)> {
+        None
+    }
+
+    /// Try a fresh nofollow metadata observation of `path` when it still
+    /// names this open regular file. Same restrictions as
+    /// [`Self::try_visit_read_at`], without reading or updating atime.
+    fn try_live_stat(&self, _path: &str) -> Option<Stats> {
+        None
+    }
+
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize>;
     async fn write(&self, buffer: &[u8], position: Option<u64>) -> Result<usize>;
     /// Should a transport keep polling an in-flight [write](Self::write)
@@ -283,6 +418,14 @@ pub trait TaggedFileWriter: Send + Sync {
 #[async_trait]
 pub trait FsDriver: Send + Sync {
     fn capabilities(&self) -> Capabilities;
+
+    /// Can this driver's handles attest a live path and return exactly the
+    /// metadata that [`Self::lstat`] would report? Wrappers which expose
+    /// another driver's handles must leave this off unless they preserve
+    /// the same namespace, checks and attributes on both operations.
+    fn supports_live_handle_attributes(&self) -> bool {
+        false
+    }
 
     /// Whether this driver can commit handle identity checks atomically with
     /// the corresponding namespace mutation.
