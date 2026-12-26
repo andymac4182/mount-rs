@@ -46,87 +46,58 @@ pub struct P9Qid {
 }
 
 pub struct P9Reader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
+    inner: ninep_wire::Reader<'a>,
 }
 
 impl<'a> P9Reader<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, offset: 0 }
+        Self {
+            inner: ninep_wire::Reader::new(bytes),
+        }
     }
 
     pub fn with_offset(bytes: &'a [u8], offset: usize) -> Result<Self, P9Error> {
-        if offset > bytes.len() {
-            return Err(P9Error::at("reader offset is beyond the buffer", offset));
-        }
-        Ok(Self { bytes, offset })
+        let inner = ninep_wire::Reader::with_offset(bytes, offset)
+            .ok_or_else(|| P9Error::at("reader offset is beyond the buffer", offset))?;
+        Ok(Self { inner })
     }
 
     pub fn offset(&self) -> usize {
-        self.offset
+        self.inner.offset()
     }
 
     pub fn remaining(&self) -> usize {
-        self.bytes.len().saturating_sub(self.offset)
+        self.inner.remaining()
     }
 
     pub fn at_end(&self) -> bool {
-        self.offset == self.bytes.len()
+        self.remaining() == 0
     }
 
-    fn checked_end(&self, count: usize) -> Option<usize> {
-        self.offset
-            .checked_add(count)
-            .filter(|end| *end <= self.bytes.len())
-    }
-
-    fn need(&mut self, count: usize, what: &str) -> Result<usize, P9Error> {
-        let at = self.offset;
-        let Some(end) = self.checked_end(count) else {
-            return Err(P9Error::at(
-                format!(
-                    "truncated {what}: need {count} bytes, {} left",
-                    self.remaining()
-                ),
-                self.offset,
-            ));
-        };
-        self.offset = end;
-        Ok(at)
+    fn truncated(&self, what: &str, count: usize) -> P9Error {
+        P9Error::at(
+            format!(
+                "truncated {what}: need {count} bytes, {} left",
+                self.remaining()
+            ),
+            self.offset(),
+        )
     }
 
     pub fn u8(&mut self, what: &str) -> Result<u8, P9Error> {
-        let at = self.need(1, what)?;
-        Ok(self.bytes[at])
+        self.inner.u8().ok_or_else(|| self.truncated(what, 1))
     }
 
     pub fn u16(&mut self, what: &str) -> Result<u16, P9Error> {
-        let at = self.need(2, what)?;
-        Ok(u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]))
+        self.inner.u16().ok_or_else(|| self.truncated(what, 2))
     }
 
     pub fn u32(&mut self, what: &str) -> Result<u32, P9Error> {
-        let at = self.need(4, what)?;
-        Ok(u32::from_le_bytes([
-            self.bytes[at],
-            self.bytes[at + 1],
-            self.bytes[at + 2],
-            self.bytes[at + 3],
-        ]))
+        self.inner.u32().ok_or_else(|| self.truncated(what, 4))
     }
 
     pub fn u64(&mut self, what: &str) -> Result<u64, P9Error> {
-        let at = self.need(8, what)?;
-        Ok(u64::from_le_bytes([
-            self.bytes[at],
-            self.bytes[at + 1],
-            self.bytes[at + 2],
-            self.bytes[at + 3],
-            self.bytes[at + 4],
-            self.bytes[at + 5],
-            self.bytes[at + 6],
-            self.bytes[at + 7],
-        ]))
+        self.inner.u64().ok_or_else(|| self.truncated(what, 8))
     }
 
     pub fn string(&mut self, what: &str) -> Result<String, P9Error> {
@@ -134,22 +105,37 @@ impl<'a> P9Reader<'a> {
     }
 
     pub fn string_max(&mut self, max: usize, what: &str) -> Result<String, P9Error> {
-        let length = self.u16(&format!("{what} length"))? as usize;
+        let length =
+            self.inner
+                .u16()
+                .ok_or_else(|| self.truncated(&format!("{what} length"), 2))? as usize;
         if length > max {
             return Err(P9Error::at(
                 format!("{what} is {length} bytes, over the {max}-byte limit"),
-                self.offset.saturating_sub(2),
+                self.offset().saturating_sub(2),
             ));
         }
-        let bytes = self.raw(length, what)?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let bytes = self
+            .inner
+            .raw(length)
+            .ok_or_else(|| self.truncated(what, length))?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
     pub fn qid(&mut self, what: &str) -> Result<P9Qid, P9Error> {
         Ok(P9Qid {
-            type_: self.u8(&format!("{what} type"))?,
-            version: self.u32(&format!("{what} version"))?,
-            path: self.u64(&format!("{what} path"))?,
+            type_: self
+                .inner
+                .u8()
+                .ok_or_else(|| self.truncated(&format!("{what} type"), 1))?,
+            version: self
+                .inner
+                .u32()
+                .ok_or_else(|| self.truncated(&format!("{what} version"), 4))?,
+            path: self
+                .inner
+                .u64()
+                .ok_or_else(|| self.truncated(&format!("{what} path"), 8))?,
         })
     }
 
@@ -158,19 +144,24 @@ impl<'a> P9Reader<'a> {
     }
 
     pub fn blob_max(&mut self, max: usize, what: &str) -> Result<Vec<u8>, P9Error> {
-        let length = self.u32(&format!("{what} count"))? as usize;
+        let length =
+            self.inner
+                .u32()
+                .ok_or_else(|| self.truncated(&format!("{what} count"), 4))? as usize;
         if length > max {
             return Err(P9Error::at(
                 format!("{what} is {length} bytes, over the {max}-byte limit"),
-                self.offset.saturating_sub(4),
+                self.offset().saturating_sub(4),
             ));
         }
         self.raw(length, what)
     }
 
     pub fn raw(&mut self, count: usize, what: &str) -> Result<Vec<u8>, P9Error> {
-        let at = self.need(count, what)?;
-        Ok(self.bytes[at..at + count].to_vec())
+        self.inner
+            .raw(count)
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| self.truncated(what, count))
     }
 
     pub fn rest(&mut self) -> Result<Vec<u8>, P9Error> {
@@ -181,7 +172,7 @@ impl<'a> P9Reader<'a> {
         if self.remaining() != 0 {
             return Err(P9Error::at(
                 format!("{what} has {} trailing bytes", self.remaining()),
-                self.offset,
+                self.offset(),
             ));
         }
         Ok(())
@@ -208,39 +199,37 @@ impl P9Writer {
         self.bytes.is_empty()
     }
 
+    fn writer(&mut self) -> ninep_wire::Writer<'_> {
+        ninep_wire::Writer::new(&mut self.bytes)
+    }
+
     pub fn u8(&mut self, value: u8) {
-        self.bytes.push(value);
+        self.writer().u8(value);
     }
 
     pub fn u16(&mut self, value: u16) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.writer().u16(value);
     }
 
     pub fn u32(&mut self, value: u32) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.writer().u32(value);
     }
 
     pub fn u64(&mut self, value: u64) {
-        self.bytes.extend_from_slice(&value.to_le_bytes());
+        self.writer().u64(value);
     }
 
     pub fn string(&mut self, value: &str) -> Result<(), P9Error> {
-        let encoded = value.as_bytes();
-        if encoded.len() > P9_MAX_STRING {
-            return Err(P9Error::new(format!(
+        self.writer().string(value).map_err(|_| {
+            P9Error::new(format!(
                 "string is {} bytes, over the 16-bit count",
-                encoded.len()
-            )));
-        }
-        self.u16(encoded.len() as u16);
-        self.raw(encoded);
-        Ok(())
+                value.len()
+            ))
+        })
     }
 
     pub fn qid(&mut self, value: P9Qid) {
-        self.u8(value.type_);
-        self.u32(value.version);
-        self.u64(value.path);
+        self.writer().qid(value.type_, value.version, value.path);
     }
 
     pub fn blob(&mut self, value: &[u8]) {
@@ -249,7 +238,7 @@ impl P9Writer {
     }
 
     pub fn raw(&mut self, value: &[u8]) {
-        self.bytes.extend_from_slice(value);
+        self.writer().raw(value);
     }
 
     pub fn patch_u32(&mut self, at: usize, value: u32) -> Result<(), P9Error> {
@@ -280,7 +269,7 @@ pub fn string_byte_length(value: &str) -> usize {
 mod verification {
     use super::*;
 
-    /// The production `raw` parser calls `need`, which uses this checked range.
+    /// Check the same borrowed read used by the production `raw` parser.
     /// The proof covers its bounded range decision, not the byte copy, UTF-8,
     /// or the full 9P item limit.
     #[kani::proof]
@@ -294,16 +283,16 @@ mod verification {
         let length = length as usize;
         let offset = offset as usize;
         let count = count as usize;
-        let reader = P9Reader {
-            bytes: &bytes[..length],
-            offset,
-        };
-        let end = reader.checked_end(count);
+        let mut reader = P9Reader::with_offset(&bytes[..length], offset).unwrap();
+        let field = reader.inner.raw(count);
         let fits = count <= length - offset;
-        assert!(end.is_some() == fits);
-        if let Some(end) = end {
-            assert!(end == offset + count);
-            assert!(end <= length);
+        assert!(field.is_some() == fits);
+        if let Some(field) = field {
+            assert!(field.len() == count);
+            assert!(reader.offset() == offset + count);
+            assert!(reader.offset() <= length);
+        } else {
+            assert!(reader.offset() == offset);
         }
         kani::cover!(fits && count > 0 && count == length - offset);
         kani::cover!(!fits);
@@ -366,6 +355,21 @@ mod tests {
         assert_eq!(error.offset, Some(0));
         assert_eq!(reader.offset(), 0);
         assert_eq!(reader.remaining(), 3);
+    }
+
+    #[test]
+    fn truncated_fields_keep_their_labels_and_offsets() {
+        let mut reader = P9Reader::new(&[0x80, 1, 0, 0, 0, 2]);
+        let error = reader.qid("entry").unwrap_err();
+        assert_eq!(error.offset, Some(5));
+        assert_eq!(reader.offset(), 5);
+        assert_eq!(error.message, "truncated entry path: need 8 bytes, 1 left");
+        let error = reader.string("name").unwrap_err();
+        assert_eq!(error.offset, Some(5));
+        assert_eq!(error.message, "truncated name length: need 2 bytes, 1 left");
+        assert_eq!(reader.offset(), 5);
+        assert!(reader.raw(usize::MAX, "overflow").is_err());
+        assert_eq!(reader.offset(), 5);
     }
 
     #[test]

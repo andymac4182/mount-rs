@@ -1790,6 +1790,7 @@ dependencies = [
  "im",
  "mount-rs-core",
  "mount-rs-memfs",
+ "ninep-wire",
  "tokio",
 ]
 
@@ -2636,6 +2637,11 @@ checksum = "4d29a242104e456960e6c6479847570be731c1a92b8f8c05ddfb5439e5c09915"
 dependencies = [
  "libloading 0.9.0",
 ]
+
+[[package]]
+name = "ninep-wire"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=5ed7cb5c6b9993ac406b43e916e22bb02f83ef12#5ed7cb5c6b9993ac406b43e916e22bb02f83ef12"
 
 [[package]]
 name = "nix"

@@ -1385,6 +1385,7 @@ dependencies = [
  "arc-swap",
  "im",
  "mount-rs-core",
+ "ninep-wire",
  "tokio",
 ]
 
@@ -1721,6 +1722,11 @@ dependencies = [
  "thiserror 2.0.20",
  "uuid",
 ]
+
+[[package]]
+name = "ninep-wire"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=5ed7cb5c6b9993ac406b43e916e22bb02f83ef12#5ed7cb5c6b9993ac406b43e916e22bb02f83ef12"
 
 [[package]]
 name = "nix"
