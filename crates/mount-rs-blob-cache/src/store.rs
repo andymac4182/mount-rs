@@ -50,6 +50,31 @@ impl CacheMetrics {
         self.hit_bytes.fetch_add(len as u64, Ordering::Relaxed);
     }
 }
+// Keep a verified fetch borrowed until a cache tier accepts it. Once a
+// tier needs ownership, later tiers reuse the same immutable allocation.
+enum FillBytes<'a> {
+    Borrowed(&'a [u8]),
+    Shared(Arc<[u8]>),
+}
+impl FillBytes<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(bytes) => bytes.len(),
+            Self::Shared(bytes) => bytes.len(),
+        }
+    }
+    fn share(&mut self) -> Arc<[u8]> {
+        match self {
+            Self::Borrowed(bytes) => {
+                let shared = Arc::<[u8]>::from(*bytes);
+                *self = Self::Shared(shared.clone());
+                shared
+            }
+            Self::Shared(bytes) => bytes.clone(),
+        }
+    }
+}
+
 struct Maintenance {
     scope: Arc<CacheScope>,
     id: BlockId,
@@ -211,9 +236,9 @@ impl DistributedRuntime {
     fn enqueue(
         &self,
         cache: &LocalCache,
-        scope: Arc<CacheScope>,
-        id: BlockId,
-        bytes: Arc<[u8]>,
+        scope: &Arc<CacheScope>,
+        id: &BlockId,
+        bytes: &mut FillBytes<'_>,
         metrics: &CacheMetrics,
     ) {
         if self.stopping.load(Ordering::Acquire) {
@@ -223,7 +248,18 @@ impl DistributedRuntime {
             metrics.maintenance_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        self.enqueue_reserved(scope, id, bytes, Arc::new(reservation), metrics);
+        let Ok(slot) = self.queue.try_reserve() else {
+            metrics.maintenance_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if !self.stopping.load(Ordering::Acquire) {
+            slot.send(Maintenance {
+                scope: scope.clone(),
+                id: id.clone(),
+                bytes: bytes.share(),
+                _reservation: Arc::new(reservation),
+            });
+        }
     }
     fn enqueue_reserved(
         &self,
@@ -423,20 +459,21 @@ impl CachedBlockStore {
         .ok()
         .flatten()
     }
-    async fn fill(
+    fn fill(
         &self,
         scope: &Arc<CacheScope>,
         id: &BlockId,
-        bytes: Arc<[u8]>,
+        bytes: &mut FillBytes<'_>,
         reservation: Option<Arc<PendingReservation>>,
     ) {
         if bytes.len() > self.cache.max_blob_bytes() {
             return;
         }
-        if self
-            .cache
-            .insert_memory_shared(scope, id, bytes.clone(), self.policy)
-            .is_err()
+        if self.cache.fits_in_memory(bytes.len())
+            && self
+                .cache
+                .insert_memory_shared(scope, id, bytes.share(), self.policy)
+                .is_err()
         {
             self.metrics.cache_errors.fetch_add(1, Ordering::Relaxed);
             return;
@@ -457,6 +494,7 @@ impl CachedBlockStore {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let bytes = bytes.share();
         let cache = self.cache.clone();
         let scope = scope.clone();
         let id = id.clone();
@@ -500,9 +538,7 @@ impl CachedBlockStore {
                 .await
                 .map_err(|_| error())?;
             // With no room to share, this miss fetches on its own.
-            let flight = d
-                .flights
-                .join(digest(&[scope.digest().as_bytes(), id.0.as_bytes()]));
+            let flight = d.flights.join(key);
             let _turn = match &flight {
                 Some(flight) => Some(flight.turn().lock().await),
                 None => None,
@@ -577,7 +613,7 @@ impl CachedBlockStore {
                 self.metrics
                     .hit_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                self.fill(scope, id, Arc::from(bytes.as_ref()), None).await;
+                self.fill(scope, id, &mut FillBytes::Borrowed(&bytes), None);
                 d.touch(&self.cache, scope, id, key);
                 // Keep the verified transfer charged until the synchronous
                 // read finishes. A range only copies the requested slice.
@@ -588,16 +624,10 @@ impl CachedBlockStore {
         let bytes = self.backing.get(id).await?;
         self.policy.verify(id, &bytes)?;
         if !self.dirty() && bytes.len() <= self.cache.max_blob_bytes() {
-            let shared = Arc::from(bytes.as_slice());
-            self.fill(scope, id, Arc::clone(&shared), None).await;
+            let mut fill = FillBytes::Borrowed(&bytes);
+            self.fill(scope, id, &mut fill, None);
             if let Some(d) = &self.distributed {
-                d.enqueue(
-                    &self.cache,
-                    scope.clone(),
-                    id.clone(),
-                    shared,
-                    &self.metrics,
-                );
+                d.enqueue(&self.cache, scope, id, &mut fill, &self.metrics);
             }
         }
         read(Cow::Owned(bytes))
@@ -730,10 +760,9 @@ impl BlockStore for CachedBlockStore {
                 self.fill(
                     &blob.scope,
                     &blob.id,
-                    blob.bytes.clone(),
+                    &mut FillBytes::Shared(blob.bytes.clone()),
                     Some(blob._reservation.clone()),
-                )
-                .await;
+                );
                 if let Some(d) = &self.distributed {
                     d.enqueue_reserved(
                         blob.scope,
@@ -854,10 +883,16 @@ mod tests {
     fn fixture(
         backing: Arc<Backing>,
     ) -> (tempfile::TempDir, Arc<LocalCache>, Arc<CachedBlockStore>) {
+        fixture_with_memory(backing, 8192)
+    }
+    fn fixture_with_memory(
+        backing: Arc<Backing>,
+        memory_bytes: usize,
+    ) -> (tempfile::TempDir, Arc<LocalCache>, Arc<CachedBlockStore>) {
         let dir = tempfile::tempdir().unwrap();
         let cache = LocalCache::new(LocalCacheConfig {
             directory: dir.path().join("cache"),
-            memory_bytes: 8192,
+            memory_bytes,
             disk_bytes: 16384,
             max_entries: 128,
             max_blob_bytes: 4096,
@@ -875,6 +910,46 @@ mod tests {
         ));
         (dir, cache, store)
     }
+    #[test]
+    fn admitted_tiers_share_the_first_owned_copy() {
+        let mut fill = FillBytes::Borrowed(b"payload");
+        let first = fill.share();
+        assert_eq!(&first[..], b"payload");
+        assert!(Arc::ptr_eq(&first, &fill.share()));
+    }
+
+    #[tokio::test]
+    async fn disk_only_fills_take_ownership_only_after_reserving_space() {
+        let backing = Backing::new();
+        let (_dir, cache, store) = fixture_with_memory(backing.clone(), 0);
+        store.prepare_concurrent_backing().await.unwrap();
+        let scope = store.current().unwrap();
+        // The largest block fits on disk but cannot fit in the pending
+        // budget together with the bookkeeping overhead.
+        let payload = [7; 4096];
+        let id = backing.put(&payload).await.unwrap();
+        let mut fill = FillBytes::Borrowed(&payload);
+        store.fill(&scope, &id, &mut fill, None);
+        assert!(matches!(fill, FillBytes::Borrowed(_)));
+        assert_eq!(store.metrics.snapshot().maintenance_dropped, 1);
+        assert_eq!(cache.usage(), (0, 0, 0));
+
+        let short = &payload[..1024];
+        let id = backing.put(short).await.unwrap();
+        let mut fill = FillBytes::Borrowed(short);
+        store.fill(&scope, &id, &mut fill, None);
+        assert!(matches!(fill, FillBytes::Shared(_)));
+        let _all = cache
+            .io_permits
+            .clone()
+            .acquire_many_owned(8)
+            .await
+            .unwrap();
+        assert_eq!(store.metrics.snapshot().maintenance_dropped, 1);
+        assert_eq!(cache.usage(), (0, short.len() + 32, 1));
+        assert_eq!(cache.get_disk(&scope, &id, store.policy).unwrap(), short);
+    }
+
     #[tokio::test]
     async fn unindexed_miss_reaches_backing_on_first_poll_even_with_no_disk_permits() {
         let backing = Backing::new();
@@ -2007,9 +2082,9 @@ mod tests {
         for n in 0..16 {
             runtime.enqueue(
                 &cache,
-                scope.clone(),
-                BlockId(n.to_string()),
-                Arc::from(b"bytes".as_slice()),
+                &scope,
+                &BlockId(n.to_string()),
+                &mut FillBytes::Borrowed(b"bytes"),
                 &metrics,
             );
         }

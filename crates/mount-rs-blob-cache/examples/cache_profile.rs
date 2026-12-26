@@ -1,4 +1,8 @@
-//! Isolated 4KiB RAM-hit microbenchmark; excludes RPC, metadata and real datastore costs.
+//! With no arguments, measure 4 KiB RAM hits. To compare reads of a
+//! 256 KiB block use e.g. `cache_profile peer 512 count`. Replace `count`
+//! with `time` to disable allocator counters. Other sources are `peer-full`,
+//! `ram`, `disk`, `empty` and `saturated`. The peer and backing are local
+//! fixtures. These timings exclude networking, Redis and provider I/O.
 use async_trait::async_trait;
 use mount_rs_blob_cache::*;
 use mount_rs_core::{

@@ -1228,7 +1228,23 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     }
     Ok(Reply::Holders(found))
 }
-pub(crate) fn unique(peers: Vec<PeerId>, local: &PeerId, max: usize) -> Vec<PeerId> {
+pub(crate) fn unique(mut peers: Vec<PeerId>, local: &PeerId, max: usize) -> Vec<PeerId> {
+    // Deterministic discovery normally returns just two owners. Compact
+    // short lists in place without allocating a set or cloning their names.
+    if peers.len() <= 8 {
+        let mut kept = 0;
+        for i in 0..peers.len() {
+            if kept == max {
+                break;
+            }
+            if &peers[i] != local && !peers[..kept].contains(&peers[i]) {
+                peers.swap(i, kept);
+                kept += 1;
+            }
+        }
+        peers.truncate(kept);
+        return peers;
+    }
     let mut seen = BTreeSet::new();
     peers
         .into_iter()
@@ -1240,6 +1256,30 @@ pub(crate) fn unique(peers: Vec<PeerId>, local: &PeerId, max: usize) -> Vec<Peer
 mod tests {
     use super::*;
     use tokio::time::timeout;
+    #[test]
+    fn peer_shortlists_preserve_the_first_distinct_remote_ids() {
+        let local = PeerId("self".into());
+        let source = ["self", "b", "b", "a", "self", "c", "b", "d", "e"];
+        for n in 0..=source.len() {
+            for limit in 0..=n + 1 {
+                let peers: Vec<_> = source[..n].iter().map(|s| PeerId((*s).into())).collect();
+                let original = peers.as_ptr();
+                let mut seen = BTreeSet::new();
+                let expected: Vec<_> = peers
+                    .iter()
+                    .filter(|p| **p != local && seen.insert(*p))
+                    .take(limit)
+                    .cloned()
+                    .collect();
+                let result = unique(peers, &local, limit);
+                assert_eq!(result, expected);
+                if n <= 8 {
+                    assert_eq!(result.as_ptr(), original);
+                }
+            }
+        }
+    }
+
     async fn line<S: AsyncBufRead + Unpin + ?Sized>(
         s: &mut S,
         remaining: &mut usize,

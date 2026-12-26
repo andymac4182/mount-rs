@@ -588,6 +588,10 @@ impl LocalCache {
             bytes,
         })
     }
+    pub(crate) fn fits_in_memory(&self, len: usize) -> bool {
+        len <= self.config.memory_bytes
+    }
+
     pub fn max_blob_bytes(&self) -> usize {
         self.config.max_blob_bytes
     }
@@ -884,7 +888,7 @@ impl LocalCache {
             return Err(error());
         }
         policy.verify(id, &bytes)?;
-        if bytes.len() > self.config.memory_bytes {
+        if !self.fits_in_memory(bytes.len()) {
             return Ok(());
         }
         let key = Self::key(scope, id);

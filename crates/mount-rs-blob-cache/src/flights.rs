@@ -7,6 +7,7 @@
 //! probe window full fetches unshared, and so may a caller that arrives as
 //! the last sharer of a key leaves. Both are safe: a fetch looks in the
 //! cache again before it goes anywhere else.
+use crate::CacheKey;
 use arc_swap::ArcSwapOption;
 use mount_rs_core::turn_gate::TurnGate;
 use std::sync::{
@@ -17,7 +18,7 @@ use std::sync::{
 const PROBE: usize = 8;
 
 struct Entry {
-    key: String,
+    key: CacheKey,
     turn: TurnGate,
     /// Callers sharing this entry. The one that takes it to zero frees the slot.
     sharers: AtomicUsize,
@@ -43,17 +44,19 @@ impl Flights {
         }
     }
 
-    fn window<'a>(&'a self, key: &str) -> impl Iterator<Item = &'a ArcSwapOption<Entry>> + use<'a> {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let start = hasher.finish() as usize;
+    fn window<'a>(
+        &'a self,
+        key: &CacheKey,
+    ) -> impl Iterator<Item = &'a ArcSwapOption<Entry>> + use<'a> {
+        // A block key is already a digest. Probe by its prefix and compare
+        // all 32 bytes before sharing an entry.
+        let start = u32::from_le_bytes(key[..4].try_into().unwrap()) as usize;
         let mask = self.slots.len() - 1;
         (0..PROBE).map(move |step| &self.slots[start.wrapping_add(step) & mask])
     }
 
     /// `None` when every slot in the key's window holds another key.
-    pub(crate) fn join(&self, key: String) -> Option<Share<'_>> {
+    pub(crate) fn join(&self, key: CacheKey) -> Option<Share<'_>> {
         for slot in self.window(&key) {
             if let Some(entry) = slot.load_full()
                 && entry.key == key
@@ -125,9 +128,9 @@ mod tests {
     fn callers_for_one_key_share_a_gate_and_the_last_frees_the_slot() {
         let table = Flights::new(64);
         assert_eq!(table.slots.len(), 128);
-        let first = table.join("block".into()).unwrap();
-        let second = table.join("block".into()).unwrap();
-        let other = table.join("other".into()).unwrap();
+        let first = table.join([1; 32]).unwrap();
+        let second = table.join([1; 32]).unwrap();
+        let other = table.join([2; 32]).unwrap();
         assert!(Arc::ptr_eq(&first.entry, &second.entry));
         assert!(!Arc::ptr_eq(&first.entry, &other.entry));
         let turn = first.turn().try_lock().unwrap();
@@ -136,10 +139,24 @@ mod tests {
         drop(turn);
         drop(first);
         // Still shared by `second`: a newcomer joins the same entry.
-        let third = table.join("block".into()).unwrap();
+        let third = table.join([1; 32]).unwrap();
         assert!(Arc::ptr_eq(&second.entry, &third.entry));
         drop((second, third, other));
         assert!(table.slots.iter().all(|slot| slot.load().is_none()));
+    }
+
+    #[test]
+    fn a_shared_prefix_does_not_merge_distinct_blocks() {
+        let table = Flights::new(1);
+        let first = table.join([0; 32]).unwrap();
+        let mut other = [0; 32];
+        other[31] = 1;
+        let second = table.join(other).unwrap();
+        assert!(!Arc::ptr_eq(&first.entry, &second.entry));
+        assert!(Arc::ptr_eq(
+            &second.entry,
+            &table.join(other).unwrap().entry
+        ));
     }
 
     #[test]
@@ -149,17 +166,17 @@ mod tests {
         let mut held = Vec::new();
         let mut refused = 0;
         for n in 0..PROBE + 4 {
-            match table.join(format!("key-{n}")) {
+            match table.join([n as u8; 32]) {
                 Some(share) => held.push(share),
                 None => refused += 1,
             }
         }
         assert_eq!(held.len(), PROBE);
         assert_eq!(refused, 4);
-        assert!(table.join("key-0".into()).is_some());
+        assert!(table.join([0; 32]).is_some());
         drop(held);
         assert!(table.slots.iter().all(|slot| slot.load().is_none()));
-        assert!(table.join("key-11".into()).is_some());
+        assert!(table.join([11; 32]).is_some());
     }
 
     /// Many threads join and leave a few keys. Two callers that hold a turn
@@ -178,7 +195,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for round in 0..20_000usize {
                         let key = (thread + round) % 4;
-                        let Some(share) = table.join(format!("key-{key}")) else {
+                        let Some(share) = table.join([key as u8; 32]) else {
                             panic!("four keys cannot fill an eight slot window");
                         };
                         if let Some(_turn) = share.turn().try_lock() {
