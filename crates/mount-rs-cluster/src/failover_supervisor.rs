@@ -180,6 +180,7 @@ pub struct FailoverSupervisor {
     task: crate::join_slot::JoinSlot<()>,
 }
 
+#[derive(Clone)]
 struct ExitGuard {
     failed: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -240,15 +241,16 @@ impl FailoverSupervisor {
                 lease_held_reported: false,
             });
         }
-        let guard_failed = failed.clone();
-        let guard_cancel = cancel.clone();
+        // Cover the interval before the supervisor first polls, when none
+        // of the per-drive guards has been installed yet.
+        let guard = ExitGuard {
+            failed: failed.clone(),
+            cancel: cancel.clone(),
+        };
         let task = runtime.spawn(async move {
             let mut tasks = JoinSet::new();
             for worker in workers {
-                let guard = ExitGuard {
-                    failed: guard_failed.clone(),
-                    cancel: guard_cancel.clone(),
-                };
+                let guard = guard.clone();
                 tasks.spawn(async move {
                     let _guard = guard;
                     worker.run().await;
@@ -790,6 +792,56 @@ impl Worker {
             reason,
         });
     }
+}
+
+#[test]
+fn unpolled_failover_supervisor_reports_runtime_shutdown() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let supervisor = {
+        // Enter but never drive the runtime. No worker or socket can start.
+        let _entered = runtime.enter();
+        let registry = RedisRouteRegistry::with_client(
+            redis::Client::open("redis://127.0.0.1:1/").unwrap(),
+            redis::aio::ConnectionManagerConfig::new(),
+            "test".into(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let drive = FailoverDrive {
+            volume: "volume".into(),
+            tokens: mount_rs_http::DriveTokens::new(vec!["fixture".into()]).unwrap(),
+            sessions: None,
+            factory: Arc::new(std::future::pending::<mount_rs_core::Result<Arc<Filesystem>>>),
+        };
+        let options = FailoverOptions {
+            timings: FailoverTimings::default(),
+            route_ttl: Duration::from_secs(3),
+            node: "node".into(),
+            boot: "boot".into(),
+            address: "127.0.0.1:4443".parse().unwrap(),
+            tls_server_name: "localhost".into(),
+            http: HttpServerOptions::default(),
+            max_sessions_per_drive: 1,
+            max_handles_per_session: 1,
+            session_idle_timeout: Duration::from_secs(60),
+            session_budget: SessionBudget::new(1).unwrap(),
+            trusted: Arc::new(|_| false),
+            events: Arc::new(|_| panic!("a worker ran before its first poll")),
+        };
+        FailoverSupervisor::start(
+            registry,
+            OwnerHttpRouter::new(Vec::new()).unwrap(),
+            vec![drive],
+            options,
+        )
+        .unwrap()
+    };
+    assert!(!supervisor.failed());
+    drop(runtime);
+    assert!(supervisor.failed());
 }
 
 #[test]

@@ -167,8 +167,8 @@ impl SentinelPrimary {
     /// answered and does not know the service.
     async fn ask(&self, index: usize) -> Result<Option<(String, u16)>, String> {
         let node = &self.source.sentinels[index];
-        let mut connection = match node.connection.load_full() {
-            Some(connection) => (*connection).clone(),
+        let generation = match node.connection.load_full() {
+            Some(connection) => connection,
             None => {
                 let config = self.connection_config();
                 let connection = self
@@ -177,10 +177,15 @@ impl SentinelPrimary {
                             .get_multiplexed_async_connection_with_config(&config),
                     )
                     .await?;
-                node.connection.store(Some(Arc::new(connection.clone())));
-                connection
+                // A concurrent lookup may have filled the slot while we dialled.
+                let candidate = Arc::new(connection);
+                let previous = node
+                    .connection
+                    .compare_and_swap(&None::<Arc<MultiplexedConnection>>, Some(candidate.clone()));
+                previous.as_ref().cloned().unwrap_or(candidate)
             }
         };
+        let mut connection = (*generation).clone();
         let mut command = redis::cmd("SENTINEL");
         command
             .arg("GET-MASTER-ADDR-BY-NAME")
@@ -195,7 +200,8 @@ impl SentinelPrimary {
                 _ => Err("the sentinel returned an invalid address".to_owned()),
             },
             Err(error) => {
-                node.connection.store(None);
+                // Another caller may already have replaced the failed socket.
+                drop(node.connection.compare_and_swap(&generation, None));
                 Err(error)
             }
         }
@@ -219,22 +225,24 @@ impl SentinelPrimary {
         skip: usize,
     ) -> Result<(usize, (String, u16)), SentinelError> {
         let count = self.source.sentinels.len();
-        let mut detail = String::from("every sentinel has been tried");
+        let mut detail = None;
         for offset in skip..count {
             let index = (start + offset) % count;
             match self.ask(index).await {
                 Ok(Some(address)) => return Ok((offset, address)),
                 Ok(None) => {
-                    detail = format!(
+                    detail = Some(format!(
                         "sentinel {} does not monitor a service named {:?}",
                         index + 1,
                         self.source.service
-                    );
+                    ));
                 }
-                Err(error) => detail = format!("sentinel {}: {error}", index + 1),
+                Err(error) => detail = Some(format!("sentinel {}: {error}", index + 1)),
             }
         }
-        Err(SentinelError::NoPrimaryNamed { detail })
+        Err(SentinelError::NoPrimaryNamed {
+            detail: detail.unwrap_or_else(|| "every sentinel has been tried".to_owned()),
+        })
     }
 
     /// Connect to `host:port` and require it to report the `master` role.
@@ -325,10 +333,19 @@ const OVERDUE_CHECK_WAIT: Duration = Duration::from_millis(500);
 /// The pause after a lookup that found no primary, before the next may start.
 const FAILED_RESOLVE_PAUSE: Duration = Duration::from_millis(200);
 
+// A single update publishes both the start time and the kind of check.
+// A replacement connection has its own clock and its own waiters.
+const PERIODIC: u64 = 1 << 62;
+const OVERDUE: u64 = 1 << 63;
+const CHECK_MS: u64 = !(PERIODIC | OVERDUE);
+
 struct Generation {
     address: String,
     connection: MultiplexedConnection,
     unanswered: AtomicU32,
+    /// Milliseconds after Shared::started, plus a flag while a check runs.
+    check: AtomicU64,
+    checked: tokio::sync::Notify,
 }
 
 struct Shared {
@@ -337,12 +354,6 @@ struct Shared {
     /// One lookup at a time, in its own task: a caller's deadline must not
     /// cancel a lookup that the next caller would only have to start again.
     resolving: AtomicBool,
-    /// One periodic check at a time.
-    verifying: AtomicBool,
-    /// Milliseconds after `started` when the last periodic check began.
-    verified_at: AtomicU64,
-    /// Signalled when a periodic check ends, whatever it found.
-    checked: tokio::sync::Notify,
     started: Instant,
     /// Signalled when a lookup ends, whatever it found.
     resolved: tokio::sync::Notify,
@@ -395,9 +406,6 @@ impl SentinelManager {
                 primary,
                 current: ArcSwapOption::empty(),
                 resolving: AtomicBool::new(false),
-                verifying: AtomicBool::new(false),
-                verified_at: AtomicU64::new(0),
-                checked: tokio::sync::Notify::new(),
                 started: Instant::now(),
                 resolved: tokio::sync::Notify::new(),
                 last_error: ArcSwap::from_pointee(String::from("not yet looked up")),
@@ -448,19 +456,42 @@ impl SentinelManager {
             }
         }
         let mut generation = self.current().await?;
-        if self.shared.check_overdue() {
-            // Registered before the check starts, so a check that ends at
-            // once is not missed.
-            let checked = self.shared.checked.notified();
-            tokio::pin!(checked);
-            checked.as_mut().enable();
-            if Shared::verify_if_due(&self.shared, &generation) {
-                let _ = tokio::time::timeout(OVERDUE_CHECK_WAIT, checked).await;
-                // The check may have discarded the connection.
-                generation = self.current().await?;
+        // Another runtime can drop the verifier before it ever runs.
+        // Allow a surviving waiter one retry within the original deadline.
+        let mut wait_until = None;
+        for _ in 0..2 {
+            if !Shared::verify_if_due(&self.shared, &generation) {
+                break;
             }
-        } else {
-            Shared::verify_if_due(&self.shared, &generation);
+            let state = generation.check.load(Ordering::Acquire);
+            if state & OVERDUE != 0 {
+                let deadline = *wait_until.get_or_insert_with(|| {
+                    self.shared.started
+                        + Duration::from_millis(state & CHECK_MS)
+                        + OVERDUE_CHECK_WAIT
+                });
+                if Instant::now() < deadline {
+                    // A previous check may notify just after this one
+                    // starts. Subscribe before checking the exact epoch,
+                    // and keep the same deadline across all wakeups.
+                    let wait = async {
+                        loop {
+                            let checked = generation.checked.notified();
+                            tokio::pin!(checked);
+                            checked.as_mut().enable();
+                            if generation.check.load(Ordering::Acquire) != state {
+                                return;
+                            }
+                            checked.await;
+                        }
+                    };
+                    let _ = tokio::time::timeout_at(deadline, wait).await;
+                }
+            }
+            generation = self.current().await?;
+            if wait_until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
         }
         // Armed across the await: a caller's deadline drops this future,
         // and that is an unanswered command too.
@@ -484,10 +515,13 @@ impl SentinelManager {
     /// The connection to use, waiting for at most one lookup when there is
     /// none. The caller's own deadline bounds the wait.
     async fn current(&self) -> redis::RedisResult<Arc<Generation>> {
+        if let Some(generation) = self.shared.current.load_full() {
+            return Ok(generation);
+        }
+        // Subscribe before checking again. The second load sees a connection
+        // installed between the first miss and registration.
         let resolved = self.shared.resolved.notified();
         tokio::pin!(resolved);
-        // Registered before the check, so a lookup that ends in between
-        // is not missed.
         resolved.as_mut().enable();
         if let Some(generation) = self.shared.current.load_full() {
             return Ok(generation);
@@ -505,28 +539,26 @@ impl Shared {
     fn install(&self, resolved: ResolvedPrimary) {
         self.connections.fetch_add(1, Ordering::Relaxed);
         // The lookup that found it was a check.
-        self.verified_at.store(self.now_ms(), Ordering::Relaxed);
         self.current.store(Some(Arc::new(Generation {
             address: resolved.address,
             connection: resolved.connection,
             unanswered: AtomicU32::new(0),
+            check: AtomicU64::new(self.now_ms()),
+            checked: tokio::sync::Notify::new(),
         })));
     }
 
     /// Stop using `generation` and look the primary up again. Commands in
     /// flight on an older connection cannot discard a newer one.
     fn discard(shared: &Arc<Self>, generation: &Arc<Generation>) {
-        let current = shared.current.load();
-        if current
+        let previous = shared.current.compare_and_swap(generation, None);
+        // Only the caller that actually cleared this generation starts a lookup.
+        if previous
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, generation))
         {
-            let previous = shared
-                .current
-                .compare_and_swap(&current, None::<Arc<Generation>>);
-            drop(previous);
+            Self::start_resolve(shared);
         }
-        Self::start_resolve(shared);
     }
 
     fn start_resolve(shared: &Arc<Self>) {
@@ -537,17 +569,18 @@ impl Shared {
         if shared.resolving.swap(true, Ordering::AcqRel) {
             return;
         }
-        let shared = shared.clone();
-        runtime.spawn(async move {
-            // Cleared on every exit, a panic or an aborted runtime included.
-            struct Clear<'a>(&'a Shared);
-            impl Drop for Clear<'_> {
-                fn drop(&mut self) {
-                    self.0.resolving.store(false, Ordering::Release);
-                    self.0.resolved.notify_waiters();
-                }
+        // Own the guard before spawning. The runtime can drop the future
+        // without ever polling its body, including during shutdown.
+        struct Clear(Arc<Shared>);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.resolving.store(false, Ordering::Release);
+                self.0.resolved.notify_waiters();
             }
-            let _clear = Clear(&shared);
+        }
+        let clear = Clear(shared.clone());
+        runtime.spawn(async move {
+            let shared = &clear.0;
             if shared.current.load().is_some() {
                 return;
             }
@@ -570,31 +603,45 @@ impl Shared {
     /// `master`. A demoted primary keeps answering reads, so nothing else
     /// would notice it on a connection that only reads. A check that cannot
     /// reach a sentinel or the server changes nothing: it is not evidence.
-    /// Returns whether it started a check.
+    /// Return true when the caller must join an overdue check or reload
+    /// the generation after racing another check. Ordinary checks never wait.
     fn verify_if_due(shared: &Arc<Self>, generation: &Arc<Generation>) -> bool {
+        let last = generation.check.load(Ordering::Acquire);
+        if last & (PERIODIC | OVERDUE) != 0 {
+            return last & OVERDUE != 0;
+        }
         let now = shared.now_ms();
-        let last = shared.verified_at.load(Ordering::Relaxed);
-        if now.saturating_sub(last) < VERIFY_INTERVAL.as_millis() as u64 {
+        let age = now.saturating_sub(last);
+        if age < VERIFY_INTERVAL.as_millis() as u64 {
             return false;
         }
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return false;
         };
-        if shared.verifying.swap(true, Ordering::AcqRel) {
-            return false;
+        let overdue = age >= CHECK_OVERDUE_AFTER.as_millis() as u64;
+        let state = now | if overdue { OVERDUE } else { PERIODIC };
+        if generation
+            .check
+            .compare_exchange(last, state, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return true;
         }
-        shared.verified_at.store(now, Ordering::Relaxed);
-        let shared = shared.clone();
-        let generation = generation.clone();
-        runtime.spawn(async move {
-            struct Clear<'a>(&'a Shared);
-            impl Drop for Clear<'_> {
-                fn drop(&mut self) {
-                    self.0.verifying.store(false, Ordering::Release);
-                    self.0.checked.notify_waiters();
-                }
+        // Move the guard into the future, so even dropping the task before
+        // its first poll releases waiters. Caller cancellation leaves it running.
+        struct Clear(Arc<Generation>, u64);
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                self.0.check.store(self.1, Ordering::Release);
+                self.0.checked.notify_waiters();
             }
-            let _clear = Clear(&shared);
+        }
+        // If this verifier is torn down, restore the previous clock. In
+        // particular, an unpolled task has learned nothing about this server.
+        let mut clear = Clear(generation.clone(), last);
+        let shared = shared.clone();
+        runtime.spawn(async move {
+            let generation = &clear.0;
             let moved = match shared.primary.primary_address().await {
                 Ok((host, port)) => display_address(&host, port) != generation.address,
                 Err(_) => false,
@@ -608,20 +655,16 @@ impl Shared {
                     Ok(false)
                 );
             if moved || demoted {
-                Self::discard(&shared, &generation);
+                Self::discard(&shared, generation);
             }
+            clear.1 = now;
+            drop(clear);
         });
-        true
+        overdue
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
-    /// Whether no check has begun for longer than `CHECK_OVERDUE_AFTER`.
-    fn check_overdue(&self) -> bool {
-        let last = self.verified_at.load(Ordering::Relaxed);
-        self.now_ms().saturating_sub(last) >= CHECK_OVERDUE_AFTER.as_millis() as u64
+        self.started.elapsed().as_millis().min(CHECK_MS as u128) as u64
     }
 }
 
@@ -649,6 +692,11 @@ mod tests {
         value: &'static str,
         /// Accepted connections are closed at once.
         closed: AtomicBool,
+        /// Hold one lookup or command until its connection has been replaced.
+        hold: AtomicBool,
+        received: tokio::sync::Notify,
+        disconnect: tokio::sync::Notify,
+        writes: AtomicUsize,
     }
 
     /// Read one command: an array of bulk strings.
@@ -685,6 +733,16 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buffer = Vec::new();
                     while let Some(command) = read_command(&mut stream, &mut buffer).await {
+                        if command.name == "EVAL" {
+                            behaviour.writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if matches!(command.name.as_str(), "SENTINEL" | "GET" | "EVAL")
+                            && behaviour.hold.swap(false, Ordering::AcqRel)
+                        {
+                            behaviour.received.notify_one();
+                            behaviour.disconnect.notified().await;
+                            return;
+                        }
                         let replica = behaviour.replica.load(Ordering::Relaxed);
                         let reply = match command.name.as_str() {
                             "SENTINEL" => match behaviour.names.load(Ordering::Relaxed) {
@@ -835,11 +893,242 @@ mod tests {
         wait_for(&manager, "from-replica").await;
     }
 
+    #[test]
+    fn dropping_an_unpolled_resolver_releases_waiters_on_another_runtime() {
+        use std::task::{Context, Waker};
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let owner = runtime();
+        let survivor = runtime();
+        let manager = survivor.block_on(async {
+            let primary = fake(server("recovered")).await;
+            let sentinel = server("");
+            sentinel.names.store(primary.port(), Ordering::Relaxed);
+            SentinelManager::new(primary_for(&[fake(sentinel).await]))
+        });
+
+        // Entering the owner lets current() spawn its lookup. Never driving
+        // that current-thread runtime guarantees the resolver is unpolled.
+        let mut context = Context::from_waker(Waker::noop());
+        {
+            let _entered = owner.enter();
+            let mut first = std::pin::pin!(manager.current());
+            assert!(first.as_mut().poll(&mut context).is_pending());
+        }
+        assert!(manager.shared.resolving.load(Ordering::Acquire));
+        let mut waiter = std::pin::pin!(manager.current());
+        {
+            let _entered = survivor.enter();
+            assert!(waiter.as_mut().poll(&mut context).is_pending());
+        }
+        drop(owner);
+        assert!(!manager.shared.resolving.load(Ordering::Acquire));
+        survivor.block_on(async {
+            // The interrupted lookup did not find a primary. It must wake
+            // the waiter, and a new command must be able to start a lookup.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), waiter)
+                    .await
+                    .expect("aborted lookup did not wake its waiter")
+                    .is_err()
+            );
+            assert_eq!(get(&manager).await.unwrap(), "recovered");
+            assert_eq!(manager.connections(), 1);
+        });
+    }
+
+    #[test]
+    fn an_unpolled_verifier_does_not_refresh_the_old_primary_on_another_runtime() {
+        use std::task::{Context, Waker};
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let survivor = runtime();
+        let owner = runtime();
+        let mut manager = survivor.block_on(async {
+            let sentinel = server("");
+            let old = fake(server("old")).await;
+            let new = fake(server("new")).await;
+            sentinel.names.store(old.port(), Ordering::Relaxed);
+            let source = primary_for(&[fake(sentinel.clone()).await]);
+            let resolved = source.resolve().await.unwrap();
+            sentinel.names.store(new.port(), Ordering::Relaxed);
+            SentinelManager::with_resolved(source, resolved)
+        });
+        // Age the common origin so both runtimes see the same overdue check.
+        Arc::get_mut(&mut manager.shared).unwrap().started -=
+            CHECK_OVERDUE_AFTER + Duration::from_millis(10);
+        let generation = manager.shared.current.load_full().unwrap();
+        let last = generation.check.load(Ordering::Acquire);
+        let mut context = Context::from_waker(Waker::noop());
+        {
+            let _entered = owner.enter();
+            let mut leader = std::pin::pin!(get(&manager));
+            assert!(leader.as_mut().poll(&mut context).is_pending());
+        }
+        assert_ne!(generation.check.load(Ordering::Acquire) & OVERDUE, 0);
+        let mut follower = std::pin::pin!(get(&manager));
+        {
+            let _entered = survivor.enter();
+            assert!(follower.as_mut().poll(&mut context).is_pending());
+        }
+        drop(owner);
+        assert_eq!(generation.check.load(Ordering::Acquire), last);
+        survivor.block_on(async {
+            assert_eq!(follower.await.unwrap(), "new");
+            assert_eq!(get(&manager).await.unwrap(), "new");
+            assert_eq!(manager.connections(), 2);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_does_not_strand_other_primary_lookups() {
+        for available in [true, false] {
+            let stalled = server("");
+            stalled.hold.store(true, Ordering::Release);
+            let backup = server("");
+            if available {
+                let primary = fake(server("successor")).await;
+                backup.names.store(primary.port(), Ordering::Relaxed);
+            }
+            let source = primary_for(&[fake(stalled.clone()).await, fake(backup).await]);
+            let manager = SentinelManager::new(source);
+
+            // Keep the first lookup in flight while independent tasks subscribe.
+            let mut leader = Box::pin(get(&manager));
+            tokio::select! {
+                result = &mut leader => panic!("early lookup result: {result:?}"),
+                () = stalled.received.notified() => {}
+            }
+            let mut tasks = tokio::task::JoinSet::new();
+            let (ready, mut waiting) = tokio::sync::mpsc::unbounded_channel();
+            for _ in 0..8 {
+                let manager = manager.clone();
+                let ready = ready.clone();
+                tasks.spawn(async move {
+                    let mut command = std::pin::pin!(get(&manager));
+                    let mut ready = Some(ready);
+                    std::future::poll_fn(|cx| {
+                        let result = command.as_mut().poll(cx);
+                        if let Some(ready) = ready.take() {
+                            assert!(result.is_pending());
+                            ready.send(()).unwrap();
+                        }
+                        result
+                    })
+                    .await
+                });
+            }
+            drop(ready);
+            for _ in 0..8 {
+                waiting.recv().await.unwrap();
+            }
+            drop(leader);
+            stalled.disconnect.notify_one();
+            while let Some(result) = tasks.join_next().await {
+                let result = result.unwrap();
+                if available {
+                    assert_eq!(result.unwrap(), "successor");
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains("does not monitor"), "{error}");
+                }
+            }
+            assert_eq!(manager.connections(), u64::from(available));
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_address_failure_keeps_the_replacement_sentinel_connection() {
+        let sentinel = server("");
+        sentinel.names.store(6379, Ordering::Relaxed);
+        let source = primary_for(&[fake(sentinel.clone()).await]);
+        let node = &source.source.sentinels[0];
+        sentinel.hold.store(true, Ordering::Release);
+        let mut delayed = std::pin::pin!(source.ask(0));
+        tokio::select! {
+            result = &mut delayed => panic!("early address result: {result:?}"),
+            () = sentinel.received.notified() => {}
+        }
+
+        // Another query has already retired this socket and reconnected.
+        let old = node.connection.swap(None).unwrap();
+        assert_eq!(
+            source.ask(0).await.unwrap(),
+            Some(("127.0.0.1".into(), 6379))
+        );
+        let replacement = node.connection.load_full().unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        sentinel.disconnect.notify_one();
+        assert!(delayed.await.is_err());
+        assert!(Arc::ptr_eq(
+            &node.connection.load_full().unwrap(),
+            &replacement
+        ));
+    }
+
+    #[tokio::test]
+    async fn delayed_primary_failure_cannot_start_a_lookup_or_replay_a_write() {
+        for operation in ["GET", "EVAL"] {
+            let old = server("old");
+            let new = server("new");
+            let sentinel = server("");
+            let old_address = fake(old.clone()).await;
+            let new_address = fake(new.clone()).await;
+            sentinel.names.store(old_address.port(), Ordering::Relaxed);
+            let source = primary_for(&[fake(sentinel.clone()).await]);
+            let manager = SentinelManager::new(source.clone());
+            assert_eq!(get(&manager).await.unwrap(), "old");
+
+            let mut command = redis::cmd(operation);
+            if operation == "EVAL" {
+                command.arg("return redis.call('INCR', KEYS[1])").arg(1);
+            }
+            command.arg("key");
+            old.hold.store(true, Ordering::Release);
+            let mut delayed = std::pin::pin!(tokio::time::timeout(
+                Duration::from_secs(5),
+                manager.query::<redis::Value>(&command)
+            ));
+            tokio::select! {
+                result = &mut delayed => panic!("early {operation} result: {result:?}"),
+                () = old.received.notified() => {}
+            }
+
+            sentinel.names.store(new_address.port(), Ordering::Relaxed);
+            manager.shared.install(source.resolve().await.unwrap());
+            old.disconnect.notify_one();
+            let error = delayed
+                .await
+                .expect("late command did not finish")
+                .unwrap_err();
+            assert!(lost_primary(&error), "{error}");
+            // On the current-thread runtime any redundant lookup would still
+            // be marked in progress until this task next yields.
+            assert!(!manager.shared.resolving.load(Ordering::Acquire));
+            assert_eq!(get(&manager).await.unwrap(), "new");
+            assert_eq!(manager.connections(), 2);
+            assert_eq!(
+                old.writes.load(Ordering::Relaxed),
+                usize::from(operation == "EVAL")
+            );
+            assert_eq!(new.writes.load(Ordering::Relaxed), 0);
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_write_makes_the_next_command_go_to_the_new_primary() {
         let old = server("old");
+        let new = server("new");
         let old_address = fake(old.clone()).await;
-        let new_address = fake(server("new")).await;
+        let new_address = fake(new.clone()).await;
         let sentinel = server("");
         sentinel.names.store(old_address.port(), Ordering::Relaxed);
         let manager = SentinelManager::new(primary_for(&[fake(sentinel.clone()).await]));
@@ -855,6 +1144,8 @@ mod tests {
         // The refused write is reported, not replayed; what follows goes
         // to the new primary.
         wait_for(&manager, "new").await;
+        assert_eq!(old.writes.load(Ordering::Relaxed), 1);
+        assert_eq!(new.writes.load(Ordering::Relaxed), 0);
         assert_eq!(
             manager.address(),
             Some(format!("127.0.0.1:{}", new_address.port()))
@@ -903,7 +1194,105 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(CHECK_OVERDUE_AFTER + Duration::from_millis(100)).await;
         tokio::time::resume();
-        assert!(manager.shared.check_overdue());
+        let generation = manager.shared.current.load_full().unwrap();
+        let last = generation.check.load(Ordering::Acquire) & CHECK_MS;
+        assert!(manager.shared.now_ms() - last >= CHECK_OVERDUE_AFTER.as_millis() as u64);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_after_idle_wait_for_the_same_overdue_primary_check() {
+        let old = fake(server("old")).await;
+        let new = fake(server("new")).await;
+        let first = server("");
+        let backup = server("");
+        first.names.store(old.port(), Ordering::Relaxed);
+        backup.names.store(new.port(), Ordering::Relaxed);
+        let manager = SentinelManager::new(primary_for(&[
+            fake(first.clone()).await,
+            fake(backup).await,
+        ]));
+        assert_eq!(get(&manager).await.unwrap(), "old");
+
+        // The old server still answers GET. Sentinels have moved the primary.
+        first.names.store(new.port(), Ordering::Relaxed);
+        first.hold.store(true, Ordering::Release);
+        let_check_become_overdue(&manager).await;
+        let mut leader = std::pin::pin!(get(&manager));
+        tokio::select! {
+            result = &mut leader => panic!("early leader result: {result:?}"),
+            () = first.received.notified() => {}
+        }
+        // Poll a second command before allowing verification to finish.
+        let mut follower = std::pin::pin!(get(&manager));
+        tokio::select! {
+            biased;
+            result = &mut follower => panic!("early follower result: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        first.disconnect.notify_one();
+        let (a, b) = tokio::join!(leader, follower);
+        assert_eq!(a.unwrap(), "new");
+        assert_eq!(b.unwrap(), "new");
+        assert_eq!(manager.connections(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_overdue_leader_does_not_restart_the_wait_budget() {
+        fn pending(future: std::pin::Pin<&mut impl Future>) {
+            use std::task::{Context, Waker};
+            assert!(
+                future
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+
+        let first = server("");
+        let backup = server("");
+        first
+            .names
+            .store(fake(server("old")).await.port(), Ordering::Relaxed);
+        let successor = fake(server("new")).await;
+        backup.names.store(successor.port(), Ordering::Relaxed);
+        let mut source = primary_for(&[fake(first.clone()).await, fake(backup).await]);
+        Arc::get_mut(&mut source.source).unwrap().connect_timeout = Duration::from_secs(5);
+        let manager = SentinelManager::new(source);
+        assert_eq!(get(&manager).await.unwrap(), "old");
+        let generation = manager.shared.current.load_full().unwrap();
+
+        first.names.store(successor.port(), Ordering::Relaxed);
+        first.hold.store(true, Ordering::Release);
+        tokio::time::pause();
+        tokio::time::advance(CHECK_OVERDUE_AFTER + Duration::from_millis(1)).await;
+        let mut leader = Box::pin(get(&manager));
+        pending(leader.as_mut());
+        drop(leader);
+        tokio::time::advance(OVERDUE_CHECK_WAIT / 2).await;
+
+        // Cancellation before dispatch must not count against the socket.
+        let mut early = Box::pin(get(&manager));
+        pending(early.as_mut());
+        // The previous check cleared its state before this one began,
+        // but its wakeup can still arrive after we subscribed.
+        generation.checked.notify_waiters();
+        pending(early.as_mut());
+        drop(early);
+        assert_eq!(generation.unanswered.load(Ordering::Acquire), 0);
+
+        let mut follower = Box::pin(get(&manager));
+        pending(follower.as_mut());
+        tokio::time::sleep(OVERDUE_CHECK_WAIT / 2 + Duration::from_millis(5)).await;
+        // The initial deadline passed, but a new 500 ms wait would still
+        // be pending. Cancel on the same poll that dispatches the GET.
+        pending(follower.as_mut());
+        drop(follower);
+        assert_eq!(generation.unanswered.load(Ordering::Acquire), 1);
+        tokio::time::resume();
+
+        // The independent check survives all three cancelled commands.
+        first.disconnect.notify_one();
+        wait_for(&manager, "new").await;
+        assert_eq!(manager.connections(), 2);
     }
 
     #[tokio::test]

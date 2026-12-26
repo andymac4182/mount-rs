@@ -1,5 +1,5 @@
 //! Ownership-checked registration lifecycle for one SDK split-store volume.
-use crate::{RedisRouteRegistry, RegistryError, VolumeRoute};
+use crate::{ADVERTISE, REFRESH, RedisRouteRegistry, RegistryError, RouteRecord, VolumeRoute};
 use mount_rs_sdk::Filesystem;
 use std::{collections::hash_map::RandomState, hash::BuildHasher, sync::Arc, time::Duration};
 
@@ -106,6 +106,7 @@ pub struct OwnedVolumeRegistration {
     filesystem: Arc<Filesystem>,
     registry: RedisRouteRegistry,
     route: VolumeRoute,
+    record: RouteRecord,
     ttl: Duration,
 }
 impl OwnedVolumeRegistration {
@@ -117,7 +118,8 @@ impl OwnedVolumeRegistration {
         route: VolumeRoute,
         ttl: Duration,
     ) -> Result<Self, RegistrationError> {
-        route.encode().map_err(RegistrationError::Registry)?;
+        let record =
+            RouteRecord::new(&registry.namespace, &route).map_err(RegistrationError::Registry)?;
         if ttl < Duration::from_millis(20) || ttl > Duration::from_secs(30) {
             return Err(RegistrationError::Registry(RegistryError::InvalidInput));
         }
@@ -125,6 +127,7 @@ impl OwnedVolumeRegistration {
             filesystem,
             registry,
             route,
+            record,
             ttl,
         };
         registration.check_owner().await?;
@@ -153,18 +156,18 @@ impl OwnedVolumeRegistration {
 
     async fn update(&self, initial: bool) -> Result<(), RegistrationError> {
         if let Err(error) = self.check_owner().await {
-            let _ = self.registry.remove(&self.route).await;
+            let _ = self.withdraw().await;
             return Err(error);
         }
-        let result = if initial {
-            self.registry.advertise(&self.route, self.ttl).await
-        } else {
-            self.registry.refresh(&self.route, self.ttl).await
-        };
+        let script = if initial { ADVERTISE } else { REFRESH };
+        let result = self
+            .registry
+            .change_record(script, &self.record, self.ttl)
+            .await;
         // Do not report readiness if ownership failed during a slow Redis call.
         // A stale hint may briefly exist; destination dispatch always checks owner.
         if let Err(error) = self.check_owner().await {
-            let _ = self.registry.remove(&self.route).await;
+            let _ = self.withdraw().await;
             return Err(error);
         }
         match result {
@@ -344,7 +347,7 @@ impl OwnedVolumeRegistration {
     /// Exact-record removal is safe after ownership loss and never touches a successor.
     pub async fn withdraw(&self) -> Result<bool, RegistrationError> {
         self.registry
-            .remove(&self.route)
+            .remove_record(&self.record)
             .await
             .map_err(RegistrationError::Registry)
     }

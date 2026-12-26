@@ -283,6 +283,42 @@ impl VolumeRoute {
     }
 }
 
+// The namespace and volume have already passed identifier validation.
+fn route_key(namespace: &str, volume: &str) -> String {
+    format!("mount-rs:{namespace}:route:{volume}")
+}
+
+// Only immutable wire data. Every owner check and every Redis comparison
+// still happens at the time of the operation.
+struct RouteRecord {
+    key: String,
+    encoded: String,
+}
+
+impl RouteRecord {
+    fn new(namespace: &str, route: &VolumeRoute) -> Result<Self, RegistryError> {
+        let encoded = route.encode()?;
+        Ok(Self {
+            key: route_key(namespace, &route.volume),
+            encoded,
+        })
+    }
+
+    fn command(&self, script: &str, ttl: Duration) -> redis::Cmd {
+        // Six arguments, including a one-digit key count and a TTL in
+        // milliseconds of at most 30_000. Cmd stores their bytes contiguously.
+        let bytes = "EVAL".len() + script.len() + 1 + self.key.len() + self.encoded.len() + 5;
+        let mut cmd = redis::Cmd::with_capacity(6, bytes);
+        cmd.arg("EVAL")
+            .arg(script)
+            .arg(1)
+            .arg(&self.key)
+            .arg(&self.encoded)
+            .arg(ttl.as_millis() as u64);
+        cmd
+    }
+}
+
 // Fixed-width decimal comparison preserves the full u64 fence without Lua's
 // floating point conversion. A live successor can never be overwritten by an
 // older registration. Redis expiry is only a routing expiry, not lease authority.
@@ -430,7 +466,7 @@ impl RedisRouteRegistry {
         if !identifier(volume) {
             return Err(RegistryError::InvalidInput);
         }
-        Ok(format!("mount-rs:{}:route:{volume}", self.namespace))
+        Ok(route_key(&self.namespace, volume))
     }
     async fn change(
         &self,
@@ -441,13 +477,16 @@ impl RedisRouteRegistry {
         if ttl < Duration::from_millis(20) || ttl > Duration::from_secs(30) {
             return Err(RegistryError::InvalidInput);
         }
-        let record = route.encode()?;
-        let mut cmd = redis::cmd("EVAL");
-        cmd.arg(script)
-            .arg(1)
-            .arg(self.key(&route.volume)?)
-            .arg(record)
-            .arg(ttl.as_millis() as u64);
+        let record = RouteRecord::new(&self.namespace, route)?;
+        self.change_record(script, &record, ttl).await
+    }
+    async fn change_record(
+        &self,
+        script: &str,
+        record: &RouteRecord,
+        ttl: Duration,
+    ) -> Result<bool, RegistryError> {
+        let cmd = record.command(script, ttl);
         let result: i64 = tokio::time::timeout(self.timeout, self.connection.query(&cmd))
             .await
             .map_err(|_| RegistryError::WriteOutcomeUnknown)?
@@ -472,7 +511,12 @@ impl RedisRouteRegistry {
         self.change(REFRESH, route, ttl).await
     }
     pub async fn remove(&self, route: &VolumeRoute) -> Result<bool, RegistryError> {
-        self.change(REMOVE, route, Duration::from_secs(1)).await
+        let record = RouteRecord::new(&self.namespace, route)?;
+        self.remove_record(&record).await
+    }
+    async fn remove_record(&self, record: &RouteRecord) -> Result<bool, RegistryError> {
+        self.change_record(REMOVE, record, Duration::from_secs(1))
+            .await
     }
     fn candidates_key(&self, volume: &str) -> Result<String, RegistryError> {
         if !identifier(volume) {
@@ -638,6 +682,41 @@ mod tests {
         let mut invalid = route(1);
         invalid.volume = "bad:key".into();
         assert!(invalid.encode().is_err());
+    }
+    #[test]
+    fn prepared_owner_commands_preserve_the_key_record_and_ttl_bytes() {
+        for fence in [7, u64::MAX] {
+            let mut original = route(fence);
+            if fence == u64::MAX {
+                original.protocols = PeerProtocolRange { min: 1, max: 2 };
+            }
+            let prepared = RouteRecord::new("test-group", &original).unwrap();
+            let encoded = original.encode().unwrap();
+            for (script, ttl, millis) in [
+                (ADVERTISE, Duration::from_secs(30), 30_000),
+                (REFRESH, Duration::from_micros(20_999), 20),
+                (REMOVE, Duration::from_secs(1), 1_000),
+                (REFRESH, Duration::from_secs(3), 3_000),
+            ] {
+                let mut expected = redis::cmd("EVAL");
+                expected
+                    .arg(script)
+                    .arg(1)
+                    .arg("mount-rs:test-group:route:volume")
+                    .arg(&encoded)
+                    .arg(millis);
+                assert_eq!(
+                    prepared.command(script, ttl).get_packed_command(),
+                    expected.get_packed_command()
+                );
+            }
+        }
+        let mut invalid = route(1);
+        invalid.volume.push(':');
+        assert!(matches!(
+            RouteRecord::new("test-group", &invalid),
+            Err(RegistryError::InvalidInput)
+        ));
     }
     /// The record a version 1 owner publishes is, byte for byte, the record
     /// of the releases before the protocol marker, which refuse a record

@@ -132,14 +132,138 @@ impl SessionBudget {
         Ok(Self(Arc::new(tokio::sync::Semaphore::new(max_sessions))))
     }
 }
+type Bucket = BTreeMap<SessionToken, Arc<Record>>;
+const FLAT_LIMIT: usize = 32;
+const BUCKETS: usize = 64;
+
+#[derive(Clone)]
+struct BucketRange {
+    start: u8,
+    records: Arc<Bucket>,
+}
+
+/// Split only a full tree touched by an insertion. A bucket owns consecutive
+/// first bytes starting at its lower bound, so iteration stays in token order.
+/// Neither the split threshold nor the bucket count limits admission.
+#[derive(Clone)]
+enum SessionMap {
+    Flat(Bucket),
+    Split {
+        len: usize,
+        buckets: Vec<BucketRange>,
+    },
+}
+
+impl SessionMap {
+    fn new() -> Self {
+        Self::Flat(Bucket::new())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(map) => map.len(),
+            Self::Split { len, .. } => *len,
+        }
+    }
+
+    fn index(buckets: &[BucketRange], token: &SessionToken) -> usize {
+        // The first bucket starts at zero and remains present even if empty.
+        buckets.partition_point(|b| b.start <= token.0[0]) - 1
+    }
+
+    fn get(&self, token: &SessionToken) -> Option<&Arc<Record>> {
+        match self {
+            Self::Flat(map) => map.get(token),
+            Self::Split { buckets, .. } => buckets[Self::index(buckets, token)].records.get(token),
+        }
+    }
+
+    fn contains_key(&self, token: &SessionToken) -> bool {
+        self.get(token).is_some()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&SessionToken, &Arc<Record>)> {
+        let (mut current, mut rest) = match self {
+            Self::Flat(map) => (map.iter(), [].iter()),
+            Self::Split { buckets, .. } => (buckets[0].records.iter(), buckets[1..].iter()),
+        };
+        std::iter::from_fn(move || {
+            loop {
+                if let Some(entry) = current.next() {
+                    return Some(entry);
+                }
+                current = rest.next()?.records.iter();
+            }
+        })
+    }
+
+    fn split_at(map: &mut Bucket, first_byte: u8) -> BucketRange {
+        let mut boundary = SessionToken([0; 32]);
+        boundary.0[0] = first_byte;
+        BucketRange {
+            start: first_byte,
+            records: Arc::new(map.split_off(&boundary)),
+        }
+    }
+
+    fn insert(&mut self, token: SessionToken, record: Arc<Record>) -> Option<Arc<Record>> {
+        match self {
+            Self::Flat(map) => {
+                let replaced = map.insert(token, record);
+                if map.len() > FLAT_LIMIT {
+                    let len = map.len();
+                    let right = Self::split_at(map, 128);
+                    let left = BucketRange {
+                        start: 0,
+                        records: Arc::new(std::mem::take(map)),
+                    };
+                    *self = Self::Split {
+                        len,
+                        buckets: vec![left, right],
+                    };
+                }
+                replaced
+            }
+            Self::Split { len, buckets } => {
+                let i = Self::index(buckets, &token);
+                let start = usize::from(buckets[i].start);
+                let end = buckets.get(i + 1).map_or(256, |b| usize::from(b.start));
+                let bucket = Arc::make_mut(&mut buckets[i].records);
+                let replaced = bucket.insert(token, record);
+                *len += usize::from(replaced.is_none());
+                if bucket.len() > FLAT_LIMIT && end - start > 256 / BUCKETS {
+                    let right = Self::split_at(bucket, start.midpoint(end) as u8);
+                    buckets.insert(i + 1, right);
+                }
+                replaced
+            }
+        }
+    }
+
+    fn remove(&mut self, token: &SessionToken) -> Option<Arc<Record>> {
+        match self {
+            Self::Flat(map) => map.remove(token),
+            Self::Split { len, buckets } => {
+                let i = Self::index(buckets, token);
+                let removed = Arc::make_mut(&mut buckets[i].records).remove(token)?;
+                *len -= 1;
+                if *len == 0 {
+                    *self = Self::new();
+                }
+                Some(removed)
+            }
+        }
+    }
+}
+
 /// An immutable registry snapshot. Requests read the current one without a
 /// lock; creating or removing a session installs a modified copy.
 struct State {
     closing: bool,
-    sessions: BTreeMap<SessionToken, Arc<Record>>,
+    sessions: SessionMap,
 }
 impl State {
-    fn with_sessions(&self, sessions: BTreeMap<SessionToken, Arc<Record>>) -> Arc<Self> {
+    fn with_sessions(&self, sessions: SessionMap) -> Arc<Self> {
         Arc::new(Self {
             closing: self.closing,
             sessions,
@@ -196,7 +320,7 @@ impl VolumeSessions {
             budget: None,
             state: arc_swap::ArcSwap::from_pointee(State {
                 closing: false,
-                sessions: BTreeMap::new(),
+                sessions: SessionMap::new(),
             }),
         })
     }
@@ -413,7 +537,7 @@ impl VolumeSessions {
                 sessions: state.sessions.clone(),
             })
         });
-        for record in stopped.sessions.values() {
+        for (_, record) in stopped.sessions.iter() {
             record.retire();
         }
     }
@@ -505,6 +629,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn split_snapshots_share_untouched_buckets_and_keep_token_order() {
+        let (fs, registry, _, tokens) = populated(2).await;
+        {
+            let state = registry.state.load();
+            let first = state.sessions.get(&tokens[0]).unwrap();
+            let second = state.sessions.get(&tokens[1]).unwrap();
+            let mut sessions = SessionMap::new();
+            let mut keys = Vec::new();
+            // Fill one prefix past the nominal average bucket size, then
+            // cover every first byte. Insert out of order across the split.
+            for i in (0..4096u16).rev() {
+                let mut bytes = [0; 32];
+                bytes[0] = u8::try_from(i).unwrap_or(0);
+                bytes[30..].copy_from_slice(&i.to_be_bytes());
+                let key = SessionToken(bytes);
+                assert!(sessions.insert(key.clone(), first.clone()).is_none());
+                keys.push(key);
+                if keys.len() == FLAT_LIMIT {
+                    assert!(matches!(sessions, SessionMap::Flat(_)));
+                } else if keys.len() == FLAT_LIMIT + 1 {
+                    // All the keys so far fall in the lower half. Splitting
+                    // that half again must leave the upper half shared.
+                    let SessionMap::Split { buckets, .. } = &sessions else {
+                        panic!()
+                    };
+                    assert_eq!(buckets.len(), 2);
+                    let mut fork = sessions.clone();
+                    let extra = SessionToken([0; 32]);
+                    assert!(fork.insert(extra.clone(), second.clone()).is_none());
+                    assert!(!sessions.contains_key(&extra));
+                    let SessionMap::Split { buckets: next, .. } = &fork else {
+                        panic!()
+                    };
+                    assert_eq!(next.len(), 3);
+                    assert_eq!(next[1].start, 64);
+                    assert_eq!(next[2].start, 128);
+                    assert!(Arc::ptr_eq(&buckets[1].records, &next[2].records));
+                }
+            }
+            keys.sort();
+            let pinned = sessions.clone();
+            assert!(pinned.iter().map(|(key, _)| key).eq(&keys));
+
+            let old = sessions.insert(keys[0].clone(), second.clone()).unwrap();
+            assert!(Arc::ptr_eq(&old, first));
+            assert_eq!(sessions.len(), keys.len());
+            assert!(Arc::ptr_eq(sessions.get(&keys[0]).unwrap(), second));
+            assert!(Arc::ptr_eq(pinned.get(&keys[0]).unwrap(), first));
+            let SessionMap::Split {
+                buckets: before, ..
+            } = &pinned
+            else {
+                panic!()
+            };
+            let SessionMap::Split { buckets: after, .. } = &sessions else {
+                panic!()
+            };
+            assert_eq!(before.len(), after.len());
+            assert!(before.len() <= BUCKETS);
+            for (old, new) in before.iter().zip(after) {
+                assert_eq!(old.start, new.start);
+                assert_eq!(Arc::ptr_eq(&old.records, &new.records), old.start != 0);
+            }
+
+            for key in &keys {
+                assert!(sessions.remove(key).is_some());
+            }
+            assert!(matches!(sessions, SessionMap::Flat(_)));
+            assert_eq!(sessions.len(), 0);
+            assert!(pinned.iter().map(|(key, _)| key).eq(&keys));
+        }
+        registry.close().await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bulk_expiry_preserves_new_admissions_and_reused_tokens() {
         let (fs, registry, budget, mut tokens) = populated(2 * EXPIRY_BATCH + 3).await;
@@ -563,9 +763,69 @@ mod tests {
         fs.shutdown().await.unwrap();
     }
 
+    #[tokio::test]
+    async fn late_explicit_close_cannot_retire_a_reopened_session_after_the_last_bucket_drains() {
+        let (fs, registry, budget, tokens) = populated(FLAT_LIMIT + 1).await;
+        let token = &tokens[0];
+        let old = registry.lookup("client", token).unwrap();
+        let handle = old.open("/held", "w+", 0o600).await.unwrap();
+        let pinned = registry.state.load_full();
+        let mut first = std::pin::pin!(registry.close_session("client", token));
+        let mut late = std::pin::pin!(registry.close_session("client", token));
+        {
+            // Force both explicit closes to capture the same session.
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let mut operation = std::pin::pin!(old.with_driver(|_| async move {
+                entered.send(()).unwrap();
+                std::future::pending::<Result<()>>().await
+            }));
+            tokio::select! {
+                result = &mut operation => panic!("operation exited early: {result:?}"),
+                result = started => result.unwrap(),
+            }
+            expect_pending(first.as_mut());
+            expect_pending(late.as_mut());
+        }
+        first.await.unwrap();
+        assert_eq!(old.stat(handle).await.unwrap_err().code, ErrorCode::Ebadf);
+        for other in &tokens[1..] {
+            registry.close_session("client", other).await.unwrap();
+        }
+        assert_eq!(registry.state.load().sessions.len(), 0);
+        assert_eq!(budget.0.available_permits(), 0);
+        drop(pinned);
+        assert_eq!(budget.0.available_permits(), tokens.len());
+
+        // Simulate reuse of the exact token and principal, this time in a flat map.
+        let fresh = registry.create("client").await.unwrap();
+        let replacement = registry.lookup("client", &fresh).unwrap();
+        let reopened = replacement.open("/held", "r", 0).await.unwrap();
+        registry.state.rcu(|state| {
+            let mut sessions = state.sessions.clone();
+            let record = sessions.remove(&fresh).unwrap();
+            assert!(sessions.insert(token.clone(), record).is_none());
+            state.with_sessions(sessions)
+        });
+        late.await.unwrap();
+        assert!(Arc::ptr_eq(
+            &registry.lookup("client", token).unwrap(),
+            &replacement
+        ));
+        replacement.stat(reopened).await.unwrap();
+        assert_eq!(budget.0.available_permits(), tokens.len() - 1);
+        registry.close().await.unwrap();
+        assert_eq!(budget.0.available_permits(), tokens.len());
+        fs.shutdown().await.unwrap();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn timed_out_expiry_publishes_successes_before_a_blocked_close() {
-        let (fs, registry, budget, tokens) = populated(5).await;
+        check_blocked_close(5).await;
+        check_blocked_close(FLAT_LIMIT + 1).await;
+    }
+
+    async fn check_blocked_close(count: usize) {
+        let (fs, registry, budget, tokens) = populated(count).await;
         let session = registry.lookup("client", &tokens[2]).unwrap();
         let handle = session.open("/file", "w+", 0o600).await.unwrap();
         {
@@ -592,18 +852,18 @@ mod tests {
             );
         }
         assert_eq!(budget.0.available_permits(), 2);
-        assert_eq!(registry.state.load().sessions.len(), 3);
+        assert_eq!(registry.state.load().sessions.len(), count - 2);
         for token in &tokens[2..] {
             assert!(
                 matches!(registry.lookup("client", token), Err(e) if e.code == ErrorCode::Estale)
             );
         }
-        assert_eq!(registry.expire_idle().await.unwrap(), 3);
+        assert_eq!(registry.expire_idle().await.unwrap(), count - 2);
         assert_eq!(
             session.stat(handle).await.unwrap_err().code,
             ErrorCode::Ebadf
         );
-        assert_eq!(budget.0.available_permits(), 5);
+        assert_eq!(budget.0.available_permits(), count);
         registry.close().await.unwrap();
         fs.shutdown().await.unwrap();
     }
@@ -707,7 +967,7 @@ mod tests {
         stop.cancel();
         task.await.unwrap().unwrap();
         assert_eq!(session.stat(id).await.unwrap_err().code, ErrorCode::Ebadf);
-        assert!(registry.state.load().sessions.is_empty());
+        assert_eq!(registry.state.load().sessions.len(), 0);
         fs.shutdown().await.unwrap();
     }
 
@@ -743,7 +1003,7 @@ mod tests {
         );
         assert!(registry.state.load().sessions.contains_key(&active));
         registry.close().await.unwrap();
-        assert!(registry.state.load().sessions.is_empty());
+        assert_eq!(registry.state.load().sessions.len(), 0);
         fs.shutdown().await.unwrap();
     }
 
