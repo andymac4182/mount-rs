@@ -14,9 +14,13 @@ use std::{
     sync::{Arc, Weak},
 };
 
+// Publishing one destination copies the table, not every existing server
+// name. A lookup still borrows a plain PeerDestination without allocating.
+type Directory<C> = HashMap<Arc<PeerDestination>, Arc<C>>;
+
 /// The pooled connection of each destination.  Checkout is one load.
 pub(super) struct PublishedPool<C = ClientConnection> {
-    directory: ArcSwap<HashMap<PeerDestination, Arc<C>>>,
+    directory: ArcSwap<Directory<C>>,
 }
 
 impl<C> Default for PublishedPool<C> {
@@ -32,6 +36,15 @@ impl<C> PublishedPool<C> {
         self.directory.load().get(destination).cloned()
     }
 
+    /// Observe a pooled value without extending its lifetime after the read.
+    pub(super) fn inspect<T>(
+        &self,
+        destination: &PeerDestination,
+        read: impl FnOnce(&C) -> T,
+    ) -> Option<T> {
+        self.directory.load().get(destination).map(|c| read(c))
+    }
+
     pub(super) fn values(&self) -> Vec<Arc<C>> {
         self.directory.load().values().cloned().collect()
     }
@@ -44,7 +57,7 @@ impl<C> PublishedPool<C> {
     /// this read sees the cancellation and takes the entry back out.
     pub(super) fn insert(
         &self,
-        destination: PeerDestination,
+        destination: &Arc<PeerDestination>,
         connection: Arc<C>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(), PeerTransportError> {
@@ -53,11 +66,11 @@ impl<C> PublishedPool<C> {
         }
         self.directory.rcu(|directory| {
             let mut next = HashMap::clone(directory);
-            next.insert(destination.clone(), Arc::clone(&connection));
+            next.insert(Arc::clone(destination), Arc::clone(&connection));
             next
         });
         if cancel.is_cancelled() {
-            self.remove_if_same(&destination, &connection);
+            self.remove_if_same(destination, &connection);
             return Err(PeerTransportError::Cancelled);
         }
         Ok(())
@@ -106,7 +119,7 @@ impl<C> PublishedPool<C> {
                 if predicate(connection) {
                     removed.push(Arc::clone(connection));
                 } else {
-                    next.insert(destination.clone(), Arc::clone(connection));
+                    next.insert(Arc::clone(destination), Arc::clone(connection));
                 }
             }
             if removed.is_empty() || self.replace(&current, next) {
@@ -115,20 +128,20 @@ impl<C> PublishedPool<C> {
         }
     }
 
-    fn replace(
-        &self,
-        current: &Arc<HashMap<PeerDestination, Arc<C>>>,
-        next: HashMap<PeerDestination, Arc<C>>,
-    ) -> bool {
+    fn replace(&self, current: &Arc<Directory<C>>, next: Directory<C>) -> bool {
         let previous = self.directory.compare_and_swap(current, Arc::new(next));
         Arc::ptr_eq(&previous, current)
     }
 }
 
+// A successful dial shares its immutable key with the published pool and
+// the connection. Keeping that key alive never keeps the gate alive.
+pub(super) type DialEntry = TurnLock<Arc<PeerDestination>>;
+
 /// One dial gate per destination.  The table holds only weak markers: a gate
 /// lives exactly as long as the dialing caller or its waiters, so a
 /// cancelled dial cannot retire a gate that still has a waiter.
-pub(super) type DialLocks = ArcSwap<HashMap<PeerDestination, Weak<TurnLock<()>>>>;
+pub(super) type DialLocks = ArcSwap<HashMap<Arc<PeerDestination>, Weak<DialEntry>>>;
 
 /// The dial gate of `destination`, creating it if no caller holds one.
 ///
@@ -140,21 +153,28 @@ pub(super) fn acquire_dial_entry<C>(
     pool: &PublishedPool<C>,
     destination: &PeerDestination,
     max_destinations: usize,
-) -> Result<Arc<TurnLock<()>>, PeerTransportError> {
+) -> Result<Arc<DialEntry>, PeerTransportError> {
     loop {
         let current = locks.load_full();
-        if let Some(gate) = current.get(destination).and_then(Weak::upgrade) {
-            return Ok(gate);
+        let existing = current.get_key_value(destination);
+        if let Some((_, gate)) = existing
+            && let Some(live) = gate.upgrade()
+        {
+            return Ok(live);
         }
         let mut next = HashMap::clone(&current);
-        if !next.contains_key(destination) && next.len() >= max_destinations {
-            next.retain(|peer, gate| gate.strong_count() > 0 || pool.get(peer).is_some());
+        if existing.is_none() && next.len() >= max_destinations {
+            next.retain(|peer, gate| {
+                gate.strong_count() > 0 || pool.inspect(peer, |_| ()).is_some()
+            });
             if next.len() >= max_destinations {
                 return Err(PeerTransportError::Capacity);
             }
         }
-        let gate = Arc::new(TurnLock::new(()));
-        next.insert(destination.clone(), Arc::downgrade(&gate));
+        let key =
+            existing.map_or_else(|| Arc::new(destination.clone()), |(key, _)| Arc::clone(key));
+        let gate = Arc::new(TurnLock::new(Arc::clone(&key)));
+        next.insert(key, Arc::downgrade(&gate));
         let previous = locks.compare_and_swap(&current, Arc::new(next));
         if Arc::ptr_eq(&previous, &current) {
             return Ok(gate);
@@ -334,6 +354,29 @@ mod tests {
         )
     }
 
+    #[test]
+    fn diagnostics_borrow_the_exact_published_connection() {
+        let pool = PublishedPool::<u64>::default();
+        let key = Arc::new(destination(1234));
+        let other = PeerDestination::new(key.address, "other.test");
+        let first = Arc::new(1);
+        let cancel = CancellationToken::new();
+        assert_eq!(pool.inspect(&key, |n| *n), None);
+        pool.insert(&key, first.clone(), &cancel).unwrap();
+        assert_eq!(pool.inspect(&other, |n| *n), None);
+        assert_eq!(
+            pool.inspect(&key, |n| {
+                assert_eq!(Arc::strong_count(&first), 2);
+                *n
+            }),
+            Some(1)
+        );
+        pool.insert(&key, Arc::new(2), &cancel).unwrap();
+        assert_eq!(pool.inspect(&key, |n| *n), Some(2));
+        assert_eq!(pool.remove(&key).as_deref(), Some(&2));
+        assert_eq!(pool.inspect(&key, |n| *n), None);
+    }
+
     /// Shutdown cancels and then sweeps.  Whatever the timing of a racing
     /// insert, nothing is pooled once both have returned, and a connection
     /// whose insert reported success was handed to the sweep.
@@ -351,7 +394,7 @@ mod tests {
                         scope.spawn(move || {
                             barrier.wait();
                             pool.insert(
-                                destination(index as u16 + 1),
+                                &Arc::new(destination(index as u16 + 1)),
                                 Arc::new(round * 10 + index),
                                 cancel,
                             )
@@ -395,7 +438,7 @@ mod tests {
             let pool = PublishedPool::<u16>::default();
             let cancel = CancellationToken::new();
             for port in 1..=DESTINATIONS {
-                pool.insert(destination(port), Arc::new(port), &cancel)
+                pool.insert(&Arc::new(destination(port)), Arc::new(port), &cancel)
                     .unwrap();
             }
             let barrier = Barrier::new(6);
@@ -430,6 +473,45 @@ mod tests {
             assert_eq!(removed, (1..=DESTINATIONS).collect::<Vec<_>>());
             assert!(pool.values().is_empty());
         }
+    }
+
+    #[test]
+    fn publication_and_redial_share_the_key_without_retaining_the_gate() {
+        let pool = PublishedPool::<u64>::default();
+        let locks = DialLocks::default();
+        let cancel = CancellationToken::new();
+        let address = destination(1);
+        let first = acquire_dial_entry(&locks, &pool, &address, 2).unwrap();
+        let key = Arc::clone(&first.try_lock().unwrap());
+        pool.insert(&key, Arc::new(1), &cancel).unwrap();
+        let marker = Arc::downgrade(&first);
+        drop(first);
+        assert!(marker.upgrade().is_none());
+
+        // Publishing a second peer copies both tables. The original name
+        // stays shared, including when the first peer needs a fresh gate.
+        let second = acquire_dial_entry(&locks, &pool, &destination(2), 2).unwrap();
+        pool.insert(&second.try_lock().unwrap(), Arc::new(2), &cancel)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            pool.directory.load().get_key_value(&address).unwrap().0,
+            &key
+        ));
+        assert!(Arc::ptr_eq(
+            locks.load().get_key_value(&address).unwrap().0,
+            &key
+        ));
+        let again = acquire_dial_entry(&locks, &pool, &address, 2).unwrap();
+        assert!(Arc::ptr_eq(&again.try_lock().unwrap(), &key));
+        drop(again);
+        assert!(matches!(
+            acquire_dial_entry(&locks, &pool, &destination(3), 2),
+            Err(PeerTransportError::Capacity)
+        ));
+        pool.remove(&address).unwrap();
+        // Retaining the first key alone must not reserve destination capacity.
+        assert!(acquire_dial_entry(&locks, &pool, &destination(3), 2).is_ok());
+        assert_eq!(key.as_ref(), &address);
     }
 
     /// Many callers asking for one destination's gate at once all receive

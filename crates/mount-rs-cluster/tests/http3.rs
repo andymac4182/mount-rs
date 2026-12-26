@@ -209,6 +209,7 @@ async fn run_case(scenario: Scenario) {
             .unwrap(),
         );
         let destination = PeerDestination::new(address, "localhost");
+        assert_eq!(client.pooled_connection_closed(&destination), None);
         for i in 0..10 {
             let mut stream = client
                 .open(
@@ -234,6 +235,10 @@ async fn run_case(scenario: Scenario) {
             }
             assert_eq!(received, expected);
         }
+        let borrowed = client.connect_ref(&destination).await.unwrap();
+        assert_eq!(borrowed.destination(), &destination);
+        assert_eq!(client.pooled_connection_closed(&destination), Some(false));
+        drop(borrowed);
         assert_eq!(client.pool_stats().await.pooled_connections.len(), 1);
         assert_eq!(dispatched.load(Ordering::SeqCst), 10);
         let rejected = client

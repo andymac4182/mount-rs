@@ -1,5 +1,5 @@
 //! Immutable advisory route snapshots. Readers do not take a map mutex.
-use crate::VolumeRoute;
+use crate::{VolumeRoute, transport::PeerDestination};
 use arc_swap::ArcSwap;
 use std::{
     collections::BTreeMap,
@@ -15,6 +15,8 @@ pub(crate) struct CachedRoute {
     born: Instant,
     last_use_ns: AtomicU64,
     pub(crate) route: VolumeRoute,
+    // The pool key belongs to this immutable route, never to a connection.
+    pub(crate) destination: PeerDestination,
     pub(crate) header: Option<http::HeaderValue>,
     expires: ArcSwap<Instant>,
 }
@@ -43,9 +45,12 @@ impl CachedRoute {
 pub(crate) enum Publication {
     Inserted(Arc<CachedRoute>),
     Superseded(Arc<CachedRoute>),
+    Uncached(Arc<CachedRoute>),
 }
 
-type Routes = BTreeMap<String, Arc<CachedRoute>>;
+// Publishing or invalidating one route copies a snapshot. Keep the
+// unchanged names shared with its readers instead of reallocating each one.
+type Routes = BTreeMap<Arc<str>, Arc<CachedRoute>>;
 #[derive(Default)]
 pub(crate) struct RouteCache {
     routes: ArcSwap<Routes>,
@@ -76,7 +81,7 @@ impl RouteCache {
             && self
                 .routes
                 .load()
-                .get(&entry.route.volume)
+                .get(entry.route.volume.as_str())
                 .is_some_and(|current| Arc::ptr_eq(current, entry))
     }
     /// Keep the TTL and the next check on the same clock. Sleeping a full
@@ -135,22 +140,38 @@ impl RouteCache {
         maximum: usize,
     ) -> Arc<CachedRoute> {
         match self.publish(route, expires, maximum) {
-            Publication::Inserted(entry) | Publication::Superseded(entry) => entry,
+            Publication::Inserted(entry)
+            | Publication::Superseded(entry)
+            | Publication::Uncached(entry) => entry,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(
         &self,
         route: VolumeRoute,
         expires: Instant,
         maximum: usize,
     ) -> Publication {
+        let record = crate::RouteRecord::new("test", &route).unwrap();
+        self.publish_record(route, &record, expires, maximum)
+    }
+
+    pub(crate) fn publish_record(
+        &self,
+        route: VolumeRoute,
+        record: &crate::RouteRecord,
+        expires: Instant,
+        maximum: usize,
+    ) -> Publication {
         let entry = Arc::new(CachedRoute {
             born: Instant::now(),
             last_use_ns: AtomicU64::new(0),
-            header: serde_json::to_string(&route)
-                .ok()
-                .and_then(|value| value.parse().ok()),
+            header: record
+                .encoded
+                .get(crate::ROUTE_PREFIX_BYTES..)
+                .and_then(|json| json.parse().ok()),
+            destination: PeerDestination::new(route.address, route.tls_server_name.clone()),
             route,
             expires: ArcSwap::from_pointee(expires),
         });
@@ -160,7 +181,7 @@ impl RouteCache {
             let now = Instant::now();
             // A delayed reply must not displace a live successor or
             // shorten a newer observation of the exact same route.
-            if let Some(winner) = current.get(&route.volume) {
+            if let Some(winner) = current.get(route.volume.as_str()) {
                 let until = **winner.expires.load();
                 if now < until
                     && (winner.route.fence > route.fence
@@ -168,14 +189,20 @@ impl RouteCache {
                 {
                     return Publication::Superseded(winner.clone());
                 }
+            } else if expires <= now && current.len() >= maximum {
+                // A slow positive read can still serve this caller and must
+                // supersede any in-flight negative observation. Avoid copying
+                // a full map or evicting a live route for an expired result.
+                self.revision.fetch_add(1, Ordering::Release);
+                return Publication::Uncached(entry);
             }
 
             let mut routes = (**current).clone();
             routes.retain(|_, entry| **entry.expires.load() > now);
-            if routes.len() >= maximum && !routes.contains_key(&route.volume) {
+            if routes.len() >= maximum && !routes.contains_key(route.volume.as_str()) {
                 routes.pop_first();
             }
-            routes.insert(route.volume.clone(), entry.clone());
+            routes.insert(Arc::from(route.volume.as_str()), entry.clone());
             let previous = self.routes.compare_and_swap(&*current, Arc::new(routes));
             if Arc::ptr_eq(&previous, &current) {
                 self.revision.fetch_add(1, Ordering::Release);
@@ -224,7 +251,7 @@ impl RouteCache {
         }
         let refresh_before = now + ttl / 2;
         let routes = self.routes.load();
-        let Some(entry) = routes.get(&route.volume) else {
+        let Some(entry) = routes.get(route.volume.as_str()) else {
             return;
         };
         if entry.route != *route || **entry.expires.load() > refresh_before {
@@ -260,6 +287,23 @@ mod tests {
         }
     }
     #[test]
+    fn a_successor_gets_its_own_pool_key_and_old_readers_keep_theirs() {
+        let cache = RouteCache::default();
+        let expires = Instant::now() + Duration::from_secs(30);
+        let original = cache.insert(route("volume".into(), 1), expires, 1);
+        let cached = cache.get("volume", Instant::now()).unwrap();
+        assert!(std::ptr::eq(&original.destination, &cached.destination));
+        let mut moved = route("volume".into(), 2);
+        moved.address.set_port(2345);
+        moved.tls_server_name = "other.test".into();
+        let replacement = cache.insert(moved, expires, 1);
+        assert_eq!(replacement.destination.address.port(), 2345);
+        assert_eq!(replacement.destination.server_name, "other.test");
+        assert_eq!(original.destination.address.port(), 1234);
+        assert_eq!(original.destination.server_name, "localhost");
+    }
+
+    #[test]
     fn concurrent_publications_preserve_other_volumes_and_newer_fences() {
         let cache = RouteCache::default();
         let expiry = Instant::now() + Duration::from_secs(60);
@@ -281,6 +325,26 @@ mod tests {
         cache.invalidate(&route("shared".into(), 32));
         assert!(cache.get("shared", Instant::now()).is_none());
     }
+    #[test]
+    fn retained_snapshots_share_surviving_volume_names() {
+        let cache = RouteCache::default();
+        let expiry = Instant::now() + Duration::from_secs(60);
+        cache.insert(route("active".into(), 1), expiry, 2);
+        let before = cache.routes.load_full();
+        let (name, entry) = before.get_key_value("active").unwrap();
+        let other = cache.insert(route("other".into(), 1), expiry, 2);
+        let both = cache.routes.load_full();
+        cache.discard_entry(&other);
+        let after = cache.routes.load_full();
+        for snapshot in [&both, &after] {
+            let (key, route) = snapshot.get_key_value("active").unwrap();
+            assert!(Arc::ptr_eq(key, name));
+            assert!(Arc::ptr_eq(route, entry));
+        }
+        assert!(both.contains_key("other"));
+        assert!(!after.contains_key("other"));
+    }
+
     #[test]
     fn late_failures_leave_missing_and_replaced_snapshots_untouched() {
         let cache = RouteCache::default();
@@ -584,6 +648,53 @@ mod tests {
         assert!(!first.published_after(now));
         let second = cache.insert(route, Instant::now() + ttl, 1);
         assert!(second.published_after(now));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_outlives_its_ttl_does_not_evict_a_live_volume() {
+        let cache = RouteCache::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let live = cache.insert(route("live".into(), 1), now + ttl, 1);
+        let revision = cache.revision();
+        let snapshot = cache.routes.load_full();
+        let expired = route("delayed".into(), 1);
+        let Publication::Uncached(answer) = cache.publish(expired.clone(), now, 1) else {
+            panic!("an expired result displaced a live volume")
+        };
+        assert_eq!(answer.route, expired);
+        assert_ne!(cache.revision(), revision);
+        assert!(Arc::ptr_eq(&snapshot, &cache.routes.load_full()));
+        assert!(!cache.can_refresh(&answer, now, ttl));
+        cache.renew(&expired, now, now, ttl);
+        assert!(cache.get("delayed", now).is_none());
+        assert!(Arc::ptr_eq(&cache.get("live", now).unwrap(), &live));
+        // Normal replacement at capacity still works after Redis recovers.
+        cache.insert(expired, now + ttl, 1);
+        assert!(cache.get("live", now).is_none());
+        assert!(cache.get("delayed", now).is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_result_at_capacity_still_respects_the_observed_fence() {
+        let cache = RouteCache::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let current = cache.insert(route("volume".into(), 2), now + ttl, 1);
+        let revision = cache.revision();
+        let Publication::Superseded(winner) = cache.publish(route("volume".into(), 1), now, 1)
+        else {
+            panic!("a delayed predecessor displaced a live successor")
+        };
+        assert!(Arc::ptr_eq(&winner, &current));
+        assert_eq!(cache.revision(), revision);
+
+        // An expired observation of a successor still rules out serving the
+        // older cached fence, including after a late successful response.
+        cache.publish(route("volume".into(), 3), now, 1);
+        cache.renew(&current.route, now, now, ttl);
+        assert_ne!(cache.revision(), revision);
+        assert!(cache.get("volume", now).is_none());
     }
 
     #[test]

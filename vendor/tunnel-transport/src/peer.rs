@@ -1463,7 +1463,7 @@ impl PeerClientRecv {
 
 struct ClientConnection {
     diagnostic_id: u64,
-    destination: PeerDestination,
+    destination: Arc<PeerDestination>,
     identity: TlsIdentity,
     pin_provider: SharedPeerPins,
     connection: quinn::Connection,
@@ -1501,6 +1501,10 @@ pub const LOCAL_IDENTITY_RETIRED_CODE: u32 = 0x4b52;
 pub const LOCAL_IDENTITY_RETIRED_REASON: &[u8] = b"local identity retired";
 
 impl ClientConnection {
+    fn is_closed(&self) -> bool {
+        self.connection.close_reason().is_some() || self.cancel.is_cancelled()
+    }
+
     /// Record a stream-level outcome on its pooled connection.
     ///
     /// A typed [`PeerTransportError::GoAway`] observed on an already opened
@@ -2111,6 +2115,15 @@ impl PeerClient {
         &self,
         destination: PeerDestination,
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
+        self.connect_ref(&destination).await
+    }
+
+    /// Like [`Self::connect`], borrowing the destination through checkout.
+    /// A pooled request does not need to copy the caller's server name.
+    pub async fn connect_ref(
+        &self,
+        destination: &PeerDestination,
+    ) -> Result<PeerConnectionHandle, PeerTransportError> {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
         }
@@ -2118,7 +2131,7 @@ impl PeerClient {
         if current_pins.is_empty() {
             return Err(PeerTransportError::PinsUnavailable);
         }
-        if let Some(connection) = self.state.connections.get(&destination)
+        if let Some(connection) = self.state.connections.get(destination)
             && connection.connection.close_reason().is_none()
             && !connection.cancel.is_cancelled()
             && !connection.planned_remote_closing.is_cancelled()
@@ -2132,17 +2145,17 @@ impl PeerClient {
         let entry = peer_pool::acquire_dial_entry(
             &self.state.dial_locks,
             &self.state.connections,
-            &destination,
+            destination,
             self.limits.max_destinations,
         )?;
-        let _dial_guard = with_checkout_deadline(&self.cancel, deadline, entry.lock()).await?;
+        let dial_key = with_checkout_deadline(&self.cancel, deadline, entry.lock()).await?;
 
         let local_generation = self.local_generation();
         let current_pins = self.pin_provider.snapshot();
         let usable = self
             .state
             .connections
-            .get(&destination)
+            .get(destination)
             .filter(|connection| {
                 connection.connection.close_reason().is_none()
                     && !connection.cancel.is_cancelled()
@@ -2158,9 +2171,9 @@ impl PeerClient {
             {
                 return Ok(PeerConnectionHandle { inner: connection });
             }
-            self.state.connections.remove(&destination);
+            self.state.connections.remove(destination);
         } else {
-            let previous = self.state.connections.remove(&destination);
+            let previous = self.state.connections.remove(destination);
             if let Some(previous) = previous {
                 previous.shutdown_until(deadline).await?;
             }
@@ -2409,7 +2422,7 @@ impl PeerClient {
         static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
         let pooled = Arc::new(ClientConnection {
             diagnostic_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
-            destination: destination.clone(),
+            destination: Arc::clone(&dial_key),
             identity,
             pin_provider: self.pin_provider.clone(),
             connection,
@@ -2427,7 +2440,7 @@ impl PeerClient {
         });
         self.state
             .connections
-            .insert(destination, pooled.clone(), &self.cancel)?;
+            .insert(&dial_key, pooled.clone(), &self.cancel)?;
         Ok(PeerConnectionHandle { inner: pooled })
     }
 
@@ -2450,8 +2463,7 @@ impl PeerClient {
             .map(|connection| PeerPoolConnectionStats {
                 available_stream_permits: connection.stream_permits.available_permits(),
                 max_stream_permits: self.limits.max_streams_per_connection,
-                closed: connection.connection.close_reason().is_some()
-                    || connection.cancel.is_cancelled(),
+                closed: connection.is_closed(),
             })
             .collect();
         PeerPoolStats {
@@ -2459,6 +2471,16 @@ impl PeerClient {
             max_connection_permits: self.limits.max_connections,
             pooled_connections,
         }
+    }
+
+    /// Whether the selected route's pooled connection has closed, or `None`
+    /// if no connection is published. This hint does not reserve a stream
+    /// or replace the checks performed during checkout.
+    #[must_use]
+    pub fn pooled_connection_closed(&self, destination: &PeerDestination) -> Option<bool> {
+        self.state
+            .connections
+            .inspect(destination, ClientConnection::is_closed)
     }
 
     /// Return one bounded, redacted admission snapshot for a selected route.
@@ -2471,12 +2493,10 @@ impl PeerClient {
     ) -> Option<PeerPoolConnectionStats> {
         self.state
             .connections
-            .get(destination)
-            .map(|connection| PeerPoolConnectionStats {
+            .inspect(destination, |connection| PeerPoolConnectionStats {
                 available_stream_permits: connection.stream_permits.available_permits(),
                 max_stream_permits: self.limits.max_streams_per_connection,
-                closed: connection.connection.close_reason().is_some()
-                    || connection.cancel.is_cancelled(),
+                closed: connection.is_closed(),
             })
     }
 

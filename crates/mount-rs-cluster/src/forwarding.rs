@@ -497,6 +497,9 @@ impl IngressForwarder {
         Ok(change)
     }
     fn next_client(&self) -> &Arc<PeerClient> {
+        if let [only] = self.clients.as_ref() {
+            return only;
+        }
         let turn = self.next_client.fetch_add(1, Ordering::Relaxed);
         &self.clients[turn % self.clients.len()]
     }
@@ -608,11 +611,11 @@ impl IngressForwarder {
         // Charge the registry round trip against its observation's TTL,
         // but not time spent waiting for a different caller's turn.
         let lookup_start = Instant::now();
-        let result = self.registry.lookup(volume).await;
+        let result = self.registry.lookup_record(volume).await;
         if let Some(trace) = trace {
             trace.record(Stage::RegistryLookup, lookup_start);
         }
-        let Some(route) = result.map_err(|_| ForwardError::RouteUnavailable)? else {
+        let Some((route, record)) = result.map_err(|_| ForwardError::RouteUnavailable)? else {
             // Only a confirmed empty GETRANGE can answer queued callers.
             // An intervening cache change makes this revision ineligible.
             if let Some(lookup) = &lookup {
@@ -624,21 +627,28 @@ impl IngressForwarder {
             return Err(ForwardError::UntrustedRoute);
         }
         use crate::route_cache::Publication;
-        match self.routes.publish(
+        match self.routes.publish_record(
             route,
+            &record,
             lookup_start + self.options.route_cache_ttl,
             self.options.max_cached_routes,
         ) {
             Publication::Inserted(entry) => {
                 if self.options.refresh_active_routes {
-                    self.schedule_refresh(lookup_start, &entry);
+                    self.schedule_refresh(lookup_start, &entry, record);
                 }
                 Ok((entry, RouteSource::Registry))
             }
             Publication::Superseded(entry) => Ok((entry, RouteSource::SharedLookup)),
+            Publication::Uncached(entry) => Ok((entry, RouteSource::Registry)),
         }
     }
-    fn schedule_refresh(&self, started: Instant, entry: &Arc<crate::route_cache::CachedRoute>) {
+    fn schedule_refresh(
+        &self,
+        started: Instant,
+        entry: &Arc<crate::route_cache::CachedRoute>,
+        record: crate::RouteRecord,
+    ) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let route = &entry.route;
         let mut hash = DefaultHasher::new();
@@ -649,9 +659,6 @@ impl IngressForwarder {
         let cache = Arc::downgrade(&self.routes);
         let registry = self.registry.clone();
         let counters = self.body_failures.clone();
-        let (Ok(key), Ok(expected)) = (registry.key(&route.volume), route.encode()) else {
-            return;
-        };
         let entry = Arc::downgrade(entry);
         tokio::spawn(async move {
             crate::route_cache::RouteCache::refresh_while_active(
@@ -665,7 +672,9 @@ impl IngressForwarder {
                     counters
                         .background_route_lookups
                         .fetch_add(1, Ordering::Relaxed);
-                    registry.matches_record(&key, expected.as_bytes()).await
+                    registry
+                        .matches_record(&record.key, record.encoded.as_bytes())
+                        .await
                 },
             )
             .await;
@@ -735,14 +744,8 @@ impl IngressForwarder {
         // A known closed connection still warrants rechecking the owner.
         if source != RouteSource::Registry
             && client
-                .pool_stats_for(&PeerDestination::new(
-                    entry.route.address,
-                    entry.route.tls_server_name.clone(),
-                ))
-                .await
-                .map_or(source == RouteSource::Cached, |connection| {
-                    connection.closed
-                })
+                .pooled_connection_closed(&entry.destination)
+                .unwrap_or(source == RouteSource::Cached)
         {
             self.routes.discard_entry(&entry);
             (entry, _) = timeout_at(deadline, self.route(volume, timings, trace.as_ref()))
@@ -810,16 +813,10 @@ impl IngressForwarder {
                 && matches!(identity.role(), CertificateRole::Peer { id } if id == &expected_route.route.node)
         };
         let open_start = Instant::now();
-        let connection = timeout_at(
-            deadline,
-            client.connect(PeerDestination::new(
-                route.address,
-                route.tls_server_name.clone(),
-            )),
-        )
-        .await
-        .map_err(|_| self.failed_route(route))?
-        .map_err(|_| self.failed_route(route))?;
+        let connection = timeout_at(deadline, client.connect_ref(&entry.destination))
+            .await
+            .map_err(|_| self.failed_route(route))?
+            .map_err(|_| self.failed_route(route))?;
         timings.connection.record(open_start);
         if let Some(trace) = &trace {
             trace.record(Stage::Connection, open_start);

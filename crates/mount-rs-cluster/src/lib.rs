@@ -95,6 +95,7 @@ pub use owner::{
 };
 
 const MAX_RECORD: usize = 4096;
+const ROUTE_PREFIX_BYTES: usize = 21; // 20 decimal fence digits and the separator
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -302,6 +303,35 @@ impl RouteRecord {
             key: route_key(namespace, &route.volume),
             encoded,
         })
+    }
+
+    // Keep the exact key and canonical encoding for the forwarding header
+    // and later refresh checks. Never retain the Redis response buffer.
+    fn decode(
+        volume: &str,
+        key: String,
+        bytes: Vec<u8>,
+    ) -> Result<Option<(VolumeRoute, Self)>, RegistryError> {
+        if bytes.len() > MAX_RECORD {
+            return Err(RegistryError::InvalidRecord);
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let value = std::str::from_utf8(&bytes).map_err(|_| RegistryError::InvalidRecord)?;
+        let json = value
+            .get(ROUTE_PREFIX_BYTES..)
+            .ok_or(RegistryError::InvalidRecord)?;
+        let route: VolumeRoute =
+            serde_json::from_str(json).map_err(|_| RegistryError::InvalidRecord)?;
+        if route.volume != volume {
+            return Err(RegistryError::InvalidRecord);
+        }
+        let encoded = route.encode().map_err(|_| RegistryError::InvalidRecord)?;
+        if encoded != value {
+            return Err(RegistryError::InvalidRecord);
+        }
+        Ok(Some((route, Self { key, encoded })))
     }
 
     fn command(&self, script: &str, ttl: Duration) -> redis::Cmd {
@@ -628,35 +658,25 @@ impl RedisRouteRegistry {
     /// A returned route is an untrusted discovery hint. The destination must
     /// authenticate and validate its live TiDB ownership before dispatch.
     pub async fn lookup(&self, volume: &str) -> Result<Option<VolumeRoute>, RegistryError> {
+        Ok(self.lookup_record(volume).await?.map(|(route, _)| route))
+    }
+
+    async fn lookup_record(
+        &self,
+        volume: &str,
+    ) -> Result<Option<(VolumeRoute, RouteRecord)>, RegistryError> {
         // GETRANGE is inclusive, so this reads at most MAX_RECORD + 1 bytes:
         // the bound of the former STRLEN-guarded Lua script without its
         // per-call scripting cost. A missing key reads as empty, and an empty
         // value is never a valid record.
+        let key = self.key(volume)?;
         let mut cmd = redis::cmd("GETRANGE");
-        cmd.arg(self.key(volume)?).arg(0).arg(MAX_RECORD);
+        cmd.arg(&key).arg(0).arg(MAX_RECORD);
         let bytes: Vec<u8> = tokio::time::timeout(self.timeout, self.connection.query(&cmd))
             .await
             .map_err(|_| RegistryError::Unavailable)?
             .map_err(|_| RegistryError::Unavailable)?;
-        if bytes.len() > MAX_RECORD {
-            return Err(RegistryError::InvalidRecord);
-        }
-        let value = (!bytes.is_empty())
-            .then(|| String::from_utf8(bytes).map_err(|_| RegistryError::InvalidRecord))
-            .transpose()?;
-        value
-            .map(|encoded| {
-                let json = encoded.get(21..).ok_or(RegistryError::InvalidRecord)?;
-                let route: VolumeRoute =
-                    serde_json::from_str(json).map_err(|_| RegistryError::InvalidRecord)?;
-                if route.volume != volume
-                    || route.encode().map_err(|_| RegistryError::InvalidRecord)? != encoded
-                {
-                    return Err(RegistryError::InvalidRecord);
-                }
-                Ok(route)
-            })
-            .transpose()
+        RouteRecord::decode(volume, key, bytes)
     }
 }
 
@@ -683,6 +703,58 @@ mod tests {
         invalid.volume = "bad:key".into();
         assert!(invalid.encode().is_err());
     }
+    #[test]
+    fn discovery_reuses_the_key_and_canonical_wire_record() {
+        for fence in [1, u64::MAX] {
+            let mut expected = route(fence);
+            if fence == u64::MAX {
+                expected.protocols = PeerProtocolRange { min: 1, max: 2 };
+            }
+            let key = route_key("test-group", &expected.volume);
+            let original = key.as_ptr();
+            let json = serde_json::to_string(&expected).unwrap();
+            let wire = format!("{fence:020}|{json}");
+            let (found, record) = RouteRecord::decode("volume", key, wire.as_bytes().to_vec())
+                .unwrap()
+                .unwrap();
+            assert_eq!(found, expected);
+            assert_eq!(record.key, "mount-rs:test-group:route:volume");
+            assert_eq!(record.key.as_ptr(), original);
+            assert_eq!(record.encoded, wire);
+            #[cfg(feature = "http3")]
+            {
+                let cache = crate::route_cache::RouteCache::default();
+                let expires = tokio::time::Instant::now() + Duration::from_secs(60);
+                let crate::route_cache::Publication::Inserted(entry) =
+                    cache.publish_record(found, &record, expires, 1)
+                else {
+                    panic!("first discovery did not populate the cache")
+                };
+                assert_eq!(entry.header.as_ref().unwrap().as_bytes(), json.as_bytes());
+                assert!(cache.get("volume", expires).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_still_requires_an_exact_record_for_the_requested_volume() {
+        let decode = |bytes| RouteRecord::decode("volume", route_key("test", "volume"), bytes);
+        assert!(decode(Vec::new()).unwrap().is_none());
+        let valid = route(1).encode().unwrap();
+        let mut other = route(1);
+        other.volume = "other".into();
+        for bytes in [
+            vec![0xff],
+            b"short".to_vec(),
+            vec![b'a'; MAX_RECORD + 1],
+            format!("{valid} ").into_bytes(),
+            valid.replacen("1|", "2|", 1).into_bytes(),
+            other.encode().unwrap().into_bytes(),
+        ] {
+            assert!(matches!(decode(bytes), Err(RegistryError::InvalidRecord)));
+        }
+    }
+
     #[test]
     fn prepared_owner_commands_preserve_the_key_record_and_ttl_bytes() {
         for fence in [7, u64::MAX] {
