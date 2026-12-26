@@ -2390,6 +2390,31 @@ impl Nfs3Session {
         Ok(())
     }
 
+    async fn read_post_op(
+        &self,
+        entry: &HandleEntry,
+        path: Option<&str>,
+        retained: Option<&mount_rs_core::Stats>,
+    ) -> Option<Fattr3> {
+        if self.options.shared_concurrent_view || path.is_none() {
+            return retained.map(|stats| fattr_of(stats, entry.fileid));
+        }
+        // READ runs outside the namespace gate. A concurrent rename can
+        // replace a name before the handle table has been remapped. Never
+        // rebind the name here. Omit optional attributes when identity
+        // cannot be verified, including when a wrapper hides its inode.
+        let path = path?;
+        let expected = match entry.key.as_deref() {
+            Some(key) => PathIdentity::parse_backend_key(key)?,
+            None => PathIdentity::from_stats(retained?)?,
+        };
+        let stats = self.stat_of(path).await.ok()?;
+        (PathIdentity::from_stats(&stats) == Some(expected)
+            && !self.destroyed()
+            && self.handles.ids_at(path) == Some((entry.id, entry.fileid)))
+        .then(|| fattr_of(&stats, entry.fileid))
+    }
+
     async fn read_file(
         &self,
         args: &mut XdrReader<'_>,
@@ -2445,11 +2470,7 @@ impl Nfs3Session {
             Ok(offset) => offset,
             Err(error) => {
                 self.record_error();
-                let attributes = if self.options.shared_concurrent_view {
-                    None
-                } else {
-                    self.post_op(path.as_deref()).await
-                };
+                let attributes = self.read_post_op(&entry, path.as_deref(), None).await;
                 write_read_res(
                     writer,
                     &Read3res {
@@ -2481,20 +2502,17 @@ impl Nfs3Session {
         .await;
         match result {
             Ok((data, retained_stats)) => {
-                let attributes = if self.options.shared_concurrent_view {
-                    retained_stats
-                        .as_ref()
-                        .map(|stats| fattr_of(stats, entry.fileid))
-                } else {
-                    match path.as_deref() {
-                        Some(path) => self.post_op(Some(path)).await,
-                        None => retained_stats
-                            .as_ref()
-                            .map(|stats| fattr_of(stats, entry.fileid)),
-                    }
-                };
-                let eof = attributes.as_ref().map_or(data.len() < count, |attr| {
-                    request.offset.saturating_add(data.len() as u64) >= attr.size
+                let attributes = self
+                    .read_post_op(&entry, path.as_deref(), retained_stats.as_ref())
+                    .await;
+                // Even when the name moved or the driver hides the inode,
+                // the open file is still the authority for an exact EOF.
+                let size = retained_stats
+                    .as_ref()
+                    .map(|stats| stats.size)
+                    .or_else(|| attributes.as_ref().map(|attr| attr.size));
+                let eof = size.map_or(data.len() < count, |size| {
+                    request.offset.saturating_add(data.len() as u64) >= size
                 });
                 write_read_res(
                     writer,
@@ -2509,14 +2527,7 @@ impl Nfs3Session {
             }
             Err(error) => {
                 self.record_error();
-                let attributes = if self.options.shared_concurrent_view {
-                    None
-                } else {
-                    match path.as_deref() {
-                        Some(path) => self.post_op(Some(path)).await,
-                        None => None,
-                    }
-                };
+                let attributes = self.read_post_op(&entry, path.as_deref(), None).await;
                 write_read_res(
                     writer,
                     &Read3res {

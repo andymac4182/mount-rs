@@ -319,6 +319,15 @@ impl FileHandleTable {
         })
     }
 
+    /// Observe a live binding without cloning the path and inode key.
+    pub(crate) fn ids_at(&self, path: &str) -> Option<(u64, u64)> {
+        let mut state = self.state.lock().expect("handle table lock");
+        let id = *state.by_path.get(path)?;
+        let fileid = state.by_id.get(&id)?.fileid;
+        touch_locked(&mut state, id);
+        Some((id, fileid))
+    }
+
     pub fn at(&self, path: &str) -> Option<HandleEntry> {
         let mut state = self.state.lock().expect("handle table lock");
         let id = *state.by_path.get(path)?;
