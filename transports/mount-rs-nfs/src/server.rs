@@ -108,7 +108,7 @@ impl Default for NfsServerOptions {
 }
 
 struct NfsConnectionControl {
-    shutdown: Notify,
+    shutdown: Arc<Notify>,
     closed: Notify,
     done: AtomicBool,
 }
@@ -116,7 +116,7 @@ struct NfsConnectionControl {
 impl NfsConnectionControl {
     fn new() -> Self {
         Self {
-            shutdown: Notify::new(),
+            shutdown: Arc::new(Notify::new()),
             closed: Notify::new(),
             done: AtomicBool::new(false),
         }
@@ -607,8 +607,11 @@ where
     } = runtime;
     let peer_name = peer.ip().to_string();
     let mut reader = reader;
-    let stop = Arc::new(Notify::new());
+    let stop = Arc::clone(&control.shutdown);
     let mut workers = JoinSet::new();
+    // The reader is the only waiter. A socket failure and an explicit
+    // close both stop admission. Keep one registration across reads.
+    let mut stop_wait = std::pin::pin!(stop.notified());
     let replies = Arc::new(ReplyWriter::new(
         writer,
         max_in_flight.max(1),
@@ -622,8 +625,9 @@ where
     // read, once the assembler has consumed that buffer.
     const MAX_READ: usize = 64 * 1024;
     let mut buffer = vec![0_u8; 4096];
+    let mut observed = None;
     loop {
-        while let Some(result) = workers.try_join_next() {
+        while let Some(result) = observed.take().or_else(|| workers.try_join_next()) {
             if let Err(error) = result {
                 report_once(
                     &hooks,
@@ -640,13 +644,17 @@ where
             }
         }
         let count = tokio::select! {
-            _ = control.shutdown.notified() => {
+            biased;
+            _ = &mut stop_wait => {
                 workers.shutdown().await;
                 return;
             }
-            _ = stop.notified() => {
-                workers.shutdown().await;
-                return;
+            // A worker can fail after the last read. Keep its completion
+            // registered while idle. Drain all ready results at the top so
+            // pipelined calls still release their task storage in batches.
+            completed = workers.join_next(), if !workers.is_empty() => {
+                observed = completed;
+                continue;
             }
             read = reader.read(&mut buffer) => match read {
                 Ok(count) => count,
@@ -709,26 +717,16 @@ where
             );
             trace.stage("permit_wait", format_args!("{rpc}"));
             let permit = tokio::select! {
-                _ = control.shutdown.notified() => {
-                    workers.shutdown().await;
-                    return;
-                }
-                _ = stop.notified() => {
+                biased;
+                _ = &mut stop_wait => {
                     workers.shutdown().await;
                     return;
                 }
                 permit = replies.reserve() => match permit {
                     Ok(permit) => permit,
-                    Err(error) => {
-                        report_once(
-                            &hooks,
-                            &reported,
-                            NfsTransportError::from_message(
-                                NfsTransportErrorKind::Read,
-                                Some(peer_name.clone()),
-                                format!("NFS connection semaphore closed: {error}"),
-                            ),
-                        );
+                    // Only a terminal writer failure closes admission.
+                    // Its worker owns the diagnostic, if any.
+                    Err(_) => {
                         workers.shutdown().await;
                         return;
                     }
@@ -753,6 +751,8 @@ where
                 let framed = match frame_record(&reply) {
                     Ok(framed) => framed,
                     Err(error) => {
+                        permit.writer.permits.close();
+                        stop.notify_one();
                         report_once(
                             &hooks,
                             &reported,
@@ -762,7 +762,6 @@ where
                                 error.to_string(),
                             ),
                         );
-                        stop.notify_one();
                         trace.finish(format_args!("{rpc} outcome=frame_error"));
                         return;
                     }
@@ -948,6 +947,13 @@ where
             Ok(()) => socket.writer.flush().await,
             Err(error) => Err(error),
         };
+        if result.is_err() {
+            // A reader may have polled stop just before the write failed.
+            // Close before dropping any permits or calling an error hook,
+            // so a waiting RPC cannot acquire a failed frame's slot.
+            self.permits.close();
+            self.stop.notify_one();
+        }
         // Draining the batch releases its in-flight permits: only now, after
         // the frames have left, may the calls behind them be dispatched.
         for mut reply in socket.batch.drain(..) {
@@ -976,7 +982,6 @@ where
                 ),
             );
         }
-        self.stop.notify_one();
         false
     }
 }
@@ -1073,6 +1078,47 @@ mod tests {
     };
     use tokio::sync::Notify;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn stopping_precedes_an_already_ready_read_or_admission() {
+        struct StopOnPoll(Arc<NfsConnectionControl>, bool);
+        impl AsyncRead for StopOnPoll {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                output: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                assert!(self.1, "read after stop");
+                self.1 = false;
+                self.0.stop();
+                output.put_slice(&null_call(5));
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for during_read in [false, true] {
+            let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+            let control = Arc::new(NfsConnectionControl::new());
+            if !during_read {
+                control.stop();
+            }
+            let task = serve_connection(NfsConnectionRuntime {
+                reader: StopOnPoll(control.clone(), during_read),
+                writer: tokio::io::sink(),
+                peer: SocketAddr::from(([127, 0, 0, 1], 12345)),
+                session: server.session.clone(),
+                v4_session: server.v4_session.clone(),
+                record_limit: DEFAULT_RECORD_LIMIT,
+                max_in_flight: 1,
+                hooks: NfsServerHooks::default(),
+                reported: Arc::new(AtomicBool::new(false)),
+                control,
+            });
+            timeout(Duration::from_secs(2), task).await.unwrap();
+            assert_eq!(server.session.stats().requests, 0);
+            server.close().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn connection_close_wakes_all_waiters_and_late_waiters() {
@@ -1441,6 +1487,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_panic_wakes_an_idle_connection_without_another_record() {
+        struct BrokenWriter(bool);
+        impl AsyncWrite for BrokenWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.0 {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                panic!("injected asynchronous write panic")
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+        let (events, hooks) = FaultEvents::new();
+        // A single complete call followed by Pending forever. This read
+        // cannot wake the connection to notice a crashed worker.
+        let task = tokio::spawn(serve_connection(NfsConnectionRuntime {
+            reader: FaultStream::new(null_call(88), None, None, None),
+            writer: BrokenWriter(false),
+            peer: SocketAddr::from(([127, 0, 0, 1], 12345)),
+            session: server.session.clone(),
+            v4_session: server.v4_session.clone(),
+            record_limit: DEFAULT_RECORD_LIMIT,
+            max_in_flight: 2,
+            hooks,
+            reported: Arc::new(AtomicBool::new(false)),
+            control: Arc::new(NfsConnectionControl::new()),
+        }));
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("idle connection observed worker panic")
+            .expect("connection owner survived");
+        let seen = events.snapshot();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].kind, NfsTransportErrorKind::Write);
+        assert!(seen[0].message.contains("worker failed"));
+        server.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn injected_read_error_reports_once() {
         let (events, hooks) = FaultEvents::new();
         timeout(
@@ -1532,6 +1628,73 @@ mod tests {
         let observed = events.snapshot();
         assert_eq!(observed.len(), 1);
         assert_eq!(observed[0].kind, NfsTransportErrorKind::Write);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_or_flush_closes_admission_before_the_error_hook() {
+        for (write_error, flush_error) in [
+            (Some(io::ErrorKind::Other), None),
+            (None, Some(io::ErrorKind::Other)),
+        ] {
+            // A blocking hook can occupy a worker while the reader runs on
+            // another. Observe the admission state exactly at hook entry.
+            let gate = Arc::new(OnceLock::<Arc<Semaphore>>::new());
+            let closed = Arc::new(AtomicBool::new(false));
+            let observe = gate.clone();
+            let result = closed.clone();
+            let hooks = NfsServerHooks {
+                on_transport_error: Some(Arc::new(move |event| {
+                    assert_eq!(event.kind, NfsTransportErrorKind::Write);
+                    result.store(observe.get().unwrap().is_closed(), Ordering::Release);
+                })),
+                on_error: None,
+            };
+            let replies = Arc::new(ReplyWriter::new(
+                FaultStream::new(Vec::new(), None, write_error, flush_error),
+                1,
+                hooks,
+                Arc::new(AtomicBool::new(false)),
+                "127.0.0.1".to_owned(),
+                Arc::new(Notify::new()),
+            ));
+            gate.set(replies.permits.clone()).unwrap();
+            let held = replies.reserve().await.unwrap();
+            let mut waiting = std::pin::pin!(replies.reserve());
+            let first = std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+            assert!(first.is_pending());
+            held.send(vec![0; 8], RequestTrace::new("nfs", "rpc"), String::new())
+                .await;
+            assert!(closed.load(Ordering::Acquire));
+            assert!(
+                timeout(Duration::from_secs(1), waiting)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(replies.reserve().await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_reply_never_admits_a_waiting_rpc_or_reports_a_second_error() {
+        for error in [io::ErrorKind::ConnectionReset, io::ErrorKind::Other] {
+            let (events, hooks) = FaultEvents::new();
+            let mut input = null_call(1);
+            input.extend(null_call(2));
+            let connection = runtime(FaultStream::new(input, None, None, Some(error)), hooks, 1);
+            let session = connection.session.clone();
+            timeout(Duration::from_secs(2), serve_connection(connection))
+                .await
+                .unwrap();
+            assert_eq!(session.stats().requests, 1);
+            let seen = events.snapshot();
+            if error == io::ErrorKind::ConnectionReset {
+                assert!(seen.is_empty());
+            } else {
+                assert_eq!(seen.len(), 1);
+                assert_eq!(seen[0].kind, NfsTransportErrorKind::Write);
+            }
+        }
     }
 
     #[tokio::test]
