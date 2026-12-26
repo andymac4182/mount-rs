@@ -7573,6 +7573,11 @@ where
         true
     }
 
+    fn supports_detached_handle_attributes(&self) -> bool {
+        // stat_inode follows the opened inode into the orphan table.
+        true
+    }
+
     fn supports_guarded_mutations(&self) -> bool {
         true
     }
@@ -15455,6 +15460,24 @@ mod tests {
         assert_ne!(block_on(fs.stat("/dir")).unwrap().ino, original.ino);
         block_on(handle.close()).unwrap();
         assert!(fs.lock_state().unwrap().orphans.is_empty());
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn detached_attributes_follow_the_original_inode_after_recreation() {
+        let (fs, _) = handle_batch_fs();
+        block_on(fs.write_file("/file", b"old")).unwrap();
+        let file = block_on(fs.open("/file", "r", 0)).unwrap();
+        let before = block_on(fs.lstat("/file")).unwrap();
+        block_on(fs.unlink("/file")).unwrap();
+        block_on(fs.write_file("/file", b"replacement")).unwrap();
+        let after = block_on(file.stat()).unwrap();
+        assert_ne!(block_on(fs.lstat("/file")).unwrap().ino, before.ino);
+        assert_eq!((after.dev, after.ino), (before.dev, before.ino));
+        assert_eq!((after.uid, after.gid), (before.uid, before.gid));
+        assert_eq!((after.size, after.nlink), (3, 0));
+        block_on(file.close()).unwrap();
+        assert!(fs.supports_detached_handle_attributes());
         block_on(fs.shutdown()).unwrap();
     }
 

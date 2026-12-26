@@ -310,6 +310,10 @@ impl<S: StateStore + 'static> FileHandle for PersistedHandle<S> {
 
 #[async_trait]
 impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.core.supports_detached_handle_attributes()
+    }
+
     fn capabilities(&self) -> Capabilities {
         let mut capabilities = self.core.capabilities();
         // Every mutating handle operation awaits the corresponding snapshot
@@ -1530,6 +1534,28 @@ mod tests {
         fs.health().unwrap();
         let saved = MemoryFs::from_snapshot(&fs.store.snapshot()).unwrap();
         assert_eq!(read_file(&saved, "/included"), b"second");
+    }
+
+    #[test]
+    fn detached_attributes_survive_replacement_without_an_extra_save() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            fs.write_file("/live", b"old").await.unwrap();
+            fs.write_file("/tmp", b"replacement").await.unwrap();
+            let file = fs.open("/live", "r", 0).await.unwrap();
+            let before = fs.lstat("/live").await.unwrap();
+            fs.rename("/tmp", "/live").await.unwrap();
+            let saves = store.save_calls();
+            let after = file.stat().await.unwrap();
+            assert_ne!(fs.lstat("/live").await.unwrap().ino, before.ino);
+            assert_eq!((after.dev, after.ino), (before.dev, before.ino));
+            assert_eq!((after.uid, after.gid), (before.uid, before.gid));
+            assert_eq!((after.size, after.nlink), (3, 0));
+            assert_eq!(store.save_calls(), saves);
+            file.close().await.unwrap();
+            assert!(fs.supports_detached_handle_attributes());
+        });
     }
 
     #[test]

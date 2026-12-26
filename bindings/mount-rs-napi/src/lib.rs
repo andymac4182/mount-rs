@@ -794,6 +794,11 @@ impl FsDriver for DriverSlot {
             .is_ok_and(|driver| driver.supports_guarded_reads())
     }
 
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.get()
+            .is_ok_and(|driver| driver.supports_detached_handle_attributes())
+    }
+
     fn stable_inode_ids(&self) -> bool {
         self.get().is_ok_and(|driver| driver.stable_inode_ids())
     }
@@ -1923,6 +1928,10 @@ impl FsDriver for MountDriver {
 
     fn supports_guarded_reads(&self) -> bool {
         self.0.supports_guarded_reads()
+    }
+
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.0.supports_detached_handle_attributes()
     }
 
     fn stable_inode_ids(&self) -> bool {
@@ -4758,6 +4767,25 @@ mod tests {
             before + 1,
             "the N-API forwarding layer must preserve the atomic one-publication path"
         );
+    }
+
+    #[test]
+    fn detached_attributes_require_a_live_driver_slot() {
+        let slot = Arc::new(DriverSlot::new(Arc::new(MemoryFs::empty())));
+        let mounted = MountDriver(Arc::clone(&slot) as Arc<dyn FsDriver>);
+        block_on(mounted.write_file("/file", b"old")).unwrap();
+        let file = block_on(mounted.open("/file", "r", 0)).unwrap();
+        let before = block_on(mounted.lstat("/file")).unwrap();
+        block_on(mounted.unlink("/file")).unwrap();
+        let after = block_on(file.stat()).unwrap();
+        assert_eq!((after.dev, after.ino), (before.dev, before.ino));
+        assert_eq!((after.size, after.nlink), (3, 0));
+        block_on(file.close()).unwrap();
+        assert!(slot.supports_detached_handle_attributes());
+        assert!(mounted.supports_detached_handle_attributes());
+        slot.clear().unwrap();
+        assert!(!slot.supports_detached_handle_attributes());
+        assert!(!mounted.supports_detached_handle_attributes());
     }
 
     #[test]

@@ -1784,6 +1784,10 @@ impl FileHandle for MemoryHandle {
 
 #[async_trait]
 impl FsDriver for MemoryFs {
+    fn supports_detached_handle_attributes(&self) -> bool {
+        true
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             handles: true,

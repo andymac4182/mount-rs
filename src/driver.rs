@@ -427,6 +427,15 @@ pub trait FsDriver: Send + Sync {
         false
     }
 
+    /// May a transport use [`FileHandle::stat`] for a file after its
+    /// name is gone? The descriptor must preserve the driver's view of
+    /// the file, including inode identity and mapped attributes. Wrappers
+    /// that translate path metadata but return raw handles must decline.
+    /// This does not enable synchronous reads or require an inode index.
+    fn supports_detached_handle_attributes(&self) -> bool {
+        false
+    }
+
     /// Whether this driver can commit handle identity checks atomically with
     /// the corresponding namespace mutation.
     fn supports_guarded_mutations(&self) -> bool {

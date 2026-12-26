@@ -293,6 +293,10 @@ impl FsDriver for WatchedDriver {
         self.inner.write_file_is_atomic()
     }
 
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.inner.supports_detached_handle_attributes()
+    }
+
     fn supports_guarded_mutations(&self) -> bool {
         self.inner.supports_guarded_mutations()
     }
@@ -703,6 +707,25 @@ mod tests {
     use super::*;
     use mount_rs_memfs::MemoryFs;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn detached_attributes_survive_both_watcher_modes() {
+        for enabled in [false, true] {
+            let driver = watch_driver(
+                Arc::new(MemoryFs::empty()),
+                WatchOptions::new(false, Color::disabled(), enabled).with_logger(Arc::new(|_| {})),
+            );
+            driver.write_file("/file", b"old").await.unwrap();
+            let file = driver.open("/file", "r", 0).await.unwrap();
+            let before = driver.lstat("/file").await.unwrap();
+            driver.unlink("/file").await.unwrap();
+            let after = file.stat().await.unwrap();
+            assert_eq!((after.dev, after.ino), (before.dev, before.ino));
+            assert_eq!((after.size, after.nlink), (3, 0));
+            file.close().await.unwrap();
+            assert!(driver.supports_detached_handle_attributes());
+        }
+    }
 
     #[tokio::test]
     async fn watcher_logs_mutations_and_suppresses_successful_metadata_polls() {

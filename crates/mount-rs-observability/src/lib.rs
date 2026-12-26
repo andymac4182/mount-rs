@@ -699,6 +699,10 @@ impl FsDriver for InstrumentedDriver {
             .await
     }
 
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.inner.supports_detached_handle_attributes()
+    }
+
     fn supports_guarded_mutations(&self) -> bool {
         self.inner.supports_guarded_mutations()
     }
@@ -2142,6 +2146,21 @@ mod tests {
                 .is_err()
         );
         assert_eq!(telemetry.snapshot().errors, 1);
+    }
+
+    #[tokio::test]
+    async fn detached_attributes_follow_the_instrumented_handle() {
+        let telemetry = Telemetry::new(TelemetryConfig::enabled("detached-test"));
+        let driver = InstrumentedDriver::new(MemoryFs::empty(), telemetry);
+        driver.write_file("/file", b"old").await.unwrap();
+        let file = driver.open("/file", "r", 0).await.unwrap();
+        let before = driver.lstat("/file").await.unwrap();
+        driver.unlink("/file").await.unwrap();
+        let after = file.stat().await.unwrap();
+        assert_eq!((after.dev, after.ino), (before.dev, before.ino));
+        assert_eq!((after.size, after.nlink), (3, 0));
+        file.close().await.unwrap();
+        assert!(driver.supports_detached_handle_attributes());
     }
 
     #[tokio::test]

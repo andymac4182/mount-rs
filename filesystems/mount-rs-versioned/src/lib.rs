@@ -1085,6 +1085,11 @@ where
     M: VersionedMetadataStore + Clone + Send + Sync + 'static,
     B: BlockStore + Clone + Send + Sync + 'static,
 {
+    fn supports_detached_handle_attributes(&self) -> bool {
+        // An open handle retains the same immutable namespace as the view.
+        true
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             handles: true,

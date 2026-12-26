@@ -961,9 +961,12 @@ async fn closing_view_blocks_new_ops_but_open_handle_retains_pin() {
     let _current = coordinator.snapshot().await.unwrap();
     let view = coordinator.view(&first.id).await.unwrap();
     let handle = view.open("/hello", "r", 0).await.unwrap();
+    let visible = view.lstat("/hello").await.unwrap();
 
     view.close().await.unwrap();
     assert!(view.stat("/hello").await.unwrap_err().is(ErrorCode::Ebadf));
+    assert_eq!(handle.stat().await.unwrap(), visible);
+    assert!(view.supports_detached_handle_attributes());
     let open_after_close = view.open("/hello", "r", 0).await;
     assert!(matches!(
         open_after_close,
