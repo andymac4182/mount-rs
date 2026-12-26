@@ -135,7 +135,8 @@ pub struct DistributedRuntime {
     queue: mpsc::Sender<Maintenance>,
     advertisements: mpsc::Sender<Advertisement>,
     advertisement_period: Option<Duration>,
-    misses: Arc<Semaphore>,
+    // Active I/O budget. Same-key followers wait in their own flight.
+    misses: Semaphore,
     flights: crate::flights::Flights,
     stopping: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
@@ -212,7 +213,7 @@ impl DistributedRuntime {
             discovery,
             transport,
             local,
-            misses: Arc::new(Semaphore::new(config.max_inflight_misses)),
+            misses: Semaphore::new(config.max_inflight_misses),
             flights: crate::flights::Flights::new(config.max_inflight_misses),
             config,
             queue,
@@ -531,23 +532,63 @@ impl CachedBlockStore {
         read: impl FnOnce(Cow<'_, [u8]>) -> Result<T>,
     ) -> Result<T> {
         if let Some(d) = &self.distributed {
-            let _permit = d
-                .misses
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| error())?;
-            // With no room to share, this miss fetches on its own.
-            let flight = d.flights.join(key);
-            let _turn = match &flight {
-                Some(flight) => Some(flight.turn().lock().await),
-                None => None,
-            };
-            // A concurrent reader may have filled RAM while we waited.
-            if let Some(bytes) = self.memory_hit(&scope, id, &key) {
-                return read(Cow::Borrowed(&bytes));
+            loop {
+                // An unpolled follower must never reserve a future I/O slot
+                // ahead of an unrelated reader, even if every slot is busy.
+                let flight = d.flights.join(key);
+                let turn = match &flight {
+                    Some(flight) => match flight.turn().try_lock() {
+                        Some(turn) => Some(turn),
+                        None => match flight.turn().lock().await {
+                            Some(turn) => Some(turn),
+                            None => {
+                                // A completed flight woke all followers. The
+                                // block may already have been evicted again.
+                                if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+                                    return read(Cow::Borrowed(&bytes));
+                                }
+                                continue;
+                            }
+                        },
+                    },
+                    None => None,
+                };
+                let finish = |known_resident: bool| {
+                    if let (Some(flight), Some(turn)) = (&flight, turn) {
+                        turn.finish(
+                            || {
+                                known_resident
+                                    || self.cache.get_memory_shared_hashed(&key).is_some()
+                            },
+                            || flight.retire(),
+                        );
+                    }
+                };
+                // A delayed first poll or previous reader can fill RAM
+                // before we need any I/O credit.
+                if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+                    finish(true);
+                    return read(Cow::Borrowed(&bytes));
+                }
+                // Include table overflow and retries after a failed,
+                // cancelled or deliberately uncached fetch.
+                let permit = match d.misses.try_acquire() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        let permit = d.misses.acquire().await.map_err(|_| error())?;
+                        if let Some(bytes) = self.memory_hit(&scope, id, &key) {
+                            drop(permit);
+                            finish(true);
+                            return read(Cow::Borrowed(&bytes));
+                        }
+                        permit
+                    }
+                };
+                let result = self.fetch(&scope, id, &key, read).await;
+                drop(permit);
+                finish(false);
+                return result;
             }
-            self.fetch(&scope, id, &key, read).await
         } else {
             // get() probes RAM when the future is created. It may not be
             // polled until another caller has populated the cache.
@@ -1677,6 +1718,247 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// The runtime and store share a local-only discovery list. Backing::get
+    /// increments its counter synchronously and then awaits a timer, so a
+    /// single poll observes exactly how many callers reached active I/O.
+    async fn admission_fixture(
+        backing: Arc<Backing>,
+    ) -> (tempfile::TempDir, CachedBlockStore, Arc<DistributedRuntime>) {
+        let (dir, cache, _unused) = fixture(backing.clone());
+        let local = PeerId("local".into());
+        let runtime = DistributedRuntime::new(
+            FixedDiscovery::new(vec![local.clone()], 1).unwrap(),
+            Arc::new(TestPeer {
+                bytes: None,
+                calls: AtomicU64::new(0),
+            }),
+            local,
+            DistributedConfig {
+                max_inflight_misses: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let store = CachedBlockStore::new(
+            backing,
+            cache,
+            ScopeIdentity {
+                cluster: "test".into(),
+                partition: "p".into(),
+                drive: "fairness".into(),
+            },
+            IntegrityPolicy::Sha256Prefixed,
+        )
+        .with_runtime(runtime.clone());
+        store.prepare_concurrent_backing().await.unwrap();
+        (dir, store, runtime)
+    }
+
+    async fn poll_read<F: Future + Unpin>(read: &mut F) {
+        let first = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::pin::Pin::new(&mut *read).poll(cx))
+        })
+        .await;
+        assert!(first.is_pending());
+    }
+
+    #[tokio::test]
+    async fn an_unpolled_follower_cannot_block_a_successful_fill() {
+        let backing = Backing::new();
+        let id = backing.put(b"warm").await.unwrap();
+        let (_dir, store, runtime) = admission_fixture(backing.clone()).await;
+        let (_, fingerprint) = store.current_hashed().unwrap();
+        let key = LocalCache::key_hashed(&fingerprint, &id);
+        let mut first = store.get(&id);
+        let mut pinned = store.get(&id);
+        let mut later = store.get(&id);
+        poll_read(&mut first).await;
+        poll_read(&mut pinned).await;
+        poll_read(&mut later).await;
+        assert_eq!(first.await.unwrap(), b"warm");
+        // Leave the first follower unpolled until the end of the test.
+        let ready =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(later.as_mut().poll(cx))).await;
+        let std::task::Poll::Ready(value) = ready else {
+            panic!("completed RAM fill still queued behind a pinned follower");
+        };
+        assert_eq!(value.unwrap(), b"warm");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(runtime.misses.available_permits(), 2);
+
+        // A retained old reader owns no slot in the new generation.
+        let next = runtime.flights.join(key).unwrap();
+        let held = next.turn().try_lock().expect("the new flight is free");
+        drop(pinned);
+        let joined = runtime.flights.join(key).unwrap();
+        assert!(std::ptr::eq(next.turn(), joined.turn()));
+        drop((held, joined));
+        drop(next);
+        runtime.shutdown().await;
+        store.cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn notified_followers_recheck_ram_after_eviction_and_retry_once() {
+        let backing = Backing::new();
+        let id = backing.put(b"gone").await.unwrap();
+        let (_dir, store, runtime) = admission_fixture(backing.clone()).await;
+        // Suppress the optional disk write so the retry is observable.
+        let disk = store
+            .cache
+            .io_permits
+            .clone()
+            .acquire_many_owned(
+                store
+                    .cache
+                    .io_permits
+                    .available_permits()
+                    .try_into()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut leader = store.get(&id);
+        let mut one = store.get(&id);
+        let mut two = store.get(&id);
+        poll_read(&mut leader).await;
+        poll_read(&mut one).await;
+        poll_read(&mut two).await;
+        assert_eq!(leader.await.unwrap(), b"gone");
+        store.cache.invalidate(&store.current().unwrap(), &id);
+        poll_read(&mut two).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+        poll_read(&mut one).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+        assert_eq!(two.await.unwrap(), b"gone");
+        assert_eq!(one.await.unwrap(), b"gone");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+        assert_eq!(runtime.misses.available_permits(), 2);
+        drop(disk);
+        runtime.shutdown().await;
+        store.cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pinned_followers_do_not_reserve_io_when_all_slots_are_busy() {
+        let backing = Backing::new();
+        let hot = backing.put(b"hot").await.unwrap();
+        let busy = backing.put(b"busy").await.unwrap();
+        let other = backing.put(b"other").await.unwrap();
+        let another = backing.put(b"another").await.unwrap();
+        let (_dir, store, runtime) = admission_fixture(backing.clone()).await;
+        let mut leader = store.get(&hot);
+        let mut occupier = store.get(&busy);
+        poll_read(&mut leader).await;
+        poll_read(&mut occupier).await;
+        let mut pinned = store.get(&hot);
+        poll_read(&mut pinned).await;
+        let mut unrelated = store.get(&other);
+        poll_read(&mut unrelated).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+        // Leave the duplicate unpolled. The unrelated reader must get the
+        // first newly available I/O permit even though the duplicate was
+        // admitted to the hot flight before that reader arrived.
+        drop(occupier);
+        poll_read(&mut unrelated).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 3);
+        // The duplicate now owns the pending grant for its key. Leaving
+        // that grant unpolled must not reserve the global permit either.
+        drop(leader);
+        let mut last = store.get(&another);
+        poll_read(&mut last).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 4);
+        drop((pinned, unrelated, last));
+        assert_eq!(runtime.misses.available_permits(), 2);
+        runtime.shutdown().await;
+        store.cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_full_flight_table_still_bounds_unshared_reads() {
+        let backing = Backing::new();
+        let id = backing.put(b"uncached").await.unwrap();
+        let (_dir, store, runtime) = admission_fixture(backing.clone()).await;
+        let (_, fingerprint) = store.current_hashed().unwrap();
+        let key = LocalCache::key_hashed(&fingerprint, &id);
+        let pinned = (1..=8)
+            .map(|n| {
+                let mut collision = key;
+                collision[31] ^= n;
+                runtime.flights.join(collision).unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(runtime.flights.join(key).is_none());
+        let mut first = store.get(&id);
+        let mut second = store.get(&id);
+        let mut third = store.get(&id);
+        poll_read(&mut first).await;
+        poll_read(&mut second).await;
+        poll_read(&mut third).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+        assert_eq!(runtime.misses.available_permits(), 0);
+        // Only one independent replacement may proceed after cancellation.
+        drop(first);
+        poll_read(&mut third).await;
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 3);
+        assert_eq!(runtime.misses.available_permits(), 0);
+        drop((second, third, pinned));
+        assert_eq!(runtime.misses.available_permits(), 2);
+        runtime.shutdown().await;
+        store.cache.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn same_key_followers_do_not_block_independent_fetches() {
+        for cancel_first in [false, true] {
+            let backing = Backing::new();
+            let hot = backing.put(b"hot").await.unwrap();
+            let unrelated = backing.put(b"other").await.unwrap();
+            let third = backing.put(b"third").await.unwrap();
+            let (_dir, store, runtime) = admission_fixture(backing.clone()).await;
+            let mut first = store.get(&hot);
+            let mut second = store.get(&hot);
+            let mut cancelled = store.get(&hot);
+            let mut overflow = store.get(&hot);
+            let mut independent = store.get(&unrelated);
+            let mut excess = store.get(&third);
+            poll_read(&mut first).await;
+            poll_read(&mut second).await;
+            poll_read(&mut cancelled).await;
+            poll_read(&mut overflow).await;
+            assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+            poll_read(&mut independent).await;
+            assert_eq!(
+                backing.gets.load(Ordering::Relaxed),
+                2,
+                "an unrelated block must be able to use its idle I/O slot"
+            );
+            poll_read(&mut excess).await;
+            assert_eq!(
+                backing.gets.load(Ordering::Relaxed),
+                2,
+                "active disk, peer and backing work still has a hard cap"
+            );
+            drop(excess);
+            drop(cancelled);
+            drop(overflow);
+            if cancel_first {
+                drop(first);
+            } else {
+                assert_eq!(first.await.unwrap(), b"hot");
+            }
+            assert_eq!(second.await.unwrap(), b"hot");
+            assert_eq!(independent.await.unwrap(), b"other");
+            assert_eq!(
+                backing.gets.load(Ordering::Relaxed),
+                if cancel_first { 3 } else { 2 }
+            );
+            assert_eq!(runtime.misses.available_permits(), 2);
+            runtime.shutdown().await;
+            store.cache.shutdown().await;
+        }
     }
 
     #[tokio::test]
