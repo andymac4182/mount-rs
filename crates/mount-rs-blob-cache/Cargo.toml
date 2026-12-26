@@ -7,6 +7,7 @@ license = "Apache-2.0"
 [dependencies]
 arc-swap = "1.9"
 im = "15.1"
+mesh-redis = { git = "https://github.com/andymac4182/agentuplink.git", rev = "69a34bf1efb105850ce7eff836809b18edec23be", features = ["io"] }
 mount-rs-core = { path = "../.." }
 async-trait = "0.1"
 bytes = "1"

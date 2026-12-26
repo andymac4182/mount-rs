@@ -401,22 +401,17 @@ async fn write_lookup(
     offset: &mut usize,
     can_read: bool,
 ) -> std::io::Result<bool> {
-    use std::{future::poll_fn, pin::Pin, task::Poll};
+    use mesh_redis::io::{WriteStep, poll_write_frame};
+    use std::{future::poll_fn, task::Poll};
     poll_fn(|cx| {
-        while *offset < frame.len() {
-            match Pin::new(&mut *stream).poll_write(cx, &frame[*offset..]) {
+        loop {
+            match poll_write_frame(stream, cx, frame, offset) {
+                Poll::Ready(Ok(WriteStep::Advanced)) => continue,
+                Poll::Ready(Ok(WriteStep::Flushed)) => return Poll::Ready(Ok(true)),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Pending if can_read => return Poll::Ready(Ok(false)),
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
-                }
-                Poll::Ready(Ok(n)) => *offset += n,
-                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
             }
-        }
-        match Pin::new(&mut *stream).poll_flush(cx) {
-            Poll::Pending if can_read => Poll::Ready(Ok(false)),
-            result => result.map_ok(|()| true),
         }
     })
     .await
@@ -672,7 +667,7 @@ async fn connect(config: &RedisConfig) -> Result<Connection> {
             auth.push(user.clone());
         }
         auth.push(password.clone());
-        send(&mut stream, &auth).await?;
+        send(&mut stream, &auth, &mut Vec::new()).await?;
         if !matches!(reply(&mut stream,config.max_reply_bytes).await?,Reply::Text(v) if v=="OK") {
             return Err(error());
         }
@@ -694,7 +689,9 @@ async fn exchange(
     };
     let response = match request {
         Request::Command(args) => {
-            send(&mut stream, args).await?;
+            // Commands and hint batches are FIFO barriers and can share
+            // storage. The connection handshake uses its own temporary.
+            send(&mut stream, args, hint_bytes).await?;
             reply(&mut stream, config.max_reply_bytes).await?
         }
         Request::Lookup(pair) => {
@@ -1103,6 +1100,8 @@ fn encode_hints(
     Ok(())
 }
 
+// Keep an independent reference encoder for the command template tests.
+#[cfg(test)]
 fn encode(bytes: &mut Vec<u8>, args: &[impl AsRef<str>]) -> Result<()> {
     use std::io::Write;
     write!(bytes, "*{}\r\n", args.len()).map_err(|_| error())?;
@@ -1114,10 +1113,18 @@ fn encode(bytes: &mut Vec<u8>, args: &[impl AsRef<str>]) -> Result<()> {
     }
     Ok(())
 }
-async fn send<S: AsyncWrite + Unpin + ?Sized>(s: &mut S, args: &[String]) -> Result<()> {
-    let mut bytes = Vec::new();
-    encode(&mut bytes, args)?;
-    s.write_all(&bytes).await.map_err(|_| error())?;
+
+async fn send<S: AsyncWrite + Unpin + ?Sized>(
+    s: &mut S,
+    args: &[String],
+    bytes: &mut Vec<u8>,
+) -> Result<()> {
+    use mesh_redis::Command;
+    let size = args.packed_len(isize::MAX as usize).ok_or_else(error)?;
+    bytes.clear();
+    bytes.reserve_exact(size);
+    args.encode(bytes);
+    s.write_all(bytes).await.map_err(|_| error())?;
     s.flush().await.map_err(|_| error())
 }
 #[derive(Debug)]
@@ -1191,6 +1198,28 @@ async fn reply<S: AsyncBufRead + Unpin + ?Sized>(s: &mut S, mut remaining: usize
     })
 }
 
+// Inspect one already-buffered short bulk. On a miss the streaming
+// parser handles partial input, other length spellings and errors.
+#[inline]
+fn buffered_peer<'a>(input: &'a [u8], peer: &PeerId) -> Option<(bool, &'a [u8])> {
+    let (header, size) = mesh_redis::short_bulk_header(input)?;
+    let Some(size) = size else {
+        return Some((false, &input[header..]));
+    };
+    let end = header + size;
+    if input.get(end..end + 2)? != b"\r\n" {
+        return None;
+    }
+    let id = &input[header..end];
+    let matched = id == peer.0.as_bytes();
+    if !matched {
+        // An exact match is already known to be valid UTF-8. Validate
+        // mismatches too, including those beyond the result limit.
+        std::str::from_utf8(id).ok()?;
+    }
+    Some((matched, &input[end + 2..]))
+}
+
 async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     s: &mut S,
     mut remaining: usize,
@@ -1212,8 +1241,38 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     }
     // The caller fills every vacant slot from this same fixed peer set.
     let mut found = Vec::with_capacity(fallback.max_queries.min(fallback.peers.len()));
-    for peer in &fallback.peers {
+    let mut peers = fallback.peers.as_slice();
+    while !peers.is_empty() {
+        if remaining == 0 {
+            return Err(error());
+        }
+        // Project complete pairs directly from the current read. Clip the
+        // view to this frame's budget and leave the next response untouched.
+        let chunk = s.fill_buf().await.map_err(|_| error())?;
+        let available = chunk.len().min(remaining);
+        if available == 0 {
+            return Err(error());
+        }
+        let mut tail = &chunk[..available];
+        while let Some((peer, rest)) = peers.split_first()
+            && let Some((holder, after_holder)) = buffered_peer(tail, peer)
+            && let Some((lease, after_pair)) = buffered_peer(after_holder, peer)
+        {
+            if holder && lease && found.len() < fallback.max_queries {
+                found.push(peer.clone());
+            }
+            tail = after_pair;
+            peers = rest;
+        }
+        let used = available - tail.len();
+        if used > 0 {
+            s.consume(used);
+            remaining -= used;
+            continue;
+        }
         // Always consume both elements, even after a mismatch or a full result.
+        let peer = &peers[0];
+        peers = &peers[1..];
         let expected = Some(peer.0.as_str());
         let holder = scalar(s, &mut remaining, &mut bytes, true).await? == expected;
         let lease = scalar(s, &mut remaining, &mut bytes, true).await? == expected;
@@ -2392,6 +2451,71 @@ mod tests {
             assert_eq!(hash.as_slice(), s.digest().as_bytes());
             let frame = directory.frame(&d.config.namespace, &pair).unwrap();
             assert_eq!(frame, expected_lookup(&d, &s, &id));
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_commands_reuse_the_output_buffer_and_match_the_reference() {
+        let commands = [
+            vec!["SET", "a\r\nβ", "node\0x", "PX", "1000"],
+            vec!["DEL", "a\r\nβ"],
+        ];
+        let mut expected = Vec::new();
+        for fields in &commands {
+            encode(&mut expected, fields).unwrap();
+        }
+        let mut storage = vec![0xff; expected.len()];
+        let original = storage.as_ptr();
+        let (mut writer, mut reader) = tokio::io::duplex(2 * expected.len());
+        for fields in commands {
+            let args: Vec<_> = fields.into_iter().map(str::to_owned).collect();
+            send(&mut writer, &args, &mut storage).await.unwrap();
+            assert_eq!(storage.as_ptr(), original);
+        }
+        drop(writer);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn complete_directory_pairs_need_no_payload_scratch_and_stop_at_the_next_reply() {
+        let peer = PeerId("x".repeat(999));
+        let d = FixedDiscovery::new(vec![peer.clone()], 1).unwrap();
+        let mut directory = Directory::new(d);
+        directory.reply_bytes = Vec::with_capacity(16);
+        let original_capacity = directory.reply_bytes.capacity();
+        let wire = format!("*2\r\n$999\r\n{0}\r\n$999\r\n{0}\r\n:9\r\n", peer.0);
+        let mut stream = wire.as_bytes();
+        let answer = directory_reply(&mut stream, wire.len() - 4, &mut directory)
+            .await
+            .unwrap();
+        assert!(matches!(answer, Reply::Holders(p) if p == [peer]));
+        assert_eq!(stream, b":9\r\n");
+        assert_eq!(directory.reply_bytes.capacity(), original_capacity);
+    }
+
+    #[tokio::test]
+    async fn directory_pairs_survive_every_buffer_boundary_and_noncanonical_lengths() {
+        let peer = PeerId("a\0β".into());
+        let d = FixedDiscovery::new(vec![peer.clone(), PeerId("b".into())], 1).unwrap();
+        let mut directory = Directory::new(d);
+        for wire in [
+            "*4\r\n$4\r\na\0β\r\n$4\r\na\0β\r\n$-1\r\n$1\r\nb\r\n+OK\r\n",
+            "*4\r\n$+4\r\na\0β\r\n$004\r\na\0β\r\n$-01\r\n$1\r\nb\r\n+OK\r\n",
+        ] {
+            for capacity in 1..=wire.len() {
+                let mut stream = BufReader::with_capacity(capacity, wire.as_bytes());
+                let answer = directory_reply(&mut stream, wire.len() - 5, &mut directory)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(answer, Reply::Holders(p) if p.as_slice() == std::slice::from_ref(&peer))
+                );
+                assert!(
+                    matches!(reply(&mut stream, 5).await.unwrap(), Reply::Text(text) if text == "OK")
+                );
+            }
         }
     }
 

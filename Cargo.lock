@@ -1730,6 +1730,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mesh-redis"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=69a34bf1efb105850ce7eff836809b18edec23be#69a34bf1efb105850ce7eff836809b18edec23be"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
 name = "mesh-test-support"
 version = "0.1.0"
 source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
@@ -1833,6 +1841,7 @@ dependencies = [
  "im",
  "libc",
  "md-5 0.10.6",
+ "mesh-redis",
  "mount-rs-core",
  "quinn",
  "rcgen 0.14.8",
