@@ -22,6 +22,32 @@ use tokio::sync::oneshot;
 const PAGE: usize = 4096;
 const LARGE: usize = 1024 * 1024;
 
+#[derive(Clone, Copy)]
+struct Pipeline {
+    depth: usize,
+    window: bool,
+}
+
+impl Pipeline {
+    fn threshold(self) -> usize {
+        if self.window {
+            (self.depth / 2).max(1)
+        } else {
+            1
+        }
+    }
+
+    fn refill(self, free: usize, remaining: usize) -> usize {
+        // Keep the first write immediate. Drain a short final group
+        // without waiting for slots the client no longer needs.
+        if free < self.threshold().min(remaining) {
+            0
+        } else {
+            free.min(remaining)
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Probe {
     request: Vec<u8>,
@@ -116,9 +142,10 @@ impl Probe {
         addr: SocketAddr,
         first: usize,
         count: usize,
-        depth: usize,
+        pipeline: Pipeline,
         ready: oneshot::Sender<oneshot::Sender<()>>,
-    ) -> (TcpStream, Instant, Vec<Duration>) {
+    ) -> (TcpStream, Instant, Vec<Duration>, Vec<Duration>) {
+        let depth = pipeline.depth;
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.set_nodelay(true).unwrap();
         let mut pending = self.request.repeat(depth);
@@ -127,13 +154,21 @@ impl Probe {
         let warm = depth.max(64);
         let mut stamps = vec![None; count.max(warm)];
         let mut samples = Vec::with_capacity(stamps.len());
+        let mut residence = if pipeline.window {
+            vec![Duration::ZERO; stamps.len()]
+        } else {
+            Vec::new()
+        };
         let mut run = async |base: usize, total: usize| {
+            if pipeline.window {
+                residence[..depth.min(total)].fill(Duration::ZERO);
+            }
+            let epoch = Instant::now();
             samples.clear();
             let (mut sent, mut held) = (0, 0);
             while samples.len() < total {
-                // Refill every freed slot. Never wait for a whole batch.
                 let slots = depth - (sent - samples.len());
-                let batch = slots.min(total - sent);
+                let batch = pipeline.refill(slots, total - sent);
                 if batch > 0 {
                     let output = &mut pending[..batch * self.request.len()];
                     for (i, frame) in output.chunks_exact_mut(self.request.len()).enumerate() {
@@ -155,7 +190,20 @@ impl Probe {
                         .get_mut(idx)
                         .and_then(Option::take)
                         .expect("duplicate or unsent XID");
-                    samples.push(start.elapsed());
+                    let finished = Instant::now();
+                    if pipeline.window {
+                        // Before completion k, only ordinals below k + depth
+                        // could have been sent. This completion releases
+                        // ordinal k + depth, regardless of reply ordering.
+                        let elapsed = finished.duration_since(epoch);
+                        let released = samples.len() + depth;
+                        assert!(idx < released);
+                        residence[idx] = elapsed - residence[idx];
+                        if released < total {
+                            residence[released] = elapsed;
+                        }
+                    }
+                    samples.push(finished.duration_since(start));
                 }
                 input.copy_within(used..held, 0);
                 held -= used;
@@ -168,7 +216,8 @@ impl Probe {
         ready.send(go).unwrap();
         gate.await.unwrap();
         let end = run(first + warm, count).await;
-        (tcp, end, samples)
+        residence.truncate(count);
+        (tcp, end, samples, residence)
     }
 }
 
@@ -177,10 +226,11 @@ async fn measure(
     mode: &str,
     op: u32,
     sockets: usize,
-    depth: usize,
+    pipeline: Pipeline,
     total: usize,
     file_bytes: usize,
 ) {
+    let depth = pipeline.depth;
     let fs = MemoryFs::empty();
     // A page-specific pattern catches a wrong offset even for full reads.
     let data: Vec<_> = (0..file_bytes).map(|i| (i + i / PAGE) as u8).collect();
@@ -201,12 +251,17 @@ async fn measure(
     for lane in 0..sockets {
         let (ready, gate) = oneshot::channel();
         let first = 2 + lane * (depth.max(64) + count);
-        tasks.push(clients.spawn(probe.clone().client(addr, first, count, depth, ready)));
+        tasks.push(clients.spawn(probe.clone().client(addr, first, count, pipeline, ready)));
         gates.push(gate.await.unwrap());
     }
     assert_eq!(server.connections(), sockets);
     let mut peers = Vec::with_capacity(sockets);
     let mut samples = Vec::with_capacity(total);
+    let mut residence = if pipeline.window {
+        Vec::with_capacity(total)
+    } else {
+        Vec::new()
+    };
     let before = server.session().stats();
     let start = Instant::now();
     for gate in gates {
@@ -214,10 +269,11 @@ async fn measure(
     }
     let mut end = start;
     for task in tasks {
-        let (peer, finished, latencies) = task.await.unwrap();
+        let (peer, finished, latencies, credit) = task.await.unwrap();
         peers.push(peer);
         end = end.max(finished);
         samples.extend(latencies);
+        residence.extend(credit);
     }
     let after = server.session().stats();
     let name = procedure_name(NFS_PROGRAM, op);
@@ -237,9 +293,23 @@ async fn measure(
     }
     samples.sort_unstable();
     let percentile = |p: usize| samples[(total * p).div_ceil(100) - 1].as_nanos();
+    let extra = if pipeline.window {
+        assert_eq!(residence.len(), total);
+        residence.sort_unstable();
+        let inclusive = |p: usize| residence[(total * p).div_ceil(100) - 1].as_nanos();
+        assert!(inclusive(50) >= percentile(50) && inclusive(99) >= percentile(99));
+        format!(
+            ",window,{},{},{}",
+            pipeline.threshold(),
+            inclusive(50),
+            inclusive(99)
+        )
+    } else {
+        String::new()
+    };
     let elapsed = end - start;
     println!(
-        "{mode},{name},{file_bytes},{sockets},{depth},{total},{},{:.1},{},{},{},{}",
+        "{mode},{name},{file_bytes},{sockets},{depth},{total},{},{:.1},{},{},{},{}{extra}",
         elapsed.as_nanos(),
         total as f64 / elapsed.as_secs_f64(),
         percentile(50),
@@ -260,12 +330,17 @@ fn runtime(workers: usize) -> Runtime {
     builder.enable_all().build().unwrap()
 }
 
-fn run(full: bool, large: bool) {
+fn run(full: bool, large: bool, window: bool) {
     let clients = runtime(4);
     let file_bytes = if large { LARGE } else { PAGE };
     let total = if full { 65_536 } else { 512 };
+    let extra = if window {
+        ",refill,refill_threshold,credit_p50_ns,credit_p99_ns"
+    } else {
+        ""
+    };
     println!(
-        "server,op,file_bytes,connections,depth,requests,elapsed_ns,rps,p50_ns,p99_ns,wire_in_bytes,wire_out_bytes"
+        "server,op,file_bytes,connections,depth,requests,elapsed_ns,rps,p50_ns,p99_ns,wire_in_bytes,wire_out_bytes{extra}"
     );
     for workers in [0, 1, 2, 4, 8] {
         if !full && matches!(workers, 2 | 8) {
@@ -283,7 +358,8 @@ fn run(full: bool, large: bool) {
                     continue;
                 }
                 for op in [NFSPROC3_GETATTR, NFSPROC3_READ] {
-                    let row = measure(&clients, &mode, op, sockets, depth, total, file_bytes);
+                    let pipeline = Pipeline { depth, window };
+                    let row = measure(&clients, &mode, op, sockets, pipeline, total, file_bytes);
                     server
                         .block_on(async {
                             tokio::time::timeout(Duration::from_secs(60), row).await
@@ -298,18 +374,53 @@ fn run(full: bool, large: bool) {
 fn main() {
     let mut full = None;
     let mut large = false;
+    let mut window = false;
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--full" | "--smoke" if full.is_none() => full = Some(arg == "--full"),
             "--large" if !large => large = true,
-            _ => panic!("expected [--smoke | --full] [--large]"),
+            "--window" if !window => window = true,
+            _ => panic!("expected [--smoke | --full] [--large] [--window]"),
         }
     }
-    run(full.unwrap_or(false), large);
+    run(full.unwrap_or(false), large, window);
 }
 
 #[test]
 fn loopback_smoke() {
-    run(false, false);
-    run(false, true);
+    run(false, false, false);
+    run(false, true, false);
+    run(false, true, true);
+}
+
+#[test]
+fn refill_preserves_slots_and_progress_through_short_tails() {
+    for depth in [1, 2, 3, 8, 31, 64, 128] {
+        let immediate = Pipeline {
+            depth,
+            window: false,
+        };
+        let grouped = Pipeline {
+            depth,
+            window: true,
+        };
+        assert_eq!(immediate.refill(1, 125), 1);
+        assert_eq!(grouped.refill(depth, 500), depth);
+        assert_eq!(grouped.refill(1, 1), 1);
+        for total in [1, 7, 63, 129, 257] {
+            let mut sent = 0;
+            for completed in 0..total {
+                let free = depth - (sent - completed);
+                sent += grouped.refill(free, total - sent);
+                assert!(sent > completed && sent <= completed + depth && sent <= total);
+            }
+            assert_eq!(sent, total);
+        }
+    }
+    let grouped = Pipeline {
+        depth: 128,
+        window: true,
+    };
+    assert_eq!(grouped.refill(63, 999), 0);
+    assert_eq!(grouped.refill(64, 999), 64);
 }

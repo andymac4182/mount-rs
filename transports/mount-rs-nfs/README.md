@@ -152,6 +152,7 @@ The `nfs_tcp` example starts a fresh `MemoryFs` and `NfsServer` on
 ./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --smoke
 ./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --full
 ./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --full --large
+./scripts/cargo-shared run --locked --release -p mount-rs-nfs --example nfs_tcp -- --full --window
 ```
 
 The default smoke run checks 512 GETATTR or READ calls per row on the
@@ -169,12 +170,25 @@ the data, file size, EOF flag, transaction IDs and server counters. It
 accepts replies in any order and checks for extra bytes at shutdown.
 
 The client and server share one host and use separate runtimes. Four
-client workers refill free slots as replies arrive. CSV throughput spans
+client workers refill free slots as replies arrive by default. CSV throughput spans
 the start signal to the final verified reply. The p50 and p99 include
 time from the start of each TCP batch write through verification of its
 individual replies, pooled across connections. Wire byte counts include
 RPC record markers. These closed-loop measurements include client and
 loopback costs and exclude setup, warmup and kernel mounting.
+
+Add `--window` to test client request grouping without changing the server.
+The first write is immediate. Subsequent writes refill all available slots
+when at least half the connection depth is free, rounded down with a minimum
+of one. A short final group waits only for the slots it needs. No timer is
+used. Depth one behaves the same in both modes.
+
+With `--window` the CSV appends `refill`, `refill_threshold`, `credit_p50_ns`
+and `credit_p99_ns`. The last two include time waiting for a group to form.
+The initial slots are available at the start of the connection's measured
+loop. Each verified reply frees one more slot in issue order, even when
+responses arrive out of order. Compare both latencies and throughput before
+choosing a workload. The default CSV columns are unchanged.
 
 ## Native macOS/Linux mount lifecycle
 
