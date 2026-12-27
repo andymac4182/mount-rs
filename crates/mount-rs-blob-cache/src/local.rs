@@ -1476,6 +1476,27 @@ fn write_checked(root: &File, name: &str, key: &CacheKey, bytes: &[u8]) -> Resul
     }
     outcome
 }
+
+// Key formatting and path construction also run on non-Unix targets.
+#[test]
+fn generation_names_preserve_every_hex_digit_and_longest_suffix() {
+    for byte in 0..=u8::MAX {
+        let key = [byte; 32];
+        let hex = format!("{byte:02x}").repeat(32);
+        assert_eq!(hex_key(&key), hex);
+        for generation in [1, 9, 10, u64::MAX] {
+            let name = file_name(&key, generation);
+            assert_eq!(name, format!("{hex}.{generation}"));
+            assert_eq!(parse_name(&name), Some((key, generation)));
+            for base in ["", ".", "nested", "nested/", "cache/é"] {
+                let dir = std::path::Path::new(base);
+                assert_eq!(block_path(dir, &key, Some(generation)), dir.join(&name));
+                assert_eq!(block_path(dir, &key, None), dir.join(&hex));
+            }
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1489,24 +1510,6 @@ mod tests {
                 let id = BlockId(id.to_owned());
                 let expected = digest(&[scope.digest().as_bytes(), id.0.as_bytes()]);
                 assert_eq!(hex_key(&LocalCache::key_hashed(&key, &id)), expected);
-            }
-        }
-    }
-    #[test]
-    fn generation_names_preserve_every_hex_digit_and_longest_suffix() {
-        for byte in 0..=u8::MAX {
-            let key = [byte; 32];
-            let hex = format!("{byte:02x}").repeat(32);
-            assert_eq!(hex_key(&key), hex);
-            for generation in [1, 9, 10, u64::MAX] {
-                let name = file_name(&key, generation);
-                assert_eq!(name, format!("{hex}.{generation}"));
-                assert_eq!(parse_name(&name), Some((key, generation)));
-                for base in ["", ".", "nested", "nested/", "cache/é"] {
-                    let dir = std::path::Path::new(base);
-                    assert_eq!(block_path(dir, &key, Some(generation)), dir.join(&name));
-                    assert_eq!(block_path(dir, &key, None), dir.join(&hex));
-                }
             }
         }
     }
