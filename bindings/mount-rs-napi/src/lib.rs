@@ -26,7 +26,7 @@ use mount_rs_auto::{
 };
 use mount_rs_chunked::{AtimePolicy, ChunkedFs, ChunkedOptions, OwnershipMode};
 use mount_rs_core::storage::{
-    BlockId, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
+    BlockId, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest, ConcurrentBackingId,
     ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState,
     DirectoryGrant, LoadedMetadata, MetadataStore, Namespace, WriterLease,
 };
@@ -972,6 +972,25 @@ impl FsDriver for DriverSlot {
         Box::pin(async move { driver.open(path, flags, mode).await })
     }
 
+    fn open_lookup_read<'a, 'b, 'async_trait>(
+        &'a self,
+        path: &'b str,
+        expected: mount_rs_core::PathIdentity,
+    ) -> Pin<
+        Box<dyn Future<Output = CoreResult<Option<Arc<dyn CoreFileHandle>>>> + Send + 'async_trait>,
+    >
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        let driver = match self.get() {
+            Ok(driver) => driver,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        Box::pin(async move { driver.open_lookup_read(path, expected).await })
+    }
+
     fn open_flags<'a, 'b, 'async_trait>(
         &'a self,
         path: &'b str,
@@ -1006,6 +1025,23 @@ impl FsDriver for DriverSlot {
             Err(error) => return Box::pin(async move { Err(error) }),
         };
         Box::pin(async move { driver.write_file(path, data).await })
+    }
+
+    fn write_file_owned<'a, 'b, 'async_trait>(
+        &'a self,
+        path: &'b str,
+        data: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        let driver = match self.get() {
+            Ok(driver) => driver,
+            Err(error) => return Box::pin(async move { Err(error) }),
+        };
+        Box::pin(async move { driver.write_file_owned(path, data).await })
     }
 
     fn mkdir<'a, 'b, 'async_trait>(
@@ -1845,6 +1881,11 @@ impl BlockStore for DynBlockStore {
         self.0.put(bytes)
     }
 
+    fn put_includes_flush_barrier(&self) -> bool {
+        // This adapter forwards put and flush without buffering.
+        self.0.put_includes_flush_barrier()
+    }
+
     fn get<'a, 'b, 'async_trait>(
         &'a self,
         id: &'b BlockId,
@@ -1855,6 +1896,38 @@ impl BlockStore for DynBlockStore {
         Self: 'async_trait,
     {
         self.0.get(id)
+    }
+
+    fn read_into<'a, 'b, 'c, 'async_trait>(
+        &'a self,
+        id: &'b BlockId,
+        offset: usize,
+        buffer: &'c mut [u8],
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.read_into(id, offset, buffer)
+    }
+
+    fn read_batch_size(&self) -> usize {
+        self.0.read_batch_size()
+    }
+
+    fn read_batch<'a, 'b, 'c, 'async_trait>(
+        &'a self,
+        reads: &'b mut [BlockRead<'c>],
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        'c: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.read_batch(reads)
     }
 
     fn flush<'a, 'async_trait>(
@@ -2071,6 +2144,21 @@ impl FsDriver for MountDriver {
         self.0.open(path, flags, mode)
     }
 
+    fn open_lookup_read<'a, 'b, 'async_trait>(
+        &'a self,
+        path: &'b str,
+        expected: mount_rs_core::PathIdentity,
+    ) -> Pin<
+        Box<dyn Future<Output = CoreResult<Option<Arc<dyn CoreFileHandle>>>> + Send + 'async_trait>,
+    >
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.open_lookup_read(path, expected)
+    }
+
     fn open_flags<'a, 'b, 'async_trait>(
         &'a self,
         path: &'b str,
@@ -2097,6 +2185,19 @@ impl FsDriver for MountDriver {
         Self: 'async_trait,
     {
         self.0.write_file(path, data)
+    }
+
+    fn write_file_owned<'a, 'b, 'async_trait>(
+        &'a self,
+        path: &'b str,
+        data: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = CoreResult<()>> + Send + 'async_trait>>
+    where
+        'a: 'async_trait,
+        'b: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.0.write_file_owned(path, data)
     }
 
     fn mkdir<'a, 'b, 'async_trait>(
@@ -3916,8 +4017,10 @@ impl Filesystem {
             Either::A(data) => data.into_bytes(),
             Either::B(data) => data.to_vec(),
         };
+        // This method already owns the string or the snapshot of the
+        // JavaScript buffer. Let the provider keep that allocation.
         self.driver()?
-            .write_file(&path, &data)
+            .write_file_owned(&path, data)
             .await
             .map_err(to_js_error)
     }
@@ -4747,6 +4850,60 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_blocks_preserve_ranges_batches_and_publication_barriers() {
+        let memory = Arc::new(MemoryBlockStore::new()) as Arc<dyn BlockStore>;
+        let sqlite = Arc::new(SqliteBlockStore::open(":memory:").unwrap()) as Arc<dyn BlockStore>;
+        for store in [memory, sqlite] {
+            let blocks = DynBlockStore(Arc::clone(&store));
+            assert_eq!(blocks.durable(), store.durable());
+            assert_eq!(
+                blocks.put_includes_flush_barrier(),
+                store.put_includes_flush_barrier()
+            );
+            assert_eq!(blocks.read_batch_size(), store.read_batch_size());
+            let a = block_on(blocks.put(b"01234567")).unwrap();
+            let b = block_on(blocks.put(b"abcdefgh")).unwrap();
+            let mut first = [0; 3];
+            let mut last = [0; 2];
+            block_on(blocks.read_into(&a, 3, &mut first)).unwrap();
+            assert_eq!(&first, b"345");
+            block_on(blocks.read_batch(&mut [
+                BlockRead {
+                    id: &b,
+                    offset: 1,
+                    buffer: &mut first,
+                },
+                BlockRead {
+                    id: &a,
+                    offset: 6,
+                    buffer: &mut last,
+                },
+            ]))
+            .unwrap();
+            assert_eq!(&first, b"bcd");
+            assert_eq!(&last, b"67");
+            let invalid = block_on(blocks.read_into(&a, 7, &mut first)).unwrap_err();
+            assert_eq!(invalid.code, ErrorCode::Eio);
+            block_on(blocks.delete(&b)).unwrap();
+            let missing = block_on(blocks.read_batch(&mut [
+                BlockRead {
+                    id: &a,
+                    offset: 0,
+                    buffer: &mut first,
+                },
+                BlockRead {
+                    id: &b,
+                    offset: 0,
+                    buffer: &mut last,
+                },
+            ]))
+            .unwrap_err();
+            assert_eq!(missing.code, ErrorCode::Enoent);
+            block_on(blocks.flush()).unwrap();
+        }
+    }
+
+    #[test]
     fn dynamic_blocks_forward_concurrent_backing_failure() {
         let inner = Arc::new(SqliteBlockStore::open(":memory:").unwrap()) as Arc<dyn BlockStore>;
         let erased = DynBlockStore(inner);
@@ -4782,6 +4939,65 @@ mod tests {
             after,
             before + 1,
             "the N-API forwarding layer must preserve the atomic one-publication path"
+        );
+    }
+
+    #[test]
+    fn node_upload_keeps_the_owned_string_bytes() {
+        let memory = Arc::new(MemoryFs::empty());
+        let driver = Filesystem::from_driver(Arc::clone(&memory) as Arc<dyn FsDriver>, None, None);
+        let text = "x".repeat(4096);
+        let address = text.as_ptr();
+        block_on(driver.write_file("/file".into(), Either::A(text))).unwrap();
+        let file = block_on(memory.open("/file", "r", 0)).unwrap();
+        block_on(memory.lstat("/file")).unwrap();
+        let (data, _) = file.try_read_range_at_with_stat("/file", 0, 4096).unwrap();
+        assert_eq!(data.as_ptr(), address);
+        assert_eq!(data.as_ref(), &[b'x'; 4096]);
+        block_on(file.close()).unwrap();
+    }
+
+    #[test]
+    fn node_mount_forwards_snapshot_lookup_even_without_guarded_mutations() {
+        let fs = block_on(mount_rs_sqlite_fs::open_sqlite_memory()).unwrap();
+        let slot = Arc::new(DriverSlot::new(Arc::new(fs)));
+        let mounted = MountDriver(Arc::clone(&slot) as Arc<dyn FsDriver>);
+        let bytes = vec![9; 4096];
+        let address = bytes.as_ptr();
+        block_on(mounted.write_file_owned("/data", bytes)).unwrap();
+        let attrs = block_on(mounted.lstat("/data")).unwrap();
+        let expected = PathIdentity::from_stats(&attrs).unwrap();
+        let pinned = block_on(mounted.open_lookup_read("/data", expected))
+            .unwrap()
+            .expect("the snapshot backend can pin a file");
+        block_on(mounted.lstat("/data")).unwrap();
+        let (data, _) = pinned
+            .try_read_range_at_with_stat("/data", 0, 4096)
+            .unwrap();
+        assert_eq!(data.as_ptr(), address);
+        block_on(mounted.unlink("/data")).unwrap();
+        block_on(mounted.write_file("/data", b"new")).unwrap();
+        assert!(pinned.try_live_stat("/data").is_none());
+        assert!(
+            block_on(mounted.open_lookup_read("/data", expected))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(data.as_ref(), &[9; 4096]);
+        block_on(pinned.close()).unwrap();
+        slot.clear().unwrap();
+        assert_eq!(
+            block_on(mounted.open_lookup_read("/data", expected))
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::Ebadf
+        );
+        assert_eq!(
+            block_on(mounted.write_file_owned("/data", vec![1]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Ebadf
         );
     }
 

@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use mount_rs_core::driver::{FileHandle, FsDriver, StreamedFileWrite};
 use mount_rs_core::error::Result;
 use mount_rs_core::storage::{
-    BlockId, BlockReconcileReport, BlockStore, ConcurrentBackingId, ConcurrentModeState,
+    BlockId, BlockRead, BlockReconcileReport, BlockStore, ConcurrentBackingId, ConcurrentModeState,
     LoadedMetadata, MetadataStore, Namespace, WriterLease,
 };
 use mount_rs_core::types::{Capabilities, DirEntry, MkdirOptions, Stats, StatsFs};
@@ -968,6 +968,17 @@ impl FsDriver for InstrumentedDriver {
             .await
     }
 
+    async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        self.telemetry
+            .observe_fs(
+                "core",
+                "write_file",
+                Some(path),
+                self.inner.write_file_owned(path, data),
+            )
+            .await
+    }
+
     async fn mkdir(&self, path: &str, options: MkdirOptions) -> Result<Option<String>> {
         self.telemetry
             .observe_fs("core", "mkdir", Some(path), self.inner.mkdir(path, options))
@@ -1517,6 +1528,10 @@ where
         self.inner.durable()
     }
 
+    fn put_includes_flush_barrier(&self) -> bool {
+        self.inner.put_includes_flush_barrier()
+    }
+
     async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
         self.telemetry
             .observe_fs(
@@ -1567,6 +1582,36 @@ where
             .await?;
         self.telemetry.record_bytes("read", result.len() as u64);
         Ok(result)
+    }
+
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        self.telemetry
+            .observe_fs(
+                "provider.blocks",
+                "get",
+                None,
+                self.inner.read_into(id, offset, buffer),
+            )
+            .await?;
+        self.telemetry.record_bytes("read", buffer.len() as u64);
+        Ok(())
+    }
+
+    fn read_batch_size(&self) -> usize {
+        self.inner.read_batch_size()
+    }
+
+    async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        if !self.telemetry.is_enabled() {
+            return self.inner.read_batch(reads).await;
+        }
+        // One provider call, with all output invalid if any range fails.
+        let length = reads.iter().map(|read| read.buffer.len() as u64).sum();
+        self.telemetry
+            .observe_fs("provider.blocks", "get", None, self.inner.read_batch(reads))
+            .await?;
+        self.telemetry.record_bytes("read", length);
+        Ok(())
     }
 
     async fn flush(&self) -> Result<()> {
@@ -2033,6 +2078,25 @@ mod tests {
             true
         }
 
+        fn put_includes_flush_barrier(&self) -> bool {
+            true
+        }
+
+        fn read_batch_size(&self) -> usize {
+            8
+        }
+
+        async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+            mount_rs_core::storage::copy_block_range(id.0.as_bytes(), offset, buffer)
+        }
+
+        async fn read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+            for read in reads {
+                self.read_into(read.id, read.offset, read.buffer).await?;
+            }
+            Ok(())
+        }
+
         async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
             Ok(self.0)
         }
@@ -2061,6 +2125,63 @@ mod tests {
         async fn delete(&self, _id: &BlockId) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[tokio::test]
+    async fn instrumented_blocks_preserve_ranges_and_count_only_successful_batches() {
+        let backing = ConcurrentBackingId::from_bytes([0xa1; 16]).unwrap();
+        let telemetry = Telemetry::new(TelemetryConfig::enabled("block-ranges"));
+        let blocks = InstrumentedBlockStore::new(IdentityBackedBlocks(backing), telemetry.clone());
+        assert!(blocks.put_includes_flush_barrier());
+        assert_eq!(blocks.read_batch_size(), 8);
+
+        let id = BlockId("abcdef".into());
+        let mut first = [0; 3];
+        let mut second = [0; 2];
+        blocks.read_into(&id, 2, &mut first).await.unwrap();
+        assert_eq!(&first, b"cde");
+        blocks
+            .read_batch(&mut [
+                BlockRead {
+                    id: &id,
+                    offset: 0,
+                    buffer: &mut first,
+                },
+                BlockRead {
+                    id: &id,
+                    offset: 4,
+                    buffer: &mut second,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(&first, b"abc");
+        assert_eq!(&second, b"ef");
+        let metrics = telemetry.snapshot();
+        assert_eq!(metrics.operations, 2);
+        assert_eq!(metrics.bytes_read, 8);
+
+        let error = blocks
+            .read_batch(&mut [
+                BlockRead {
+                    id: &id,
+                    offset: 2,
+                    buffer: &mut first,
+                },
+                BlockRead {
+                    id: &id,
+                    offset: 5,
+                    buffer: &mut second,
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert!(error.is(ErrorCode::Eio));
+        assert!(blocks.read_into(&id, usize::MAX, &mut first).await.is_err());
+        let metrics = telemetry.snapshot();
+        assert_eq!(metrics.operations, 4);
+        assert_eq!(metrics.errors, 2);
+        assert_eq!(metrics.bytes_read, 8);
     }
 
     #[tokio::test]
@@ -2158,6 +2279,25 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_eq!(telemetry.snapshot().errors, 1);
+    }
+
+    #[tokio::test]
+    async fn owned_upload_keeps_the_buffer_and_reports_one_write() {
+        let inner = Arc::new(MemoryFs::empty());
+        let telemetry = Telemetry::new(TelemetryConfig::enabled("owned-write"));
+        let driver = InstrumentedDriver::from_arc(inner.clone(), telemetry.clone());
+        let bytes = vec![3; 4096];
+        let address = bytes.as_ptr();
+        driver.write_file_owned("/data", bytes).await.unwrap();
+        assert_eq!(telemetry.snapshot().operations, 1);
+        let file = inner.open("/data", "r", 0).await.unwrap();
+        inner.lstat("/data").await.unwrap();
+        let (data, _) = file.try_read_range_at_with_stat("/data", 0, 4096).unwrap();
+        assert_eq!(data.as_ptr(), address);
+        file.close().await.unwrap();
+        assert!(driver.write_file_owned("/no/file", vec![1]).await.is_err());
+        assert_eq!(telemetry.snapshot().operations, 2);
         assert_eq!(telemetry.snapshot().errors, 1);
     }
 
