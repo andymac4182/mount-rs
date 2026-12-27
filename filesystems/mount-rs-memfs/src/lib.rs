@@ -1178,7 +1178,7 @@ impl MemoryFs {
                     .with_path(entry.path));
             }
             if parsed.truncate && kind != FileType::Directory {
-                self.retire_all(state);
+                self.retire_inode(state, node);
                 Self::resize(state, node, 0, "truncate")?;
                 if let Some(node) = state.nodes.get_mut(&node) {
                     node.mtime_ms = now_ms();
@@ -1211,7 +1211,7 @@ impl MemoryFs {
     /// failure leaves the previous content in place.
     fn replace_file(&self, path: &str, content: Vec<u8>) -> Result<()> {
         let normalized = normalize_path_cow(path);
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         // Resolves or creates the file exactly as `open(path, "w")` would,
         // except that an existing file keeps its content until the swap.
         let flags = OpenFlags {
@@ -1223,6 +1223,9 @@ impl MemoryFs {
             exclusive: false,
         };
         let inode = self.prepare_open(&mut state, &normalized, flags, 0o666, None)?;
+        // Creation reconciles the namespace in prepare_open. An existing
+        // binding changes only this inode, including all of its aliases.
+        self.retire_inode(&mut state, inode);
         let node = state
             .nodes
             .get_mut(&inode)
@@ -1274,6 +1277,7 @@ impl MemoryFs {
     }
 
     fn apply_guarded_setattr(
+        &self,
         state: &mut MemoryState,
         target: &PathGuard,
         change: GuardedSetattr,
@@ -1331,6 +1335,9 @@ impl MemoryFs {
         } else {
             None
         };
+        if changed {
+            self.retire_inode(state, inode);
+        }
         // Reserve/resize before any metadata change, so an allocation failure
         // cannot leave half of a compound SETATTR applied.
         if let Some(length) = change.size {
@@ -1474,10 +1481,13 @@ impl MemoryHandle {
             && !self.state.pinned.load(Ordering::Acquire)
     }
 
-    fn live_stat(&self, path: &str) -> Option<Stats> {
+    // Descriptor attributes are keyed by the open inode, including
+    // through hard links. Path-based probes still require the original
+    // observed name to avoid confusing a later replacement with the handle.
+    fn live_stat(&self, path: Option<&str>) -> Option<Stats> {
         let published = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
         let view = published.as_ref()?;
-        if self.open_view(view) && view.matches(path, false) {
+        if self.open_view(view) && path.is_none_or(|name| view.matches(name, false)) {
             view.stats()
         } else {
             None
@@ -1530,7 +1540,7 @@ impl MemoryHandle {
     fn open_state(&self, syscall: &str) -> Result<ParkCellGuard<'_, MemoryState>> {
         // Check and use the handle under one lock. A concurrent close
         // cannot reclaim an unlinked inode between the two steps.
-        let fs = self.fs.lock_inode(self.node)?;
+        let fs = self.fs.state_guard()?;
         if self.state.closed.load(Ordering::Relaxed) {
             return Err(FsError::new(ErrorCode::Ebadf)
                 .with_syscall(syscall)
@@ -1540,7 +1550,8 @@ impl MemoryHandle {
     }
 
     fn begin(&self, write: bool, syscall: &str) -> Result<ParkCellGuard<'_, MemoryState>> {
-        let fs = self.open_state(syscall)?;
+        let mut fs = self.open_state(syscall)?;
+        self.fs.retire_inode(&mut fs, self.node);
         if (write && !self.flags.write) || (!write && !self.flags.read) {
             return Err(FsError::new(ErrorCode::Ebadf)
                 .with_syscall(syscall)
@@ -1573,12 +1584,21 @@ impl MemoryHandle {
             return Ok(());
         }
         self.state.version.lock_recovered().take();
+        self.release_open(&mut fs)
+    }
+
+    fn release_open(&self, fs: &mut MemoryState) -> Result<()> {
         let node = fs
             .nodes
             .get_mut(&self.node)
             .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("close"))?;
         node.opens -= 1;
-        if node.opens == 0 && node.nlink == 0 {
+        if node.opens != 0 {
+            return Ok(());
+        }
+        let unlinked = node.nlink == 0;
+        self.fs.retire_inode(fs, self.node);
+        if unlinked {
             fs.nodes.remove(&self.node);
         }
         Ok(())
@@ -1587,8 +1607,16 @@ impl MemoryHandle {
 
 impl Drop for MemoryHandle {
     fn drop(&mut self) {
-        // A cancelled caller may never explicitly close the handle.
-        let _ = self.release();
+        // Unlike close(), final drop has exclusive access to this handle.
+        // No reader can race its closed bit and other handles may keep
+        // using the same inode's view until the last descriptor leaves.
+        if *self.state.closed.get_mut() {
+            return;
+        }
+        self.state.version.get_mut().take();
+        if let Ok(mut fs) = self.fs.state_guard() {
+            let _ = self.release_open(&mut fs);
+        }
     }
 }
 
@@ -1690,14 +1718,14 @@ impl FileHandle for MemoryHandle {
     }
 
     async fn stat(&self) -> Result<Stats> {
-        if let Some(stats) = self.live_stat(&self.path) {
+        if let Some(stats) = self.live_stat(None) {
             return Ok(stats);
         }
         let fs = self.open_state("fstat")?;
         if let Some(version) = self.state.version.lock_recovered().as_ref() {
             return Ok(version.stats.clone());
         }
-        MemoryFs::stat_locked(&fs, self.node, "fstat")
+        self.fs.observed_stat(&fs, self.node, "fstat")
     }
 
     async fn content_tag(&self) -> Result<Option<String>> {
@@ -1793,7 +1821,7 @@ impl FileHandle for MemoryHandle {
     }
 
     fn try_live_stat(&self, path: &str) -> Option<Stats> {
-        self.live_stat(path)
+        self.live_stat(Some(path))
     }
 
     async fn truncate(&self, length: u64) -> Result<()> {
@@ -1968,12 +1996,12 @@ impl FsDriver for MemoryFs {
 
     async fn guarded_mutation(&self, request: GuardedMutation) -> Result<GuardedMutationResult> {
         let mut state = match &request {
-            GuardedMutation::Open { .. } => self.state_guard()?,
+            GuardedMutation::Open { .. } | GuardedMutation::Setattr { .. } => self.state_guard()?,
             _ => self.lock()?,
         };
         match request {
             GuardedMutation::Setattr { target, change } => {
-                Self::apply_guarded_setattr(&mut state, &target, change)?;
+                self.apply_guarded_setattr(&mut state, &target, change)?;
                 Ok(GuardedMutationResult::Applied)
             }
             GuardedMutation::Open {
@@ -2560,8 +2588,9 @@ impl FsDriver for MemoryFs {
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         let node = Self::resolve(&state, path, true, "chmod")?;
+        self.retire_inode(&mut state, node);
         let target = state
             .nodes
             .get_mut(&node)
@@ -2580,7 +2609,7 @@ impl FsDriver for MemoryFs {
     }
 
     async fn truncate(&self, path: &str, length: u64) -> Result<()> {
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         let node = Self::resolve(&state, path, true, "truncate")?;
         let kind = state
             .nodes
@@ -2597,6 +2626,7 @@ impl FsDriver for MemoryFs {
                 .with_syscall("open")
                 .with_path(normalize_path(path)));
         }
+        self.retire_inode(&mut state, node);
         Self::resize(&mut state, node, length, "truncate")?;
         let target = state
             .nodes
@@ -2652,8 +2682,9 @@ impl MemoryFs {
         follow: bool,
         syscall: &str,
     ) -> Result<()> {
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         let node = Self::resolve(&state, path, follow, syscall)?;
+        self.retire_inode(&mut state, node);
         let target = state
             .nodes
             .get_mut(&node)
@@ -2676,8 +2707,9 @@ impl MemoryFs {
         follow: bool,
         syscall: &str,
     ) -> Result<()> {
-        let mut state = self.lock()?;
+        let mut state = self.state_guard()?;
         let node = Self::resolve(&state, path, follow, syscall)?;
+        self.retire_inode(&mut state, node);
         let target = state
             .nodes
             .get_mut(&node)

@@ -286,6 +286,43 @@ fn owned_replacement_reuses_exact_buffers_and_preserves_pinned_reads() {
 }
 
 #[test]
+fn inspecting_handles_keeps_live_clocks_aliases_and_pins_distinct() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"old")).unwrap();
+    run(fs.link("/a", "/alias")).unwrap();
+    let reader = run(fs.open("/a", "r", 0)).unwrap();
+    let alias = run(fs.open("/alias", "r", 0)).unwrap();
+    let pinned = run(fs.open("/alias", "r", 0)).unwrap();
+    let before = run(pinned.pin_read_version()).unwrap().unwrap();
+    let old_tag = run(pinned.content_tag()).unwrap();
+    run(fs.write_file("/a", b"new bytes")).unwrap();
+    run(fs.utimes("/a", -1, 10)).unwrap();
+    let ino = run(fs.lstat("/a")).unwrap().ino;
+    let initial = view_of(&fs, ino).unwrap();
+    let (_, seen) = reader.try_read_range_at_with_stat("/a", 0, 9).unwrap();
+    assert_ne!(seen.atime_ms, -1);
+    assert!(alias.try_live_stat("/alias").is_none());
+    assert_eq!(run(alias.stat()).unwrap(), seen);
+    assert_eq!(run(pinned.stat()).unwrap(), before);
+    assert_eq!(run(pinned.content_tag()).unwrap(), old_tag);
+    assert_ne!(run(alias.content_tag()).unwrap(), old_tag);
+    assert!(Arc::ptr_eq(&initial, &view_of(&fs, ino).unwrap()));
+    run(fs.unlink("/alias")).unwrap();
+    run(fs.write_file("/alias", b"replacement")).unwrap();
+    let replacement = run(fs.lstat("/alias")).unwrap();
+    let live = run(fs.lstat("/a")).unwrap();
+    assert_ne!(live.ino, replacement.ino);
+    assert_eq!(run(alias.stat()).unwrap(), live);
+    assert!(alias.try_live_stat("/alias").is_none());
+    assert_eq!(run(pinned.stat()).unwrap(), before);
+    run(alias.close()).unwrap();
+    run(fs.lstat("/a")).unwrap();
+    assert_eq!(run(alias.stat()).unwrap_err().code, ErrorCode::Ebadf);
+    assert_eq!(run(alias.content_tag()).unwrap_err().code, ErrorCode::Ebadf);
+    assert_eq!(reader.try_live_stat("/a"), Some(live));
+}
+
+#[test]
 fn file_tags_follow_the_bytes_in_each_handle_even_when_timestamps_match() {
     let fs = MemoryFs::empty();
     run(fs.write_file("/a", b"first")).unwrap();
@@ -407,6 +444,55 @@ fn closing_a_download_releases_its_previous_allocation_immediately() {
     run(file.close()).unwrap();
     assert!(data.upgrade().is_none());
     assert_eq!(run(file.stat()).unwrap_err().code, ErrorCode::Ebadf);
+}
+
+#[test]
+fn dropping_another_descriptor_preserves_live_reads_until_the_last_drop() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"abc")).unwrap();
+    run(fs.link("/a", "/alias")).unwrap();
+    run(fs.utimes("/a", -1, 2)).unwrap();
+    let reader = run(fs.open("/a", "r", 0)).unwrap();
+    let temp = run(fs.open("/alias", "r+", 0)).unwrap();
+    let clone = Arc::clone(&temp);
+    let ino = run(fs.lstat("/a")).unwrap().ino;
+    let warm = view_of(&fs, ino).unwrap();
+    let (queued, seen) = reader.try_read_range_at_with_stat("/a", 0, 3).unwrap();
+    drop(temp);
+    assert_eq!(fs.state_guard().unwrap().nodes[&ino].opens, 2);
+    drop(clone);
+    assert_eq!(fs.state_guard().unwrap().nodes[&ino].opens, 1);
+    assert!(Arc::ptr_eq(&warm, &view_of(&fs, ino).unwrap()));
+    assert_eq!(reader.try_live_stat("/a"), Some(seen.clone()));
+    drop(reader);
+    assert!(warm.stats().is_none());
+    assert_eq!(fs.state_guard().unwrap().nodes[&ino].opens, 0);
+    assert_eq!(run(fs.lstat("/alias")).unwrap(), seen);
+    assert_eq!(queued.as_ref(), b"abc");
+}
+
+#[test]
+fn dropping_a_pinned_descriptor_releases_old_bytes_and_keeps_the_new_view() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/a", b"old")).unwrap();
+    let reader = run(fs.open("/a", "r", 0)).unwrap();
+    let pinned = run(fs.open("/a", "r", 0)).unwrap();
+    let ino = run(pinned.pin_read_version()).unwrap().unwrap().ino;
+    let old = Arc::downgrade(&fs.state_guard().unwrap().nodes[&ino].data);
+    run(fs.write_file("/a", b"new")).unwrap();
+    let current = run(fs.lstat("/a")).unwrap();
+    assert!(old.upgrade().is_some());
+    drop(pinned);
+    assert!(old.upgrade().is_none());
+    assert_eq!(reader.try_live_stat("/a"), Some(current));
+    let closing = run(fs.open("/a", "r", 0)).unwrap();
+    run(closing.close()).unwrap();
+    assert!(reader.try_live_stat("/a").is_none());
+    drop(closing);
+    assert_eq!(fs.state_guard().unwrap().nodes[&ino].opens, 1);
+    run(fs.unlink("/a")).unwrap();
+    drop(reader);
+    assert!(!fs.state_guard().unwrap().nodes.contains_key(&ino));
 }
 
 #[test]
@@ -1169,6 +1255,108 @@ fn guarded_listing_freezes_only_its_children_and_preserves_colliding_slots() {
     assert_eq!(run(fs.lstat("/d/alias")).unwrap(), accessed);
     assert_eq!(other.try_live_stat("/other"), Some(initial));
     assert!(Arc::ptr_eq(&warm, &view_of(&fs, other_id).unwrap()));
+}
+
+#[test]
+fn path_mutations_retire_aliases_but_preserve_unrelated_views() {
+    for operation in [
+        "replace", "truncate", "open", "setattr", "chmod", "chown", "utimes",
+    ] {
+        let fs = MemoryFs::empty();
+        run(fs.write_file("/hot", b"hot")).unwrap();
+        run(fs.write_file("/target", b"old")).unwrap();
+        run(fs.link("/target", "/alias")).unwrap();
+        run(fs.symlink("/alias", "/link")).unwrap();
+        run(fs.utimes("/target", -1, 20)).unwrap();
+        let hot = run(fs.open("/hot", "r", 0)).unwrap();
+        let target = run(fs.open("/target", "r", 0)).unwrap();
+        let initial = run(fs.lstat("/hot")).unwrap();
+        let warm = view_of(&fs, initial.ino).unwrap();
+        let before = run(fs.lstat("/target")).unwrap();
+        let old = view_of(&fs, before.ino).unwrap();
+        let guard = guarded_path(&fs, "/alias");
+        let (queued, accessed) = target.try_read_range_at_with_stat("/target", 0, 3).unwrap();
+        assert_ne!(accessed.atime_ms, -1);
+        match operation {
+            "replace" => run(fs.write_file("/link", b"newer")).unwrap(),
+            "truncate" => run(fs.truncate("/alias", 1)).unwrap(),
+            "open" => {
+                let _ = run(fs.open("/link", "w", 0)).unwrap();
+            }
+            "setattr" => {
+                run(fs.guarded_mutation(GuardedMutation::Setattr {
+                    target: guard,
+                    change: GuardedSetattr {
+                        size: Some(2),
+                        ..Default::default()
+                    },
+                }))
+                .unwrap();
+            }
+            "chmod" => run(fs.chmod("/link", 0o620)).unwrap(),
+            "chown" => run(fs.chown("/alias", 19, 21)).unwrap(),
+            "utimes" => run(fs.utimes("/link", -7, 22)).unwrap(),
+            _ => unreachable!(),
+        }
+        assert_eq!(queued.as_ref(), b"old");
+        assert!(old.stats().is_none(), "{operation}");
+        assert_eq!(
+            hot.try_live_stat("/hot").as_ref(),
+            Some(&initial),
+            "{operation}"
+        );
+        assert!(Arc::ptr_eq(&warm, &view_of(&fs, initial.ino).unwrap()));
+        let after = run(fs.lstat("/target")).unwrap();
+        assert_eq!(after.ino, before.ino);
+        assert_eq!(
+            after.atime_ms,
+            if operation == "utimes" {
+                -7
+            } else {
+                accessed.atime_ms
+            }
+        );
+        match operation {
+            "replace" => assert_eq!(after.size, 5),
+            "truncate" => assert_eq!(after.size, 1),
+            "open" => assert_eq!(after.size, 0),
+            "setattr" => assert_eq!(after.size, 2),
+            "chmod" => assert_eq!(after.mode & 0o777, 0o620),
+            "chown" => assert_eq!((after.uid, after.gid), (19, 21)),
+            "utimes" => assert_eq!(after.mtime_ms, 22),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn path_mutations_check_exact_inode_even_when_slots_collide() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/hot", b"hot")).unwrap();
+    let ino = run(fs.lstat("/hot")).unwrap().ino;
+    fs.lock().unwrap().next_ino = ino + VIEW_COUNT as u64;
+    run(fs.write_file("/other", b"other")).unwrap();
+    let hot = run(fs.open("/hot", "r", 0)).unwrap();
+    run(fs.lstat("/hot")).unwrap();
+    let warm = view_of(&fs, ino).unwrap();
+    let guard = guarded_path(&fs, "/other");
+    assert_eq!(view_index(guard.identity.ino), view_index(ino));
+    let (_, accessed) = hot.try_read_range_at_with_stat("/hot", 0, 3).unwrap();
+    run(fs.write_file("/other", b"cold")).unwrap();
+    run(fs.truncate("/other", 1)).unwrap();
+    run(fs.guarded_mutation(GuardedMutation::Setattr {
+        target: guard,
+        change: GuardedSetattr {
+            mode: Some(0o610),
+            ..Default::default()
+        },
+    }))
+    .unwrap();
+    assert!(Arc::ptr_eq(&warm, &view_of(&fs, ino).unwrap()));
+    assert_eq!(hot.try_live_stat("/hot"), Some(accessed.clone()));
+    run(fs.write_file("/created", b"new")).unwrap();
+    assert!(warm.stats().is_none());
+    assert_eq!(run(fs.lstat("/hot")).unwrap(), accessed);
 }
 
 #[test]
