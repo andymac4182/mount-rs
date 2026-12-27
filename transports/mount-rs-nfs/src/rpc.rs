@@ -409,6 +409,9 @@ pub struct RecordAssembler {
 // A worker can outlive the read that supplied its call. Keep ordinary
 // metadata and READ requests in its future without pinning a socket buffer.
 const INLINE_CALL_BYTES: usize = 96;
+// A larger split call may need one allocation. Keep the entire local
+// dispatch window eligible without enlarging every worker's inline record.
+const SPLIT_CALL_BYTES: usize = 512;
 
 pub(crate) enum CallRecord<'a> {
     // A complete, validated frame in the current socket read.
@@ -531,47 +534,78 @@ impl RecordAssembler {
         self.call_length(*prefix.first_chunk()?)
     }
 
+    // Validate a complete read before exposing any call. A non-final
+    // fragment or an error replays the original input through push().
+    #[inline]
     pub(crate) fn incoming<'a>(&mut self, chunk: &'a [u8]) -> Result<IncomingCalls<'a>, XdrError> {
-        if let Some(calls) = self.single_calls(chunk) {
-            return Ok(calls);
+        if self.fragment_count == 0 && self.assembled == 0 {
+            if self.buffer.is_empty() {
+                if let Some((remaining, tail)) = self.validated_calls(chunk) {
+                    if !tail.is_empty() {
+                        self.buffer.extend_from_slice(tail);
+                    }
+                    return Ok(IncomingCalls::Complete {
+                        first: None,
+                        remaining,
+                    });
+                }
+            } else if let Some(calls) = self.split_calls(chunk) {
+                return Ok(calls);
+            }
         }
         self.push(chunk)
             .map(|calls| IncomingCalls::Reassembled(calls.into_iter()))
     }
 
-    // Validate every record marker before dispatch. Only commit the trailing
-    // partial record after the whole read is known to be valid. A non-final
-    // fragment or an error replays the original input through push(), which
-    // also owns fragment accounting and error offsets.
-    fn single_calls<'a>(&mut self, mut chunk: &'a [u8]) -> Option<IncomingCalls<'a>> {
-        if self.fragment_count != 0 || self.assembled != 0 {
+    // Keep the optional first record and its copies out of the common
+    // complete-read path. Reconstruct only the first split call here.
+    #[inline(never)]
+    fn split_calls<'a>(&mut self, chunk: &'a [u8]) -> Option<IncomingCalls<'a>> {
+        // The marker is four bytes. Match the cached prefix and the read
+        // directly, including when the whole marker was already buffered.
+        let (marker, cached, payload) = match (self.buffer.as_slice(), chunk) {
+            ([a, b, c, d, cached @ ..], payload) => ([*a, *b, *c, *d], cached, payload),
+            ([a], [b, c, d, payload @ ..])
+            | ([a, b], [c, d, payload @ ..])
+            | ([a, b, c], [d, payload @ ..]) => ([*a, *b, *c, *d], &[][..], payload),
+            _ => return None,
+        };
+        let size = self.call_length(marker)?;
+        if size > SPLIT_CALL_BYTES {
             return None;
         }
-        let first = if self.buffer.is_empty() {
-            None
-        } else {
-            // A TCP read can end in either the marker or its payload. Only
-            // join the split call here if it fits inline and completes now.
-            let mark_bytes = self.buffer.len().min(4);
-            let mut marker = [0; 4];
-            marker[..mark_bytes].copy_from_slice(&self.buffer[..mark_bytes]);
-            let (prefix, payload) = chunk.split_at_checked(4 - mark_bytes)?;
-            marker[mark_bytes..].copy_from_slice(prefix);
-            let size = self.call_length(marker)?;
-            if size > INLINE_CALL_BYTES {
-                return None;
-            }
-            let cached = &self.buffer[mark_bytes..];
-            let (suffix, rest) = payload.split_at_checked(size.checked_sub(cached.len())?)?;
+        let (suffix, rest) = payload.split_at_checked(size.checked_sub(cached.len())?)?;
+        let (remaining, tail) = self.validated_calls(rest)?;
+        let first = if size <= INLINE_CALL_BYTES {
             let mut bytes = [0; INLINE_CALL_BYTES];
             bytes[..cached.len()].copy_from_slice(cached);
             bytes[cached.len()..size].copy_from_slice(suffix);
-            chunk = rest;
-            Some(CallRecord::Inline {
+            CallRecord::Inline {
                 bytes,
                 len: size as u8,
-            })
+            }
+        } else if cached.is_empty() {
+            CallRecord::Borrowed(suffix)
+        } else {
+            let mut bytes = Vec::with_capacity(size);
+            bytes.extend_from_slice(cached);
+            bytes.extend_from_slice(suffix);
+            CallRecord::Owned(bytes)
         };
+        self.buffer.clear();
+        if !tail.is_empty() {
+            self.buffer.extend_from_slice(tail);
+        }
+        Some(IncomingCalls::Complete {
+            first: Some(first),
+            remaining,
+        })
+    }
+
+    // Inspect all complete marks before publishing records or changing the
+    // saved prefix. A fragment or invalid length falls back to push().
+    #[inline]
+    fn validated_calls<'a>(&self, chunk: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
         let mut tail = chunk;
         while let Some((&marker, payload)) = tail.split_first_chunk::<4>() {
             let size = self.call_length(marker)?;
@@ -581,9 +615,7 @@ impl RecordAssembler {
             tail = rest;
         }
         let remaining = &chunk[..chunk.len() - tail.len()];
-        self.buffer.clear();
-        self.buffer.extend_from_slice(tail);
-        Some(IncomingCalls::Complete { first, remaining })
+        Some((remaining, tail))
     }
 
     fn call_length(&self, marker: [u8; 4]) -> Option<usize> {
@@ -914,6 +946,135 @@ mod tests {
             assert_eq!(&*complete, &second);
             assert!(calls.is_empty());
             assert_eq!(assembler.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn wider_split_borrows_the_following_batch_and_keeps_the_tail() {
+        for size in [INLINE_CALL_BYTES + 1, 128, SPLIT_CALL_BYTES] {
+            let first = vec![5; size];
+            let mut stream = frame_record(&first).unwrap();
+            let end = stream.len();
+            for n in [64, 76, 128] {
+                stream.extend(frame_record(&vec![6; n]).unwrap());
+            }
+            let final_call = frame_record(b"xyz").unwrap();
+            stream.extend_from_slice(&final_call[..5]);
+            for cut in 1..end {
+                let mut asm = RecordAssembler::new(SPLIT_CALL_BYTES);
+                assert!(asm.incoming(&stream[..cut]).unwrap().is_empty());
+                let mut calls = asm.incoming(&stream[cut..]).unwrap();
+                let joined = calls.next().unwrap();
+                if cut <= 4 {
+                    assert!(matches!(joined, CallRecord::Borrowed(_)));
+                    assert!(std::ptr::eq(&*joined, &stream[4..end]));
+                } else {
+                    assert!(matches!(joined, CallRecord::Owned(_)));
+                }
+                let worker = joined.into_worker();
+                assert_eq!(&*worker, first.as_slice());
+                let mut pos = end;
+                for n in [64, 76, 128] {
+                    let call = calls.next().unwrap();
+                    assert!(matches!(call, CallRecord::Borrowed(_)));
+                    pos += 4;
+                    assert!(std::ptr::eq(&*call, &stream[pos..pos + n]));
+                    pos += n;
+                }
+                assert!(calls.is_empty());
+                assert_eq!(asm.pending(), 5);
+                let tail = asm.incoming(&final_call[5..]).unwrap().next().unwrap();
+                assert_eq!(&*tail, b"xyz");
+                assert_eq!(asm.pending(), 0);
+                assert_eq!(&*worker, first.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn wider_split_retains_fragment_and_bad_tail_semantics() {
+        let first = frame_record(&[3; 128]).unwrap();
+        for cut in [1, 4, 5, 119] {
+            for bad in [false, true] {
+                let mut rest = first[cut..].to_vec();
+                rest.extend(frame_record(b"valid").unwrap());
+                if bad {
+                    rest.extend_from_slice(&record_mark(129).unwrap());
+                } else {
+                    rest.extend(frame_fragments(b"split", 2).unwrap());
+                }
+                let mut fast = RecordAssembler::new(128);
+                let mut original = fast.clone();
+                assert!(fast.incoming(&first[..cut]).unwrap().is_empty());
+                assert!(original.push(&first[..cut]).unwrap().is_empty());
+                let calls = fast
+                    .incoming(&rest)
+                    .map(|calls| calls.map(|c| c.to_vec()).collect::<Vec<_>>());
+                assert_eq!(calls, original.push(&rest));
+                assert_eq!(fast.pending(), original.pending());
+            }
+        }
+    }
+
+    #[test]
+    fn split_boundaries_retain_bytes_across_three_reads_and_worker_handoff() {
+        for size in [95, 96, 97, 511, 512, 513, 65_536, 65_537] {
+            let first: Vec<u8> = (0..size).map(|i| i as u8).collect();
+            let mut wire = frame_record(&first).unwrap();
+            wire.extend(frame_record(&[7; 64]).unwrap());
+            let tail = wire.len();
+            wire.extend(frame_record(&[8; 128]).unwrap());
+            for (a, b) in [(1, 4), (3, 5), (4, 4 + size / 2), (1, size + 3)] {
+                let mut fast = RecordAssembler::new(size.max(128));
+                let mut reference = fast.clone();
+                let mut records = Vec::new();
+                let mut start = 0;
+                for end in [a, b, tail + 3, tail + 5, wire.len()] {
+                    let part = &wire[start..end];
+                    let expected = reference.push(part).unwrap();
+                    let mut calls = fast.incoming(part).unwrap();
+                    for value in expected {
+                        let record = calls.next().unwrap();
+                        assert_eq!(&*record, &value, "size {size}, cuts {a},{b}");
+                        if records.is_empty() {
+                            match size {
+                                0..=96 => assert!(matches!(&record, CallRecord::Inline { .. })),
+                                97..=512 if b == 4 => {
+                                    assert!(matches!(&record, CallRecord::Borrowed(_)))
+                                }
+                                _ => assert!(matches!(&record, CallRecord::Owned(_))),
+                            }
+                        }
+                        records.push(record.into_worker());
+                    }
+                    assert!(calls.next().is_none());
+                    assert_eq!(fast.pending(), reference.pending());
+                    start = end;
+                }
+                assert_eq!(fast.pending(), 0);
+                drop(fast);
+                assert_eq!(records.len(), 3);
+                assert_eq!(&*records[0], first.as_slice());
+                assert_eq!(&*records[1], &[7; 64]);
+                assert_eq!(&*records[2], &[8; 128]);
+            }
+        }
+    }
+
+    #[test]
+    fn split_first_mark_still_honours_the_configured_limit() {
+        for size in [96, 97, 128, 512, 513, 65_537] {
+            let marker = record_mark(size).unwrap();
+            for cut in 1..4 {
+                let mut fast = RecordAssembler::new(size - 1);
+                let mut reference = fast.clone();
+                assert!(fast.incoming(&marker[..cut]).unwrap().is_empty());
+                assert!(reference.push(&marker[..cut]).unwrap().is_empty());
+                let expected = reference.push(&marker[cut..]).unwrap_err();
+                let error = fast.incoming(&marker[cut..]).err().expect("over limit");
+                assert_eq!(error, expected);
+                assert_eq!(fast.pending(), reference.pending());
+            }
         }
     }
 
