@@ -2032,20 +2032,26 @@ impl FileHandle for MemoryHandle {
         position: u64,
         limit: usize,
     ) -> Option<(mount_rs_core::ReadRange, Stats)> {
+        // A nonempty range retains the entire Vec, including every byte
+        // before its start. Skip the slot and name lookup if that prefix
+        // alone exceeds the slack. The capacity check still covers the
+        // suffix and spare allocation after a truncate.
+        const SLACK: usize = 128;
+        if position > SLACK as u64 || limit == 0 {
+            return None;
+        }
         let published = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
         let view = published.as_ref()?;
         if !self.flags.read || !self.open_view(view) || !view.matches(path, false) {
             return None;
         }
         let data = view.data.as_ref()?;
-        let start = usize::try_from(position)
-            .unwrap_or(usize::MAX)
-            .min(data.len());
-        let len = limit.min(data.len() - start);
+        let start = position as usize;
+        let len = limit.min(data.len().saturating_sub(start));
         let retained = data.bytes.capacity();
         // A queued partial read should not pin an entire large or formerly
         // large file. Decline before updating atime so fallback reads once.
-        if len == 0 || retained > len.saturating_add(128) {
+        if len == 0 || retained > len.saturating_add(SLACK) {
             return None;
         }
         let range = mount_rs_core::ReadRange::from_shared(data.clone(), start, len, retained)?;

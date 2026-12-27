@@ -1662,6 +1662,38 @@ fn range_view_late_visitor_cannot_undo_a_snapshot_or_an_explicit_alias_time() {
 }
 
 #[test]
+fn declining_a_moving_range_preserves_the_read_into_observation() {
+    for length in [8192, 128 * 1024] {
+        let fs = MemoryFs::empty();
+        let mut data = vec![1; length];
+        data[4096..8192].fill(7);
+        run(fs.write_file_owned("/data", data)).unwrap();
+        let handle = run(fs.open("/data", "r", 0)).unwrap();
+        run(fs.utimes("/data", -33, 17)).unwrap();
+        let before = run(fs.lstat("/data")).unwrap();
+
+        for (offset, count) in [(4096, 4096), (129, usize::MAX), (u64::MAX, 1), (0, 0)] {
+            assert!(
+                handle
+                    .try_read_range_at_with_stat("/data", offset, count)
+                    .is_none()
+            );
+        }
+        assert_eq!(handle.try_live_stat("/data"), Some(before.clone()));
+
+        let mut out = [0; 4096];
+        let (n, observed) = handle
+            .try_read_into_at_with_stat("/data", 4096, &mut out)
+            .unwrap();
+        assert_eq!(n, out.len());
+        assert_eq!(out, [7; 4096]);
+        assert_eq!(observed.ino, before.ino);
+        assert_ne!(observed.atime_ms, before.atime_ms);
+        assert_eq!(handle.try_live_stat("/data"), Some(observed));
+    }
+}
+
+#[test]
 fn range_view_retention_boundary_and_last_queued_owner_release() {
     let fs = MemoryFs::empty();
     run(fs.write_file_owned("/data", vec![7; 4096])).unwrap();
