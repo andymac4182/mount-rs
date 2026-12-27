@@ -1,5 +1,7 @@
 //! NFSv3/MOUNTv3 XDR structures from RFC 1813.
 
+use std::cell::Cell;
+
 use mount_rs_core::{ErrorCode, Stats};
 
 use crate::constants::*;
@@ -162,20 +164,37 @@ pub fn read_spec_data(reader: &mut XdrReader<'_>) -> Result<SpecData3, XdrError>
     })
 }
 
+// Fixed-width words let the regular writer and the reserved READ prefix
+// share a single wire layout. XDR puts the high word of a hyper first.
+fn fattr_words(attr: &Fattr3) -> [[u8; 4]; FATTR3_SIZE / 4] {
+    [
+        attr.r#type,
+        attr.mode,
+        attr.nlink,
+        attr.uid,
+        attr.gid,
+        (attr.size >> 32) as u32,
+        attr.size as u32,
+        (attr.used >> 32) as u32,
+        attr.used as u32,
+        attr.rdev.major,
+        attr.rdev.minor,
+        (attr.fsid >> 32) as u32,
+        attr.fsid as u32,
+        (attr.fileid >> 32) as u32,
+        attr.fileid as u32,
+        attr.atime.seconds,
+        attr.atime.nseconds,
+        attr.mtime.seconds,
+        attr.mtime.nseconds,
+        attr.ctime.seconds,
+        attr.ctime.nseconds,
+    ]
+    .map(u32::to_be_bytes)
+}
+
 pub fn write_fattr(writer: &mut XdrWriter, attr: &Fattr3) {
-    writer.u32(attr.r#type);
-    writer.u32(attr.mode);
-    writer.u32(attr.nlink);
-    writer.u32(attr.uid);
-    writer.u32(attr.gid);
-    writer.u64(attr.size);
-    writer.u64(attr.used);
-    write_spec_data(writer, attr.rdev);
-    writer.u64(attr.fsid);
-    writer.u64(attr.fileid);
-    write_time(writer, attr.atime);
-    write_time(writer, attr.mtime);
-    write_time(writer, attr.ctime);
+    writer.raw(fattr_words(attr).as_flattened());
 }
 
 pub fn read_fattr(reader: &mut XdrReader<'_>) -> Result<Fattr3, XdrError> {
@@ -447,6 +466,239 @@ pub fn read_create_res(reader: &mut XdrReader<'_>) -> Result<CreateRes, XdrError
     })
 }
 
+// A successful GETATTR is fixed-size. Keep this response in the writer
+// entry rather than allocating a second object for each metadata lookup.
+// A READ may instead retain an immutable range alongside its fixed header.
+// A queued reply exclusively owns both parts until the writer releases it.
+const GETATTR_REPLY_SIZE: usize = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 4 + FATTR3_SIZE;
+
+// Recycle one 64-page ready group per executing thread. An idle thread
+// retains only the pages it has actually released. This does not reserve
+// slots or increase the limit on live replies from any connection.
+const READ_PAGE: usize = 4096;
+const PAGE_FRAME: usize = 4 + ReadReply::DATA + READ_PAGE;
+const FRAME_SLOTS: usize = 64;
+// Cap the free buffers plus slot metadata even if the reply format changes.
+const _: () = assert!(FRAME_SLOTS * PAGE_FRAME + std::mem::size_of::<FreeFrames>() <= 272 * 1024);
+// Fit inside the existing shared variant on 32- and 64-bit targets.
+const SHORT_MAX: usize = 4 * std::mem::size_of::<usize>();
+const SHORT_FRAME: usize = 4 + ReadReply::DATA + SHORT_MAX;
+const _: () = assert!(SHORT_FRAME <= u8::MAX as usize);
+
+struct FreeFrames {
+    len: Cell<usize>,
+    slots: [Cell<Vec<u8>>; FRAME_SLOTS],
+}
+
+thread_local! {
+    static READ_FRAMES: FreeFrames = const { FreeFrames {
+        len: Cell::new(0),
+        slots: [const { Cell::new(Vec::new()) }; FRAME_SLOTS],
+    } };
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadFrame(Vec<u8>);
+
+impl ReadFrame {
+    fn take() -> Self {
+        let bytes = READ_FRAMES
+            .try_with(|pool| {
+                let last = pool.len.get().checked_sub(1)?;
+                pool.len.set(last);
+                Some(pool.slots[last].take())
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Vec::with_capacity(PAGE_FRAME));
+        Self(bytes)
+    }
+
+    pub(crate) fn for_read(count: usize) -> Option<Self> {
+        if count != READ_PAGE {
+            return None;
+        }
+        let mut frame = Self::take();
+        // Reused pages already contain initialized bytes. A cold page
+        // must be initialized once before lending its slice to a driver.
+        frame.0.resize(PAGE_FRAME, 0);
+        Some(frame)
+    }
+
+    pub(crate) fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.0[4 + ReadReply::DATA..]
+    }
+
+    pub(crate) fn finish(mut self, xid: u32, len: usize, attr: &Fattr3, eof: bool) -> ReplyBytes {
+        if len != READ_PAGE {
+            // Return the page to the pool immediately. Never send old bytes
+            // or retain a full page for a tiny reply or an EOF observation.
+            return ReplyBytes::read_slice(xid, &self.payload_mut()[..len], attr, eof);
+        }
+        ReadReply::write_prefix(
+            &mut self.0[4..4 + ReadReply::DATA],
+            xid,
+            len,
+            Some(attr),
+            eof,
+        );
+        ReplyBytes::Page(self)
+    }
+}
+
+impl Drop for ReadFrame {
+    fn drop(&mut self) {
+        if self.0.capacity() != PAGE_FRAME {
+            return;
+        }
+        // An async task may finish on a different worker. Recycle there,
+        // with ordinary deallocation on overflow or thread teardown.
+        let _ = READ_FRAMES.try_with(|pool| {
+            let next = pool.len.get();
+            if let Some(slot) = pool.slots.get(next) {
+                slot.set(std::mem::take(&mut self.0));
+                pool.len.set(next + 1);
+            }
+        });
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReplyBytes {
+    // The writer fills the first four bytes with the record marker.
+    Inline([u8; 4 + GETATTR_REPLY_SIZE]),
+    Heap(Vec<u8>),
+    Page(ReadFrame),
+    Short {
+        frame: [u8; SHORT_FRAME],
+        wire_len: u8,
+    },
+    Shared {
+        header: [u8; 4 + ReadReply::DATA],
+        data: mount_rs_core::ReadRange,
+    },
+}
+
+impl ReplyBytes {
+    pub(crate) fn getattr(xid: u32, attr: &Fattr3) -> Self {
+        let mut frame = [0; 4 + GETATTR_REPLY_SIZE];
+        let bytes = &mut frame[4..];
+        let prefix = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE;
+        bytes[..prefix].copy_from_slice(crate::rpc::accepted_header(xid).as_flattened());
+        bytes[prefix..prefix + 4].copy_from_slice(&NFS3_OK.to_be_bytes());
+        bytes[prefix + 4..].copy_from_slice(fattr_words(attr).as_flattened());
+        Self::Inline(frame)
+    }
+
+    // EOF and tiny page tails can live in the existing queue slot. The
+    // wire length excludes unused storage, and padding starts zeroed.
+    fn short_read(xid: u32, data: &[u8], attr: &Fattr3, eof: bool) -> Self {
+        let mut frame = [0; SHORT_FRAME];
+        let start = 4 + ReadReply::DATA;
+        ReadReply::write_prefix(&mut frame[4..start], xid, data.len(), Some(attr), eof);
+        frame[start..start + data.len()].copy_from_slice(data);
+        let wire_len = (start + xdr_align(data.len())) as u8;
+        Self::Short { frame, wire_len }
+    }
+
+    // A borrowed page cannot outlive the visitor. Copy it once directly
+    // into the final frame. Short reads use their exact length instead.
+    pub(crate) fn read_slice(xid: u32, data: &[u8], attr: &Fattr3, eof: bool) -> Self {
+        if data.len() != READ_PAGE {
+            if data.len() <= SHORT_MAX {
+                return Self::short_read(xid, data, attr, eof);
+            }
+            return Self::Heap(ReadReply::from_slice(xid, data, attr, eof));
+        }
+        let mut frame = ReadFrame::take();
+        frame.0.resize(4 + ReadReply::DATA, 0);
+        ReadReply::write_prefix(&mut frame.0[4..], xid, data.len(), Some(attr), eof);
+        frame.0.extend_from_slice(data);
+        Self::Page(frame)
+    }
+
+    // A paused writer must not retain a large file through a small read.
+    // If the observed payload needs XDR padding or its backing allocation
+    // exceeds this bound, copy that observation once and drop its owner.
+    pub(crate) fn read_range(
+        xid: u32,
+        attr: &Fattr3,
+        eof: bool,
+        data: mount_rs_core::ReadRange,
+    ) -> Self {
+        let len = data.len();
+        if !len.is_multiple_of(4) || data.retained_bytes() > len.saturating_add(ReadReply::DATA) {
+            return Self::read_slice(xid, data.as_ref(), attr, eof);
+        }
+        let mut header = [0; 4 + ReadReply::DATA];
+        ReadReply::write_prefix(&mut header[4..], xid, len, Some(attr), eof);
+        Self::Shared { header, data }
+    }
+
+    pub(crate) fn parts(&self) -> (&[u8], &[u8]) {
+        match self {
+            Self::Inline(bytes) => (&bytes[4..], &[]),
+            Self::Heap(bytes) => (bytes, &[]),
+            Self::Page(frame) => (&frame.0[4..], &[]),
+            Self::Short { frame, wire_len } => (&frame[4..usize::from(*wire_len)], &[]),
+            Self::Shared { header, data } => (&header[4..], data.as_ref()),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline(_) => GETATTR_REPLY_SIZE,
+            Self::Heap(bytes) => bytes.len(),
+            Self::Page(_) => PAGE_FRAME - 4,
+            Self::Short { wire_len, .. } => usize::from(*wire_len) - 4,
+            Self::Shared { data, .. } => ReadReply::DATA + data.len(),
+        }
+    }
+
+    // Commit the marker only after the ordinary RPC length check. Heap
+    // replies have no prefix space and keep the marker in the queue entry.
+    pub(crate) fn prepare_vectored(&mut self) -> Result<[u8; 4], XdrError> {
+        let mark = crate::rpc::record_mark(self.len())?;
+        match self {
+            Self::Inline(bytes) => bytes[..4].copy_from_slice(&mark),
+            Self::Shared { header, .. } => header[..4].copy_from_slice(&mark),
+            Self::Page(frame) => frame.0[..4].copy_from_slice(&mark),
+            Self::Short { frame, .. } => frame[..4].copy_from_slice(&mark),
+            Self::Heap(_) => {}
+        }
+        Ok(mark)
+    }
+
+    pub(crate) fn vectored_parts<'a>(&'a self, mark: &'a [u8; 4]) -> (&'a [u8], &'a [u8]) {
+        match self {
+            Self::Inline(bytes) => (bytes, &[]),
+            Self::Heap(bytes) => (mark, bytes),
+            Self::Page(frame) => (&frame.0, &[]),
+            Self::Short { frame, wire_len } => (&frame[..usize::from(*wire_len)], &[]),
+            Self::Shared { header, data } => (header, data.as_ref()),
+        }
+    }
+
+    // Scalar transports need a contiguous frame. Build it directly,
+    // avoiding a temporary unframed copy of a retained range.
+    pub(crate) fn framed(&self) -> Result<Vec<u8>, XdrError> {
+        let (head, tail) = self.parts();
+        let length = head.len() + tail.len();
+        let mark = crate::rpc::record_mark(length)?;
+        let mut bytes = Vec::with_capacity(4 + length);
+        bytes.extend_from_slice(&mark);
+        bytes.extend_from_slice(head);
+        bytes.extend_from_slice(tail);
+        Ok(bytes)
+    }
+}
+
+impl From<Vec<u8>> for ReplyBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Heap(bytes)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Getattr3res {
     pub status: u32,
@@ -632,12 +884,129 @@ pub fn write_read_args(writer: &mut XdrWriter, args: &Read3args) {
     writer.u32(args.count);
 }
 
+pub(crate) fn read_read_args_ref<'a>(
+    reader: &mut XdrReader<'a>,
+) -> Result<(&'a [u8], u64, u32), XdrError> {
+    Ok((
+        reader.var_opaque_ref(NFS3_FHSIZE, "nfs_fh3")?,
+        reader.u64("offset3")?,
+        reader.u32("count3")?,
+    ))
+}
+
 pub fn read_read_args(reader: &mut XdrReader<'_>) -> Result<Read3args, XdrError> {
+    let (file, offset, count) = read_read_args_ref(reader)?;
     Ok(Read3args {
-        file: reader.var_opaque(NFS3_FHSIZE, "nfs_fh3")?,
-        offset: reader.u64("offset3")?,
-        count: reader.u32("count3")?,
+        file: file.to_vec(),
+        offset,
+        count,
     })
+}
+
+/// Unframed accepted RPC record. The metadata is known only after the
+/// backend has filled the payload, so reserve the longest legal prefix.
+pub(crate) struct ReadReply {
+    bytes: Vec<u8>,
+    count: usize,
+}
+
+impl ReadReply {
+    // RPC + status + post-op presence + attributes + count + eof + opaque length.
+    const DATA: usize = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 5 * 4 + FATTR3_SIZE;
+
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            bytes: vec![0; Self::DATA + xdr_align(count)],
+            count,
+        }
+    }
+
+    // An immutable observation gives us the exact length before allocating.
+    // Encode the response once, including for short reads and EOF.
+    pub(crate) fn from_slice(xid: u32, data: &[u8], attributes: &Fattr3, eof: bool) -> Vec<u8> {
+        let size = Self::DATA + xdr_align(data.len());
+        let mut bytes = Vec::with_capacity(size);
+        bytes.resize(Self::DATA, 0);
+        Self::write_prefix(&mut bytes, xid, data.len(), Some(attributes), eof);
+        bytes.extend_from_slice(data);
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    pub(crate) fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes[Self::DATA..Self::DATA + self.count]
+    }
+
+    fn write_prefix(
+        bytes: &mut [u8],
+        xid: u32,
+        len: usize,
+        attributes: Option<&Fattr3>,
+        eof: bool,
+    ) {
+        let data = bytes.len();
+        if let Some(attr) = attributes {
+            let start = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 8;
+            bytes[start..start + FATTR3_SIZE].copy_from_slice(fattr_words(attr).as_flattened());
+        }
+        let prefix = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE;
+        bytes[..prefix].copy_from_slice(crate::rpc::accepted_header(xid).as_flattened());
+        bytes[prefix..prefix + 8].copy_from_slice(
+            [NFS3_OK, u32::from(attributes.is_some())]
+                .map(u32::to_be_bytes)
+                .as_flattened(),
+        );
+        bytes[data - 12..data].copy_from_slice(
+            [len as u32, u32::from(eof), len as u32]
+                .map(u32::to_be_bytes)
+                .as_flattened(),
+        );
+    }
+
+    pub(crate) fn finish(
+        mut self,
+        xid: u32,
+        len: usize,
+        attributes: Option<&Fattr3>,
+        eof: bool,
+    ) -> Vec<u8> {
+        let len = len.min(self.count);
+        let data = if attributes.is_some() {
+            Self::DATA
+        } else {
+            // Absent post-op attributes shorten the prefix by exactly fattr3.
+            let start = Self::DATA - FATTR3_SIZE;
+            self.bytes.copy_within(Self::DATA..Self::DATA + len, start);
+            start
+        };
+        Self::write_prefix(&mut self.bytes[..data], xid, len, attributes, eof);
+        self.bytes.truncate(data + xdr_align(len));
+        // A short backend read may have modified bytes after the reported length.
+        self.bytes[data + len..].fill(0);
+        // A queued EOF or short read must not pin a large requested allocation.
+        if self.bytes.capacity() - self.bytes.len() >= 4096
+            && self.bytes.len() < self.bytes.capacity() / 2
+        {
+            self.bytes.shrink_to_fit();
+        }
+        self.bytes
+    }
+
+    pub(crate) fn failure(xid: u32, status: u32, attributes: Option<Fattr3>) -> Vec<u8> {
+        let mut writer = XdrWriter::with_capacity(Self::DATA - 12);
+        crate::rpc::write_accepted_reply_header(&mut writer, xid);
+        write_read_res(
+            &mut writer,
+            &Read3res {
+                status,
+                attributes,
+                count: 0,
+                eof: false,
+                data: Vec::new(),
+            },
+        );
+        writer.into_bytes()
+    }
 }
 
 pub fn write_read_res(writer: &mut XdrWriter, res: &Read3res) {
@@ -1491,6 +1860,8 @@ mod tests {
             birthtime_ms: 1_700_000_000_000,
         }
     }
+
+    mod replies;
 
     #[test]
     fn fattr_has_type_separate_from_permission_mode() {

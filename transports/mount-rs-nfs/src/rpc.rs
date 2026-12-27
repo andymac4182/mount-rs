@@ -144,10 +144,14 @@ pub(crate) fn checked_credentials_of(credential: &OpaqueAuth) -> Result<RpcCrede
     }
 }
 
-fn read_auth(reader: &mut XdrReader<'_>, what: &str) -> Result<OpaqueAuth, XdrError> {
+fn read_auth(
+    reader: &mut XdrReader<'_>,
+    flavor_label: &'static str,
+    body_label: &'static str,
+) -> Result<OpaqueAuth, XdrError> {
     Ok(OpaqueAuth {
-        flavor: reader.u32(&format!("{what} flavor"))?,
-        body: reader.var_opaque(RPC_MAX_AUTH_BYTES, &format!("{what} body"))?,
+        flavor: reader.u32(flavor_label)?,
+        body: reader.var_opaque(RPC_MAX_AUTH_BYTES, body_label)?,
     })
 }
 
@@ -183,8 +187,8 @@ pub fn decode_call(bytes: &[u8]) -> Result<(RpcCall, XdrReader<'_>), XdrError> {
         program: reader.u32("prog")?,
         version: reader.u32("vers")?,
         procedure: reader.u32("proc")?,
-        cred: read_auth(&mut reader, "cred")?,
-        verifier: read_auth(&mut reader, "verf")?,
+        cred: read_auth(&mut reader, "cred flavor", "cred body")?,
+        verifier: read_auth(&mut reader, "verf flavor", "verf body")?,
     };
     Ok((call, reader))
 }
@@ -247,7 +251,11 @@ pub fn decode_reply(bytes: &[u8]) -> Result<(RpcReply, XdrReader<'_>), XdrError>
     };
     match reply_stat {
         MSG_ACCEPTED => {
-            reply.verifier = Some(read_auth(&mut reader, "reply verf")?);
+            reply.verifier = Some(read_auth(
+                &mut reader,
+                "reply verf flavor",
+                "reply verf body",
+            )?);
             let accept_stat = reader.u32("accept_stat")?;
             reply.accept_stat = Some(accept_stat);
             if accept_stat == RPC_PROG_MISMATCH {
@@ -274,13 +282,13 @@ pub fn decode_reply(bytes: &[u8]) -> Result<(RpcReply, XdrReader<'_>), XdrError>
 
 pub const ACCEPTED_REPLY_HEADER_SIZE: usize = 24;
 
+/// A successful RPC reply always has an empty verifier.
+pub(crate) fn accepted_header(xid: u32) -> [[u8; 4]; ACCEPTED_REPLY_HEADER_SIZE / 4] {
+    [xid, RPC_REPLY, MSG_ACCEPTED, AUTH_NONE, 0, RPC_SUCCESS].map(u32::to_be_bytes)
+}
+
 pub fn write_accepted_reply_header(writer: &mut XdrWriter, xid: u32) {
-    let null = auth_null();
-    writer.u32(xid);
-    writer.u32(RPC_REPLY);
-    writer.u32(MSG_ACCEPTED);
-    write_auth(writer, &null);
-    writer.u32(RPC_SUCCESS);
+    writer.raw(accepted_header(xid).as_flattened());
 }
 
 pub fn encode_accepted_reply(xid: u32, results: &[u8]) -> Vec<u8> {
@@ -397,6 +405,76 @@ pub struct RecordAssembler {
     max_fragments: usize,
 }
 
+// A worker can outlive the read that supplied its call. Keep ordinary
+// metadata and READ requests in its future without pinning a socket buffer.
+const INLINE_CALL_BYTES: usize = 96;
+
+pub(crate) enum CallRecord {
+    Inline {
+        bytes: [u8; INLINE_CALL_BYTES],
+        len: u8,
+    },
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for CallRecord {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+pub(crate) enum IncomingCalls<'a> {
+    Complete {
+        first: Option<CallRecord>,
+        remaining: &'a [u8],
+    },
+    Reassembled(std::vec::IntoIter<Vec<u8>>),
+}
+
+impl IncomingCalls<'_> {
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Complete { first, remaining } => first.is_none() && remaining.is_empty(),
+            Self::Reassembled(calls) => calls.len() == 0,
+        }
+    }
+}
+
+impl Iterator for IncomingCalls<'_> {
+    type Item = CallRecord;
+
+    fn next(&mut self) -> Option<CallRecord> {
+        let remaining = match self {
+            Self::Reassembled(calls) => return calls.next().map(CallRecord::Owned),
+            Self::Complete { first, remaining } => {
+                if let Some(call) = first.take() {
+                    return Some(call);
+                }
+                remaining
+            }
+        };
+        // Every mark and length was checked before exposing the first call.
+        let (mark, payload) = remaining.split_first_chunk::<4>()?;
+        let length = (u32::from_be_bytes(*mark) & RM_LENGTH_MASK) as usize;
+        let (call, tail) = payload.split_at(length);
+        *remaining = tail;
+        if length > INLINE_CALL_BYTES {
+            return Some(CallRecord::Owned(call.to_vec()));
+        }
+        let mut bytes = [0; INLINE_CALL_BYTES];
+        bytes[..length].copy_from_slice(call);
+        Some(CallRecord::Inline {
+            bytes,
+            len: length as u8,
+        })
+    }
+}
+
 impl Default for RecordAssembler {
     fn default() -> Self {
         Self::new(DEFAULT_RECORD_LIMIT)
@@ -433,7 +511,66 @@ impl RecordAssembler {
         } else {
             self.buffer.as_slice()
         };
-        let mark = u32::from_be_bytes(prefix.get(..4)?.try_into().ok()?);
+        self.call_length(*prefix.first_chunk()?)
+    }
+
+    pub(crate) fn incoming<'a>(&mut self, chunk: &'a [u8]) -> Result<IncomingCalls<'a>, XdrError> {
+        if let Some(calls) = self.single_calls(chunk) {
+            return Ok(calls);
+        }
+        self.push(chunk)
+            .map(|calls| IncomingCalls::Reassembled(calls.into_iter()))
+    }
+
+    // Validate every record marker before dispatch. Only commit the trailing
+    // partial record after the whole read is known to be valid. A non-final
+    // fragment or an error replays the original input through push(), which
+    // also owns fragment accounting and error offsets.
+    fn single_calls<'a>(&mut self, mut chunk: &'a [u8]) -> Option<IncomingCalls<'a>> {
+        if self.fragment_count != 0 || self.assembled != 0 {
+            return None;
+        }
+        let first = if self.buffer.is_empty() {
+            None
+        } else {
+            // A TCP read can end in either the marker or its payload. Only
+            // join the split call here if it fits inline and completes now.
+            let mark_bytes = self.buffer.len().min(4);
+            let mut marker = [0; 4];
+            marker[..mark_bytes].copy_from_slice(&self.buffer[..mark_bytes]);
+            let (prefix, payload) = chunk.split_at_checked(4 - mark_bytes)?;
+            marker[mark_bytes..].copy_from_slice(prefix);
+            let size = self.call_length(marker)?;
+            if size > INLINE_CALL_BYTES {
+                return None;
+            }
+            let cached = &self.buffer[mark_bytes..];
+            let (suffix, rest) = payload.split_at_checked(size.checked_sub(cached.len())?)?;
+            let mut bytes = [0; INLINE_CALL_BYTES];
+            bytes[..cached.len()].copy_from_slice(cached);
+            bytes[cached.len()..size].copy_from_slice(suffix);
+            chunk = rest;
+            Some(CallRecord::Inline {
+                bytes,
+                len: size as u8,
+            })
+        };
+        let mut tail = chunk;
+        while let Some((&marker, payload)) = tail.split_first_chunk::<4>() {
+            let size = self.call_length(marker)?;
+            let Some(rest) = payload.get(size..) else {
+                break;
+            };
+            tail = rest;
+        }
+        let remaining = &chunk[..chunk.len() - tail.len()];
+        self.buffer.clear();
+        self.buffer.extend_from_slice(tail);
+        Some(IncomingCalls::Complete { first, remaining })
+    }
+
+    fn call_length(&self, marker: [u8; 4]) -> Option<usize> {
+        let mark = u32::from_be_bytes(marker);
         let length = (mark & RM_LENGTH_MASK) as usize;
         (mark & RM_LAST_FRAGMENT != 0 && length <= self.limit).then_some(length)
     }
@@ -601,6 +738,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_split_calls_stay_inline_even_when_both_ends_are_partial() {
+        let values: [&[u8]; 4] = [&[], b"abc", &[7; INLINE_CALL_BYTES], b"payload"];
+        let stream = values
+            .iter()
+            .cycle()
+            .take(24)
+            .flat_map(|v| frame_record(v).unwrap())
+            .collect::<Vec<_>>();
+        for width in 1..=stream.len() {
+            let mut assembler = RecordAssembler::new(INLINE_CALL_BYTES);
+            let mut reference = assembler.clone();
+            for chunk in stream.chunks(width) {
+                let expected = reference.push(chunk).unwrap();
+                let mut calls = assembler.incoming(chunk).unwrap();
+                assert_eq!(calls.is_empty(), expected.is_empty());
+                for v in expected {
+                    let call = calls.next().unwrap();
+                    assert!(matches!(call, CallRecord::Inline { .. }), "width {width}");
+                    assert_eq!(&*call, v, "width {width}");
+                }
+                assert!(calls.is_empty());
+                assert!(calls.next().is_none());
+                assert_eq!(assembler.pending(), reference.pending());
+            }
+            assert_eq!(assembler.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn bad_marker_after_split_preserves_the_original_error_and_state() {
+        let mut input = frame_record(b"first").unwrap();
+        input.extend_from_slice(&frame_record(b"next").unwrap());
+        input.extend_from_slice(&record_mark(6).unwrap());
+        for cut in 0..input.len() {
+            let mut assembler = RecordAssembler::new(5);
+            let mut original = assembler.clone();
+            assert_eq!(
+                assembler.incoming(&input[..cut]).unwrap().count(),
+                original.push(&input[..cut]).unwrap().len()
+            );
+            let actual = assembler.incoming(&input[cut..]).err().unwrap();
+            let expected = original.push(&input[cut..]).unwrap_err();
+            assert_eq!(
+                (actual.offset, actual.message),
+                (expected.offset, expected.message)
+            );
+            assert_eq!(assembler.pending(), original.pending());
+        }
+    }
+
+    #[test]
+    fn incoming_calls_preserve_every_split_and_fragment() {
+        let values = [
+            vec![],
+            vec![4; 64],
+            vec![5; INLINE_CALL_BYTES],
+            vec![6; INLINE_CALL_BYTES + 1],
+        ];
+        let mut stream = Vec::new();
+        for value in &values {
+            stream.extend_from_slice(&frame_record(value).unwrap());
+        }
+        let mut fast = RecordAssembler::new(INLINE_CALL_BYTES + 1);
+        let mut records = fast.incoming(&stream).unwrap();
+        assert!(matches!(
+            records.next(),
+            Some(CallRecord::Inline { len: 0, .. })
+        ));
+        assert!(matches!(
+            records.next(),
+            Some(CallRecord::Inline { len: 64, .. })
+        ));
+        assert!(matches!(records.next(), Some(CallRecord::Inline { .. })));
+        assert!(matches!(records.next(), Some(CallRecord::Owned(_))));
+        assert!(records.next().is_none());
+        // Include a non-final empty fragment and a split payload.
+        stream.extend_from_slice(&0_u32.to_be_bytes());
+        stream.extend_from_slice(&2_u32.to_be_bytes());
+        stream.extend_from_slice(b"ab");
+        stream.extend_from_slice(&frame_record(b"c").unwrap());
+        for cut in 0..=stream.len() {
+            let mut actual = RecordAssembler::new(INLINE_CALL_BYTES + 1);
+            let mut reference = actual.clone();
+            for input in [&stream[..cut], &stream[cut..]] {
+                let got = actual
+                    .incoming(input)
+                    .unwrap()
+                    .map(|call| call.to_vec())
+                    .collect::<Vec<_>>();
+                assert_eq!(got, reference.push(input).unwrap(), "cut {cut}");
+                assert_eq!(actual.pending(), reference.pending(), "cut {cut}");
+            }
+            assert_eq!(actual.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn incoming_rejects_a_bad_tail_before_dispatch() {
+        let mut input = frame_record(b"ok").unwrap();
+        input.extend_from_slice(&record_mark(4).unwrap());
+        let mut assembler = RecordAssembler::new(3);
+        let error = assembler.incoming(&input).err().expect("over limit");
+        let original = RecordAssembler::new(3).push(&input).unwrap_err();
+        assert_eq!(error.offset, original.offset);
+        assert_eq!(error.message, original.message);
+    }
+
+    #[test]
     fn max_record_limit_accepts_an_empty_push_without_overflow() {
         let mut assembler = RecordAssembler::new(usize::MAX);
         assert!(assembler.push(&[]).unwrap().is_empty());
@@ -717,6 +962,33 @@ mod tests {
         assert_eq!(decoded.program, 100_003);
         assert_eq!(credentials_of(&decoded.cred).uid, Some(1000));
         assert_eq!(args.rest(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn rpc_header_errors_keep_their_field_labels_and_offsets() {
+        let call = encode_call(7, 100_003, 3, 0, None, None, &[]);
+        for (end, label) in [
+            (24, "cred flavor"),
+            (28, "cred body length"),
+            (32, "verf flavor"),
+            (36, "verf body length"),
+        ] {
+            let err = decode_call(&call[..end]).err().expect("truncated call");
+            assert_eq!(err.offset, end);
+            assert_eq!(
+                err.message,
+                format!("truncated {label}: need 4 bytes, 0 left")
+            );
+        }
+        let reply = encode_accepted_reply(7, &[]);
+        for (end, label) in [(12, "reply verf flavor"), (16, "reply verf body length")] {
+            let err = decode_reply(&reply[..end]).err().expect("truncated reply");
+            assert_eq!(err.offset, end);
+            assert_eq!(
+                err.message,
+                format!("truncated {label}: need 4 bytes, 0 left")
+            );
+        }
     }
 
     #[test]

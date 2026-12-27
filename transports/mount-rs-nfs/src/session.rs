@@ -23,8 +23,9 @@ use mount_rs_core::{
 
 use crate::constants::*;
 use crate::handles::{
-    DirectorySnapshot, DirectorySnapshots, FH_SIZE, FileHandleTable, FileHandleTableOptions,
-    HandleEntry, cookie_verifier, guarded_cookie_verifier, same_backend_inode, same_verifier,
+    BindSource, DirectorySnapshot, DirectorySnapshots, FH_SIZE, FileHandleTable,
+    FileHandleTableOptions, HandleEntry, ReadEntry, cookie_verifier, guarded_cookie_verifier,
+    is_path_or_below, same_backend_inode, same_verifier,
 };
 use crate::protocol::*;
 use crate::rpc::{
@@ -678,13 +679,6 @@ struct ExclusiveCreates {
     order: VecDeque<Arc<str>>,
 }
 
-/// `candidate` is `path` or lies below it. Does not allocate.
-fn is_path_or_below(candidate: &str, path: &str) -> bool {
-    candidate
-        .strip_prefix(path)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
 impl ExclusiveCreates {
     fn set(&mut self, path: &Arc<str>, record: &Arc<ExclusiveCreate>) {
         self.forget(path);
@@ -861,6 +855,11 @@ impl ProvisionalCloses {
             if !current.contains_key(&id) {
                 return Arc::clone(current);
             }
+            // The final successful close needs no table copy. Release
+            // peak capacity before the next burst of provisional opens.
+            if current.len() == 1 {
+                return Arc::default();
+            }
             let mut next = HashMap::clone(current);
             next.remove(&id);
             Arc::new(next)
@@ -875,27 +874,10 @@ struct RetainedHandles {
     /// the map it replaces. Readers load it; writers compare-and-swap.
     by_id: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
     provisional: ProvisionalCloses,
-    active: tokio::sync::watch::Sender<usize>,
+    openers: mount_rs_core::drain_gate::DrainGate,
 }
 
 impl RetainedHandles {
-    fn begin(self: &Arc<Self>) -> ActiveRetention {
-        self.active
-            .send_modify(|count| *count = count.saturating_add(1));
-        ActiveRetention {
-            retained: Arc::clone(self),
-        }
-    }
-
-    async fn await_active_zero(&self) {
-        let mut active = self.active.subscribe();
-        while *active.borrow_and_update() > 0 {
-            if active.changed().await.is_err() {
-                break;
-            }
-        }
-    }
-
     fn register_provisional(&self, handle: Arc<dyn FileHandle>) -> u64 {
         let id = self
             .provisional
@@ -1079,22 +1061,20 @@ impl RetainedHandles {
     }
 }
 
+/// What an open proved about the object prior to publication.
+enum OpenIdentity {
+    /// The descriptor itself matches, even if the name has changed.
+    Descriptor,
+    /// A fresh lookup through the wrapper matched a visible inode.
+    Path,
+    /// Only the name is available. Concurrent namespace changes are ambiguous.
+    NameOnly,
+}
+
 enum RetainOutcome {
     Inserted,
     Existing(Arc<dyn FileHandle>),
     Destroyed,
-}
-
-struct ActiveRetention {
-    retained: Arc<RetainedHandles>,
-}
-
-impl Drop for ActiveRetention {
-    fn drop(&mut self) {
-        self.retained
-            .active
-            .send_modify(|count| *count = count.saturating_sub(1));
-    }
 }
 
 impl Drop for RetainedHandles {
@@ -1267,12 +1247,11 @@ impl Nfs3Session {
             handles.trust_stable_inode_ids();
         }
         let write_verifier = handles.verifier();
-        let (active, _) = tokio::sync::watch::channel(0usize);
         let retained_handles = Arc::new(RetainedHandles {
             table: handles.clone(),
             by_id: ArcSwap::from_pointee(im::HashMap::new()),
             provisional: ProvisionalCloses::new(),
-            active,
+            openers: mount_rs_core::drain_gate::DrainGate::new(),
         });
         Self {
             driver,
@@ -1330,7 +1309,7 @@ impl Nfs3Session {
         // opener that read it as unset is already counted. Wait for each to
         // register its descriptor or provisional close before taking a
         // snapshot of work to close.
-        self.retained_handles.await_active_zero().await;
+        let _drained = self.retained_handles.openers.write().await;
         let current_runtime = tokio::runtime::Handle::try_current().ok();
         let fallback_runtime = if current_runtime.is_none() {
             tokio::runtime::Builder::new_current_thread()
@@ -1440,12 +1419,21 @@ impl Nfs3Session {
         }
         self.stats
             .record_procedure(ProcedureSlot::v3(call.program, call.procedure));
-        let mut writer = XdrWriter::with_capacity(256);
+        // READ and WRITE can block in a backend. Do not hold the path-map
+        // lock across either operation. READ builds its entire reply in
+        // the destination passed to the backend.
+        if call.program == NFS_PROGRAM && call.procedure == NFSPROC3_READ {
+            return self.read_file(args, call.xid).await;
+        }
+        let capacity = if call.program == NFS_PROGRAM && call.procedure == NFSPROC3_GETATTR {
+            crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 4 + FATTR3_SIZE
+        } else {
+            256
+        };
+        let mut writer = XdrWriter::with_capacity(capacity);
         write_accepted_reply_header(&mut writer, call.xid);
         match (call.program, call.procedure) {
-            (NFS_PROGRAM, NFSPROC3_READ | NFSPROC3_WRITE) => {
-                // Reads and writes can block in a backend; do not hold the
-                // path-map lock across either operation.
+            (NFS_PROGRAM, NFSPROC3_WRITE) => {
                 self.nfs(call.procedure, args, &credentials, &mut writer)
                     .await?;
             }
@@ -1492,7 +1480,6 @@ impl Nfs3Session {
             NFSPROC3_LOOKUP => self.lookup(args, writer).await?,
             NFSPROC3_ACCESS => self.access(args, credentials, writer).await?,
             NFSPROC3_READLINK => self.readlink(args, writer).await?,
-            NFSPROC3_READ => self.read_file(args, writer).await?,
             NFSPROC3_WRITE => self.write_file(args, writer).await?,
             NFSPROC3_CREATE => self.create(args, credentials, writer).await?,
             NFSPROC3_MKDIR => self.mkdir(args, credentials, writer).await?,
@@ -1521,6 +1508,107 @@ impl Nfs3Session {
         }
     }
 
+    fn read_entry(&self, handle: &[u8]) -> FsResult<ReadEntry> {
+        if self.options.shared_concurrent_view {
+            self.handles.decode(handle).map(ReadEntry::Ordinary)
+        } else {
+            self.handles.read_entry(handle)
+        }
+    }
+
+    async fn read_path<'a>(&self, entry: &'a ReadEntry) -> FsResult<std::borrow::Cow<'a, str>> {
+        match entry {
+            ReadEntry::Bound(_) => Ok(std::borrow::Cow::Borrowed(&entry.path)),
+            ReadEntry::Ordinary(entry) => {
+                self.path_of_entry(entry).await.map(std::borrow::Cow::Owned)
+            }
+        }
+    }
+
+    fn read_identity(entry: &ReadEntry) -> Option<PathIdentity> {
+        match entry {
+            ReadEntry::Bound(view) => Some(view.identity),
+            ReadEntry::Ordinary(entry) => PathIdentity::parse_backend_key(entry.key.as_deref()?),
+        }
+    }
+
+    fn matches_local_observation(
+        &self,
+        entry: &HandleEntry,
+        expected: Option<PathIdentity>,
+        stats: &mount_rs_core::Stats,
+    ) -> bool {
+        if let Some(expected) = expected {
+            return PathIdentity::from_stats(stats) == Some(expected);
+        }
+        // Disabling the inode index keeps distinct aliases separate. The
+        // positive fileid already exposed by this name still identifies it.
+        self.options.use_driver_ino
+            || entry.id == crate::handles::ROOT_HANDLE_ID
+            || stats.ino == 0
+            || stats.ino == entry.fileid
+    }
+
+    fn read_alias_current(&self, entry: &ReadEntry, path: &str) -> bool {
+        match entry {
+            ReadEntry::Bound(view) => self.handles.read_is_current(view),
+            ReadEntry::Ordinary(entry) => {
+                self.handles.ids_at(path) == Some((entry.id, entry.fileid))
+            }
+        }
+    }
+
+    async fn read_attributes(&self, entry: &ReadEntry, path: &str) -> FsResult<Fattr3> {
+        let stats = self.stat_of(path).await?;
+        // A change made outside this session can precede a new LOOKUP.
+        // GETATTR must never describe or bind the replacement for the old
+        // handle. The caller may still have the original open descriptor.
+        if !self.matches_local_observation(entry, Self::read_identity(entry), &stats) {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        if entry.id == crate::handles::ROOT_HANDLE_ID && entry.key.is_none() {
+            // The synthetic root may not have acquired its backend fileid yet.
+            return self
+                .describe_stats(path, stats)
+                .await
+                .map(|(_, attr, _)| attr);
+        }
+        if self.destroyed() || !self.read_alias_current(entry, path) {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        // GETATTR and LOOKUP can run together. Never bind the name from a
+        // GETATTR snapshot: a later LOOKUP may already have replaced it.
+        // A best-effort open can only pin this existing id.
+        if stats.is_file() && !self.retained_handles.by_id.load().contains_key(&entry.id) {
+            let _ = self.ensure_retained_handle(entry, path).await;
+        }
+        Ok(fattr_of(&stats, entry.fileid))
+    }
+
+    async fn read_post_op(&self, entry: &ReadEntry, path: Option<&str>) -> Option<Fattr3> {
+        // READ is deliberately outside path_lock. The backend may have
+        // replaced a destination before the handle table sees the rename.
+        // Never bind from this observation. A successful read can fall back
+        // to attributes from the retained descriptor that supplied its data.
+        let path = path?;
+        let expected = Self::read_identity(entry)?;
+        self.read_name_attributes(entry, path, expected).await
+    }
+
+    async fn read_name_attributes(
+        &self,
+        entry: &ReadEntry,
+        path: &str,
+        expected: PathIdentity,
+    ) -> Option<Fattr3> {
+        let stats = self.stat_of(path).await.ok()?;
+        if PathIdentity::from_stats(&stats) != Some(expected) || self.destroyed() {
+            return None;
+        }
+        self.read_alias_current(entry, path)
+            .then(|| fattr_of(&stats, entry.fileid))
+    }
+
     async fn attr_of(&self, path: &str) -> FsResult<(HandleEntry, Fattr3, mount_rs_core::Stats)> {
         let stats = self.stat_of(path).await?;
         self.describe_stats(path, stats).await
@@ -1529,22 +1617,38 @@ impl Nfs3Session {
     async fn describe_stats(
         &self,
         path: &str,
-        stats: mount_rs_core::Stats,
+        mut stats: mount_rs_core::Stats,
     ) -> FsResult<(HandleEntry, Fattr3, mount_rs_core::Stats)> {
         self.require_driver_inode_keys()?;
         if self.options.shared_concurrent_view && PathIdentity::from_stats(&stats).is_none() {
             return Err(FsError::new(ErrorCode::Estale)
                 .with_message("shared view requires stable backend inode identity"));
         }
-        let active = if stats.is_file() {
-            Some(self.begin_retention()?)
+        let mut source = if self.options.shared_concurrent_view {
+            // Preserve the guarded snapshot. A naked stat cannot replace it.
+            BindSource::Authoritative
         } else {
-            None
+            BindSource::Observed
         };
-        let entry = if stats.is_file() {
-            self.handles.bind_pinned(path, &stats)
-        } else {
-            self.handles.bind(path, &stats)
+        let (entry, active) = loop {
+            let active = if stats.is_file() {
+                Some(self.begin_retention()?)
+            } else {
+                None
+            };
+            match self
+                .handles
+                .bind_observed(path, &stats, stats.is_file(), source)
+            {
+                Ok(entry) => break (entry, active),
+                Err(id) if matches!(source, BindSource::Observed) => {
+                    // No pin or name was changed. Retry once outside the table.
+                    drop(active);
+                    source = BindSource::Rechecked(id);
+                    stats = self.stat_of(path).await?;
+                }
+                Err(_) => return Err(FsError::new(ErrorCode::Estale)),
+            }
         };
         if stats.is_file() {
             // Best effort: a lookup must still be able to report attributes for
@@ -1558,6 +1662,7 @@ impl Nfs3Session {
                     path,
                     pin,
                     active.expect("regular file has active retention"),
+                    None,
                 )
                 .await
                 && self.options.shared_concurrent_view
@@ -1574,22 +1679,50 @@ impl Nfs3Session {
         self.retained_handles.retained(id)
     }
 
-    fn begin_retention(&self) -> FsResult<ActiveRetention> {
+    fn begin_retention(&self) -> FsResult<mount_rs_core::drain_gate::DrainShared<'_>> {
         // Count first, then read the flag: `destroy` sets the flag and then
         // waits for the count to reach zero, so it cannot miss this opener.
-        let active = self.retained_handles.begin();
+        // Destruction is the sole writer. New opens must fail immediately
+        // during teardown, even on paths outside the namespace gate.
+        let active = self
+            .retained_handles
+            .openers
+            .try_read()
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
         if self.destroyed() {
             return Err(FsError::new(ErrorCode::Estale).with_message("NFS session was destroyed"));
         }
         Ok(active)
     }
 
-    async fn retained_attributes(&self, entry: Option<&HandleEntry>) -> Option<FsResult<Fattr3>> {
-        let entry = entry?;
+    // Once the name is gone, READ and GETATTR must agree on which
+    // descriptor metadata can be returned. A wrapper may expose the raw
+    // descriptor while remapping its path identity and attributes.
+    fn retained_fattr(&self, entry: &HandleEntry, stats: &mount_rs_core::Stats) -> Option<Fattr3> {
+        // Matching dev/ino alone does not establish that the descriptor
+        // reports the driver's attributes. A wrapper may map only uid/gid.
+        if !self.driver.driver.supports_detached_handle_attributes() {
+            return None;
+        }
+        let expected = entry
+            .key
+            .as_deref()
+            .and_then(PathIdentity::parse_backend_key);
+        self.matches_local_observation(entry, expected, stats)
+            .then(|| fattr_of(stats, entry.fileid))
+    }
+
+    async fn retained_attributes(&self, entry: &HandleEntry) -> Option<FsResult<Fattr3>> {
+        if !self.driver.driver.supports_detached_handle_attributes() {
+            // An opaque descriptor cannot repair a missing name. Avoid a
+            // pointless backend stat and preserve unrelated lookup errors.
+            return None;
+        }
         let retained = self.retained_handle(entry.id)?;
         Some(retained.stat().await.and_then(|stats| {
             self.check_handle_identity(entry, &stats)?;
-            Ok(fattr_of(&stats, entry.fileid))
+            self.retained_fattr(entry, &stats)
+                .ok_or_else(|| FsError::new(ErrorCode::Estale))
         }))
     }
 
@@ -1598,16 +1731,34 @@ impl Nfs3Session {
         entry: &HandleEntry,
         path: &str,
     ) -> FsResult<Arc<dyn FileHandle>> {
-        let active = self.begin_retention()?;
-        if let Some(handle) = self.retained_handle(entry.id) {
+        self.retained_for(entry, path, None).await
+    }
+
+    // READ runs outside the namespace gate. Pass its original binding to
+    // recheck a cold name after open. LOOKUP/REMOVE already hold the gate.
+    async fn retained_for(
+        &self,
+        entry: &HandleEntry,
+        path: &str,
+        ungated: Option<&ReadEntry>,
+    ) -> FsResult<Arc<dyn FileHandle>> {
+        // A retained descriptor is already registered for destruction.
+        // Clone before checking the flag. A hit then linearizes before
+        // destroy, just as when the opener guard dropped at this return.
+        if let Some(handle) = self.retained_handle(entry.id)
+            && !self.destroyed()
+        {
             return Ok(handle);
         }
+        // A miss may open a new descriptor. Count it before testing the
+        // flag and recheck the map under the provisional pin below.
+        let active = self.begin_retention()?;
         if !self.handles.try_pin(entry.id) {
             return Err(FsError::new(ErrorCode::Estale)
                 .with_message("file handle was retired before opening a descriptor"));
         }
         let pin = ProvisionalRetainedPin::new(&self.handles, entry.id);
-        self.ensure_retained_handle_with_pin(entry, path, pin, active)
+        self.ensure_retained_handle_with_pin(entry, path, pin, active, ungated)
             .await
     }
 
@@ -1616,7 +1767,8 @@ impl Nfs3Session {
         entry: &HandleEntry,
         path: &str,
         mut pin: ProvisionalRetainedPin,
-        _active: ActiveRetention,
+        _active: mount_rs_core::drain_gate::DrainShared<'_>,
+        ungated: Option<&ReadEntry>,
     ) -> FsResult<Arc<dyn FileHandle>> {
         if let Some(handle) = self.retained_handle(entry.id) {
             return Ok(handle);
@@ -1626,7 +1778,14 @@ impl Nfs3Session {
             .open_flags(path, OpenFlags::READ_ONLY, 0)
             .await?;
         let mut opened = ProvisionalOpenedHandle::new(handle, Arc::clone(&self.retained_handles));
-        if let Err(error) = self.check_opened_handle(entry, opened.as_ref()).await {
+        let validation = self
+            .check_retained_open(entry, path, opened.as_ref())
+            .await
+            .and_then(|identity| match ungated {
+                Some(binding) => self.check_ungated_open(binding, path, identity),
+                None => Ok(()),
+            });
+        if let Err(error) = validation {
             opened.close().await;
             return Err(error);
         }
@@ -1723,6 +1882,85 @@ impl Nfs3Session {
         Ok(())
     }
 
+    // Only a cold open can add a descriptor. A name may have been
+    // replaced after this handle was bound or while open_flags awaited.
+    // Check the provider's identity before publishing the new descriptor.
+    async fn check_retained_open(
+        &self,
+        entry: &HandleEntry,
+        path: &str,
+        handle: &dyn FileHandle,
+    ) -> FsResult<OpenIdentity> {
+        if self.options.shared_concurrent_view {
+            self.check_opened_handle(entry, handle).await?;
+            return Ok(OpenIdentity::Descriptor);
+        }
+        let expected = entry
+            .key
+            .as_deref()
+            .and_then(PathIdentity::parse_backend_key);
+        if expected.is_none() && self.options.use_driver_ino {
+            return Ok(OpenIdentity::NameOnly);
+        }
+        let driver = &self.driver.driver;
+        let detached = driver.supports_detached_handle_attributes();
+        let stats = if detached {
+            // A transparent descriptor identifies its inode even after a move.
+            let live = driver
+                .supports_live_handle_attributes()
+                .then(|| handle.try_live_stat(path))
+                .flatten();
+            match live {
+                Some(stats) => stats,
+                None => handle.stat().await?,
+            }
+        } else {
+            // A wrapper can map the path's device and return a raw descriptor.
+            // Observe the path through that same wrapper after the open.
+            self.stat_of(path).await?
+        };
+        if !self.matches_local_observation(entry, expected, &stats) {
+            return Err(FsError::new(ErrorCode::Estale)
+                .with_message("opened name no longer identifies the bound inode"));
+        }
+        Ok(if stats.ino == 0 {
+            OpenIdentity::NameOnly
+        } else if detached {
+            OpenIdentity::Descriptor
+        } else {
+            OpenIdentity::Path
+        })
+    }
+
+    fn check_ungated_open(
+        &self,
+        entry: &ReadEntry,
+        path: &str,
+        identity: OpenIdentity,
+    ) -> FsResult<()> {
+        if self.destroyed() {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        if matches!(identity, OpenIdentity::Descriptor) {
+            return Ok(());
+        }
+        // Hidden inode numbers cannot reveal a replacement between the
+        // backend rename and the table update. Never wait behind the rename.
+        let _stable = if matches!(identity, OpenIdentity::NameOnly) {
+            Some(
+                self.path_lock
+                    .try_read()
+                    .ok_or_else(|| FsError::new(ErrorCode::Estale))?,
+            )
+        } else {
+            None
+        };
+        if !self.read_alias_current(entry, path) {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        Ok(())
+    }
+
     async fn check_opened_handle(
         &self,
         entry: &HandleEntry,
@@ -1755,7 +1993,11 @@ impl Nfs3Session {
 
     async fn path_guard(&self, handle: &[u8]) -> FsResult<PathGuard> {
         let entry = self.handles.decode(handle)?;
-        let path = self.path_of_entry(&entry).await?;
+        self.path_guard_for(&entry).await
+    }
+
+    async fn path_guard_for(&self, entry: &HandleEntry) -> FsResult<PathGuard> {
+        let path = self.path_of_entry(entry).await?;
         let identity = if entry.id == crate::handles::ROOT_HANDLE_ID {
             PathIdentity::from_stats(&self.stat_of(&path).await?)
         } else {
@@ -1990,45 +2232,48 @@ impl Nfs3Session {
         }
     }
 
-    async fn getattr(
-        &self,
-        args: &mut XdrReader<'_>,
-        writer: &mut XdrWriter,
-    ) -> Result<(), DispatchError> {
-        let handle = args.var_opaque(NFS3_FHSIZE, "nfs_fh3")?;
-        args.end("GETATTR arguments")?;
-        let entry = self.handles.decode(&handle).ok();
+    async fn getattr_attributes(&self, handle: &[u8]) -> FsResult<Fattr3> {
+        let entry = self.read_entry(handle)?;
         let attributes = if self.options.shared_concurrent_view {
             async {
-                let target = self.path_guard(&handle).await?;
+                let target = self.path_guard_for(&entry).await?;
                 let GuardedReadResult::Stat(stats) =
                     self.guarded_read(GuardedRead::Stat { target }).await?
                 else {
                     return Err(FsError::new(ErrorCode::Eio));
                 };
-                let entry = entry
-                    .as_ref()
-                    .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-                self.check_handle_identity(entry, &stats)?;
+                self.check_handle_identity(&entry, &stats)?;
                 Ok(fattr_of(&stats, entry.fileid))
             }
             .await
         } else {
-            match self.path_of(&handle).await {
-                Ok(path) => self.attr_of(&path).await.map(|(_, attr, _)| attr),
+            match self.read_path(&entry).await {
+                Ok(path) => match self.live_attributes(&entry, &path) {
+                    Some(attr) => Ok(attr),
+                    None => self.read_attributes(&entry, &path).await,
+                },
                 Err(error) => Err(error),
             }
         };
-        // An NFSv3 client can hold an inode after its last name disappears.
-        // If namespace validation loses that name, describe the original
-        // retained descriptor only after checking its dev:ino against the FH.
-        let attributes = match attributes {
+        // An unlinked inode can remain alive through its retained descriptor.
+        match attributes {
             Ok(attr) => Ok(attr),
-            Err(error) => self
-                .retained_attributes(entry.as_ref())
-                .await
-                .unwrap_or(Err(error)),
-        };
+            Err(error) => match self.retained_attributes(&entry).await {
+                Some(result) => result,
+                None if error.code == ErrorCode::Enoent => Err(FsError::new(ErrorCode::Estale)),
+                None => Err(error),
+            },
+        }
+    }
+
+    async fn getattr(
+        &self,
+        args: &mut XdrReader<'_>,
+        writer: &mut XdrWriter,
+    ) -> Result<(), DispatchError> {
+        let handle = args.var_opaque_ref(NFS3_FHSIZE, "nfs_fh3")?;
+        args.end("GETATTR arguments")?;
+        let attributes = self.getattr_attributes(handle).await;
         match attributes {
             Ok(attr) => write_getattr_res(
                 writer,
@@ -2390,58 +2635,269 @@ impl Nfs3Session {
         Ok(())
     }
 
-    async fn read_post_op(
-        &self,
-        entry: &HandleEntry,
-        path: Option<&str>,
-        retained: Option<&mount_rs_core::Stats>,
-    ) -> Option<Fattr3> {
-        if self.options.shared_concurrent_view || path.is_none() {
-            return retained.map(|stats| fattr_of(stats, entry.fileid));
-        }
-        // READ runs outside the namespace gate. A concurrent rename can
-        // replace a name before the handle table has been remapped. Never
-        // rebind the name here. Omit optional attributes when identity
-        // cannot be verified, including when a wrapper hides its inode.
-        let path = path?;
-        let expected = match entry.key.as_deref() {
-            Some(key) => PathIdentity::parse_backend_key(key)?,
-            None => PathIdentity::from_stats(retained?)?,
+    fn live_identity(&self, entry: &ReadEntry) -> Option<PathIdentity> {
+        let ReadEntry::Bound(view) = entry else {
+            return None;
         };
-        let stats = self.stat_of(path).await.ok()?;
-        (PathIdentity::from_stats(&stats) == Some(expected)
-            && !self.destroyed()
-            && self.handles.ids_at(path) == Some((entry.id, entry.fileid)))
-        .then(|| fattr_of(&stats, entry.fileid))
+        // Only uncapped, nonshared inode bindings can be Bound.
+        (self.driver.driver.supports_live_handle_attributes() && !self.destroyed())
+            .then_some(view.identity)
+    }
+
+    // The descriptor must still name the same inode at this exact path.
+    // Neither an fstat alone nor an earlier LOOKUP can establish that.
+    fn live_attributes(&self, entry: &ReadEntry, path: &str) -> Option<Fattr3> {
+        let identity = self.live_identity(entry)?;
+        let handles = self.retained_handles.by_id.load();
+        let stats = handles.get(&entry.id)?.handle.try_live_stat(path)?;
+        (stats.is_file() && PathIdentity::from_stats(&stats) == Some(identity))
+            .then(|| fattr_of(&stats, entry.fileid))
+    }
+
+    async fn read_at_with_attributes(
+        &self,
+        entry: &ReadEntry,
+        handle: &dyn FileHandle,
+        path: Option<&str>,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> FsResult<(usize, Option<Fattr3>, bool)> {
+        let count = handle.read(buffer, Some(offset)).await?.min(buffer.len());
+        // Only a transparent provider and a validated, still-current name
+        // may supply EOF without a separate descriptor stat. A wrapper can
+        // change inode numbers while returning the underlying raw handle.
+        let shared = self.options.shared_concurrent_view;
+        let trust_named = !shared
+            && path.is_some()
+            && entry.key.is_some()
+            && self.driver.driver.supports_live_handle_attributes();
+        let named = if trust_named {
+            self.read_post_op(entry, path).await
+        } else {
+            None
+        };
+        let retained = if shared {
+            let stats = handle.stat().await?;
+            self.check_handle_identity(entry, &stats)?;
+            Some(stats)
+        } else if named.is_some() {
+            None
+        } else {
+            handle.stat().await.ok()
+        };
+        let named_attributes = if let Some(path) = path
+            && !shared
+        {
+            if trust_named {
+                named
+            } else if entry.key.is_some() {
+                self.read_post_op(entry, Some(path)).await
+            } else if let Some(expected) = retained.as_ref().and_then(PathIdentity::from_stats) {
+                self.read_name_attributes(entry, path, expected).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // A rename can commit before this session has remapped the name.
+        // Only a driver that preserves descriptor metadata can supply it here.
+        let attributes =
+            named_attributes.or_else(|| self.retained_fattr(entry, retained.as_ref()?));
+        // Even if a name changed or an inode was remapped, these bytes
+        // came from the open descriptor. Do not discard its size.
+        let size = retained
+            .as_ref()
+            .map(|stats| stats.size)
+            .or_else(|| attributes.as_ref().map(|attr| attr.size));
+        let eof = size.map_or(count < buffer.len(), |size| {
+            offset.saturating_add(count as u64) >= size
+        });
+        Ok((count, attributes, eof))
+    }
+
+    // Borrow the descriptor and resident data only for this synchronous
+    // observation. No registry guard survives into a backend await.
+    fn live_reply(
+        &self,
+        entry: &ReadEntry,
+        offset: u64,
+        limit: usize,
+        xid: u32,
+    ) -> Option<Vec<u8>> {
+        self.visit_live_read(entry, offset, limit, xid, ReadReply::from_slice)
+    }
+
+    fn visit_live_read<R: From<Vec<u8>>>(
+        &self,
+        entry: &ReadEntry,
+        offset: u64,
+        limit: usize,
+        xid: u32,
+        encode: impl Fn(u32, &[u8], &Fattr3, bool) -> R,
+    ) -> Option<R> {
+        let ReadEntry::Bound(view) = entry else {
+            return None;
+        };
+        if offset > MAX_OFFSET || !self.driver.driver.supports_live_handle_attributes() {
+            return None;
+        }
+        let handles = self.retained_handles.by_id.load();
+        let retained = handles.get(&entry.id)?;
+        if self.destroyed() {
+            return None;
+        }
+        let mut result = None;
+        retained
+            .handle
+            .try_visit_read_at(&entry.path, offset, limit, &mut |part, stats| {
+                result = Some(if result.is_some() || part.len() > limit {
+                    Err(NFS3ERR_IO)
+                } else if !stats.is_file() || PathIdentity::from_stats(stats) != Some(view.identity)
+                {
+                    Err(NFS3ERR_STALE)
+                } else {
+                    // Attributes and data share one observation. A later rename
+                    // cannot invalidate the EOF decision for these bytes.
+                    let eof = offset.saturating_add(part.len() as u64) >= stats.size;
+                    Ok(encode(xid, part, &fattr_of(stats, entry.fileid), eof))
+                });
+            });
+        result.map(|answer| {
+            answer.unwrap_or_else(|status| {
+                self.record_error();
+                ReadReply::failure(xid, status, None).into()
+            })
+        })
+    }
+
+    // Only a validated live descriptor can answer here. A range hit is a
+    // completed observation. Never retry the underlying read on a malformed
+    // provider result or when we must copy for alignment or retention.
+    fn local_range_reply(
+        &self,
+        entry: &ReadEntry,
+        offset: u64,
+        count: usize,
+        xid: u32,
+    ) -> Option<ReplyBytes> {
+        if offset > MAX_OFFSET {
+            return None;
+        }
+        enum Observed {
+            Shared(mount_rs_core::ReadRange),
+            Filled(ReadFrame),
+        }
+        let identity = self.live_identity(entry)?;
+        let (data, len, stats) = {
+            let handles = self.retained_handles.by_id.load();
+            let handle = handles.get(&entry.id)?.handle.as_ref();
+            if let Some((data, stats)) =
+                handle.try_read_range_at_with_stat(&entry.path, offset, count)
+            {
+                let len = data.len();
+                (Observed::Shared(data), len, stats)
+            } else {
+                let mut page = ReadFrame::for_read(count)?;
+                let (len, stats) =
+                    handle.try_read_into_at_with_stat(&entry.path, offset, page.payload_mut())?;
+                (Observed::Filled(page), len, stats)
+            }
+        };
+        if len > count {
+            self.record_error();
+            return Some(ReadReply::failure(xid, NFS3ERR_IO, None).into());
+        }
+        if !stats.is_file() || PathIdentity::from_stats(&stats) != Some(identity) {
+            self.record_error();
+            return Some(ReadReply::failure(xid, NFS3ERR_STALE, None).into());
+        }
+        let eof = offset.saturating_add(len as u64) >= stats.size;
+        let attr = fattr_of(&stats, entry.fileid);
+        Some(match data {
+            Observed::Shared(data) => ReplyBytes::read_range(xid, &attr, eof, data),
+            Observed::Filled(page) => page.finish(xid, len, &attr, eof),
+        })
+    }
+
+    pub(crate) fn has_local_reads(&self) -> bool {
+        !self.options.shared_concurrent_view
+            && self.hooks.on_error.is_none()
+            // A third-party capability callback must not be able to kill
+            // a connection before it has even sent a request. Opt out on
+            // panic. The normal worker handles any subsequent backend error.
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.driver.driver.supports_live_handle_attributes()
+            }))
+            .unwrap_or(false)
+    }
+
+    /// Only consume a request here when its retained file can answer
+    /// synchronously. No lookup, opener, asynchronous call or wait on a
+    /// contested table is allowed on the connection reader.
+    pub(crate) fn try_local_read(&self, message: &[u8]) -> Option<ReplyBytes> {
+        let (call, mut args) = decode_call(message).ok()?;
+        if call.program != NFS_PROGRAM || call.version != NFS_V3 || call.rpc_version != RPC_VERSION
+        {
+            return None;
+        }
+        checked_credentials_of(&call.cred).ok()?;
+        let reply = match call.procedure {
+            NFSPROC3_GETATTR => {
+                let _guard = self.path_lock.try_read()?;
+                let handle = args.var_opaque_ref(NFS3_FHSIZE, "nfs_fh3").ok()?;
+                args.end("GETATTR arguments").ok()?;
+                let entry = self.handles.try_bound_read(handle)?;
+                let attr = self.live_attributes(&entry, &entry.path)?;
+                ReplyBytes::getattr(call.xid, &attr)
+            }
+            NFSPROC3_READ => {
+                let (file, offset, requested) = read_read_args_ref(&mut args).ok()?;
+                args.end("READ arguments").ok()?;
+                let count = (requested as usize).min(self.options.rtmax);
+                if count > 16 * 1024 {
+                    return None;
+                }
+                // READ never waits on the namespace lock in dispatch.
+                // A hit must certify the live descriptor and its exact
+                // path in one observation. Otherwise fall back unchanged.
+                let entry = self.handles.try_bound_read(file)?;
+                if let Some(reply) = self.local_range_reply(&entry, offset, count, call.xid) {
+                    reply
+                } else {
+                    self.visit_live_read(&entry, offset, count, call.xid, ReplyBytes::read_slice)?
+                }
+            }
+            _ => return None,
+        };
+        self.stats.record_request();
+        self.stats
+            .record_procedure(ProcedureSlot::v3(call.program, call.procedure));
+        self.stats.record_reply();
+        Some(reply)
     }
 
     async fn read_file(
         &self,
         args: &mut XdrReader<'_>,
-        writer: &mut XdrWriter,
-    ) -> Result<(), DispatchError> {
-        let request = read_read_args(args)?;
+        xid: u32,
+    ) -> Result<Vec<u8>, DispatchError> {
+        let (file, request_offset, request_count) = read_read_args_ref(args)?;
         args.end("READ arguments")?;
-        let entry = match self.handles.decode(&request.file) {
+        let entry = match self.read_entry(file) {
             Ok(entry) => entry,
             Err(error) => {
                 self.record_error();
-                write_read_res(
-                    writer,
-                    &Read3res {
-                        status: Self::status(&error),
-                        attributes: None,
-                        count: 0,
-                        eof: false,
-                        data: Vec::new(),
-                    },
-                );
-                return Ok(());
+                return Ok(ReadReply::failure(xid, Self::status(&error), None));
             }
         };
-        let path = self.path_of_entry(&entry).await.ok();
+        let count = (request_count as usize).min(self.options.rtmax);
+        if let Some(reply) = self.live_reply(&entry, request_offset, count, xid) {
+            return Ok(reply);
+        }
+        let path = self.read_path(&entry).await.ok();
         let handle = match path.as_deref() {
-            Some(path) => self.ensure_retained_handle(&entry, path).await,
+            Some(path) => self.retained_for(&entry, path, Some(&entry)).await,
             None => self.retained_handle(entry.id).ok_or_else(|| {
                 FsError::new(ErrorCode::Estale)
                     .with_syscall("read")
@@ -2452,95 +2908,115 @@ impl Nfs3Session {
             Ok(handle) => handle,
             Err(error) => {
                 self.record_error();
-                write_read_res(
-                    writer,
-                    &Read3res {
-                        status: Self::status(&error),
-                        attributes: None,
-                        count: 0,
-                        eof: false,
-                        data: Vec::new(),
-                    },
-                );
-                return Ok(());
+                return Ok(ReadReply::failure(xid, Self::status(&error), None));
             }
         };
-        let count = (request.count as usize).min(self.options.rtmax);
-        let offset = match Self::offset(request.offset, "read") {
+        let offset = match Self::offset(request_offset, "read") {
             Ok(offset) => offset,
             Err(error) => {
                 self.record_error();
-                let attributes = self.read_post_op(&entry, path.as_deref(), None).await;
-                write_read_res(
-                    writer,
-                    &Read3res {
-                        status: Self::status(&error),
-                        attributes,
-                        count: 0,
-                        eof: false,
-                        data: Vec::new(),
-                    },
-                );
-                return Ok(());
+                let attributes = if self.options.shared_concurrent_view {
+                    None
+                } else {
+                    self.read_post_op(&entry, path.as_deref()).await
+                };
+                return Ok(ReadReply::failure(xid, Self::status(&error), attributes));
             }
         };
         let result = async {
             self.check_opened_handle(&entry, handle.as_ref()).await?;
-            let mut data = vec![0_u8; count];
-            let read = handle.read(&mut data, Some(offset)).await;
-            let read = read?;
-            data.truncate(read);
-            let retained_stats = if self.options.shared_concurrent_view {
-                let stats = handle.stat().await?;
-                self.check_handle_identity(&entry, &stats)?;
-                Some(stats)
-            } else {
-                handle.stat().await.ok()
-            };
-            Ok::<(Vec<u8>, Option<mount_rs_core::Stats>), FsError>((data, retained_stats))
+            let mut reply = ReadReply::new(count);
+            let (len, attributes, eof) = self
+                .read_at_with_attributes(
+                    &entry,
+                    handle.as_ref(),
+                    path.as_deref(),
+                    reply.payload_mut(),
+                    offset,
+                )
+                .await?;
+            Ok::<_, FsError>((reply, len, attributes, eof))
         }
         .await;
         match result {
-            Ok((data, retained_stats)) => {
-                let attributes = self
-                    .read_post_op(&entry, path.as_deref(), retained_stats.as_ref())
-                    .await;
-                // Even when the name moved or the driver hides the inode,
-                // the open file is still the authority for an exact EOF.
-                let size = retained_stats
-                    .as_ref()
-                    .map(|stats| stats.size)
-                    .or_else(|| attributes.as_ref().map(|attr| attr.size));
-                let eof = size.map_or(data.len() < count, |size| {
-                    request.offset.saturating_add(data.len() as u64) >= size
-                });
-                write_read_res(
-                    writer,
-                    &Read3res {
-                        status: NFS3_OK,
-                        attributes,
-                        count: data.len() as u32,
-                        eof,
-                        data,
-                    },
-                );
+            Ok((reply, len, attributes, eof)) => {
+                Ok(reply.finish(xid, len, attributes.as_ref(), eof))
             }
             Err(error) => {
                 self.record_error();
-                let attributes = self.read_post_op(&entry, path.as_deref(), None).await;
-                write_read_res(
-                    writer,
-                    &Read3res {
-                        status: Self::status(&error),
-                        attributes,
-                        count: 0,
-                        eof: false,
-                        data: Vec::new(),
-                    },
-                );
+                let attributes = if self.options.shared_concurrent_view {
+                    None
+                } else {
+                    match path.as_deref() {
+                        Some(path) => self.read_post_op(&entry, Some(path)).await,
+                        None => None,
+                    }
+                };
+                Ok(ReadReply::failure(xid, Self::status(&error), attributes))
             }
         }
-        Ok(())
+    }
+
+    // WRITE runs outside the namespace gate, like READ. WCC must never
+    // bind a name: the backend may have replaced its target before the
+    // handle table is remapped, or a late stat may outlive that remap.
+    async fn write_observation(
+        &self,
+        entry: &ReadEntry,
+        path: &str,
+    ) -> Option<mount_rs_core::Stats> {
+        if self.options.shared_concurrent_view || self.options.omit_wcc_attributes {
+            return None;
+        }
+        let stats = self.stat_of(path).await.ok()?;
+        let expected = Self::read_identity(entry);
+        if self.destroyed() || !self.matches_local_observation(entry, expected, &stats) {
+            return None;
+        }
+        // A driver can hide inode numbers entirely. A name alone is
+        // ambiguous while a namespace mutation is in flight. Do not wait.
+        let _stable = if expected.is_none() && (self.options.use_driver_ino || stats.ino == 0) {
+            Some(self.path_lock.try_read()?)
+        } else {
+            None
+        };
+        self.read_alias_current(entry, path).then_some(stats)
+    }
+
+    async fn write_wcc(&self, entry: &ReadEntry, path: &str, before: Option<WccAttr>) -> WccData {
+        WccData {
+            before,
+            after: self
+                .write_observation(entry, path)
+                .await
+                .map(|stats| fattr_of(&stats, entry.fileid)),
+        }
+    }
+
+    async fn check_write_open(
+        &self,
+        entry: &ReadEntry,
+        path: &str,
+        handle: &dyn FileHandle,
+    ) -> FsResult<()> {
+        let identity = if !self.options.shared_concurrent_view
+            && !self.driver.driver.supports_detached_handle_attributes()
+            && let Some(original) = self.retained_handle(entry.id)
+            && let Ok(opened) = handle.stat().await
+            && opened.ino != 0
+            && let Ok(retained) = original.stat().await
+            && retained.ino != 0
+        {
+            // A wrapper may map the name's dev or ino but return raw
+            // descriptors. Compare the two descriptors in the same view.
+            if !same_backend_inode(&opened, &retained) {
+                return Err(FsError::new(ErrorCode::Estale));
+            }
+            OpenIdentity::Descriptor
+        } else {
+            self.check_retained_open(entry, path, handle).await?
+        };
+        self.check_ungated_open(entry, path, identity)
     }
 
     async fn write_file(
@@ -2550,12 +3026,12 @@ impl Nfs3Session {
     ) -> Result<(), DispatchError> {
         let request = read_write_args(args, self.options.wtmax)?;
         args.end("WRITE arguments")?;
-        let entry = self.handles.decode(&request.file).ok();
+        let entry = self.read_entry(&request.file).ok();
         let path = match entry.as_ref() {
-            Some(entry) => self.path_of_entry(entry).await,
+            Some(entry) => self.read_path(entry).await.map(|path| (entry, path)),
             None => Err(FsError::new(ErrorCode::Estale)),
         };
-        let path = match path {
+        let (entry, path) = match path {
             Ok(path) => path,
             Err(error) => {
                 trace_failure("nfs", "write_path", &error);
@@ -2585,7 +3061,7 @@ impl Nfs3Session {
                     writer,
                     &Write3res {
                         status: Self::status(&error),
-                        wcc: self.wcc_opt(None, Some(&path)).await,
+                        wcc: self.write_wcc(entry, &path, None).await,
                         count: 0,
                         committed: FILE_SYNC,
                         verf: self.write_verifier.to_vec(),
@@ -2594,7 +3070,10 @@ impl Nfs3Session {
                 return Ok(());
             }
         };
-        let before = self.pre_op(&path).await;
+        let before = self
+            .write_observation(entry, &path)
+            .await
+            .map(|stats| wcc_attr_of(&stats));
         let result = async {
             let flags = OpenFlags {
                 read: false,
@@ -2604,21 +3083,24 @@ impl Nfs3Session {
                 append: false,
                 exclusive: false,
             };
+            // WRITE can block outside path_lock. Destruction must see its
+            // descriptor or its pending close, even when this RPC is cancelled.
+            let _active = self.begin_retention()?;
             let handle = self.driver.open_flags(&path, flags, 0).await?;
-            if let Some(entry) = entry.as_ref()
-                && let Err(error) = self.check_opened_handle(entry, handle.as_ref()).await
-            {
-                let _ = handle.close().await;
-                return Err(error);
+            let mut opened =
+                ProvisionalOpenedHandle::new(handle, Arc::clone(&self.retained_handles));
+            let result = async {
+                let handle = opened.as_ref();
+                self.check_write_open(entry, &path, handle).await?;
+                let written = handle.write(&request.data, Some(offset)).await?;
+                handle.sync().await?;
+                Ok::<usize, FsError>(written)
             }
-            let written = handle.write(&request.data, Some(offset)).await;
-            let result = match written {
-                Ok(written) => handle.sync().await.map(|()| written),
-                Err(error) => Err(error),
-            };
-            let _ = handle.close().await;
-            let written = result?;
-            Ok::<usize, FsError>(written)
+            .await;
+            // The close continues if the caller drops the waiter. A failed
+            // attempt stays registered for destroy to retry.
+            opened.close().await;
+            result
         }
         .await;
         match result {
@@ -2626,7 +3108,7 @@ impl Nfs3Session {
                 writer,
                 &Write3res {
                     status: NFS3_OK,
-                    wcc: self.wcc(before, &path).await,
+                    wcc: self.write_wcc(entry, &path, before).await,
                     count: written as u32,
                     committed: FILE_SYNC,
                     verf: self.write_verifier.to_vec(),
@@ -2639,7 +3121,7 @@ impl Nfs3Session {
                     writer,
                     &Write3res {
                         status: Self::status(&error),
-                        wcc: self.wcc(before, &path).await,
+                        wcc: self.write_wcc(entry, &path, before).await,
                         count: 0,
                         committed: FILE_SYNC,
                         verf: self.write_verifier.to_vec(),
@@ -3341,8 +3823,10 @@ impl Nfs3Session {
             };
             if let Some(stats) = target.as_ref()
                 && stats.is_file()
+                // Retry a missed open for an existing handle. Binding a
+                // new one here would pin an unreachable file until teardown.
+                && let Ok(entry) = self.handles.bind_observed(&path, stats, false, BindSource::Existing)
             {
-                let entry = self.handles.bind(&path, stats);
                 let _ = self.ensure_retained_handle(&entry, &path).await;
             }
             if let Some(parent_guard) = parent_guard {
@@ -4539,6 +5023,8 @@ mod tests {
         )
     }
 
+    mod ranges;
+
     #[tokio::test]
     async fn mount_lookup_create_write_read_and_remove_are_filesystem_backed() {
         let session = session().await;
@@ -5145,9 +5631,17 @@ mod tests {
             // A closed descriptor is forgotten: nothing is left to schedule.
             assert!(retained.schedule_provisional(id, &runtime).is_none());
             assert!(retained.schedule_all_provisional(&runtime).is_empty());
+            assert_eq!(retained.provisional.by_id.load().capacity(), 0);
             assert_eq!(handle.started.load(Ordering::SeqCst), 2);
         }
         assert!(session.destroy().await);
+    }
+
+    #[derive(Default)]
+    struct PausedStat {
+        armed: AtomicBool,
+        observed: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
     }
 
     /// Counts every descriptor the session opens through `open_flags` and
@@ -5160,6 +5654,9 @@ mod tests {
         /// When set, every opener waits here until this many are opening,
         /// so all of them reach the retained table with their own descriptor.
         gate: Option<Arc<tokio::sync::Barrier>>,
+        validating: Option<Arc<tokio::sync::Notify>>,
+        observation: Option<Arc<PausedStat>>,
+        pause_write: Option<Arc<PausedWrite>>,
     }
 
     impl CountingOpenDriver {
@@ -5169,6 +5666,9 @@ mod tests {
                 opens: Arc::default(),
                 closes: Arc::default(),
                 gate: gate.map(|callers| Arc::new(tokio::sync::Barrier::new(callers))),
+                validating: None,
+                observation: None,
+                pause_write: None,
             }
         }
 
@@ -5177,7 +5677,22 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WriteStep {
+        Validate,
+        Write,
+        Sync,
+        Close,
+    }
+
+    struct PausedWrite {
+        step: WriteStep,
+        reached: Arc<tokio::sync::Notify>,
+        resume: Arc<tokio::sync::Notify>,
+    }
+
     struct CountingOpenHandle {
+        pause_write: Option<Arc<PausedWrite>>,
         inner: Arc<dyn FileHandle>,
         closes: Arc<AtomicU64>,
     }
@@ -5189,7 +5704,23 @@ mod tests {
         }
 
         async fn write(&self, buffer: &[u8], position: Option<u64>) -> FsResult<usize> {
+            if let Some(pause) = &self.pause_write
+                && pause.step == WriteStep::Write
+            {
+                pause.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
             self.inner.write(buffer, position).await
+        }
+
+        async fn sync(&self) -> FsResult<()> {
+            if let Some(pause) = &self.pause_write
+                && pause.step == WriteStep::Sync
+            {
+                pause.reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+            self.inner.sync().await
         }
 
         async fn stat(&self) -> FsResult<mount_rs_core::Stats> {
@@ -5201,6 +5732,12 @@ mod tests {
         }
 
         async fn close(&self) -> FsResult<()> {
+            if let Some(pause) = &self.pause_write
+                && pause.step == WriteStep::Close
+            {
+                pause.reached.notify_one();
+                pause.resume.notified().await;
+            }
             self.inner.close().await?;
             self.closes.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -5209,12 +5746,28 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FsDriver for CountingOpenDriver {
+        fn supports_detached_handle_attributes(&self) -> bool {
+            // Validation tests specifically pause in the opaque driver's path stat.
+            self.validating.is_none() && self.backing.supports_detached_handle_attributes()
+        }
+
         fn capabilities(&self) -> mount_rs_core::Capabilities {
             self.backing.capabilities()
         }
 
         async fn stat(&self, path: &str) -> FsResult<mount_rs_core::Stats> {
-            self.backing.stat(path).await
+            if let Some(checking) = &self.validating {
+                checking.notify_one();
+                std::future::pending::<()>().await;
+            }
+            let stats = self.backing.stat(path).await?;
+            if let Some(pause) = &self.observation
+                && pause.armed.swap(false, Ordering::SeqCst)
+            {
+                pause.observed.notify_one();
+                pause.resume.notified().await;
+            }
+            Ok(stats)
         }
 
         async fn readdir(&self, path: &str) -> FsResult<Vec<mount_rs_core::DirEntry>> {
@@ -5234,6 +5787,7 @@ mod tests {
             let inner = self.backing.open_flags(path, flags, mode).await?;
             self.opens.fetch_add(1, Ordering::SeqCst);
             let handle = Arc::new(CountingOpenHandle {
+                pause_write: self.pause_write.clone(),
                 inner,
                 closes: Arc::clone(&self.closes),
             });
@@ -5246,6 +5800,8 @@ mod tests {
             Ok(handle)
         }
     }
+
+    mod lifetime;
 
     async fn counting_session(
         gate: Option<usize>,
@@ -5363,3 +5919,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod live_observation_tests;

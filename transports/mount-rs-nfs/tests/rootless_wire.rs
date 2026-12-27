@@ -149,6 +149,10 @@ struct PauseFirstReadOpen {
 
 #[async_trait]
 impl FsDriver for PauseFirstReadOpen {
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.backing.supports_detached_handle_attributes()
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.backing.capabilities()
     }
@@ -601,6 +605,10 @@ struct SwapAfterGetattrAliasStat {
 
 #[async_trait]
 impl FsDriver for SwapAfterGetattrAliasStat {
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.backing.supports_detached_handle_attributes()
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.backing.capabilities()
     }
@@ -2045,6 +2053,15 @@ async fn shared_getattr_uses_retained_inode_when_peer_replaces_alias_during_stat
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_lookup_pins_old_handle_while_backend_open_is_in_flight() {
+    lookup_while_open_is_in_flight(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_lookup_pins_old_handle_while_backend_open_is_in_flight() {
+    lookup_while_open_is_in_flight(false).await;
+}
+
+async fn lookup_while_open_is_in_flight(shared: bool) {
     let backing = MemoryFs::empty();
     let original = backing.open("/race", "w", 0o644).await.unwrap();
     original.write(b"original bytes", Some(0)).await.unwrap();
@@ -2060,7 +2077,7 @@ async fn shared_lookup_pins_old_handle_while_backend_open_is_in_flight() {
         release: release.clone(),
     };
     let mut options = NfsServerOptions::default();
-    options.session.shared_concurrent_view = true;
+    options.session.shared_concurrent_view = shared;
     options.session.omit_wcc_attributes = true;
     let server = NfsServer::new(driver, options);
     let address = server.listen().await.unwrap();

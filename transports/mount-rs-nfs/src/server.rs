@@ -21,7 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::rpc::{DEFAULT_RECORD_LIMIT, RecordAssembler, decode_call, frame_record};
+use crate::protocol::ReplyBytes;
+use crate::rpc::{DEFAULT_RECORD_LIMIT, RecordAssembler, decode_call};
 use crate::session::{
     Nfs3Session, NfsRequestContext, NfsSessionErrorHook, NfsSessionHooks, NfsSessionOptions,
     route_nfs_call,
@@ -587,6 +588,58 @@ async fn serve_tcp_connection(runtime: NfsTcpConnectionRuntime) {
     .await;
 }
 
+// An immediately ready request never leaves the connection worker. It can
+// reuse the last completed request's storage without moving a pinned value.
+// Keep a single idle slot. Every outstanding pending call owns its original
+// slot and permit until completion or connection shutdown.
+struct FirstPoll<F>(Option<std::pin::Pin<Box<F>>>);
+
+impl<F> FirstPoll<F>
+where
+    F: Future + Send + 'static,
+{
+    // Install before entering the async method so F is never captured by a
+    // second async state machine. Pin::set drops only a completed future.
+    fn set(&mut self, call: F) {
+        match &mut self.0 {
+            Some(done) => done.as_mut().set(call),
+            None => self.0 = Some(Box::pin(call)),
+        }
+    }
+
+    async fn dispatch<G>(
+        &mut self,
+        workers: &mut JoinSet<()>,
+        resume: impl FnOnce(std::pin::Pin<Box<F>>) -> G,
+    ) -> Result<Option<F::Output>, &'static str>
+    where
+        G: Future<Output = ()> + Send + 'static,
+    {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::task::Poll;
+
+        let call = self.0.as_mut().expect("installed NFS request");
+        let first = std::future::poll_fn(|cx| {
+            Poll::Ready(catch_unwind(AssertUnwindSafe(|| call.as_mut().poll(cx))))
+        })
+        .await;
+        match first {
+            Ok(Poll::Ready(result)) => Ok(Some(result)),
+            Ok(Poll::Pending) => {
+                // Spawn schedules a poll even if the previous wake targeted
+                // this connection. That poll gets the worker's own waker.
+                // Never restart a partially executed RPC or a partial write.
+                workers.spawn(resume(self.0.take().expect("pending NFS request")));
+                Ok(None)
+            }
+            Err(_) => {
+                self.0 = None;
+                Err("panic while dispatching NFS request")
+            }
+        }
+    }
+}
+
 async fn serve_connection<R, W>(runtime: NfsConnectionRuntime<R, W>)
 where
     R: AsyncRead + Send + Unpin + 'static,
@@ -609,6 +662,9 @@ where
     let mut reader = reader;
     let stop = Arc::clone(&control.shutdown);
     let mut workers = JoinSet::new();
+    let local = hooks.on_transport_error.is_none() && session.has_local_reads();
+    let mut sending = FirstPoll(None);
+    let mut completed = Vec::new();
     // The reader is the only waiter. A socket failure and an explicit
     // close both stop admission. Keep one registration across reads.
     let mut stop_wait = std::pin::pin!(stop.notified());
@@ -626,7 +682,12 @@ where
     const MAX_READ: usize = 64 * 1024;
     let mut buffer = vec![0_u8; 4096];
     let mut observed = None;
-    loop {
+    // A single socket read can contain far more calls than admission
+    // allows simultaneously. A finished task stays in JoinSet until
+    // joined even after its permit has been returned.
+    const REAP_BATCH: usize = 16;
+    let reap_at = max_in_flight.max(1).saturating_add(REAP_BATCH);
+    'connection: loop {
         while let Some(result) = observed.take().or_else(|| workers.try_join_next()) {
             if let Err(error) = result {
                 report_once(
@@ -679,7 +740,7 @@ where
             workers.shutdown().await;
             return;
         }
-        let records = match assembler.push(&buffer[..count]) {
+        let records = match assembler.incoming(&buffer[..count]) {
             Ok(records) => records,
             Err(error) => {
                 report_once(
@@ -695,10 +756,8 @@ where
                 return;
             }
         };
-        if count == buffer.len() && count < MAX_READ {
-            buffer.resize(MAX_READ, 0);
-        }
-        for record in records {
+        let mut records = records;
+        while let Some(record) = records.next() {
             let mut trace = RequestTrace::new("nfs", "rpc");
             let rpc = if trace.is_enabled() {
                 match decode_call(&record) {
@@ -732,43 +791,113 @@ where
                     }
                 }
             };
-            let session = session.clone();
-            let v4_session = v4_session.clone();
-            let peer = peer_name.clone();
-            let error_peer = peer_name.clone();
-            let hooks = hooks.clone();
-            let reported = reported.clone();
-            let stop = stop.clone();
-            workers.spawn(async move {
-                let context = NfsRequestContext { peer: Some(peer) };
-                trace.stage("dispatch", format_args!("{rpc}"));
-                let reply = route_nfs_call(&session, &v4_session, &record, context).await;
-                let Some(reply) = reply else {
-                    trace.finish(format_args!("{rpc} outcome=no_reply"));
-                    return;
-                };
-                trace.stage("reply", format_args!("{rpc} bytes={}", reply.len()));
-                let framed = match frame_record(&reply) {
-                    Ok(framed) => framed,
-                    Err(error) => {
-                        permit.writer.permits.close();
-                        stop.notify_one();
+            let ready = if local && !trace.is_enabled() && record.len() <= 512 {
+                use std::panic::{AssertUnwindSafe, catch_unwind};
+                match catch_unwind(AssertUnwindSafe(|| session.try_local_read(&record))) {
+                    Ok(reply) => reply,
+                    Err(_) => {
                         report_once(
                             &hooks,
                             &reported,
                             NfsTransportError::from_message(
-                                NfsTransportErrorKind::Record,
-                                Some(error_peer.clone()),
-                                error.to_string(),
+                                NfsTransportErrorKind::Write,
+                                Some(peer_name.clone()),
+                                "panic while dispatching local read".to_owned(),
                             ),
                         );
-                        trace.finish(format_args!("{rpc} outcome=frame_error"));
+                        workers.shutdown().await;
                         return;
                     }
-                };
-                trace.stage("socket_queue", format_args!("{rpc}"));
-                permit.send(framed, trace, rpc).await;
-            });
+                }
+            } else {
+                None
+            };
+            let mut spawned = false;
+            if let Some(reply) = ready {
+                if let Some(reply) = permit.prepare(reply, trace, rpc) {
+                    completed.push(reply);
+                }
+            } else {
+                let session = session.clone();
+                let v4_session = v4_session.clone();
+                let peer = peer_name.clone();
+                workers.spawn(async move {
+                    let context = NfsRequestContext { peer: Some(peer) };
+                    trace.stage("dispatch", format_args!("{rpc}"));
+                    let reply = route_nfs_call(&session, &v4_session, &record, context).await;
+                    let Some(reply) = reply else {
+                        trace.finish(format_args!("{rpc} outcome=no_reply"));
+                        return;
+                    };
+                    trace.stage("reply", format_args!("{rpc} bytes={}", reply.len()));
+                    permit.send(reply, trace, rpc).await;
+                });
+                spawned = true;
+            }
+            let dispatched = async {
+                // Don't wait for extra work. Flush at the end of this read,
+                // at the batch bound, or before our own permits can block
+                // the next reservation. Only this loop reserves a permit.
+                if !completed.is_empty()
+                    && (completed.len() == READY_BATCH
+                        || replies.permits.available_permits() == 0
+                        // An otherwise ready reservation must yield when
+                        // out of budget. Publish the replies we already have.
+                        || !tokio::task::coop::has_budget_remaining()
+                        || records.is_empty())
+                {
+                    let writer = Arc::clone(&replies);
+                    let mut batch = std::mem::take(&mut completed);
+                    sending.set(async move {
+                        writer.enqueue(Submission::Batch(&mut batch)).await;
+                        batch
+                    });
+                    if let Some(empty) = sending
+                        .dispatch(&mut workers, |task| async move { drop(task.await) })
+                        .await?
+                    {
+                        completed = empty;
+                    } else {
+                        spawned = true;
+                    }
+                }
+                Ok::<(), &'static str>(())
+            }
+            .await;
+            #[cfg(test)]
+            let _ = tests::PEAK_JOIN_SET.try_with(|peak| peak.set(peak.get().max(workers.len())));
+            if let Err(error) = dispatched {
+                report_once(
+                    &replies.hooks,
+                    &replies.reported,
+                    NfsTransportError::from_message(
+                        NfsTransportErrorKind::Write,
+                        Some(peer_name.clone()),
+                        format!("NFS connection worker failed: {error}"),
+                    ),
+                );
+                workers.shutdown().await;
+                return;
+            }
+            // Only check the set after a spawn. Keep synchronous groups
+            // allocation-free and never wait behind an unfinished RPC.
+            if spawned && workers.len() >= reap_at {
+                for _ in 0..REAP_BATCH {
+                    match workers.try_join_next() {
+                        Some(Ok(())) => {}
+                        Some(failed @ Err(_)) => {
+                            // Use the same reporting and shutdown path as
+                            // completions observed between socket reads.
+                            observed = Some(failed);
+                            continue 'connection;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        if count == buffer.len() && count < MAX_READ {
+            buffer.resize(MAX_READ, 0);
         }
     }
 }
@@ -783,31 +912,147 @@ impl<W> ReplyPermit<W>
 where
     W: AsyncWrite + Send + Sync + Unpin + 'static,
 {
-    async fn send(self, framed: Vec<u8>, trace: RequestTrace, rpc: String) {
-        self.writer
-            .enqueue(QueuedReply {
-                framed,
-                trace,
-                rpc,
-                _permit: self.permit,
-            })
-            .await;
+    async fn send(self, reply: Vec<u8>, trace: RequestTrace, rpc: String) {
+        let writer = self.writer.clone();
+        if let Some(reply) = self.prepare(reply, trace, rpc) {
+            writer.enqueue(Submission::One(reply)).await;
+        }
+    }
+
+    fn prepare(
+        self,
+        reply: impl Into<ReplyBytes>,
+        mut trace: RequestTrace,
+        rpc: String,
+    ) -> Option<QueuedReply> {
+        let (mark, bytes) = match prepare_reply(reply, self.writer.vectored) {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.writer.permits.close();
+                self.writer.stop.notify_one();
+                report_once(
+                    &self.writer.hooks,
+                    &self.writer.reported,
+                    NfsTransportError::from_message(
+                        NfsTransportErrorKind::Record,
+                        Some(self.writer.peer.clone()),
+                        error.to_string(),
+                    ),
+                );
+                trace.finish(format_args!("{rpc} outcome=frame_error"));
+                return None;
+            }
+        };
+        let diagnostic = if trace.is_enabled() {
+            trace.stage("socket_queue", format_args!("{rpc}"));
+            Some(Box::new(ReplyTrace { trace, rpc }))
+        } else {
+            None
+        };
+        Some(QueuedReply {
+            mark,
+            bytes,
+            diagnostic,
+            _permit: self.permit,
+        })
     }
 }
 
-/// A framed reply waiting for the connection's socket.
-struct QueuedReply {
-    framed: Vec<u8>,
+/// A late completion or the ready responses from one read. The vector is
+/// lent so the connection task can reuse its capacity after an immediate write.
+enum Submission<'a> {
+    One(QueuedReply),
+    Batch(&'a mut Vec<QueuedReply>),
+}
+
+/// Keep the original allocation for a vectored socket. A scalar-only
+/// writer still gets a single contiguous frame, as before.
+fn prepare_reply(
+    body: impl Into<ReplyBytes>,
+    vectored: bool,
+) -> Result<([u8; 4], ReplyBytes), crate::xdr::XdrError> {
+    let mut body = body.into();
+    if !vectored && matches!(&body, ReplyBytes::Heap(_) | ReplyBytes::Shared { .. }) {
+        return Ok(([0; 4], body.framed()?.into()));
+    }
+    Ok((body.prepare_vectored()?, body))
+}
+
+// Scalar sockets still write one contiguous record. Heap replies include
+// their marker after coalescing. Inline frames already have prefix space.
+fn scalar_frame<'a>(bytes: &'a ReplyBytes, mark: &'a [u8; 4]) -> &'a [u8] {
+    if let ReplyBytes::Heap(frame) = bytes {
+        return frame;
+    }
+    let (frame, tail) = bytes.vectored_parts(mark);
+    debug_assert!(tail.is_empty());
+    frame
+}
+
+// Tracing is optional. Keep its timestamps and formatted RPC description
+// out of each socket queue slot unless the request was actually sampled.
+struct ReplyTrace {
     trace: RequestTrace,
     rpc: String,
+}
+
+/// An RPC reply waiting for the connection's socket.
+struct QueuedReply {
+    /// Used only for vectored heap replies. For inline headers and
+    /// scalar sockets the marker is already included in bytes.
+    mark: [u8; 4],
+    bytes: ReplyBytes,
+    diagnostic: Option<Box<ReplyTrace>>,
     /// The call's in-flight slot, released only once the frame is written
     /// (or the connection ends). A peer that stops reading therefore stops
     /// new calls from being dispatched instead of growing the queue.
     _permit: OwnedSemaphorePermit,
 }
 
-/// How many queued replies one socket write may carry.
+/// Large worker replies retain the existing bound when draining the queue.
 const REPLY_BATCH: usize = 16;
+/// Local hits have small headers and at most 16 KiB of file contents.
+/// Group only what is ready. In-flight slots and budget still end the group.
+const READY_BATCH: usize = 64;
+
+/// Tokio allocates an entire block of reply slots per channel. Only create
+/// one on the first competing send, without blocking a worker on first use.
+#[derive(Default)]
+struct ReplyMailbox(ArcSwapOption<ReplyChannel>);
+
+struct ReplyChannel {
+    sender: mpsc::UnboundedSender<QueuedReply>,
+    waiting: ArcSwapOption<mpsc::UnboundedReceiver<QueuedReply>>,
+}
+
+impl ReplyMailbox {
+    fn channel(&self) -> Arc<ReplyChannel> {
+        self.0.load_full().unwrap_or_else(|| self.start())
+    }
+
+    #[cold]
+    fn start(&self) -> Arc<ReplyChannel> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let fresh = Arc::new(ReplyChannel {
+            sender,
+            waiting: ArcSwapOption::from_pointee(receiver),
+        });
+        // Only publish once. A racing loser drops its unused channel and
+        // posts to the same winner before returning to the runtime.
+        let previous = self
+            .0
+            .compare_and_swap(&None::<Arc<_>>, Some(Arc::clone(&fresh)));
+        arc_swap::Guard::into_inner(previous).unwrap_or(fresh)
+    }
+
+    fn receiver(&self) -> mpsc::UnboundedReceiver<QueuedReply> {
+        self.channel()
+            .waiting
+            .swap(None)
+            .and_then(Arc::into_inner)
+            .expect("only the socket may claim its receiver")
+    }
+}
 
 /// The write half of a connection, shared by its calls without a lock.
 ///
@@ -819,8 +1064,11 @@ const REPLY_BATCH: usize = 16;
 /// through flush or cancellation. That bounds the queue at max_in_flight
 /// without a second semaphore and its waiter lock on every dequeue.
 struct ReplyWriter<W> {
+    vectored: bool,
     permits: Arc<Semaphore>,
-    queue: mpsc::UnboundedSender<QueuedReply>,
+    // Only the live socket owns the mailbox. Unclaimed replies are dropped
+    // with it or with the last competing sender already in its sync post.
+    queue: std::sync::Weak<ReplyMailbox>,
     pending: AtomicUsize,
     /// `Some` while no call is writing.
     idle: ArcSwapOption<ReplySocket<W>>,
@@ -833,8 +1081,32 @@ struct ReplyWriter<W> {
 /// What the writing call owns: the write half and the queue's receiving end.
 struct ReplySocket<W> {
     writer: W,
-    queued: mpsc::UnboundedReceiver<QueuedReply>,
+    mailbox: Option<Arc<ReplyMailbox>>,
+    queued: Option<mpsc::UnboundedReceiver<QueuedReply>>,
     batch: Vec<QueuedReply>,
+}
+
+impl<W> Drop for ReplySocket<W> {
+    fn drop(&mut self) {
+        if self.queued.is_some() {
+            // The socket already owns the receiver and will drop it.
+            return;
+        }
+        let Some(mailbox) = self.mailbox.take() else {
+            return;
+        };
+        let channel = match Arc::try_unwrap(mailbox) {
+            // This atomically prevents future Weak upgrades. A sender can
+            // still hold the channel after releasing its mailbox reference.
+            Ok(exclusive) => exclusive.0.into_inner(),
+            // A worker may have upgraded the mailbox before the first
+            // publication. Win or join that same CAS and close its receiver.
+            Err(shared) => Some(shared.channel()),
+        };
+        if let Some(channel) = channel {
+            channel.waiting.store(None);
+        }
+    }
 }
 
 impl<W> ReplyWriter<W>
@@ -849,14 +1121,16 @@ where
         peer: String,
         stop: Arc<Notify>,
     ) -> Self {
-        let (queue, queued) = mpsc::unbounded_channel();
+        let mailbox = Arc::new(ReplyMailbox::default());
         Self {
+            vectored: writer.is_write_vectored(),
             permits: Arc::new(Semaphore::new(max_in_flight)),
-            queue,
+            queue: Arc::downgrade(&mailbox),
             pending: AtomicUsize::new(0),
             idle: ArcSwapOption::from_pointee(ReplySocket {
                 writer,
-                queued,
+                mailbox: Some(mailbox),
+                queued: None,
                 // An idle client does not need a batch of replies yet.
                 batch: Vec::new(),
             }),
@@ -877,23 +1151,60 @@ where
         })
     }
 
-    async fn enqueue(&self, reply: QueuedReply) {
-        debug_assert!(Arc::ptr_eq(reply._permit.semaphore(), &self.permits));
-        debug_assert_eq!(reply._permit.num_permits(), 1);
-        // The zero-to-one sender takes the socket and writes its frame
-        // directly. Every other sender publishes to the queue synchronously,
-        // without an await between counting its frame and handing it over.
-        if self.pending.fetch_add(1, Ordering::AcqRel) != 0 {
-            if let Err(mpsc::error::SendError(mut unsent)) = self.queue.send(reply) {
-                // The writer failed or was cancelled and dropped the receiver.
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                unsent
-                    .trace
-                    .finish(format_args!("{} outcome=writer_stopped", unsent.rpc));
+    fn post(&self, channel: Option<&ReplyChannel>, reply: QueuedReply) {
+        let sent = match channel {
+            Some(channel) => channel.sender.send(reply),
+            None => Err(mpsc::error::SendError(reply)),
+        };
+        if let Err(mpsc::error::SendError(mut unsent)) = sent {
+            // A cancelled receiver may have been awaiting this producer's
+            // publication after finishing its own batch. Keep the last count
+            // as a terminal marker. Zero would let a later completion try
+            // to claim a socket that no longer exists.
+            let _ = self
+                .pending
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    (n > 1).then(|| n - 1)
+                });
+            if let Some(ReplyTrace { trace, rpc }) = unsent.diagnostic.as_deref_mut() {
+                trace.finish(format_args!("{rpc} outcome=writer_stopped"));
+            }
+        }
+    }
+
+    async fn enqueue(&self, submission: Submission<'_>) {
+        let count = match &submission {
+            Submission::One(reply) => {
+                debug_assert!(Arc::ptr_eq(reply._permit.semaphore(), &self.permits));
+                debug_assert_eq!(reply._permit.num_permits(), 1);
+                1
+            }
+            Submission::Batch(replies) => {
+                debug_assert!(replies.iter().all(|reply| {
+                    Arc::ptr_eq(reply._permit.semaphore(), &self.permits)
+                        && reply._permit.num_permits() == 1
+                }));
+                replies.len()
+            }
+        };
+        debug_assert!((1..=READY_BATCH).contains(&count));
+        // Publish every counted reply synchronously when another call owns
+        // the socket. Its receive loop already handles an interrupted producer.
+        if self.pending.fetch_add(count, Ordering::AcqRel) != 0 {
+            // Resolve once per submission, including a whole ready group.
+            // Never hold a sender across a suspension point.
+            let channel = self.queue.upgrade().map(|mailbox| mailbox.channel());
+            match submission {
+                Submission::One(reply) => self.post(channel.as_deref(), reply),
+                Submission::Batch(batch) => {
+                    for reply in batch.drain(..) {
+                        self.post(channel.as_deref(), reply);
+                    }
+                }
             }
             return;
         }
-        let mut first = Some(reply);
+        let mut first = Some(submission);
         loop {
             let mut socket = self
                 .idle
@@ -901,14 +1212,32 @@ where
                 .expect("the first sender owns the socket");
             let owned = Arc::get_mut(&mut socket).expect("a taken socket has one owner");
             let written = loop {
-                let count = if let Some(frame) = first.take() {
-                    owned.batch.push(frame);
-                    1
+                let mut return_to = None;
+                let count = if let Some(submission) = first.take() {
+                    debug_assert!(owned.batch.is_empty());
+                    match submission {
+                        Submission::One(reply) => owned.batch.push(reply),
+                        Submission::Batch(batch) => {
+                            std::mem::swap(&mut owned.batch, batch);
+                            return_to = Some(batch);
+                        }
+                    }
+                    owned.batch.len()
                 } else {
                     // An arriving sender can be preempted just after counting
                     // its frame. Wait for a publication, not a full batch.
                     let limit = self.pending.load(Ordering::Acquire).min(REPLY_BATCH);
-                    owned.queued.recv_many(&mut owned.batch, limit).await
+                    owned
+                        .queued
+                        .get_or_insert_with(|| {
+                            owned
+                                .mailbox
+                                .as_ref()
+                                .expect("live socket has a mailbox")
+                                .receiver()
+                        })
+                        .recv_many(&mut owned.batch, limit)
+                        .await
                 };
                 debug_assert_ne!(count, 0);
                 if !self.write_batch(owned).await {
@@ -916,6 +1245,12 @@ where
                     // permits. The positive count keeps late senders off the
                     // missing socket and on the closed queue's error path.
                     return;
+                }
+                // The socket owns the frames while blocked, so cancellation
+                // drops all permits. On success return the empty vector to
+                // the reader rather than retaining two local batch buffers.
+                if let Some(batch) = return_to {
+                    std::mem::swap(&mut owned.batch, batch);
                 }
                 if self.pending.load(Ordering::Acquire) == count {
                     break count;
@@ -938,14 +1273,47 @@ where
     /// failed write, which it reports and which stops the connection.
     async fn write_batch(&self, socket: &mut ReplySocket<W>) -> bool {
         for reply in &mut socket.batch {
-            reply.trace.stage(
-                "socket_write_start",
-                format_args!("{} bytes={}", reply.rpc, reply.framed.len()),
-            );
+            if let Some(ReplyTrace { trace, rpc }) = reply.diagnostic.as_deref_mut() {
+                trace.stage(
+                    "socket_write_start",
+                    format_args!(
+                        "{rpc} bytes={}",
+                        if self.vectored {
+                            reply.bytes.len() + 4
+                        } else {
+                            scalar_frame(&reply.bytes, &reply.mark).len()
+                        }
+                    ),
+                );
+            }
         }
-        let result = match write_frames(&mut socket.writer, &socket.batch).await {
-            Ok(()) => socket.writer.flush().await,
-            Err(error) => Err(error),
+        // A suspended group can resume in another task. If the writer
+        // panics there, unwinding the owner would return its permits before
+        // the reader can observe the JoinError. Convert that panic into the
+        // same terminal error as a failed write while the batch is still held.
+        let result = {
+            use std::panic::{AssertUnwindSafe, catch_unwind};
+            use std::task::Poll;
+            let mut send = std::pin::pin!(async {
+                write_frames(&mut socket.writer, &socket.batch, self.vectored).await?;
+                socket.writer.flush().await
+            });
+            std::future::poll_fn(|cx| {
+                match catch_unwind(AssertUnwindSafe(|| send.as_mut().poll(cx))) {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let cause = payload
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("panic during reply write or flush");
+                        Poll::Ready(Err(io::Error::other(format!(
+                            "NFS connection worker failed: {cause}"
+                        ))))
+                    }
+                }
+            })
+            .await
         };
         if result.is_err() {
             // A reader may have polled stop just before the write failed.
@@ -957,16 +1325,17 @@ where
         // Draining the batch releases its in-flight permits: only now, after
         // the frames have left, may the calls behind them be dispatched.
         for mut reply in socket.batch.drain(..) {
-            reply.trace.finish(format_args!(
-                "{} outcome={} os_code={:?}",
-                reply.rpc,
-                if result.is_ok() {
-                    "written"
-                } else {
-                    "write_error"
-                },
-                result.as_ref().err().and_then(io::Error::raw_os_error),
-            ));
+            if let Some(ReplyTrace { trace, rpc }) = reply.diagnostic.as_deref_mut() {
+                trace.finish(format_args!(
+                    "{rpc} outcome={} os_code={:?}",
+                    if result.is_ok() {
+                        "written"
+                    } else {
+                        "write_error"
+                    },
+                    result.as_ref().err().and_then(io::Error::raw_os_error),
+                ));
+            }
         }
         let Err(error) = result else {
             return true;
@@ -986,27 +1355,78 @@ where
     }
 }
 
-/// Write every frame of `batch` completely, in order.
-async fn write_frames<W>(writer: &mut W, batch: &[QueuedReply]) -> io::Result<()>
+/// Write every frame of a batch in order. Only the byte offset lives
+/// across a blocked vectored write. The slice table stays on the stack.
+async fn write_frames<W>(writer: &mut W, batch: &[QueuedReply], vectored: bool) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
 {
-    if let [reply] = batch {
-        return writer.write_all(&reply.framed).await;
-    }
-    let mut slices = [io::IoSlice::new(&[]); REPLY_BATCH];
-    for (slice, reply) in slices.iter_mut().zip(batch) {
-        *slice = io::IoSlice::new(&reply.framed);
-    }
-    let mut remaining = &mut slices[..batch.len()];
-    while !remaining.is_empty() {
-        let written = writer.write_vectored(remaining).await?;
-        if written == 0 {
-            return Err(io::ErrorKind::WriteZero.into());
+    if !vectored {
+        for reply in batch {
+            writer
+                .write_all(scalar_frame(&reply.bytes, &reply.mark))
+                .await?;
         }
-        io::IoSlice::advance_slices(&mut remaining, written);
+        return Ok(());
     }
-    Ok(())
+
+    let mut sent = 0;
+    std::future::poll_fn(|cx| {
+        if let [reply] = batch {
+            let (head, tail) = reply.bytes.vectored_parts(&reply.mark);
+            let mut slices = [io::IoSlice::new(head), io::IoSlice::new(tail)];
+            let count = if tail.is_empty() { 1 } else { 2 };
+            return poll_slices(cx, writer, &mut slices[..count], &mut sent);
+        }
+        // A GETATTR occupies one slice. A READ uses the marked header
+        // and its data. Other replies use a separate marker and body.
+        let mut table = [io::IoSlice::new(&[]); READY_BATCH * 2];
+        let mut count = 0;
+        for reply in batch {
+            let (head, tail) = reply.bytes.vectored_parts(&reply.mark);
+            table[count] = io::IoSlice::new(head);
+            count += 1;
+            if !tail.is_empty() {
+                table[count] = io::IoSlice::new(tail);
+                count += 1;
+            }
+        }
+        poll_slices(cx, writer, &mut table[..count], &mut sent)
+    })
+    .await
+}
+
+fn poll_slices<W: AsyncWrite + Unpin>(
+    cx: &mut std::task::Context<'_>,
+    writer: &mut W,
+    mut slices: &mut [io::IoSlice<'_>],
+    sent: &mut usize,
+) -> std::task::Poll<io::Result<()>> {
+    use std::pin::Pin;
+    use std::task::{Poll, ready};
+
+    if *sent != 0 {
+        io::IoSlice::advance_slices(&mut slices, *sent);
+    }
+    while !slices.is_empty() {
+        // Tokio readiness uses the same budget as request admission. Permit
+        // one nonblocking write attempt for the bounded group we just closed.
+        // A partial write, queue dequeue or next request must cooperate again.
+        let attempt = if *sent == 0 && !tokio::task::coop::has_budget_remaining() {
+            let first =
+                std::future::poll_fn(|cx| Pin::new(&mut *writer).poll_write_vectored(cx, slices));
+            std::pin::pin!(tokio::task::coop::unconstrained(first)).poll(cx)
+        } else {
+            Pin::new(&mut *writer).poll_write_vectored(cx, slices)
+        };
+        let written = ready!(attempt)?;
+        if written == 0 {
+            return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+        }
+        *sent += written;
+        io::IoSlice::advance_slices(&mut slices, written);
+    }
+    Poll::Ready(Ok(()))
 }
 
 /// Wait for the next connection, outliving failed accepts.
@@ -1063,6 +1483,9 @@ fn is_loopback(address: IpAddr) -> bool {
 }
 
 #[cfg(test)]
+mod scheduling_tests;
+
+#[cfg(test)]
 mod tests {
     use std::pin::Pin;
     use std::sync::{Arc, Mutex};
@@ -1071,13 +1494,65 @@ mod tests {
 
     use super::*;
     use crate::constants::{MOUNT_PROGRAM, MOUNT_V3, MOUNTPROC3_NULL};
-    use crate::rpc::{RecordAssembler, decode_reply, encode_call};
+    use crate::rpc::{RecordAssembler, decode_reply, encode_call, frame_record};
     use mount_rs_memfs::MemoryFs;
     use tokio::io::{
         AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf,
     };
     use tokio::sync::Notify;
     use tokio::time::timeout;
+
+    tokio::task_local! {
+        pub(super) static PEAK_JOIN_SET: std::cell::Cell<usize>;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn long_rpc_read_bounds_completed_workers_even_with_few_slots() {
+        // 4 KiB grows the input buffer. The next read holds 1,489 real
+        // MOUNTv3 NULL frames and crosses an RPC boundary at each end.
+        const CALLS: u32 = 1_584;
+        let input: Vec<_> = (1..=CALLS).flat_map(null_call).collect();
+        assert_eq!(input.len(), CALLS as usize * 44);
+        assert!(input.len() > 4096 + 64 * 1024);
+        for slots in [1, 8, 64] {
+            let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+            let control = Arc::new(NfsConnectionControl::new());
+            let runtime = NfsConnectionRuntime {
+                reader: FaultStream::new(input.clone(), None, None, None),
+                writer: tokio::io::sink(),
+                peer: SocketAddr::from(([127, 0, 0, 1], 12345)),
+                session: server.session.clone(),
+                v4_session: server.v4_session.clone(),
+                record_limit: DEFAULT_RECORD_LIMIT,
+                max_in_flight: slots,
+                hooks: NfsServerHooks::default(),
+                reported: Arc::new(AtomicBool::new(false)),
+                control: control.clone(),
+            };
+            let done = async {
+                while server.session.stats().replies < u64::from(CALLS) {
+                    tokio::task::yield_now().await;
+                }
+                control.stop();
+            };
+            let measured = PEAK_JOIN_SET.scope(std::cell::Cell::new(0), async {
+                tokio::join!(serve_connection(runtime), done);
+                PEAK_JOIN_SET.with(std::cell::Cell::get)
+            });
+            let peak = timeout(Duration::from_secs(10), measured)
+                .await
+                .expect("all pipelined calls must complete");
+            let stats = server.session.stats();
+            assert_eq!(stats.requests, u64::from(CALLS));
+            assert_eq!(stats.replies, u64::from(CALLS));
+            assert_eq!(stats.errors + stats.dropped, 0);
+            assert!(
+                peak > 0 && peak <= slots + 16,
+                "{slots} slots kept {peak} workers"
+            );
+            server.close().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn stopping_precedes_an_already_ready_read_or_admission() {
@@ -1536,6 +2011,161 @@ mod tests {
         server.close().await.unwrap();
     }
 
+    /// First suspend a write or flush so the panic happens in a worker.
+    /// On grouped replies the reader polls once and hands off the same future.
+    struct PanicOnResume {
+        flushing: bool,
+        suspended: bool,
+    }
+
+    impl PanicOnResume {
+        fn fail<T>(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<T>> {
+            assert!(!self.suspended, "injected resumed writer panic");
+            self.suspended = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PanicOnResume {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.flushing {
+                Poll::Ready(Ok(bytes.len()))
+            } else {
+                self.fail(cx)
+            }
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            true
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bytes: &[io::IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            if self.flushing {
+                Poll::Ready(Ok(bytes.iter().map(|s| s.len()).sum()))
+            } else {
+                self.fail(cx)
+            }
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.flushing {
+                self.fail(cx)
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resumed_writer_panic_stops_buffered_calls_before_releasing_their_slot() {
+        for flushing in [false, true] {
+            let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+            let (events, hooks) = FaultEvents::new();
+            // The third call makes the reader wait for the second if it is
+            // erroneously admitted. All three arrive in the same read.
+            let input = [null_call(1), null_call(2), null_call(3)].concat();
+            let runtime = NfsConnectionRuntime {
+                reader: FaultStream::new(input, None, None, None),
+                writer: PanicOnResume {
+                    flushing,
+                    suspended: false,
+                },
+                peer: SocketAddr::from(([127, 0, 0, 1], 12345)),
+                session: server.session.clone(),
+                v4_session: server.v4_session.clone(),
+                record_limit: DEFAULT_RECORD_LIMIT,
+                max_in_flight: 1,
+                hooks,
+                reported: Arc::new(AtomicBool::new(false)),
+                control: Arc::new(NfsConnectionControl::new()),
+            };
+            timeout(Duration::from_secs(2), serve_connection(runtime))
+                .await
+                .unwrap();
+            assert_eq!(server.session.stats().requests, 1, "flush={flushing}");
+            let seen = events.snapshot();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].kind, NfsTransportErrorKind::Write);
+            assert!(seen[0].message.contains("injected resumed writer panic"));
+            server.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn resumed_writer_panic_closes_the_gate_before_dropping_a_ready_group() {
+        for flushing in [false, true] {
+            let (events, hooks) = FaultEvents::new();
+            let writer = Arc::new(ReplyWriter::new(
+                PanicOnResume {
+                    flushing,
+                    suspended: false,
+                },
+                3,
+                hooks,
+                Arc::new(AtomicBool::new(false)),
+                "127.0.0.1".to_owned(),
+                Arc::new(Notify::new()),
+            ));
+            let mut batch = Vec::new();
+            for _ in 0..3 {
+                let slot = writer.reserve().await.unwrap();
+                batch.push(
+                    slot.prepare(vec![1; 12], RequestTrace::new("nfs", "rpc"), String::new())
+                        .unwrap(),
+                );
+            }
+            let mut waiting = std::pin::pin!(writer.reserve());
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            let mut first = FirstPoll(None);
+            let owner = writer.clone();
+            first.set(async move { owner.enqueue(Submission::Batch(&mut batch)).await });
+            let mut workers = JoinSet::new();
+            assert!(
+                first
+                    .dispatch(&mut workers, |send| send)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(workers.len(), 1);
+            assert!(
+                timeout(Duration::from_secs(2), waiting)
+                    .await
+                    .unwrap()
+                    .is_err(),
+                "flush={flushing}"
+            );
+            timeout(Duration::from_secs(2), workers.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(writer.permits.is_closed());
+            assert_eq!(writer.permits.available_permits(), 3);
+            assert!(writer.queue.upgrade().is_none());
+            let seen = events.snapshot();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].kind, NfsTransportErrorKind::Write);
+        }
+    }
+
     #[tokio::test]
     async fn injected_read_error_reports_once() {
         let (events, hooks) = FaultEvents::new();
@@ -1779,6 +2409,8 @@ mod tests {
         }
     }
 
+    mod replies;
+
     #[tokio::test]
     async fn cancelling_a_blocked_writer_releases_all_queued_reply_slots() {
         let (writer, mut peer) = tokio::io::duplex(1);
@@ -1805,7 +2437,7 @@ mod tests {
         assert!(replies.permits.try_acquire().is_err());
         first.abort();
         assert!(first.await.unwrap_err().is_cancelled());
-        assert!(replies.queue.is_closed());
+        assert!(replies.queue.upgrade().is_none());
         assert_eq!(replies.permits.available_permits(), 2);
         // A late worker that missed shutdown must release its slot too.
         timeout(wait, send(replies.reserve().await.unwrap()))
@@ -1852,11 +2484,7 @@ mod tests {
                                 .reserve()
                                 .await
                                 .unwrap()
-                                .send(
-                                    frame_record(&body).unwrap(),
-                                    RequestTrace::new("nfs", "rpc"),
-                                    String::new(),
-                                )
+                                .send(body, RequestTrace::new("nfs", "rpc"), String::new())
                                 .await;
                             if sequence % 64 == 0 {
                                 tokio::task::yield_now().await;

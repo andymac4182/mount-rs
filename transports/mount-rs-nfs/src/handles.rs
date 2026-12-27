@@ -7,13 +7,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
 use mount_rs_core::park_cell::ParkCell;
-use mount_rs_core::{ErrorCode, FsDriver, FsError, GuardedDirectoryEntry, Stats};
+use mount_rs_core::{ErrorCode, FsDriver, FsError, GuardedDirectoryEntry, PathIdentity, Stats};
 
 use crate::constants::{NFS3_COOKIEVERFSIZE, NFS3_FHSIZE};
 
 const FH_MAGIC: u32 = 0x554e_4653; // "UNFS"
 pub const FH_SIZE: usize = 20;
 pub const ROOT_HANDLE_ID: u64 = 1;
+
+/// `candidate` is `path` or lies below it. Does not allocate.
+pub(crate) fn is_path_or_below(candidate: &str, path: &str) -> bool {
+    candidate
+        .strip_prefix(path)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
 
 /// A rename between two names of this inode is a backend no-op. Compare
 /// lstat identities, not paths or followed symlink targets.
@@ -36,20 +43,69 @@ struct Entry {
     key: Option<String>,
     paths: BTreeSet<String>,
     pins: usize,
-    /// This entry's key in `HandleState::lru`; zero while it has none.
+    /// Last use, even while pinned. Zero for root or an uncapped table.
     used: u64,
+}
+
+/// A bounded front for local, uncapped reads. Each slot is an immutable
+/// name and inode identity, never cached file attributes or a descriptor.
+/// Writes and fills hold the authoritative table cell. A full ID comparison
+/// makes a collision an ordinary miss.
+const READ_SLOTS: usize = 128;
+// Bound resident alias text to 512 KiB per table. Longer names remain
+// valid and take the ordinary path without occupying a read slot.
+const MAX_CACHED_NAME_BYTES: usize = 4 * 1024;
+type ReadSlots = Arc<[ArcSwapOption<ReadBinding>]>;
+
+#[derive(Debug)]
+pub(crate) struct ReadBinding {
+    entry: HandleEntry,
+    pub(crate) identity: PathIdentity,
+}
+
+pub(crate) enum ReadEntry {
+    Bound(Arc<ReadBinding>),
+    Ordinary(HandleEntry),
+}
+
+impl std::ops::Deref for ReadEntry {
+    type Target = HandleEntry;
+
+    fn deref(&self) -> &HandleEntry {
+        match self {
+            Self::Bound(view) => &view.entry,
+            Self::Ordinary(entry) => entry,
+        }
+    }
+}
+
+fn read_slot(slots: &ReadSlots, id: u64) -> &ArcSwapOption<ReadBinding> {
+    &slots[id as usize & (READ_SLOTS - 1)]
+}
+
+impl HandleState {
+    fn invalidate_read(&self, id: u64) {
+        if let Some(slots) = &self.reads {
+            let slot = read_slot(slots, id);
+            if slot.load().as_ref().is_some_and(|view| view.entry.id == id) {
+                slot.store(None);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
 struct HandleState {
+    reads: Option<ReadSlots>,
     next_id: u64,
     by_id: HashMap<u64, Entry>,
     by_path: HashMap<String, u64>,
     by_key: HashMap<String, u64>,
-    /// Handle ids by when each was last used, oldest first. Keyed by a
-    /// counter rather than kept as a list so that using a handle does not
-    /// scan every other handle: each NFS operation decodes at least one.
+    /// Only evictable handles, oldest first. NFSv3 retains descriptors
+    /// until shutdown. Keeping pinned entries here would make each bind
+    /// above the soft cap walk all previously opened files.
     lru: BTreeMap<u64, u64>,
+    // Zero disables recency tracking for unbounded handle tables.
     next_use: u64,
 }
 
@@ -66,9 +122,21 @@ impl<T: std::fmt::Debug> std::fmt::Debug for CellDebug<'_, T> {
     }
 }
 
+/// A backend observation may return after a newer LOOKUP has bound a
+/// different inode. Only a fresh observation of that conflict may replace it.
+#[derive(Clone, Copy)]
+pub(crate) enum BindSource {
+    Authoritative,
+    /// REMOVE can preserve a known handle, but never issues a new one.
+    Existing,
+    Observed,
+    Rechecked(u64),
+}
+
 #[derive(Clone)]
 pub struct FileHandleTable {
     state: Arc<ParkCell<HandleState>>,
+    reads: Option<ReadSlots>,
     /// Fixed for the life of the table, so every clone carries its own copy
     /// and building or checking a handle does not take the cell.
     verifier: [u8; 8],
@@ -121,15 +189,23 @@ impl FileHandleTable {
         };
         let mut by_id = HashMap::new();
         by_id.insert(ROOT_HANDLE_ID, root);
+        let reads: Option<ReadSlots> =
+            (options.use_driver_ino && options.max_handles.unwrap_or_default() == 0).then(|| {
+                (0..READ_SLOTS)
+                    .map(|_| ArcSwapOption::empty())
+                    .collect::<ReadSlots>()
+            });
         Self {
             state: Arc::new(ParkCell::new(HandleState {
+                reads: reads.clone(),
                 next_id: ROOT_HANDLE_ID + 1,
                 by_id,
                 by_path: HashMap::from([(String::from("/"), ROOT_HANDLE_ID)]),
                 by_key: HashMap::new(),
                 lru: BTreeMap::new(),
-                next_use: 1,
+                next_use: u64::from(options.max_handles.unwrap_or_default() > 0),
             })),
+            reads,
             verifier,
             stable_inode_ids: Arc::new(AtomicBool::new(false)),
             use_driver_ino: options.use_driver_ino,
@@ -184,7 +260,7 @@ impl FileHandleTable {
         handle
     }
 
-    pub fn decode(&self, handle: &[u8]) -> mount_rs_core::Result<HandleEntry> {
+    fn handle_id(&self, handle: &[u8]) -> mount_rs_core::Result<u64> {
         if handle.len() != FH_SIZE || handle.len() > NFS3_FHSIZE {
             return Err(stale("file handle has an invalid length"));
         }
@@ -194,7 +270,79 @@ impl FileHandleTable {
         if handle[4..12] != self.verifier {
             return Err(stale("file handle is from a previous server instance"));
         }
-        let id = u64::from_be_bytes(handle[12..20].try_into().unwrap());
+        Ok(u64::from_be_bytes(handle[12..20].try_into().unwrap()))
+    }
+
+    // Never enter the table's wait queue on the connection reader.
+    pub(crate) fn try_bound_read(&self, handle: &[u8]) -> Option<ReadEntry> {
+        let id = self.handle_id(handle).ok()?;
+        let slot = read_slot(self.reads.as_ref()?, id);
+        let view = slot.load_full()?;
+        (view.entry.id == id).then_some(ReadEntry::Bound(view))
+    }
+
+    /// Use a single immutable alias across a backend await. Keep capped
+    /// tables on the ordinary path so every LRU transition is preserved.
+    pub(crate) fn read_entry(&self, handle: &[u8]) -> mount_rs_core::Result<ReadEntry> {
+        let Some(slots) = &self.reads else {
+            return self.decode(handle).map(ReadEntry::Ordinary);
+        };
+        let id = self.handle_id(handle)?;
+        let slot = read_slot(slots, id);
+        if let Some(view) = slot.load_full().filter(|view| view.entry.id == id) {
+            return Ok(ReadEntry::Bound(view));
+        }
+        let state = self.state.lock().expect("handle table lock");
+        // A parallel first reader may already have installed this view.
+        if let Some(view) = slot.load_full().filter(|view| view.entry.id == id) {
+            return Ok(ReadEntry::Bound(view));
+        }
+        let record = state
+            .by_id
+            .get(&id)
+            .ok_or_else(|| stale("unknown file handle"))?;
+        let path = record.paths.first().map_or("", String::as_str);
+        let entry = entry_locked(&state, id, path);
+        let Some(key) = entry.key.as_deref() else {
+            return Ok(ReadEntry::Ordinary(entry));
+        };
+        let Some(identity) = PathIdentity::parse_backend_key(key) else {
+            return Ok(ReadEntry::Ordinary(entry));
+        };
+        if path.is_empty()
+            || path.len() > MAX_CACHED_NAME_BYTES
+            || state.by_path.get(path) != Some(&id)
+            || state.by_key.get(key) != Some(&id)
+            || identity.ino != entry.fileid
+        {
+            return Ok(ReadEntry::Ordinary(entry));
+        }
+        let view = Arc::new(ReadBinding { entry, identity });
+        slot.store(Some(Arc::clone(&view)));
+        Ok(ReadEntry::Bound(view))
+    }
+
+    /// READ can race a rename or removal while backend I/O is pending.
+    /// A slot collision alone does not invalidate a still-live alias.
+    pub(crate) fn read_is_current(&self, view: &Arc<ReadBinding>) -> bool {
+        let id = view.entry.id;
+        if let Some(slots) = &self.reads
+            && read_slot(slots, id)
+                .load()
+                .as_ref()
+                .is_some_and(|v| Arc::ptr_eq(v, view))
+        {
+            return true;
+        }
+        let state = self.state.lock().expect("handle table lock");
+        state.by_path.get(&view.entry.path) == Some(&id)
+            && state.by_id.get(&id).is_some_and(|entry| {
+                entry.fileid == view.entry.fileid && entry.key == view.entry.key
+            })
+    }
+
+    pub fn decode(&self, handle: &[u8]) -> mount_rs_core::Result<HandleEntry> {
+        let id = self.handle_id(handle)?;
         let mut state = self.state.lock().expect("handle table lock");
         let entry = state.by_id.get(&id).map(|entry| HandleEntry {
             id: entry.id,
@@ -319,7 +467,6 @@ impl FileHandleTable {
         })
     }
 
-    /// Observe a live binding without cloning the path and inode key.
     pub(crate) fn ids_at(&self, path: &str) -> Option<(u64, u64)> {
         let mut state = self.state.lock().expect("handle table lock");
         let id = *state.by_path.get(path)?;
@@ -342,17 +489,25 @@ impl FileHandleTable {
     }
 
     pub fn bind(&self, path: &str, stats: &Stats) -> HandleEntry {
-        self.bind_inner(path, stats, false)
+        self.bind_observed(path, stats, false, BindSource::Authoritative)
+            .expect("unconditional binding")
     }
 
     /// Bind and provisionally pin the entry under one table lock. A parallel
     /// rebind cannot retire a newly issued regular-file handle before the
     /// caller starts opening its retained backend descriptor.
     pub(crate) fn bind_pinned(&self, path: &str, stats: &Stats) -> HandleEntry {
-        self.bind_inner(path, stats, true)
+        self.bind_observed(path, stats, true, BindSource::Authoritative)
+            .expect("unconditional pinned binding")
     }
 
-    fn bind_inner(&self, path: &str, stats: &Stats, pin: bool) -> HandleEntry {
+    pub(crate) fn bind_observed(
+        &self,
+        path: &str,
+        stats: &Stats,
+        pin: bool,
+        source: BindSource,
+    ) -> Result<HandleEntry, u64> {
         let key = if self.use_driver_ino && stats.ino > 0 {
             Some(format!("{}:{}", stats.dev, stats.ino))
         } else {
@@ -363,30 +518,91 @@ impl FileHandleTable {
         let by_key = key
             .as_ref()
             .and_then(|value| state.by_key.get(value).copied());
-        let same_file = previous.is_some_and(|id| {
-            state
-                .by_id
-                .get(&id)
-                .is_some_and(|entry| entry.key.is_none() || entry.key == key)
-        });
-        let id = by_key
-            .or_else(|| same_file.then(|| previous.expect("same path has an entry")))
-            .unwrap_or_else(|| {
-                let id = state.next_id;
-                state.next_id = state.next_id.saturating_add(1);
-                state.by_id.insert(
-                    id,
-                    Entry {
-                        id,
-                        fileid: if stats.ino > 0 { stats.ino } else { id },
-                        key: key.clone(),
-                        paths: BTreeSet::new(),
-                        pins: 0,
-                        used: 0,
-                    },
-                );
-                id
+        // A repeat LOOKUP already has both name indexes and any inode
+        // key. Neither a new alias nor a keyless-to-keyed transition can
+        // take this path. Move the formatted key into the result instead
+        // of rebuilding the same strings and reinserting them under lock.
+        if let Some(id) = previous
+            && (key.is_none() || by_key == Some(id))
+            && let Some(entry) = state.by_id.get_mut(&id)
+            && entry.key == key
+            && entry.fileid == if stats.ino > 0 { stats.ino } else { id }
+        {
+            if pin {
+                entry.pins = entry.pins.saturating_add(1);
+            }
+            let fileid = entry.fileid;
+            touch_locked(&mut state, id);
+            enforce_limit_locked(&mut state, self.max_handles, id);
+            drop(state);
+            return Ok(HandleEntry {
+                id,
+                fileid,
+                key,
+                path: path.to_owned(),
             });
+        }
+        let same_file = previous.is_some_and(|id| {
+            state.by_id.get(&id).is_some_and(|entry| {
+                if !self.use_driver_ino {
+                    // Keep aliases independent, but never pass a retained
+                    // descriptor to a replacement at the same name.
+                    id == ROOT_HANDLE_ID || stats.ino == 0 || stats.ino == entry.fileid
+                } else {
+                    entry.key.is_none() || entry.key == key
+                }
+            })
+        });
+        let reusable = by_key.or(previous.filter(|_| same_file));
+        match (source, previous) {
+            // Check under the same lock as the bind. An unseen hard link
+            // may still identify a known inode, even when its original
+            // path has disappeared. Zero denotes no previous binding.
+            (BindSource::Existing, _) if reusable.is_none() => {
+                // An observed replacement still invalidates the old alias,
+                // including when the subsequent unlink fails.
+                if let Some(old) = previous {
+                    detach_replaced_locked(
+                        &mut state,
+                        old,
+                        path,
+                        self.stable_inode_ids.load(Ordering::Acquire),
+                    );
+                }
+                return Err(previous.unwrap_or_default());
+            }
+            (BindSource::Observed, Some(current)) if reusable != Some(current) => {
+                return Err(current);
+            }
+            (BindSource::Rechecked(expected), Some(current))
+                if current != expected && reusable != Some(current) =>
+            {
+                return Err(current);
+            }
+            (BindSource::Rechecked(expected), None) => return Err(expected),
+            _ => {}
+        }
+        let id = reusable.unwrap_or_else(|| {
+            let id = state.next_id;
+            state.next_id = state.next_id.saturating_add(1);
+            state.by_id.insert(
+                id,
+                Entry {
+                    id,
+                    fileid: if stats.ino > 0 { stats.ino } else { id },
+                    key: key.clone(),
+                    paths: BTreeSet::new(),
+                    pins: 0,
+                    used: 0,
+                },
+            );
+            id
+        });
+        // Adding an alias can change the first (canonical) path. A
+        // repeated bind of the same inode and name leaves its view usable.
+        if previous != Some(id) {
+            state.invalidate_read(id);
+        }
         if let Some(previous) = previous.filter(|old| *old != id) {
             // A retained descriptor still owns the old inode even after
             // another mount reuses this name. Keep its opaque handle alive
@@ -417,7 +633,7 @@ impl FileHandleTable {
         }
         touch_locked(&mut state, id);
         enforce_limit_locked(&mut state, self.max_handles, id);
-        entry_locked(&state, id, path)
+        Ok(entry_locked(&state, id, path))
     }
 
     /// Hold an entry against LRU eviction while backend state refers to it.
@@ -433,42 +649,66 @@ impl FileHandleTable {
     /// insert one for an ID that has already been retired by a concurrent bind.
     pub(crate) fn try_pin(&self, id: u64) -> bool {
         let mut state = self.state.lock().expect("handle table lock");
-        if let Some(entry) = state.by_id.get_mut(&id) {
-            entry.pins = entry.pins.saturating_add(1);
-            true
-        } else {
-            false
+        let Some(entry) = state.by_id.get_mut(&id) else {
+            return false;
+        };
+        entry.pins = entry.pins.saturating_add(1);
+        if entry.pins == 1 && entry.used != 0 {
+            let used = entry.used;
+            state.lru.remove(&used);
         }
+        true
     }
 
     /// Release one NFSv4 pin without allowing the count to underflow.
     pub fn unpin(&self, id: u64) {
         let mut state = self.state.lock().expect("handle table lock");
-        let mut retire = false;
         if let Some(entry) = state.by_id.get_mut(&id)
             && entry.pins > 0
         {
             entry.pins -= 1;
-            retire = entry.pins == 0 && entry.paths.is_empty();
-        }
-        if retire {
-            drop_entry_locked(&mut state, id);
+            if entry.pins == 0 {
+                let used = entry.used;
+                if entry.paths.is_empty() {
+                    drop_entry_locked(&mut state, id);
+                } else if used != 0 {
+                    // Unpin is not an access. Restore its actual recency.
+                    state.lru.insert(used, id);
+                }
+            }
         }
         enforce_limit_locked(&mut state, self.max_handles, ROOT_HANDLE_ID);
     }
 
     pub fn forget(&self, path: &str) {
+        self.forget_tree(path, None);
+    }
+
+    /// REMOVE without a v4 OPEN retires the last name even if a v3
+    /// lookup has pinned its descriptor. Already-started reads keep the
+    /// descriptor, but the wire handle cannot resolve a replacement.
+    pub(crate) fn unlink_file(&self, path: &str, id: u64) {
+        self.forget_tree(path, Some(id));
+    }
+
+    fn forget_tree(&self, path: &str, removed_file: Option<u64>) {
         let mut state = self.state.lock().expect("handle table lock");
-        let paths: Vec<String> = state
-            .by_path
-            .keys()
-            .filter(|candidate| *candidate == path || candidate.starts_with(&format!("{path}/")))
-            .cloned()
-            .collect();
-        for path in paths {
-            if let Some(id) = state.by_path.get(&path).copied() {
-                detach_locked(&mut state, id, &path);
+        if let Some(id) = removed_file {
+            if state.by_path.get(path) != Some(&id) {
+                return;
             }
+            // A surviving hard link keeps its wire handle. For the last
+            // name, invalidate both the key and any cached read binding.
+            detach_locked(&mut state, id, path);
+        }
+        // A file can replace a directory outside this session. Keep the
+        // descendant sweep and move owned names instead of cloning them.
+        let paths: Vec<_> = state
+            .by_path
+            .extract_if(|candidate, _| is_path_or_below(candidate, path))
+            .collect();
+        for (name, id) in paths {
+            detach_locked(&mut state, id, &name);
         }
     }
 
@@ -510,26 +750,23 @@ impl FileHandleTable {
             return;
         }
         let mut state = self.state.lock().expect("handle table lock");
-        let old_prefix = format!("{old_path}/");
-        let affected: Vec<(String, u64)> = state
-            .by_path
-            .iter()
-            .filter(|(path, _)| *path == old_path || path.starts_with(&old_prefix))
-            .map(|(path, id)| (path.clone(), *id))
-            .collect();
+        // One scan, without formatting a prefix for any candidate.
+        let mut affected = Vec::new();
+        let mut destinations = Vec::new();
+        for (name, &id) in &state.by_path {
+            if is_path_or_below(name, old_path) {
+                affected.push((name.clone(), id));
+            }
+            if is_path_or_below(name, new_path) {
+                destinations.push((name.clone(), id));
+            }
+        }
 
         // A rename must preserve a handle even when its old name was the
         // entry's only remembered path. Remove the destination subtree first
         // (the filesystem rename has already decided what it replaced), then
         // move source names without allowing `detach_locked` to delete their
         // entries before the replacement name is installed.
-        let new_prefix = format!("{new_path}/");
-        let destinations: Vec<(String, u64)> = state
-            .by_path
-            .iter()
-            .filter(|(path, _)| **path == new_path || path.starts_with(&new_prefix))
-            .map(|(path, id)| (path.clone(), *id))
-            .collect();
         for (path, id) in destinations {
             detach_replaced_locked(
                 &mut state,
@@ -560,13 +797,24 @@ impl FileHandleTable {
             used: 0,
         };
         let mut state = self.state.lock().expect("handle table lock");
-        state.next_id = ROOT_HANDLE_ID + 1;
+        if let Some(slots) = &state.reads {
+            for slot in slots.iter() {
+                slot.store(None);
+            }
+        }
+        // The verifier is fixed for this table. Never reuse an id from
+        // before clear, even if a new binding has the same name and inode.
         state.by_id.clear();
         state.by_id.insert(ROOT_HANDLE_ID, root);
         state.by_path.clear();
         state.by_path.insert("/".to_owned(), ROOT_HANDLE_ID);
         state.by_key.clear();
         state.lru.clear();
+        // A destroyed session can outlive its mount. Drop peak index
+        // storage while keeping the root mapping usable for inspections.
+        state.by_id.shrink_to_fit();
+        state.by_path.shrink_to_fit();
+        state.by_key.shrink_to_fit();
     }
 }
 
@@ -587,20 +835,27 @@ fn entry_locked(state: &HandleState, id: u64, path: &str) -> HandleEntry {
 }
 
 fn touch_locked(state: &mut HandleState, id: u64) {
-    if id == ROOT_HANDLE_ID || !state.by_id.contains_key(&id) {
+    if state.next_use == 0 || id == ROOT_HANDLE_ID {
         return;
     }
-    let used = state.next_use;
-    state.next_use += 1;
     let Some(entry) = state.by_id.get_mut(&id) else {
         return;
     };
+    let used = state.next_use;
+    state.next_use += 1;
     let previous = std::mem::replace(&mut entry.used, used);
-    state.lru.remove(&previous);
-    state.lru.insert(used, id);
+    // A bind can take the first pin and touch in the same critical
+    // section. Remove any pre-pin index entry, keeping the new stamp.
+    if previous != 0 {
+        state.lru.remove(&previous);
+    }
+    if entry.pins == 0 {
+        state.lru.insert(used, id);
+    }
 }
 
 fn drop_entry_locked(state: &mut HandleState, id: u64) {
+    state.invalidate_read(id);
     let Some(entry) = state.by_id.remove(&id) else {
         return;
     };
@@ -623,16 +878,17 @@ fn enforce_limit_locked(state: &mut HandleState, max_handles: usize, protected: 
         return;
     }
     while state.by_id.len() > max_handles {
-        let victim = state.lru.values().copied().find(|candidate| {
-            *candidate != protected
-                && state
-                    .by_id
-                    .get(candidate)
-                    .is_some_and(|entry| entry.pins == 0)
-        });
-        let Some(victim) = victim else {
+        // At most the first two candidates matter. The entry being
+        // returned may be protected, and every other one is evictable.
+        let Some(victim) = state.lru.values().copied().find(|id| *id != protected) else {
             break;
         };
+        debug_assert!(
+            state
+                .by_id
+                .get(&victim)
+                .is_some_and(|entry| entry.pins == 0)
+        );
         drop_entry_locked(state, victim);
     }
 }
@@ -663,16 +919,17 @@ fn detach_replaced_locked(state: &mut HandleState, id: u64, path: &str, stable_i
         touch_locked(state, id);
     } else if entry.pins == 0 {
         drop_entry_locked(state, id);
-    } else if let Some(key) = entry.key.clone()
-        && state.by_key.get(&key) == Some(&id)
+    } else if let Some(key) = entry.key.as_ref()
+        && state.by_key.get(key) == Some(&id)
     {
         // A replaced inode can outlive its name through OPEN, but a new
         // object must not inherit that orphan's identity via the inode key.
-        state.by_key.remove(&key);
+        state.by_key.remove(key);
     }
 }
 
 fn detach_preserve_locked(state: &mut HandleState, id: u64, path: &str) {
+    state.invalidate_read(id);
     state.by_path.remove(path);
     if let Some(entry) = state.by_id.get_mut(&id) {
         entry.paths.remove(path);
@@ -1126,6 +1383,189 @@ mod tests {
         assert!(!same_backend_inode(&stats(0), &stats(0)));
     }
 
+    fn read_view(table: &FileHandleTable, handle: &[u8]) -> Arc<ReadBinding> {
+        let ReadEntry::Bound(view) = table.read_entry(handle).unwrap() else {
+            panic!("expected an immutable local binding")
+        };
+        view
+    }
+
+    #[test]
+    fn read_bindings_share_names_but_follow_aliases_and_invalidation() {
+        let table = FileHandleTable::default();
+        let writer = table.clone();
+        let file = table.bind("/z", &stats(12));
+        let handle = table.encode(&file);
+        let original = read_view(&table, &handle);
+        assert!(Arc::ptr_eq(&original, &read_view(&table, &handle)));
+        writer.bind("/z", &stats(12));
+        assert!(Arc::ptr_eq(&original, &read_view(&table, &handle)));
+        writer.bind("/a", &stats(12));
+        let first = read_view(&table, &handle);
+        assert_eq!(first.entry.path, "/a");
+        writer.remap("/a", "/b");
+        assert!(!table.read_is_current(&first));
+        assert_eq!(read_view(&table, &handle).entry.path, "/b");
+        writer.forget("/b");
+        assert_eq!(read_view(&table, &handle).entry.path, "/z");
+        let held = read_view(&table, &handle);
+        writer.pin(file.id);
+        writer.orphan("/z").unwrap();
+        assert!(!table.read_is_current(&held));
+        assert!(
+            matches!(table.read_entry(&handle), Ok(ReadEntry::Ordinary(entry)) if entry.path.is_empty())
+        );
+        writer.unpin(file.id);
+        assert!(matches!(table.read_entry(&handle), Err(error) if error.code == ErrorCode::Estale));
+        assert!(table.state.lock().unwrap().lru.is_empty());
+    }
+
+    #[test]
+    fn long_names_stay_readable_without_residing_in_the_front() {
+        let table = FileHandleTable::default();
+        let at_limit = format!("/{}", "a".repeat(MAX_CACHED_NAME_BYTES - 1));
+        let longer = format!("{at_limit}b");
+        let first = table.bind(&at_limit, &stats(17));
+        let second = table.bind(&longer, &stats(18));
+        let first = table.encode(&first);
+        let second = table.encode(&second);
+        let _view = read_view(&table, &first);
+        assert!(table.try_bound_read(&first).is_some());
+        for _ in 0..2 {
+            let entry = table.read_entry(&second).unwrap();
+            assert!(matches!(&entry, ReadEntry::Ordinary(_)));
+            assert_eq!(table.path_of(&entry).unwrap(), longer);
+            assert!(table.try_bound_read(&second).is_none());
+        }
+    }
+
+    #[test]
+    fn read_slot_collision_does_not_retire_an_unrelated_live_alias() {
+        let table = FileHandleTable::default();
+        let first = table.bind("/first", &stats(10));
+        let handle = table.encode(&first);
+        let held = read_view(&table, &handle);
+        for i in 1..READ_SLOTS {
+            table.bind(&format!("/other-{i}"), &stats(100 + i as u64));
+        }
+        let last = table.bind("/last", &stats(11));
+        assert_eq!(last.id - first.id, READ_SLOTS as u64);
+        let other = read_view(&table, &table.encode(&last));
+        assert_eq!(other.entry.path, "/last");
+        assert!(table.read_is_current(&held));
+        let mut changed = stats(10);
+        changed.dev += 1;
+        let replacement = table.bind("/first", &changed);
+        assert_ne!(replacement.id, first.id);
+        assert!(!table.read_is_current(&held));
+        assert!(table.read_entry(&handle).is_err());
+        assert!(table.read_is_current(&other));
+        table.clear();
+        assert!(!table.read_is_current(&other));
+        assert!(table.read_entry(&table.encode(&last)).is_err());
+    }
+
+    #[test]
+    fn capped_and_keyless_reads_preserve_recency_and_identity_rules() {
+        let capped = FileHandleTable::new(FileHandleTableOptions {
+            max_handles: Some(3),
+            ..FileHandleTableOptions::default()
+        });
+        let first = capped.bind("/first", &stats(10));
+        let second = capped.bind("/second", &stats(11));
+        assert!(matches!(
+            capped.read_entry(&capped.encode(&first)),
+            Ok(ReadEntry::Ordinary(_))
+        ));
+        capped.bind("/third", &stats(12));
+        assert!(capped.entry(first.id).is_some());
+        assert!(capped.entry(second.id).is_none());
+
+        for (use_driver_ino, ino) in [(false, 10), (true, 0)] {
+            let table = FileHandleTable::new(FileHandleTableOptions {
+                use_driver_ino,
+                ..FileHandleTableOptions::default()
+            });
+            let file = table.bind("/file", &stats(ino));
+            assert!(matches!(
+                table.read_entry(&table.encode(&file)),
+                Ok(ReadEntry::Ordinary(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn read_binding_rechecks_a_remote_alias_and_both_sides_of_a_rename() {
+        let table = FileHandleTable::default();
+        let a = table.bind("/a", &stats(10));
+        let b = table.bind_pinned("/b", &stats(11));
+        let aa = table.encode(&a);
+        let bb = table.encode(&b);
+        let av = read_view(&table, &aa);
+        let bv = read_view(&table, &bb);
+        table.remap("/a", "/b");
+        assert!(!table.read_is_current(&av));
+        assert!(!table.read_is_current(&bv));
+        let moved = read_view(&table, &aa);
+        assert_eq!(moved.entry.path, "/b");
+        assert!(
+            matches!(table.read_entry(&bb),Ok(ReadEntry::Ordinary(entry)) if entry.path.is_empty())
+        );
+        table.unpin(b.id);
+        assert!(table.read_entry(&bb).is_err());
+        table.discard_stale_alias(a.id, "/b", true);
+        assert!(!table.read_is_current(&moved));
+        assert_eq!(table.bind("/new", &stats(10)).id, a.id);
+        assert_eq!(read_view(&table, &aa).entry.path, "/new");
+    }
+
+    #[test]
+    fn clearing_a_table_does_not_revive_an_earlier_handle_or_view() {
+        for max_handles in [None, Some(4)] {
+            let table = FileHandleTable::new(FileHandleTableOptions {
+                max_handles,
+                ..FileHandleTableOptions::default()
+            });
+            let prior = table.bind("/path", &stats(9));
+            let old = table.encode(&prior);
+            let held = table.read_entry(&old).unwrap();
+            table.clear();
+            // The verifier does not change on clear. Even rebinding the
+            // same name and inode must not resurrect the old opaque id.
+            let fresh = table.bind("/path", &stats(9));
+            assert_ne!(prior.id, fresh.id);
+            assert!(table.decode(&old).is_err());
+            if let ReadEntry::Bound(view) = held {
+                assert!(!table.read_is_current(&view));
+            }
+            assert_eq!(table.resolve(&table.encode(&fresh)).unwrap(), "/path");
+            table.clear();
+            let unrelated = table.bind("/unrelated", &stats(10));
+            assert_ne!(unrelated.id, fresh.id);
+            assert!(table.decode(&table.encode(&fresh)).is_err());
+        }
+    }
+
+    #[test]
+    fn clearing_a_large_table_releases_its_index_storage() {
+        let table = FileHandleTable::default();
+        for ino in 2..1026 {
+            table.bind(&format!("/file-{ino}"), &stats(ino));
+        }
+        assert_eq!(table.size(), 1025);
+        table.clear();
+        assert_eq!(table.size(), 1);
+        assert_eq!(table.root().path, "/");
+        let state = table.state.lock().unwrap();
+        for capacity in [
+            state.by_id.capacity(),
+            state.by_path.capacity(),
+            state.by_key.capacity(),
+        ] {
+            assert!(capacity < 128, "retained a large handle index: {capacity}");
+        }
+    }
+
     #[test]
     fn handles_reject_foreign_and_removed_names() {
         let table = FileHandleTable::new(FileHandleTableOptions::default());
@@ -1153,6 +1593,26 @@ mod tests {
         let replacement = table.bind("/doomed", &stats(13));
         assert_ne!(replacement.id, entry.id);
         assert_eq!(table.decode(&handle).unwrap().fileid, 12);
+    }
+
+    #[test]
+    fn rechecked_name_cannot_displace_a_third_inode_or_revive_a_removed_one() {
+        let table = FileHandleTable::default();
+        let first = table.bind("/name", &stats(10));
+        let observed = table.bind_observed("/name", &stats(11), true, BindSource::Observed);
+        assert_eq!(observed.unwrap_err(), first.id);
+        let later = table.bind("/name", &stats(12));
+        let stale = table.bind_observed("/name", &stats(11), true, BindSource::Rechecked(first.id));
+        assert_eq!(stale.unwrap_err(), later.id);
+        assert_eq!(table.ids_at("/name"), Some((later.id, 12)));
+        table.forget("/name");
+        assert!(
+            table
+                .bind_observed("/name", &stats(11), true, BindSource::Rechecked(later.id))
+                .is_err()
+        );
+        assert!(table.at("/name").is_none());
+        assert_eq!(table.size(), 1);
     }
 
     #[test]
@@ -1185,6 +1645,44 @@ mod tests {
         assert_eq!(entries[0], table.root());
         assert_eq!(entries[1].path, "/second");
         assert_eq!(entries[2].path, "/first");
+    }
+
+    #[test]
+    fn repeated_bind_preserves_alias_pin_lru_and_identity_changes() {
+        for use_driver_ino in [true, false] {
+            let table = FileHandleTable::new(FileHandleTableOptions {
+                use_driver_ino,
+                max_handles: Some(3),
+                ..FileHandleTableOptions::default()
+            });
+            let file = table.bind("/file", &stats(91));
+            let victim = table.bind("/victim", &stats(92));
+            assert_eq!(table.bind("/file", &stats(91)), file);
+            table.bind("/third", &stats(93));
+            assert!(table.entry(victim.id).is_none());
+            assert_eq!(table.bind_pinned("/file", &stats(91)), file);
+            let other = table.bind("/file", &stats(94));
+            assert_ne!(other.id, file.id);
+            assert!(table.entry(file.id).unwrap().path.is_empty());
+            table.unpin(file.id);
+            assert!(table.entry(file.id).is_none());
+        }
+
+        let table = FileHandleTable::default();
+        let alias = table.bind("/z", &stats(11));
+        assert_eq!(table.bind("/a", &stats(11)).id, alias.id);
+        // Returning the first remembered path instead of the one supplied
+        // would make /z open the wrong name after a concurrent replacement.
+        assert_eq!(table.bind("/z", &stats(11)), alias);
+        let keyless = table.bind("/other", &stats(0));
+        assert_eq!(table.bind("/other", &stats(0)), keyless);
+        let keyed = table.bind("/other", &stats(12));
+        assert_eq!(keyed.id, keyless.id);
+        assert_eq!(keyed.key.as_deref(), Some("1:12"));
+        assert_eq!(keyed.fileid, 12);
+        let mut moved = stats(12);
+        moved.dev += 1;
+        assert_ne!(table.bind("/other", &moved).id, keyed.id);
     }
 
     #[test]
@@ -1234,6 +1732,64 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_unpin_restores_the_original_or_updated_recency() {
+        let table = FileHandleTable::new(FileHandleTableOptions {
+            max_handles: Some(4),
+            ..FileHandleTableOptions::default()
+        });
+        let a = table.bind("/a", &stats(10));
+        let b = table.bind("/b", &stats(11));
+        let c = table.bind("/c", &stats(12));
+        table.pin(a.id);
+        table.pin(a.id);
+        assert_eq!(table.state.lock().unwrap().lru.len(), 2);
+        table.unpin(a.id);
+        assert_eq!(table.state.lock().unwrap().lru.len(), 2);
+        table.unpin(a.id);
+        assert_eq!(table.state.lock().unwrap().lru.len(), 3);
+        table.bind("/d", &stats(13));
+        assert!(table.entry(a.id).is_none(), "unpin did not refresh /a");
+
+        table.pin(b.id);
+        assert_eq!(table.decode(&table.encode(&b)).unwrap(), b);
+        assert_eq!(table.state.lock().unwrap().lru.len(), 2);
+        table.unpin(b.id);
+        table.bind("/e", &stats(14));
+        assert!(
+            table.entry(c.id).is_none(),
+            "decode refreshed /b while pinned"
+        );
+        assert!(table.entry(b.id).is_some());
+    }
+
+    #[test]
+    fn soft_cap_scans_only_unpinned_entries_when_every_descriptor_is_retained() {
+        let table = FileHandleTable::new(FileHandleTableOptions {
+            max_handles: Some(4),
+            ..FileHandleTableOptions::default()
+        });
+        let entries: Vec<_> = (1..=1024)
+            .map(|i| table.bind_pinned(&format!("/item-{i}"), &stats(100 + i)))
+            .collect();
+        assert_eq!(table.size(), entries.len() + 1);
+        assert!(table.state.lock().unwrap().lru.is_empty());
+        let extra = table.bind("/next", &stats(3000));
+        assert_eq!(table.state.lock().unwrap().lru.len(), 1);
+        assert_eq!(table.bind_pinned("/next", &stats(3000)), extra);
+        assert!(table.state.lock().unwrap().lru.is_empty());
+        table.unpin(extra.id);
+        assert!(table.entry(extra.id).is_none());
+        for entry in &entries {
+            table.unpin(entry.id);
+        }
+        assert_eq!(table.size(), 4);
+        assert_eq!(table.state.lock().unwrap().lru.len(), 3);
+        for entry in entries.iter().rev().take(3) {
+            assert!(table.entry(entry.id).is_some());
+        }
+    }
+
+    #[test]
     fn using_a_handle_does_not_scan_the_whole_table() {
         // Every NFS operation decodes a handle. A crawl leaves one entry per
         // file, so a cost per use that grows with the table makes the whole
@@ -1255,6 +1811,36 @@ mod tests {
     }
 
     #[test]
+    fn namespace_scans_match_components_and_preserve_unrelated_aliases() {
+        let table = FileHandleTable::default();
+        let source = table.bind("/δ", &stats(2));
+        let child = table.bind("/δ/bin/data", &stats(3));
+        let alias = table.bind("/keep", &stats(3));
+        let neighbour = table.bind("/δx/bin/data", &stats(4));
+        let displaced = table.bind("/new/bin", &stats(5));
+        let outside = table.bind("/newer/bin", &stats(6));
+        assert_eq!(alias.id, child.id);
+        let old = read_view(&table, &table.encode(&source));
+        let gone = read_view(&table, &table.encode(&displaced));
+        let untouched = read_view(&table, &table.encode(&outside));
+
+        table.remap("/δ", "/new");
+        assert!(!table.read_is_current(&old));
+        assert!(!table.read_is_current(&gone));
+        assert_eq!(table.at("/new").unwrap().id, source.id);
+        assert_eq!(table.at("/new/bin/data").unwrap().id, child.id);
+        assert!(table.at("/δ").is_none());
+        assert!(table.at("/new/bin").is_none());
+        table.forget("/new");
+        assert!(table.at("/new").is_none());
+        assert!(table.at("/new/bin/data").is_none());
+        assert_eq!(table.at("/keep"), Some(alias));
+        assert_eq!(table.at("/δx/bin/data"), Some(neighbour));
+        assert_eq!(table.at("/newer/bin"), Some(outside));
+        assert!(table.read_is_current(&untouched));
+    }
+
+    #[test]
     fn rename_preserves_a_single_path_handle() {
         let table = FileHandleTable::default();
         let entry = table.bind("/a", &stats(11));
@@ -1264,6 +1850,47 @@ mod tests {
 
         assert_eq!(table.resolve(&handle).unwrap(), "/b");
         assert_eq!(table.at("/b").unwrap().id, entry.id);
+    }
+
+    #[test]
+    fn v4_remove_retires_the_last_name_without_disturbing_a_new_binding() {
+        let table = FileHandleTable::default();
+        table.trust_stable_inode_ids();
+        let old = table.bind_pinned("/name", &stats(12));
+        let alias = table.bind_pinned("/alias", &stats(12));
+        assert_eq!(old.id, alias.id);
+        let file = table.encode(&old);
+        table.unlink_file("/name", old.id);
+        assert_eq!(table.resolve(&file).unwrap(), "/alias");
+        table.unlink_file("/alias", old.id);
+        assert!(table.resolve(&file).is_err());
+        let replacement = table.bind("/name", &stats(12));
+        assert_ne!(replacement.id, old.id);
+        // A delayed removal of the old ID cannot detach its replacement.
+        table.unlink_file("/name", old.id);
+        assert_eq!(table.decode(&file).unwrap_err().code, ErrorCode::Estale);
+        table.unpin(old.id);
+        table.unpin(old.id);
+        assert_eq!(table.decode(&file).unwrap_err().code, ErrorCode::Estale);
+        assert_eq!(table.at("/name").unwrap().id, replacement.id);
+    }
+
+    #[test]
+    fn v4_remove_invalidates_old_descendants_when_a_file_replaced_a_directory() {
+        let table = FileHandleTable::default();
+        let mut directory = stats(10);
+        directory.mode = mount_rs_core::types::S_IFDIR | 0o755;
+        table.bind("/name", &directory);
+        let old_child = table.bind("/name/child", &stats(11));
+        let neighbor = table.bind("/name2/child", &stats(12));
+        // A directory was moved and replaced outside this session.
+        let file = table.bind_pinned("/name", &stats(13));
+        table.unlink_file("/name", file.id);
+        assert!(table.entry(old_child.id).is_none());
+        assert!(table.entry(file.id).is_none());
+        assert_eq!(table.at("/name2/child").unwrap().id, neighbor.id);
+        table.unpin(file.id);
+        assert!(table.entry(file.id).is_none());
     }
 
     #[test]

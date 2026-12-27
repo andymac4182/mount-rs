@@ -3698,7 +3698,7 @@ impl Nfs4Session {
             // path must still fail while READ/GETATTR use the held handle.
             self.handles.orphan(&path);
         } else {
-            self.handles.forget(&path);
+            self.handles.unlink_file(&path, target_entry.id);
         }
         self.forget_exclusive(&path);
         self.invalidate(&parent);
@@ -6686,6 +6686,143 @@ mod tests {
             !overtook,
             "REMOVE finished while a LOOKUP of the name was between its stat and its bind"
         );
+    }
+
+    #[tokio::test]
+    async fn v4_remove_retires_only_the_last_v3_name_across_reuse() {
+        for (use_driver_ino, max_handles, alias) in [
+            (true, None, false),
+            (false, Some(2), false),
+            (true, Some(2), true),
+        ] {
+            let fs = MemoryFs::empty();
+            fs.write_file("/file", b"original").await.unwrap();
+            let options = NfsSessionOptions {
+                use_driver_ino,
+                max_handles,
+                ..NfsSessionOptions::default()
+            };
+            let v3 = crate::Nfs3Session::new(fs.clone(), options.clone());
+            let v4 =
+                Nfs4Session::from_loopback_shared(v3.driver.clone(), options, &v3.shared_state());
+            add_race_client(&v4);
+            add_wire_session(&v4, 1);
+
+            // No v4 OPEN. A v3 lookup alone cannot keep the wire handle
+            // live after v4 REMOVE has removed its last known name.
+            assert_eq!(
+                v3_root_name_call(&v3, crate::NFSPROC3_LOOKUP, "file").await,
+                crate::NFS3_OK
+            );
+            let old = v3.handles.at("/file").unwrap();
+            let file = v3.handles.encode(&old);
+            if alias {
+                fs.link("/file", "/alias").await.unwrap();
+                assert_eq!(
+                    v3_root_name_call(&v3, crate::NFSPROC3_LOOKUP, "alias").await,
+                    crate::NFS3_OK
+                );
+                assert_eq!(v3.handles.at("/alias").unwrap().id, old.id);
+            }
+            assert_eq!(
+                v4_root_name_call(&v4, 0, super::OP_REMOVE, "file").await,
+                super::NFS4_OK
+            );
+            assert!(v3.handles.at("/file").is_none());
+            if alias {
+                assert_eq!(v3.handles.resolve(&file).unwrap(), "/alias");
+            } else {
+                assert!(v3.handles.resolve(&file).is_err());
+            }
+            fs.write_file("/file", b"other").await.unwrap();
+            assert_eq!(
+                v3_root_name_call(&v3, crate::NFSPROC3_LOOKUP, "file").await,
+                crate::NFS3_OK
+            );
+            assert_ne!(v3.handles.at("/file").unwrap().id, old.id);
+
+            let args = crate::xdr::encode_xdr(|w| {
+                crate::write_read_args(
+                    w,
+                    &crate::Read3args {
+                        file,
+                        offset: 0,
+                        count: 16,
+                    },
+                )
+            });
+            let request = encode_call(
+                2,
+                crate::NFS_PROGRAM,
+                crate::NFS_V3,
+                crate::NFSPROC3_READ,
+                None,
+                None,
+                &args,
+            );
+            let reply = v3
+                .handle_call(&request, crate::NfsRequestContext::default())
+                .await
+                .unwrap();
+            let (_, mut body) = decode_reply(&reply).unwrap();
+            let read = crate::read_read_res(&mut body, 16).unwrap();
+            body.end("READ").unwrap();
+            if alias {
+                assert_eq!(read.status, crate::NFS3_OK);
+                assert_eq!(read.data, b"original");
+                assert!(read.eof);
+            } else {
+                assert_eq!(read.status, crate::NFS3ERR_STALE);
+                assert!(read.data.is_empty());
+            }
+            v4.destroy().await;
+            assert!(v3.destroy().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn v4_remove_drops_an_unpinned_lookup_and_preserves_an_open_until_close() {
+        for opened in [false, true] {
+            let session = race_session(NfsSessionOptions::default()).await;
+            add_wire_session(&session, 2);
+            assert_eq!(
+                v4_root_name_call(&session, 0, super::OP_LOOKUP, "file").await,
+                super::NFS4_OK
+            );
+            let old = session.handles.at("/file").unwrap();
+            let mut open = if opened {
+                let (status, cursor) = open_file(
+                    &session,
+                    b"reader",
+                    super::OPEN4_SHARE_ACCESS_READ,
+                    super::OPEN4_SHARE_DENY_NONE,
+                )
+                .await;
+                assert_eq!(status, super::NFS4_OK);
+                Some(cursor)
+            } else {
+                None
+            };
+            assert_eq!(
+                v4_root_name_call(&session, 1, super::OP_REMOVE, "file").await,
+                super::NFS4_OK
+            );
+            assert!(session.handles.at("/file").is_none());
+            if let Some(cursor) = &mut open {
+                let stateid = cursor.stateid.clone();
+                assert!(session.handles.entry(old.id).is_some());
+                assert_eq!(
+                    session.read(&stateid, 0, 1, cursor).await.status,
+                    super::NFS4_OK
+                );
+                assert_eq!(
+                    session.close(0, &stateid, cursor).await.status,
+                    super::NFS4_OK
+                );
+            }
+            assert!(session.handles.entry(old.id).is_none());
+            session.destroy().await;
+        }
     }
 
     #[tokio::test]

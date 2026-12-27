@@ -159,13 +159,19 @@ impl<'a> XdrReader<'a> {
         Ok(self.bytes[at..at + length].to_vec())
     }
 
-    fn read_validated_opaque(&mut self, length: usize, span: usize) -> Vec<u8> {
+    fn read_validated_opaque(&mut self, length: usize, span: usize) -> &'a [u8] {
         let at = self.offset;
         self.offset += span;
-        self.bytes[at..at + length].to_vec()
+        &self.bytes[at..at + length]
     }
 
     pub fn var_opaque(&mut self, max: usize, what: &str) -> Result<Vec<u8>, XdrError> {
+        self.var_opaque_ref(max, what).map(<[u8]>::to_vec)
+    }
+
+    /// Borrow an opaque field from the request using the same bounds and
+    /// padding checks as the public owned decoder.
+    pub(crate) fn var_opaque_ref(&mut self, max: usize, what: &str) -> Result<&'a [u8], XdrError> {
         let frame = opaque_wire_frame(&self.bytes[self.offset..], max);
         if frame == OpaqueWireFrame::MissingPrefix {
             return Err(XdrError::new(
@@ -340,9 +346,11 @@ impl XdrWriter {
     pub fn fixed_opaque(&mut self, value: &[u8], length: usize) {
         let span = xdr_align(length);
         let start = self.bytes.len();
-        self.bytes.resize(start + span, 0);
         let copied = value.len().min(length);
-        self.bytes[start..start + copied].copy_from_slice(&value[..copied]);
+        self.bytes.reserve(span);
+        self.bytes.extend_from_slice(&value[..copied]);
+        // Initialize only the missing suffix and the XDR padding.
+        self.bytes.resize(start + span, 0);
     }
 
     pub fn var_opaque(&mut self, value: &[u8]) {
@@ -398,6 +406,51 @@ pub fn encode_xdr(write: impl FnOnce(&mut XdrWriter)) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_handles_preserve_padding_bounds_and_offsets() {
+        for length in [0, 1, 2, 3, 4, 7, 8, 32, 63, 64, 65] {
+            let mut w = XdrWriter::new();
+            w.u32(7);
+            w.var_opaque(&vec![3; length]);
+            w.u32(42);
+            let wire = w.into_bytes();
+            for end in 4..=wire.len() {
+                let mut left = XdrReader::new(&wire[..end]);
+                let mut right = XdrReader::new(&wire[..end]);
+                left.u32("prefix").unwrap();
+                right.u32("prefix").unwrap();
+                let value = left.var_opaque(64, "nfs_fh3");
+                let borrowed = right.var_opaque_ref(64, "nfs_fh3");
+                assert_eq!(left.offset(), right.offset());
+                match (value, borrowed) {
+                    (Ok(owned), Ok(view)) => {
+                        assert_eq!(owned, view);
+                        assert_eq!(view.as_ptr(), wire[8..].as_ptr());
+                        assert_eq!(left.u32("tail"), right.u32("tail"));
+                    }
+                    (Err(a), Err(b)) => assert_eq!(a, b),
+                    _ => panic!("borrowed decoder changed the result"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_opaque_truncates_and_zero_pads_after_reuse() {
+        for len in 0..=17 {
+            for source in 0..=20 {
+                let mut w = XdrWriter::with_capacity(16);
+                w.raw(&[0xff; 28]);
+                w.truncate(4).unwrap();
+                w.fixed_opaque(&vec![3; source], len);
+                let mut expected = vec![0xff; 4];
+                expected.extend(vec![3; len.min(source)]);
+                expected.resize(4 + xdr_align(len), 0);
+                assert_eq!(w.into_bytes(), expected);
+            }
+        }
+    }
 
     #[test]
     fn big_endian_scalars_and_padding_round_trip() {
@@ -578,7 +631,7 @@ mod verification {
         let mut reader = XdrReader::new(wire);
         reader.offset = 4;
         let payload = reader.read_validated_opaque(length, span);
-        assert_eq!(payload.as_slice(), &wire[4..4 + length]);
+        assert_eq!(payload, &wire[4..4 + length]);
         assert_eq!(reader.offset(), 4 + span);
         assert_eq!(reader.remaining(), wire_size - (4 + span));
         kani::cover!(length == 4 && wire_size == 8);

@@ -7,6 +7,29 @@ kernel mount; `NfsServer` adds TCP record marking and filesystem-backed NFS
 operations through `mount-rs-core::FsDriver`. `mount_nfs` is the separate
 native macOS/Linux lifecycle bridge around that server.
 
+## NFSv3 reply scheduling
+
+The NFSv3 TCP reader can finish a local GETATTR or READ immediately when the
+driver provides a current, validated handle view. It writes up to 64 such
+replies together. It flushes before waiting for more requests or permits,
+and when the task runs out of cooperative budget. Slow calls run separately.
+A pending write keeps its buffers and permits until flush or cancellation.
+A failed writer stops admission on that connection before returning permits.
+
+The read path caches up to 128 validated handle bindings on an uncapped
+local handle table. Rename, replacement and removal invalidate affected
+bindings. A positive `max_handles` keeps the existing LRU path. Each worker
+that handles small reads can also reuse up to 64 free 4 KiB reply frames
+(at most 272 KiB including slot storage, excluding allocator overhead).
+Frames awaiting a socket write or flush are separate from this free list.
+Set `max_in_flight` per connection to bound the number of outstanding calls.
+
+Drivers can opt into detached attributes when their descriptor stat preserves
+the same inode and metadata mapping that callers see through a path. A wrapper
+that remaps attributes and exposes raw descriptors must leave the option off.
+After a rename the server can still return data from a retained descriptor
+while omitting optional attributes it cannot verify.
+
 ## Rootless wire tests
 
 The crate's wire tests bind `127.0.0.1:0`, use an in-process `MemoryFs`, and
