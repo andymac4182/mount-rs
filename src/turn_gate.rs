@@ -197,9 +197,19 @@ impl<'a> Future for TurnWait<'a> {
                 // A transfer can have completed before this poll. Only
                 // replace the scheduled task if we may still suspend.
                 if waiter.state.load(Ordering::SeqCst) != GRANTED {
-                    waiter.waker.register(context.waker());
+                    // Cancel on a callback panic even when the outer
+                    // future is kept alive after an unsuccessful poll.
+                    let mut pending = TurnWait {
+                        gate,
+                        waiter: self.waiter.take(),
+                        done: false,
+                    };
+                    let entry = pending.waiter.as_ref().unwrap();
+                    drop(entry.waker.take());
+                    entry.waker.register(context.waker());
+                    self.waiter = pending.waiter.take();
                 }
-                waiter
+                self.waiter.as_ref().unwrap()
             }
             None => {
                 if gate.try_acquire() {
@@ -711,6 +721,61 @@ mod tests {
         drop(held);
     }
 
+    #[test]
+    fn a_retained_panicked_repoll_must_not_strand_its_successor() {
+        struct Old {
+            gate: Arc<TurnGate>,
+            hand_off: bool,
+        }
+        impl Wake for Old {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for Old {
+            fn drop(&mut self) {
+                if self.hand_off {
+                    self.gate.release();
+                }
+                panic!("simulated old waker drop")
+            }
+        }
+        for hand_off in [false, true] {
+            let gate = Arc::new(TurnGate::new());
+            assert!(gate.try_acquire());
+            let mut broken = gate.lock();
+            let owner = Waker::from(Arc::new(Old {
+                gate: gate.clone(),
+                hand_off,
+            }));
+            assert!(
+                Pin::new(&mut broken)
+                    .poll(&mut Context::from_waker(&owner))
+                    .is_pending()
+            );
+            drop(owner);
+            let mut next = gate.lock();
+            let signal = wakes();
+            assert!(poll(&mut next, &signal).is_pending());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(poll(&mut broken, &wakes()));
+            }));
+            assert!(result.is_err());
+            if !hand_off {
+                gate.release();
+            }
+            assert_eq!(
+                signal.0.load(Ordering::SeqCst),
+                1,
+                "retained failed poll blocked the next turn"
+            );
+            let Poll::Ready(turn) = poll(&mut next, &signal) else {
+                panic!("next grant missing")
+            };
+            drop(turn);
+            assert!(gate.try_lock().is_some());
+            drop(broken);
+            assert!(gate.try_lock().is_some());
+        }
+    }
     #[test]
     fn a_queue_is_allocated_only_on_contention() {
         let gate = TurnGate::new();
