@@ -123,20 +123,20 @@ async fn retry_locked<I, O>(
     let start = Instant::now();
     let mut attempt = 0;
     loop {
-        match submit(input).await?? {
+        // Finish consuming the owner reply before suspending for backoff.
+        let (data, error) = match submit(input).await?? {
             Attempt::Done(output) => return Ok(output),
-            Attempt::Locked(data, error) => {
-                if start.elapsed() >= DEFAULT_BUSY_TIMEOUT {
-                    return Err(error);
-                }
-                input = data;
-                sqlite_busy_backoff(attempt, true).await;
-                if start.elapsed() >= DEFAULT_BUSY_TIMEOUT {
-                    return Err(error);
-                }
-                attempt += 1;
-            }
+            Attempt::Locked(data, error) => (data, error),
+        };
+        if start.elapsed() >= DEFAULT_BUSY_TIMEOUT {
+            return Err(error);
         }
+        input = data;
+        sqlite_busy_backoff(attempt, true).await;
+        if start.elapsed() >= DEFAULT_BUSY_TIMEOUT {
+            return Err(error);
+        }
+        attempt += 1;
     }
 }
 
@@ -2356,16 +2356,18 @@ impl SqliteBlockStore {
         }
     }
 
-    async fn read_blocks<I: Send + 'static, T: Send + 'static>(
+    // Forward the retry future itself. An extra async layer would carry
+    // another copy of each range request in the caller's boxed future.
+    fn read_blocks<I: Send + 'static, T: Send + 'static>(
         &self,
         input: I,
         query: fn(&Connection, &I) -> rusqlite::Result<T>,
-    ) -> Result<T> {
+    ) -> impl std::future::Future<Output = Result<T>> {
         // A reader can be blocked by an exclusive lock on a rollback
         // journal database. Keep even the reserved reader available.
         let pooled = self.1.pooled;
         let namespace_changes = self.0.namespace_changes;
-        retry_locked(input, |input| {
+        retry_locked(input, move |input| {
             let group = self.1.clone();
             self.0.owner.run_first(move |state| {
                 Database::fold(namespace_changes, state)?;
@@ -2395,7 +2397,6 @@ impl SqliteBlockStore {
                 }
             })
         })
-        .await
     }
 
     fn put_once_on(connection: &mut Connection, blocks: &[QueuedPut]) -> Result<Vec<BlockId>> {
@@ -8815,6 +8816,56 @@ mod tests {
                 .unwrap_err()
                 .is(ErrorCode::Enoent)
         );
+    }
+
+    #[test]
+    fn range_reads_are_lazy_and_never_save_the_destination_in_the_owner() {
+        let store = SqliteBlockStore::in_memory().unwrap();
+        let id = run(store.put(b"original")).unwrap();
+        let mut bytes = [0xa5; 4];
+        let release = hold_connection(&store.0);
+        {
+            let mut pending = Box::pin(store.read_into(&id, 1, &mut bytes));
+            assert!(!poll_once(&mut pending));
+        }
+        release.send(()).unwrap();
+        run(store.flush()).unwrap();
+        assert_eq!(bytes, [0xa5; 4]);
+
+        // Construction alone must not submit a job ahead of deletion.
+        let unpolled = store.read_into(&id, 1, &mut bytes);
+        run(store.delete(&id)).unwrap();
+        assert!(run(unpolled).unwrap_err().is(ErrorCode::Enoent));
+        assert_eq!(bytes, [0xa5; 4]);
+        assert!(store.0.with(|c| c.is_autocommit()));
+    }
+
+    #[test]
+    fn retry_locked_preserves_returned_input_and_stops_on_a_terminal_failure() {
+        let owner = Owner::start(Connection::open_in_memory().unwrap()).unwrap();
+        for fail in [false, true] {
+            let calls = std::cell::Cell::new(0);
+            let result = run(retry_locked(7, |value| {
+                let attempt = calls.get();
+                calls.set(attempt + 1);
+                owner.run(move |_| {
+                    assert_eq!(value, 7 + attempt);
+                    if attempt < 2 {
+                        Ok(Attempt::Locked(value + 1, FsError::new(ErrorCode::Eagain)))
+                    } else if fail {
+                        Err(FsError::new(ErrorCode::Eio))
+                    } else {
+                        Ok(Attempt::Done(value))
+                    }
+                })
+            }));
+            if fail {
+                assert!(result.unwrap_err().is(ErrorCode::Eio));
+            } else {
+                assert_eq!(result.unwrap(), 9);
+            }
+            assert_eq!(calls.get(), 3);
+        }
     }
 
     #[test]
