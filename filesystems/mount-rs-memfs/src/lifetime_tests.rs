@@ -2551,3 +2551,32 @@ fn last_copy_wakes_registered_writers_outside_the_filesystem_guard() {
         assert_eq!(run(w).unwrap(), 1);
     }
 }
+
+#[test]
+fn a_borrowed_source_outlives_the_detached_private_view() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/file", vec![3; 2 * VIEW_BYTES])).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let view = publish_copy(&fs, h.as_ref(), "/file");
+    let ino = view.stats.ino;
+    let ptr = Arc::as_ptr(&view);
+    let held = view.copies.get().unwrap().load();
+    let data = &held.as_ref().unwrap().data.as_ref().unwrap().bytes;
+    let bytes = data.as_ptr();
+    drop(view);
+
+    let mut writer = h.write(b"x", Some(0));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    {
+        let state = fs.state_guard().unwrap();
+        assert_eq!(state.history.spare.last().map(Arc::as_ptr), Some(ptr));
+        assert_eq!(state.history.draining.len(), 1);
+        assert_eq!(data[0], 3);
+    }
+    drop(held);
+    assert_eq!(run(writer).unwrap(), 1);
+    let state = fs.state_guard().unwrap();
+    assert_eq!(state.nodes[&ino].data.bytes.as_ptr(), bytes);
+    assert_eq!(&state.nodes[&ino].data.bytes[..2], &[b'x', 3]);
+}

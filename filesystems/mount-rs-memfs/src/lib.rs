@@ -297,8 +297,8 @@ impl CopySource {
         ArcSwapOption::new(Some(source))
     }
 
-    fn revoke(slot: &ArcSwapOption<Self>, history: &mut ReadHistory, inode: u64) {
-        let mut active = slot.swap(None).expect("published copy source");
+    fn revoke(source: Option<Arc<Self>>, history: &mut ReadHistory, inode: u64) {
+        let mut active = source.expect("published copy source");
         if let Some(owner) = Arc::get_mut(&mut active) {
             owner.data = None;
             if history.idle_copy.is_none() {
@@ -812,9 +812,6 @@ impl MemoryFs {
         let views = self.inner.1.get().expect("active views");
         let mut previous = views.slots[index].swap(None).expect("published file");
         let access = previous.atime.swap(RETIRED, Ordering::AcqRel);
-        if let Some(slot) = previous.copies.get() {
-            CopySource::revoke(slot, &mut state.history, previous.stats.ino);
-        }
         state
             .nodes
             .get_mut(&previous.stats.ino)
@@ -831,8 +828,14 @@ impl MemoryFs {
         // their prior version without exposing it to later arrivals.
         if let Some(spare) = Arc::get_mut(&mut previous) {
             spare.data = None;
-            let _ = spare.copies.take();
+            if let Some(slot) = spare.copies.take() {
+                // Consume a private slot once. An independent copy guard
+                // can outlive its view, so still check the source owner.
+                CopySource::revoke(slot.into_inner(), &mut state.history, spare.stats.ino);
+            }
             state.history.spare.push(previous);
+        } else if let Some(slot) = previous.copies.get() {
+            CopySource::revoke(slot.swap(None), &mut state.history, previous.stats.ino);
         }
     }
 
