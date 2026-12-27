@@ -1330,6 +1330,9 @@ where
         }
         // Draining the batch releases its in-flight permits: only now, after
         // the frames have left, may the calls behind them be dispatched.
+        // Every reply belongs to this socket. Release its batch in one
+        // semaphore operation after the frame data and traces are retired.
+        let mut returned: Option<OwnedSemaphorePermit> = None;
         for mut reply in socket.batch.drain(..) {
             if let Some(ReplyTrace { trace, rpc }) = reply.diagnostic.as_deref_mut() {
                 trace.finish(format_args!(
@@ -1342,7 +1345,12 @@ where
                     result.as_ref().err().and_then(io::Error::raw_os_error),
                 ));
             }
+            match &mut returned {
+                Some(permits) => permits.merge(reply._permit),
+                None => returned = Some(reply._permit),
+            }
         }
+        drop(returned);
         let Err(error) = result else {
             return true;
         };

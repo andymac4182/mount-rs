@@ -1348,3 +1348,55 @@ async fn paused_recycling<const LEN: usize>(second_marker: usize, recycled: usiz
         }
     }
 }
+
+#[tokio::test]
+async fn ready_group_returns_all_slots_to_a_waiter_on_flush_or_cancellation() {
+    use std::task::Waker;
+
+    const N: usize = 8;
+    for blocked_flush in [false, true] {
+        let replies = Arc::new(ReplyWriter::new(
+            ReplyProbe {
+                width: usize::MAX,
+                wait: true,
+                blocked_flush,
+                ..ReplyProbe::default()
+            },
+            N,
+            NfsServerHooks::default(),
+            Arc::new(AtomicBool::new(false)),
+            "127.0.0.1".to_owned(),
+            Arc::new(Notify::new()),
+        ));
+        let mut batch = Vec::with_capacity(N);
+        for i in 0..N {
+            let slot = replies.reserve().await.unwrap();
+            batch.push(
+                slot.prepare(
+                    ReplyBytes::Inline([i as u8; 116]),
+                    RequestTrace::new("nfs", "rpc"),
+                    String::new(),
+                )
+                .unwrap(),
+            );
+        }
+        let mut waiter = Box::pin(replies.reserve());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+        {
+            let mut send = std::pin::pin!(replies.enqueue(Submission::Batch(&mut batch)));
+            assert_eq!(send.as_mut().poll(&mut cx).is_pending(), blocked_flush);
+            if blocked_flush {
+                assert_eq!(replies.permits.available_permits(), 0);
+                assert!(waiter.as_mut().poll(&mut cx).is_pending());
+            }
+        }
+        assert!(batch.is_empty());
+        let Poll::Ready(Ok(slot)) = waiter.as_mut().poll(&mut cx) else {
+            panic!("completed or cancelled group stranded a waiter");
+        };
+        assert_eq!(replies.permits.available_permits(), N - 1);
+        drop(slot);
+        assert_eq!(replies.permits.available_permits(), N);
+    }
+}
