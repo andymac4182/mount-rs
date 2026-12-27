@@ -271,7 +271,7 @@ fn hint_key(scope: &CacheScope, id: &BlockId) -> HintKey {
     (scope.raw_digest(), raw_digest(&[id.0.as_bytes()]))
 }
 
-type LookupPair = ([u8; 64], [u8; 64]);
+type LookupPair = [[u8; 64]; 2];
 
 enum Request {
     #[cfg(test)]
@@ -289,12 +289,25 @@ enum Request {
         peer_index: usize,
     },
 }
+// The wire layer reports one cache I/O failure. Build its owned syscall
+// only when returning an error to a caller. Directory reads can fall back
+// without constructing an error. Keep this conversion one-way.
+#[derive(Debug)]
+struct WireError;
+type WireResult<T> = std::result::Result<T, WireError>;
+
+impl From<WireError> for FsError {
+    fn from(_: WireError) -> Self {
+        error()
+    }
+}
+
 /// A single caller waits on each exchange.
 struct Exchange {
     request: Request,
     /// When the caller stops waiting, counted from when it asked.
     deadline: Instant,
-    reply: oneshot::Sender<Result<Reply>>,
+    reply: oneshot::Sender<WireResult<Reply>>,
 }
 // The owner keeps one encoded MGET for its immutable peer set. Only
 // the two 64-byte digests between ":blob:" and the peer hash change.
@@ -325,7 +338,7 @@ impl Directory {
         let (scope, block) = hint_key(scope, id);
         let hash = crate::local::hex_key_bytes(&scope.into());
         (
-            Box::new((hash, crate::local::hex_key_bytes(&block.into()))),
+            Box::new([hash, crate::local::hex_key_bytes(&block.into())]),
             hash,
         )
     }
@@ -342,8 +355,8 @@ impl Directory {
             .clamp(1, LOOKUP_WINDOW)
     }
 
-    fn frame(&mut self, namespace: &str, pair: &LookupPair) -> Result<&[u8]> {
-        let (scope, block) = pair;
+    fn frame(&mut self, namespace: &str, pair: &LookupPair) -> WireResult<&[u8]> {
+        let [scope, block] = pair;
         use crate::local::hex_key_bytes;
         use std::io::Write;
 
@@ -351,7 +364,7 @@ impl Directory {
             let peers = &self.fallback.peers;
             self.bytes.reserve_exact(self.frame_bound(namespace));
             write!(self.bytes, "*{}\r\n$4\r\nMGET\r\n", 1 + 2 * peers.len())
-                .map_err(|_| error())?;
+                .map_err(|_| WireError)?;
 
             let mut holder_digits = [0; 20];
             let mut lease_digits = [0; 20];
@@ -401,7 +414,7 @@ impl Directory {
         }
         Ok(&self.bytes)
     }
-    fn replace_pairs(slots: &mut [u8], stride: usize, (scope, block): &LookupPair) {
+    fn replace_pairs(slots: &mut [u8], stride: usize, [scope, block]: &LookupPair) {
         let new_scope = slots[..64] != *scope;
         let new_block = slots[65..129] != *block;
         if new_scope || new_block {
@@ -530,7 +543,7 @@ async fn lookup_pipeline(
 const SHARED_COMMAND_LIMIT: usize = 64 * 1024;
 
 impl Directory {
-    fn group_width(&mut self, namespace: &str, reads: &VecDeque<Exchange>) -> Result<usize> {
+    fn group_width(&mut self, namespace: &str, reads: &VecDeque<Exchange>) -> WireResult<usize> {
         let peers = self.fallback.peers.len();
         if !(2..=u64::BITS as usize).contains(&peers) || reads.len() < 4 {
             return Ok(1);
@@ -554,9 +567,9 @@ impl Directory {
         &self,
         jobs: impl ExactSizeIterator<Item = &'a Exchange>,
         out: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> WireResult<()> {
         if self.peer_len == 0 || jobs.len() == 0 {
-            return Err(error());
+            return Err(WireError);
         }
         let peers = self.fallback.peers.len();
         let offset = self.bytes.len() - peers * self.peer_len;
@@ -593,6 +606,21 @@ fn lookup_pair_for(job: &Exchange) -> &LookupPair {
     pair
 }
 
+// The complete command is on the wire and this lookup cannot be replayed.
+// Move its allocation into the first name only. Additional and oversized
+// names still use exact-sized clones.
+fn first_holder(pair: Box<LookupPair>, peer: &PeerId) -> PeerId {
+    if peer.0.len() > size_of::<LookupPair>() {
+        return peer.clone();
+    }
+    let pair: Box<[[u8; 64]]> = pair;
+    let mut bytes = pair.into_vec().into_flattened();
+    bytes.clear();
+    let mut name = String::from_utf8(bytes).expect("empty buffer");
+    name.push_str(&peer.0);
+    PeerId(name)
+}
+
 // Consume each full sequence from the existing buffer. Fall back to
 // streaming only where a value crosses a buffer boundary or is unusual.
 async fn peer_mask<S: AsyncBufRead + Unpin + ?Sized>(
@@ -600,17 +628,17 @@ async fn peer_mask<S: AsyncBufRead + Unpin + ?Sized>(
     peers: &[PeerId],
     mut remaining: usize,
     bytes: &mut Vec<u8>,
-) -> Result<(u64, usize)> {
+) -> WireResult<(u64, usize)> {
     let mut mask = 0;
     let mut i = 0;
     while i < peers.len() {
         if remaining == 0 {
-            return Err(error());
+            return Err(WireError);
         }
-        let chunk = stream.fill_buf().await.map_err(|_| error())?;
+        let chunk = stream.fill_buf().await.map_err(|_| WireError)?;
         let allowed = remaining.min(chunk.len());
         if allowed == 0 {
-            return Err(error());
+            return Err(WireError);
         }
         let mut tail = &chunk[..allowed];
         while let Some(peer) = peers.get(i)
@@ -701,7 +729,7 @@ async fn lookup_window(
             let mut budget = config.max_reply_bytes + extra as usize;
             read_line(&mut stream, &mut budget, &mut bytes).await?;
             if array_count(&bytes)? != count {
-                return Err(error());
+                return Err(WireError);
             }
             peer_mask(&mut stream, peers, budget, &mut bytes).await
         };
@@ -729,6 +757,16 @@ async fn lookup_window(
                 let limit = directory.fallback.max_queries.min(peer_count);
                 let mut found = Vec::with_capacity(limit);
                 let mut available = live & held;
+                if available != 0 && limit != 0 {
+                    let Request::Lookup(pair) = job.request else {
+                        unreachable!("adjacent lookups")
+                    };
+                    found.push(first_holder(
+                        pair,
+                        &peers[available.trailing_zeros() as usize],
+                    ));
+                    available &= available - 1;
+                }
                 while available != 0 && found.len() < limit {
                     found.push(peers[available.trailing_zeros() as usize].clone());
                     available &= available - 1;
@@ -828,7 +866,7 @@ async fn own_connection(
                     biased;
                     _ = first.reply.closed() => continue,
                     result = timeout_at(first.deadline, connect(&config)) => {
-                        result.unwrap_or_else(|_| Err(error()))
+                        result.unwrap_or(Err(WireError))
                     }
                 };
                 match result {
@@ -908,7 +946,7 @@ async fn own_connection(
             biased;
             _ = reply.closed() => None,
             outcome = timeout_at(deadline, exchange(&config, kept.take(), &request, &mut hint_bytes, &mut directory, deadline)) => {
-                Some(outcome.unwrap_or_else(|_| Err(error())))
+                Some(outcome.unwrap_or(Err(WireError)))
             }
         };
         let Some(outcome) = outcome else { continue };
@@ -918,30 +956,30 @@ async fn own_connection(
         }));
     }
 }
-async fn connect(config: &RedisConfig) -> Result<Connection> {
+async fn connect(config: &RedisConfig) -> WireResult<Connection> {
     let tcp = TcpStream::connect(&config.address)
         .await
-        .map_err(|_| error())?;
-    tcp.set_nodelay(true).map_err(|_| error())?;
+        .map_err(|_| WireError)?;
+    tcp.set_nodelay(true).map_err(|_| WireError)?;
     let stream: Box<dyn RedisStream> = if let Some(tls) = &config.tls {
         let client = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .map_err(|_| error())?
+        .map_err(|_| WireError)?
         .with_root_certificates(tls.roots.clone())
         .with_no_client_auth();
         let name = rustls::pki_types::ServerName::try_from(tls.server_name.clone())
-            .map_err(|_| error())?;
+            .map_err(|_| WireError)?;
         Box::new(
             tokio_rustls::TlsConnector::from(Arc::new(client))
                 .connect(name, tcp)
                 .await
-                .map_err(|_| error())?,
+                .map_err(|_| WireError)?,
         )
     } else {
-        if !tcp.peer_addr().map_err(|_| error())?.ip().is_loopback() {
-            return Err(error());
+        if !tcp.peer_addr().map_err(|_| WireError)?.ip().is_loopback() {
+            return Err(WireError);
         }
         Box::new(tcp)
     };
@@ -954,7 +992,7 @@ async fn connect(config: &RedisConfig) -> Result<Connection> {
         auth.push(password.clone());
         send(&mut stream, &auth, &mut Vec::new()).await?;
         if !matches!(reply(&mut stream,config.max_reply_bytes).await?,Reply::Text(v) if v=="OK") {
-            return Err(error());
+            return Err(WireError);
         }
     }
     Ok(stream)
@@ -967,7 +1005,7 @@ async fn exchange(
     hint_bytes: &mut Vec<u8>,
     directory: &mut Directory,
     deadline: Instant,
-) -> Result<(Reply, Connection)> {
+) -> WireResult<(Reply, Connection)> {
     let mut stream = match stream {
         Some(stream) => stream,
         None => connect(config).await?,
@@ -975,10 +1013,13 @@ async fn exchange(
     let response = match request {
         Request::Direct(bytes) => {
             if Instant::now() >= deadline {
-                return Err(error());
+                return Err(WireError);
             }
-            stream.write_all(bytes.bytes()).await.map_err(|_| error())?;
-            stream.flush().await.map_err(|_| error())?;
+            stream
+                .write_all(bytes.bytes())
+                .await
+                .map_err(|_| WireError)?;
+            stream.flush().await.map_err(|_| WireError)?;
             direct_reply(&mut stream, config.max_reply_bytes, directory).await?
         }
         #[cfg(test)]
@@ -993,10 +1034,10 @@ async fn exchange(
             // Building the first frame is synchronous. A very short deadline
             // can expire during that work before timeout_at next runs.
             if Instant::now() >= deadline {
-                return Err(error());
+                return Err(WireError);
             }
-            stream.write_all(frame).await.map_err(|_| error())?;
-            stream.flush().await.map_err(|_| error())?;
+            stream.write_all(frame).await.map_err(|_| WireError)?;
+            stream.flush().await.map_err(|_| WireError)?;
             directory_reply(&mut stream, config.max_reply_bytes, directory).await?
         }
         Request::Hints { keys, peer_index } => {
@@ -1021,18 +1062,18 @@ async fn send_hints(
     count: usize,
     config: &RedisConfig,
     deadline: Instant,
-) -> Result<()> {
+) -> WireResult<()> {
     debug_assert!((1..=REDIS_HINT_BATCH).contains(&count));
     // Only plain SET PX is sent here. Every reply must be exactly +OK.
     const OK: &[u8] = b"+OK\r\n";
     if config.max_reply_bytes < OK.len() {
-        return Err(error());
+        return Err(WireError);
     }
     if Instant::now() >= deadline {
-        return Err(error());
+        return Err(WireError);
     }
-    stream.write_all(bytes).await.map_err(|_| error())?;
-    stream.flush().await.map_err(|_| error())?;
+    stream.write_all(bytes).await.map_err(|_| WireError)?;
+    stream.flush().await.map_err(|_| WireError)?;
     let mut replies = [0; REDIS_HINT_BATCH * OK.len()];
     let end = count * OK.len();
     let mut offset = 0;
@@ -1040,14 +1081,14 @@ async fn send_hints(
         let n = stream
             .read(&mut replies[offset..end])
             .await
-            .map_err(|_| error())?;
+            .map_err(|_| WireError)?;
         if n == 0
             || replies[offset..offset + n]
                 .iter()
                 .enumerate()
                 .any(|(i, &byte)| byte != OK[(offset + i) % OK.len()])
         {
-            return Err(error());
+            return Err(WireError);
         }
         offset += n;
     }
@@ -1121,8 +1162,9 @@ impl RedisDiscovery {
             Instant::now() + self.config.deadline,
         )
         .await
+        .map_err(Into::into)
     }
-    async fn request(&self, request: Request, deadline: Instant) -> Result<Reply> {
+    async fn request(&self, request: Request, deadline: Instant) -> WireResult<Reply> {
         let (reply, answer) = oneshot::channel();
         self.submit(Exchange {
             request,
@@ -1133,7 +1175,7 @@ impl RedisDiscovery {
         // A pipelined read may still need draining for a later caller.
         match timeout_at(deadline, answer).await {
             Ok(Ok(outcome)) => outcome,
-            _ => Err(error()),
+            _ => Err(WireError),
         }
     }
     /// Hands the exchange to the owner task, starting one if there is none
@@ -1497,9 +1539,9 @@ fn encode_placements(
     config: &RedisConfig,
     writes: &VecDeque<Exchange>,
     peers: &[PeerId],
-) -> Result<()> {
+) -> WireResult<()> {
     if !(1..=REDIS_HINT_BATCH).contains(&writes.len()) {
-        return Err(error());
+        return Err(WireError);
     }
     let hints = writes.iter().map(|job| match &job.request {
         Request::Placement { key, peer_index } => (key.as_ref(), *peer_index),
@@ -1539,11 +1581,11 @@ fn encode_hints(
     config: &RedisConfig,
     keys: &[HintKey],
     peer: &PeerId,
-) -> Result<()> {
+) -> WireResult<()> {
     if keys.len() > REDIS_HINT_BATCH {
-        return Err(error());
+        return Err(WireError);
     }
-    let (first, rest) = keys.split_first().ok_or_else(error)?;
+    let (first, rest) = keys.split_first().ok_or(WireError)?;
     bytes.clear();
     bytes.reserve_exact(keys.len() * hint_bound(config, peer));
     let template = append_hint(bytes, config, first, peer);
@@ -1571,14 +1613,14 @@ async fn send<S: AsyncWrite + Unpin + ?Sized>(
     s: &mut S,
     args: &[String],
     bytes: &mut Vec<u8>,
-) -> Result<()> {
+) -> WireResult<()> {
     use mesh_redis::Command;
-    let size = args.packed_len(isize::MAX as usize).ok_or_else(error)?;
+    let size = args.packed_len(isize::MAX as usize).ok_or(WireError)?;
     bytes.clear();
     bytes.reserve_exact(size);
     args.encode(bytes);
-    s.write_all(bytes).await.map_err(|_| error())?;
-    s.flush().await.map_err(|_| error())
+    s.write_all(bytes).await.map_err(|_| WireError)?;
+    s.flush().await.map_err(|_| WireError)
 }
 #[derive(Debug)]
 enum Reply {
@@ -1594,15 +1636,15 @@ async fn read_line<S: AsyncBufRead + Unpin + ?Sized>(
     s: &mut S,
     remaining: &mut usize,
     bytes: &mut Vec<u8>,
-) -> Result<()> {
+) -> WireResult<()> {
     bytes.clear();
     let count = s
         .take(*remaining as u64)
         .read_until(b'\n', bytes)
         .await
-        .map_err(|_| error())?;
+        .map_err(|_| WireError)?;
     if !bytes.ends_with(b"\r\n") {
-        return Err(error());
+        return Err(WireError);
     }
     *remaining -= count;
     bytes.truncate(count - 2);
@@ -1614,36 +1656,39 @@ async fn scalar<'a, S: AsyncBufRead + Unpin + ?Sized>(
     remaining: &mut usize,
     bytes: &'a mut Vec<u8>,
     bulk_only: bool,
-) -> Result<Option<&'a str>> {
+) -> WireResult<Option<&'a str>> {
     read_line(s, remaining, bytes).await?;
     let value = match bytes.first() {
         Some(b'+') | Some(b':') if !bulk_only => &bytes[1..],
         Some(b'$') => {
             let n = std::str::from_utf8(&bytes[1..])
-                .map_err(|_| error())?
+                .map_err(|_| WireError)?
                 .parse::<i64>()
-                .map_err(|_| error())?;
+                .map_err(|_| WireError)?;
             if n == -1 {
                 return Ok(None);
             }
-            let n = usize::try_from(n).map_err(|_| error())?;
+            let n = usize::try_from(n).map_err(|_| WireError)?;
             if n.checked_add(2).is_none_or(|size| size > *remaining) {
-                return Err(error());
+                return Err(WireError);
             }
             *remaining -= n + 2;
             bytes.resize(n + 2, 0);
-            s.read_exact(bytes).await.map_err(|_| error())?;
+            s.read_exact(bytes).await.map_err(|_| WireError)?;
             if &bytes[n..] != b"\r\n" {
-                return Err(error());
+                return Err(WireError);
             }
             &bytes[..n]
         }
-        _ => return Err(error()),
+        _ => return Err(WireError),
     };
-    std::str::from_utf8(value).map(Some).map_err(|_| error())
+    std::str::from_utf8(value).map(Some).map_err(|_| WireError)
 }
 
-async fn reply<S: AsyncBufRead + Unpin + ?Sized>(s: &mut S, mut remaining: usize) -> Result<Reply> {
+async fn reply<S: AsyncBufRead + Unpin + ?Sized>(
+    s: &mut S,
+    mut remaining: usize,
+) -> WireResult<Reply> {
     let mut bytes = Vec::new();
     Ok(match scalar(s, &mut remaining, &mut bytes, false).await? {
         Some(text) => Reply::Text(text.to_owned()),
@@ -1663,7 +1708,7 @@ async fn direct_reply<S: AsyncBufRead + Unpin + ?Sized>(
     stream: &mut S,
     mut remaining: usize,
     directory: &mut Directory,
-) -> Result<Reply> {
+) -> WireResult<Reply> {
     // All three direct operations discard the scalar. Keep the same
     // parser, budget and accepted replies without allocating a String.
     // Error or cancellation drops the scratch with this future.
@@ -1695,20 +1740,20 @@ fn buffered_peer<'a>(input: &'a [u8], peer: &PeerId) -> Option<(bool, &'a [u8])>
     Some((matched, &input[end + 2..]))
 }
 
-fn array_count(bytes: &[u8]) -> Result<usize> {
+fn array_count(bytes: &[u8]) -> WireResult<usize> {
     std::str::from_utf8(bytes)
-        .map_err(|_| error())?
+        .map_err(|_| WireError)?
         .strip_prefix('*')
-        .ok_or_else(error)?
+        .ok_or(WireError)?
         .parse::<usize>()
-        .map_err(|_| error())
+        .map_err(|_| WireError)
 }
 
 async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     s: &mut S,
     mut remaining: usize,
     directory: &mut Directory,
-) -> Result<Reply> {
+) -> WireResult<Reply> {
     // Returning the scratch only on success drops it with the future if
     // this read is cancelled, times out or encounters malformed RESP.
     let mut bytes = std::mem::take(&mut directory.reply_bytes);
@@ -1716,21 +1761,21 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     read_line(s, &mut remaining, &mut bytes).await?;
     let count = array_count(&bytes)?;
     if count != fallback.peers.len() * 2 || count > remaining {
-        return Err(error());
+        return Err(WireError);
     }
     // The caller fills every vacant slot from this same fixed peer set.
     let mut found = Vec::with_capacity(fallback.max_queries.min(fallback.peers.len()));
     let mut peers = fallback.peers.as_slice();
     while !peers.is_empty() {
         if remaining == 0 {
-            return Err(error());
+            return Err(WireError);
         }
         // Project complete pairs directly from the current read. Clip the
         // view to this frame's budget and leave the next response untouched.
-        let chunk = s.fill_buf().await.map_err(|_| error())?;
+        let chunk = s.fill_buf().await.map_err(|_| WireError)?;
         let available = chunk.len().min(remaining);
         if available == 0 {
-            return Err(error());
+            return Err(WireError);
         }
         let mut tail = &chunk[..available];
         while let Some((peer, rest)) = peers.split_first()
@@ -1876,7 +1921,7 @@ mod tests {
         const {
             assert!(size_of::<HintKey>() == 64);
             assert!(size_of::<Request>() <= 4 * size_of::<usize>());
-            type Envelope = ([usize; 4], Instant, oneshot::Sender<Result<Reply>>);
+            type Envelope = ([usize; 4], Instant, oneshot::Sender<WireResult<Reply>>);
             assert!(size_of::<Exchange>() <= size_of::<Envelope>());
         }
         let mut bytes = Vec::new();
@@ -2116,6 +2161,50 @@ mod tests {
         }
         assert!(answered > 16 * 300 * 3 / 4, "only {answered} answered");
     }
+    #[tokio::test]
+    async fn deferred_errors_keep_public_failures_and_lookup_fallback() {
+        const {
+            assert!(size_of::<WireError>() == 0);
+            assert!(size_of::<Option<WireResult<Reply>>>() <= size_of::<Reply>());
+        }
+        let config = loopback("127.0.0.1:1".into(), Duration::from_secs(2));
+        let peer = PeerId("a".into());
+        let discovery = RedisDiscovery::new(
+            config,
+            vec![peer.clone(), PeerId("b".into())],
+            1,
+            DiscoveryMode::Directory,
+        )
+        .unwrap();
+        let (owner, mut jobs) = mpsc::channel(5);
+        discovery.owner.store(Some(Arc::new(owner)));
+        let s = Arc::new(scope());
+        let id = BlockId("block".into());
+        let hints = [(s.clone(), id.clone())];
+        let (direct, placement, refresh, lookup, closed, ()) = tokio::join!(biased;
+            discovery.heartbeat(&peer),
+            discovery.advertise_placement(&s, &id, &peer),
+            discovery.advertise_batch(&hints, &peer),
+            discovery.locate(&s, &id),
+            discovery.withdraw(&s, &id, &peer),
+            async {
+                for _ in 0..4 {
+                    jobs.try_recv().unwrap().reply.send(Err(WireError)).unwrap();
+                }
+                drop(jobs.try_recv().unwrap());
+            }
+        );
+        for result in [direct, placement, refresh, closed] {
+            let failure = result.unwrap_err();
+            assert_eq!(failure.code, ErrorCode::Eio);
+            assert_eq!(failure.syscall.as_deref(), Some("blob cache"));
+            assert!(failure.path.is_none() && failure.dest.is_none());
+            assert_eq!(failure.to_string(), error().to_string());
+        }
+        assert_eq!(lookup.unwrap(), discovery.fallback.candidates(&s, &id, 1));
+        assert!(jobs.is_empty());
+    }
+
     #[tokio::test]
     async fn a_full_queue_drops_only_the_excess_request_without_replacing_the_owner() {
         let cfg = loopback("127.0.0.1:1".into(), Duration::from_secs(2));
@@ -2608,7 +2697,7 @@ mod tests {
                         panic!("direct command entered a batch");
                     };
                     assert_eq!(bytes.bytes(),expected.as_slice());
-                    job.reply.send(if i == 1 { Err(error()) } else { Ok(Reply::Acknowledged) }).unwrap();
+                    job.reply.send(if i == 1 { Err(WireError) } else { Ok(Reply::Acknowledged) }).unwrap();
                 }
                 assert!(rx.is_empty());
             }
@@ -2667,7 +2756,7 @@ mod tests {
                     panic!("missing lease requests");
                 };
                 assert!(Arc::ptr_eq(&first,&second));
-                a.reply.send(Err(error())).unwrap();
+                a.reply.send(Err(WireError)).unwrap();
                 b.reply.send(Ok(Reply::Acknowledged)).unwrap();
             }
         );
@@ -2915,7 +3004,7 @@ mod tests {
         d: &RedisDiscovery,
         block: &str,
         deadline: Instant,
-    ) -> (Vec<u8>, oneshot::Receiver<Result<Reply>>) {
+    ) -> (Vec<u8>, oneshot::Receiver<WireResult<Reply>>) {
         let s = scope();
         let id = BlockId(block.into());
         let (reply, receiver) = oneshot::channel();
@@ -2928,6 +3017,74 @@ mod tests {
     }
 
     const GROUP: [&str; 4] = ["first", "second", "third", "last"];
+
+    #[test]
+    fn shared_snapshot_reuses_exactly_one_bounded_name() {
+        const { assert!(size_of::<LookupPair>() == 128) };
+        for name in [
+            "a".into(),
+            "b".repeat(127),
+            "β".repeat(64),
+            "a\0b\r\nδ".into(),
+            "c".repeat(129),
+            "d".repeat(1024),
+        ] {
+            let peer = PeerId(name);
+            let pair = Box::new([[b'0'; 64]; 2]);
+            let ptr = pair.as_ptr().cast::<u8>();
+            let result = first_holder(pair, &peer);
+            assert_eq!(result, peer);
+            if peer.0.len() <= 128 {
+                assert_eq!(result.0.as_ptr(), ptr);
+                assert_eq!(result.0.capacity(), 128);
+            } else {
+                assert_eq!(result.0.capacity(), peer.0.len());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_returns_each_jobs_buffer_and_keeps_lone_names_small() {
+        timeout(Duration::from_secs(5), async {
+            let (d, _listener, mut stream) = warm_directory().await;
+            let deadline = Instant::now() + d.config.deadline;
+            let pending = GROUP.map(|name| {
+                let (pair, _) = Directory::lookup_pair(&scope(), &BlockId(name.into()));
+                let ptr = pair.as_ptr().cast::<u8>() as usize;
+                let (reply, rx) = oneshot::channel();
+                d.submit(Exchange {
+                    request: Request::Lookup(pair),
+                    deadline,
+                    reply,
+                });
+                (ptr, rx)
+            });
+            expect_frame(&mut stream, &expected_group(&d, &GROUP)).await;
+            stream
+                .write_all(b"*10\r\n$1\r\na\r\n$1\r\nb\r\n")
+                .await
+                .unwrap();
+            for (ptr, rx) in pending {
+                stream.write_all(b"$1\r\na\r\n$1\r\nb\r\n").await.unwrap();
+                let Reply::Holders(found) = rx.await.unwrap().unwrap() else {
+                    panic!("expected a directory reply")
+                };
+                assert_eq!(found, [PeerId("a".into())]);
+                assert_eq!(found[0].0.as_ptr() as usize, ptr);
+            }
+
+            let (wire, rx) = queue_lookup(&d, "ordinary", deadline);
+            expect_frame(&mut stream, &wire).await;
+            stream.write_all(HIT_A).await.unwrap();
+            let Reply::Holders(found) = rx.await.unwrap().unwrap() else {
+                panic!("expected a directory reply")
+            };
+            assert_eq!(found, [PeerId("a".into())]);
+            assert_eq!(found[0].0.capacity(), 1);
+        })
+        .await
+        .unwrap();
+    }
 
     fn expected_group(d: &RedisDiscovery, blocks: &[&str]) -> Vec<u8> {
         let mut args = vec!["MGET".to_owned()];
@@ -2944,7 +3101,7 @@ mod tests {
         wire
     }
 
-    async fn expect_holder(rx: oneshot::Receiver<Result<Reply>>, expected: &str) {
+    async fn expect_holder(rx: oneshot::Receiver<WireResult<Reply>>, expected: &str) {
         let Reply::Holders(found) = rx.await.unwrap().unwrap() else {
             panic!("expected a directory reply")
         };
