@@ -49,14 +49,14 @@ impl Authenticator for TestAuthenticator {
 
 struct CommitThenWait {
     memory: MemoryFs,
-    writer_closes: Arc<AtomicUsize>,
+    writer_closes: tokio::sync::watch::Sender<usize>,
     commits: Arc<AtomicUsize>,
     committed: Arc<tokio::sync::Notify>,
 }
 
 struct CommitHandle {
     handle: Arc<dyn FileHandle>,
-    writer_closes: Option<Arc<AtomicUsize>>,
+    writer_closes: Option<tokio::sync::watch::Sender<usize>>,
     commits: Arc<AtomicUsize>,
     committed: Arc<tokio::sync::Notify>,
 }
@@ -74,7 +74,7 @@ impl FileHandle for CommitHandle {
     async fn close(&self) -> FsResult<()> {
         self.handle.close().await?;
         if let Some(closes) = &self.writer_closes {
-            closes.fetch_add(1, Ordering::SeqCst);
+            closes.send_modify(|count| *count += 1);
         }
         Ok(())
     }
@@ -171,9 +171,10 @@ async fn uncertain_write(path: WritePath, cancel: bool) {
         },
     );
     catalog.compare_and_swap(0, snapshot).await.unwrap();
+    let (writer_closes, mut closed) = tokio::sync::watch::channel(0_usize);
     let backend = Arc::new(CommitThenWait {
         memory: MemoryFs::new(MemoryOptions::default()),
-        writer_closes: Arc::new(AtomicUsize::new(0)),
+        writer_closes,
         commits: Arc::new(AtomicUsize::new(0)),
         committed: Arc::new(tokio::sync::Notify::new()),
     });
@@ -323,11 +324,17 @@ async fn uncertain_write(path: WritePath, cancel: bool) {
         .await
         .unwrap();
     assert_eq!(contents, json!({"complete":"AQID"}));
+    // Observe the old writer's cleanup while the server and fresh session
+    // are still live. Shutdown would otherwise sweep a leaked handle.
+    if handle.is_some() {
+        let count = tokio::time::timeout(Duration::from_secs(3), closed.wait_for(|n| *n > 0))
+            .await
+            .expect("disconnect did not close the original writer")
+            .unwrap();
+        assert_eq!(*count, 1);
+    }
     fresh.close();
     server.close().await;
     assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        backend.writer_closes.load(Ordering::SeqCst),
-        usize::from(handle.is_some())
-    );
+    assert_eq!(*closed.borrow(), usize::from(handle.is_some()));
 }
