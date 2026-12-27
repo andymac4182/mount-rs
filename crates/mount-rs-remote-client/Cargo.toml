@@ -22,7 +22,7 @@ ring = "0.17"
 mount-rs-auto = { path = "../../transports/mount-rs-auto" }
 mount-rs-sdk = { path = "../mount-rs-sdk" }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 mount-rs-service = { path = "../mount-rs-service" }
 mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }
 rcgen = { version = "=0.14.8", default-features = false, features = ["crypto", "ring"] }
