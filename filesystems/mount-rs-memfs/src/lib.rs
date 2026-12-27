@@ -1782,34 +1782,29 @@ impl MemoryHandle {
             Attempt::Ready(state) => state,
             Attempt::Wait(wait) => return Ok(Attempt::Wait(wait)),
         };
-        let handle_position = self.state.position.load(Ordering::Relaxed);
+        // Reuse this lookup for append, bounds and the common in-place write.
+        let mut node = fs
+            .nodes
+            .get_mut(&self.node)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+        let current_length = node.data.len() as u64;
         let from = if self.flags.append {
-            fs.nodes
-                .get(&self.node)
-                .ok_or_else(|| FsError::new(ErrorCode::Estale))?
-                .data
-                .len() as u64
+            current_length
         } else {
-            position.unwrap_or(handle_position)
+            position.unwrap_or_else(|| self.state.position.load(Ordering::Relaxed))
         };
         let end = from.checked_add(buffer.len() as u64).ok_or_else(|| {
             FsError::new(ErrorCode::Efbig)
                 .with_syscall("write")
                 .with_path(&self.path)
         })?;
-        let current_length = fs
-            .nodes
-            .get(&self.node)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale))?
-            .data
-            .len() as u64;
         if end > current_length {
             MemoryFs::resize(&mut fs, self.node, end, "write")?;
+            node = fs
+                .nodes
+                .get_mut(&self.node)
+                .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
         }
-        let node = fs
-            .nodes
-            .get_mut(&self.node)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
         let start = checked_position(from)?;
         let data = node.writable_data(node.data.len(), "write")?;
         data[start..start + buffer.len()].copy_from_slice(buffer);

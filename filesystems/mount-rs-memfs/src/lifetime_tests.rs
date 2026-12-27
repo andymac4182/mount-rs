@@ -2429,6 +2429,39 @@ fn a_colliding_inode_only_loses_promotion_during_a_drain() {
 }
 
 #[test]
+fn page_writes_reuse_the_live_inode_and_grow_without_moving_a_positioned_cursor() {
+    let fs = MemoryFs::empty();
+    let size = VIEW_BYTES + 4096;
+    run(fs.write_file_owned("/file", vec![3; size])).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let inode = run(fs.lstat("/file")).unwrap().ino;
+    let blocks = fs.state_guard().unwrap().used_blocks;
+    let old = fs.state_guard().unwrap().nodes[&inode].data.clone();
+    let mut page = [0; 4096];
+
+    // Interleave writes with one and two reads per generation. Only the
+    // second full page promotes a large file to direct copying.
+    for n in 0u8..8 {
+        run(fs.lstat("/file")).unwrap();
+        for _ in 0..=n % 2 {
+            let (len, stats) = h.try_read_into_at_with_stat("/file", 0, &mut page).unwrap();
+            assert_eq!((len, stats.size), (4096, size as u64));
+            assert_eq!(page[0], if n == 0 { 3 } else { n - 1 });
+        }
+        assert_eq!(run(h.write(&[n], Some(0))).unwrap(), 1);
+        assert!(h.try_live_stat("/file").is_none());
+    }
+    assert_eq!(old.bytes[0], 3);
+    assert_eq!(run(h.write(b"!", Some(size as u64 + 1))).unwrap(), 1);
+    assert_eq!(fs.state_guard().unwrap().used_blocks, blocks + 1);
+    let mut tail = [1; 2];
+    assert_eq!(run(h.read(&mut tail, Some(size as u64))).unwrap(), 2);
+    assert_eq!(tail, [0, b'!']);
+    assert_eq!(run(h.read(&mut tail, None)).unwrap(), 2);
+    assert_eq!(tail, [7, 3]);
+}
+
+#[test]
 fn unpolled_writes_do_nothing_and_use_the_position_at_first_poll() {
     let fs = MemoryFs::empty();
     run(fs.write_file("/file", b"abc")).unwrap();
