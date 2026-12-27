@@ -323,6 +323,53 @@ async fn cold_read_cannot_retain_a_replacement_under_the_original_handle() {
 }
 
 #[tokio::test]
+async fn unframed_large_file_reads_require_a_live_binding_and_driver_opt_in() {
+    for (transparent, max_handles) in [(true, None), (false, None), (true, Some(8))] {
+        let fs = MemoryFs::empty();
+        let size = 128 * 1024;
+        let mut source = vec![5; size];
+        source[4096..8192].fill(7);
+        fs.write_file_owned("/file", source).await.unwrap();
+        let lookups = Arc::new(AtomicU64::new(0));
+        let session = Nfs3Session::new(
+            ObservedDriver {
+                fs: fs.clone(),
+                lookups: Arc::clone(&lookups),
+                transparent,
+            },
+            NfsSessionOptions {
+                max_handles,
+                ..NfsSessionOptions::default()
+            },
+        );
+        let (entry, _, _) = session.attr_of("/file").await.unwrap();
+        let file = session.handles.encode(&entry);
+        fs.lstat("/file").await.unwrap();
+        fs.lstat("/file").await.unwrap();
+        lookups.store(0, Ordering::Relaxed);
+        let page = read(&session, &file, 4096, 4096).await;
+        assert_eq!(page.data, [7; 4096]);
+        assert!(!page.eof);
+        let attr = page.attributes.unwrap();
+        assert_eq!(attr.uid, if transparent { 0 } else { 42 });
+        assert_eq!(attr.size, size as u64);
+        assert_eq!(
+            lookups.load(Ordering::Relaxed) == 0,
+            transparent && max_handles.is_none()
+        );
+
+        fs.truncate("/file", size as u64 - 7).await.unwrap();
+        fs.chmod("/file", 0o600).await.unwrap();
+        fs.lstat("/file").await.unwrap();
+        let tail = read(&session, &file, size as u64 - 12, 4096).await;
+        assert!(tail.eof);
+        assert_eq!(tail.data, [5; 5]);
+        assert_eq!(tail.attributes.unwrap(), attributes(&session, &file).await);
+        assert!(session.destroy().await);
+    }
+}
+
+#[tokio::test]
 async fn named_observations_require_driver_opt_in_and_preserve_post_op_metadata() {
     for transparent in [false, true] {
         let fs = MemoryFs::empty();
@@ -624,6 +671,8 @@ enum InvalidObservation {
     TooLong,
     Repeated,
     OtherFile,
+    FilledTooLong,
+    FilledOtherFile,
 }
 
 struct Probe {
@@ -642,6 +691,7 @@ impl FileHandle for Probe {
     ) {
         assert_eq!(limit, 1);
         match self.fault {
+            InvalidObservation::FilledTooLong | InvalidObservation::FilledOtherFile => {}
             InvalidObservation::TooLong => receive(b"ab", &self.stats),
             InvalidObservation::Repeated => {
                 receive(b"a", &self.stats);
@@ -652,6 +702,24 @@ impl FileHandle for Probe {
                 other.ino += 1;
                 receive(b"b", &other);
             }
+        }
+    }
+
+    fn try_read_into_at_with_stat(
+        &self,
+        _path: &str,
+        _position: u64,
+        output: &mut [u8],
+    ) -> Option<(usize, Stats)> {
+        output.fill(17);
+        match self.fault {
+            InvalidObservation::FilledTooLong => Some((output.len() + 1, self.stats.clone())),
+            InvalidObservation::FilledOtherFile => {
+                let mut other = self.stats.clone();
+                other.ino += 1;
+                Some((output.len(), other))
+            }
+            _ => unreachable!("the visitor already completed the read"),
         }
     }
 
@@ -678,6 +746,8 @@ async fn invalid_resident_observations_never_return_bytes_or_repeat_a_read() {
         (InvalidObservation::TooLong, NFS3ERR_IO),
         (InvalidObservation::Repeated, NFS3ERR_IO),
         (InvalidObservation::OtherFile, NFS3ERR_STALE),
+        (InvalidObservation::FilledTooLong, NFS3ERR_IO),
+        (InvalidObservation::FilledOtherFile, NFS3ERR_STALE),
     ] {
         let fs = MemoryFs::empty();
         fs.write_file("/file", b"ab").await.unwrap();

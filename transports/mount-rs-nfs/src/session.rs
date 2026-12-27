@@ -3649,6 +3649,32 @@ impl Nfs3Session {
             self.check_opened_handle(&entry, handle.handle.as_ref())
                 .await?;
             let mut reply = ReadReply::new(count);
+            // A provider may be able to fill the final reply without
+            // lending a slice to the visitor above. Keep the descriptor
+            // admission and the same allocation on an ordinary miss.
+            if count <= MAX_LOCAL_READ
+                && let ReadEntry::Bound(view) = &entry
+                && self.driver.driver.supports_live_handle_attributes()
+                && let Some((len, stats)) = handle.handle.try_read_into_at_with_stat(
+                    &entry.path,
+                    offset,
+                    reply.payload_mut(),
+                )
+            {
+                let status = if len > count {
+                    NFS3ERR_IO
+                } else if !stats.is_file()
+                    || PathIdentity::from_stats(&stats) != Some(view.identity)
+                {
+                    NFS3ERR_STALE
+                } else {
+                    let eof = offset.saturating_add(len as u64) >= stats.size;
+                    let attr = fattr_of(&stats, entry.fileid);
+                    return Ok(reply.finish(xid, len, Some(&attr), eof));
+                };
+                self.record_error();
+                return Ok(ReadReply::failure(xid, status, None));
+            }
             let (len, attributes, eof) = self
                 .read_at_with_attributes(
                     &entry,
@@ -3658,13 +3684,11 @@ impl Nfs3Session {
                     offset,
                 )
                 .await?;
-            Ok::<_, FsError>((reply, len, attributes, eof))
+            Ok::<_, FsError>(reply.finish(xid, len, attributes.as_ref(), eof))
         }
         .await;
         match result {
-            Ok((reply, len, attributes, eof)) => {
-                Ok(reply.finish(xid, len, attributes.as_ref(), eof))
-            }
+            Ok(reply) => Ok(reply),
             Err(error) => {
                 self.record_error();
                 let attributes = if self.options.shared_concurrent_view {
