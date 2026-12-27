@@ -645,6 +645,9 @@ impl std::fmt::Debug for InstrumentedDriver {
 
 impl InstrumentedDriver {
     fn wrap_handle(&self, inner: Arc<dyn FileHandle>) -> Arc<dyn FileHandle> {
+        if !self.telemetry.is_enabled() {
+            return inner;
+        }
         Arc::new(InstrumentedFileHandle {
             inner,
             telemetry: self.telemetry.clone(),
@@ -669,8 +672,14 @@ impl InstrumentedDriver {
         Arc::clone(&self.inner)
     }
 
+    /// Disabled telemetry is fixed for the lifetime of this wrapper.
+    /// Return the original driver, including its optional fast paths.
     pub fn into_arc(self) -> Arc<dyn FsDriver> {
-        Arc::new(self)
+        if self.telemetry.is_enabled() {
+            Arc::new(self)
+        } else {
+            self.inner
+        }
     }
 }
 
@@ -697,6 +706,10 @@ impl FsDriver for InstrumentedDriver {
                 self.inner.begin_file_write(path),
             )
             .await
+    }
+
+    fn supports_live_handle_attributes(&self) -> bool {
+        !self.telemetry.is_enabled() && self.inner.supports_live_handle_attributes()
     }
 
     fn supports_detached_handle_attributes(&self) -> bool {
@@ -2146,6 +2159,30 @@ mod tests {
                 .is_err()
         );
         assert_eq!(telemetry.snapshot().errors, 1);
+    }
+
+    #[tokio::test]
+    async fn live_attributes_require_disabled_telemetry() {
+        let inner: Arc<dyn FsDriver> = Arc::new(MemoryFs::empty());
+        inner.write_file("/file", b"old").await.unwrap();
+        let direct = InstrumentedDriver::from_arc(Arc::clone(&inner), Telemetry::disabled());
+        assert!(direct.supports_live_handle_attributes());
+        let file = direct.open("/file", "r", 0).await.unwrap();
+        // MemoryFs publishes the current path on lookup.
+        let before = direct.lstat("/file").await.unwrap();
+        assert_eq!(file.try_live_stat("/file"), Some(before));
+        file.close().await.unwrap();
+        let disabled = direct.into_arc();
+        assert!(Arc::ptr_eq(&inner, &disabled));
+
+        let telemetry = Telemetry::new(TelemetryConfig::enabled("live-test"));
+        let observed = InstrumentedDriver::from_arc(inner, telemetry.clone()).into_arc();
+        assert!(!observed.supports_live_handle_attributes());
+        let file = observed.open("/file", "r", 0).await.unwrap();
+        assert!(file.try_live_stat("/file").is_none());
+        assert_eq!(file.stat().await.unwrap().size, 3);
+        file.close().await.unwrap();
+        assert!(telemetry.snapshot().operations >= 3);
     }
 
     #[tokio::test]

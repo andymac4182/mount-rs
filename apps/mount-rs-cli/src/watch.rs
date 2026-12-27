@@ -293,6 +293,11 @@ impl FsDriver for WatchedDriver {
         self.inner.write_file_is_atomic()
     }
 
+    fn supports_live_handle_attributes(&self) -> bool {
+        // Live reads use the original handle and bypass the async hooks.
+        !self.observing() && self.inner.supports_live_handle_attributes()
+    }
+
     fn supports_detached_handle_attributes(&self) -> bool {
         self.inner.supports_detached_handle_attributes()
     }
@@ -707,6 +712,28 @@ mod tests {
     use super::*;
     use mount_rs_memfs::MemoryFs;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn live_attributes_require_a_quiet_untraced_watcher() {
+        for enabled in [false, true] {
+            let driver = watch_driver(
+                Arc::new(MemoryFs::empty()),
+                WatchOptions::new(false, Color::disabled(), enabled).with_logger(Arc::new(|_| {})),
+            );
+            let live = !enabled && !RequestTrace::configured();
+            assert_eq!(driver.supports_live_handle_attributes(), live);
+            driver.write_file("/file", b"old").await.unwrap();
+            let file = driver.open("/file", "r", 0).await.unwrap();
+            let before = driver.lstat("/file").await.unwrap();
+            assert_eq!(file.try_live_stat("/file"), live.then_some(before));
+            driver.rename("/file", "/moved").await.unwrap();
+            assert!(file.try_live_stat("/file").is_none());
+            let moved = driver.lstat("/moved").await.unwrap();
+            assert_eq!(file.try_live_stat("/moved"), live.then_some(moved));
+            assert!(file.try_live_stat("/file").is_none());
+            file.close().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn detached_attributes_survive_both_watcher_modes() {

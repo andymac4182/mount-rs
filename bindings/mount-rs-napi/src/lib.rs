@@ -794,6 +794,15 @@ impl FsDriver for DriverSlot {
             .is_ok_and(|driver| driver.supports_guarded_reads())
     }
 
+    fn supports_live_handle_attributes(&self) -> bool {
+        // A live observation may run on every NFS read. Borrow the current
+        // provider and decline after shutdown, even for an existing mount.
+        self.driver
+            .load()
+            .as_deref()
+            .is_some_and(|driver| driver.supports_live_handle_attributes())
+    }
+
     fn supports_detached_handle_attributes(&self) -> bool {
         self.get()
             .is_ok_and(|driver| driver.supports_detached_handle_attributes())
@@ -1928,6 +1937,10 @@ impl FsDriver for MountDriver {
 
     fn supports_guarded_reads(&self) -> bool {
         self.0.supports_guarded_reads()
+    }
+
+    fn supports_live_handle_attributes(&self) -> bool {
+        self.0.supports_live_handle_attributes()
     }
 
     fn supports_detached_handle_attributes(&self) -> bool {
@@ -4752,7 +4765,10 @@ mod tests {
             ChunkedOptions::fixed("napi-write-file-forwarding", 4096).unwrap(),
         ))
         .expect("chunked filesystem should open");
-        let driver = DriverSlot::new(Arc::new(filesystem));
+        let driver = Arc::new(DriverSlot::new(Arc::new(filesystem)));
+        let mounted = MountDriver(Arc::clone(&driver) as Arc<dyn FsDriver>);
+        assert!(!driver.supports_live_handle_attributes());
+        assert!(!mounted.supports_live_handle_attributes());
         let before = block_on(metadata.load())
             .expect("metadata should load")
             .revision;
@@ -4766,6 +4782,45 @@ mod tests {
             after,
             before + 1,
             "the N-API forwarding layer must preserve the atomic one-publication path"
+        );
+    }
+
+    #[test]
+    fn nfs_live_attributes_require_a_current_name_and_an_open_slot() {
+        let slot = Arc::new(DriverSlot::new(Arc::new(MemoryFs::empty())));
+        let mounted = MountDriver(Arc::clone(&slot) as Arc<dyn FsDriver>);
+        assert!(slot.supports_live_handle_attributes());
+        assert!(mounted.supports_live_handle_attributes());
+        block_on(mounted.write_file("/file", b"old")).unwrap();
+        let file = block_on(mounted.open("/file", "r", 0)).unwrap();
+        let old = block_on(mounted.lstat("/file")).unwrap();
+        let live = file.try_live_stat("/file").unwrap();
+        assert_eq!((live.dev, live.ino, live.size), (old.dev, old.ino, 3));
+
+        block_on(mounted.link("/file", "/alias")).unwrap();
+        block_on(mounted.write_file("/next", b"replacement")).unwrap();
+        block_on(mounted.rename("/next", "/file")).unwrap();
+        let new = block_on(mounted.lstat("/file")).unwrap();
+        assert_ne!(new.ino, old.ino);
+        assert!(file.try_live_stat("/file").is_none());
+        let alias = block_on(mounted.lstat("/alias")).unwrap();
+        assert_eq!((alias.ino, alias.nlink), (old.ino, 1));
+        assert_eq!(file.try_live_stat("/alias").unwrap().ino, old.ino);
+
+        block_on(mounted.unlink("/alias")).unwrap();
+        assert!(file.try_live_stat("/alias").is_none());
+        let detached = block_on(file.stat()).unwrap();
+        assert_eq!((detached.ino, detached.nlink), (old.ino, 0));
+        block_on(file.close()).unwrap();
+
+        // The adapter can outlive the JavaScript owner. A formerly valid
+        // capability must not be cached across provider shutdown.
+        slot.clear().unwrap();
+        assert!(!slot.supports_live_handle_attributes());
+        assert!(!mounted.supports_live_handle_attributes());
+        assert_eq!(
+            block_on(mounted.lstat("/file")).unwrap_err().code,
+            ErrorCode::Ebadf
         );
     }
 
