@@ -45,6 +45,26 @@ impl PeerPayload<'_> {
         }
     }
 }
+
+// QUIC can retain a partial header or payload past cancellation. Each
+// real chunk carries the transfer charge. A GET sends just its header.
+fn request_chunks(
+    header: Vec<u8>,
+    bytes: Option<PeerPayload<'_>>,
+    charge: &Arc<tokio::sync::OwnedSemaphorePermit>,
+) -> [Bytes; 2] {
+    let charged = |bytes| {
+        Bytes::from_owner(ChargedPayload {
+            bytes,
+            _charge: charge.clone(),
+        })
+    };
+    [
+        charged(Bytes::from(header)),
+        bytes.map_or_else(Bytes::new, |body| charged(body.owned())),
+    ]
+}
+
 #[derive(Clone, Debug)]
 pub struct PeerEndpoint {
     pub address: SocketAddr,
@@ -388,16 +408,8 @@ impl QuicPeerTransport {
                 self.config.max_blob_bytes,
             )?;
             let put = bytes.is_some();
-            let header = Bytes::from_owner(ChargedPayload {
-                bytes: Bytes::from(header),
-                _charge: charge.clone(),
-            });
-            let body = Bytes::from_owner(ChargedPayload {
-                bytes: bytes.map(PeerPayload::owned).unwrap_or_default(),
-                _charge: charge.clone(),
-            });
-            let mut chunks = [header, body];
-            send.write_all_chunks(&mut chunks)
+            let mut chunks = request_chunks(header, bytes, &charge);
+            send.write_all_chunks(&mut chunks[..=usize::from(put)])
                 .await
                 .map_err(|_| error())?;
             send.finish().map_err(|_| error())?;
@@ -607,6 +619,44 @@ mod tests {
             "noncancellable disk work must retain its global slot after async cancellation"
         );
     }
+
+    #[tokio::test]
+    async fn cancelled_peer_send_retains_the_charge_on_each_buffered_fragment() {
+        for body in [
+            None,
+            Some(PeerPayload::Borrowed(b"payload")),
+            Some(PeerPayload::Shared(Bytes::from_static(b"payload"))),
+            Some(PeerPayload::Borrowed(b"")),
+        ] {
+            let budget = Arc::new(Semaphore::new(8));
+            let charge = Arc::new(budget.clone().try_acquire_many_owned(8).unwrap());
+            let put = body.is_some();
+            let payload = body.as_ref().is_some_and(|b| b.len() > 0);
+            let mut queued = Bytes::new();
+            tokio::select! {
+                biased;
+                () = async {
+                    let mut chunks = request_chunks(b"header".to_vec(), body, &charge);
+                    assert_eq!(Arc::strong_count(&charge), 2 + usize::from(put));
+                    assert_eq!(chunks[0].as_ref(), b"header");
+                    let expected = if payload { b"payload".as_slice() } else { b"" };
+                    assert_eq!(chunks[1].as_ref(), expected);
+                    // Model partial acceptance by Quinn, then drop the
+                    // pending send while the accepted prefix remains queued.
+                    queued = chunks[usize::from(payload)].split_to(3);
+                    std::future::pending::<()>().await;
+                    drop(chunks);
+                } => unreachable!(),
+                () = std::future::ready(()) => {}
+            }
+            drop(charge);
+            assert_eq!(queued.as_ref(), if payload { b"pay" } else { b"hea" });
+            assert!(budget.clone().try_acquire_owned().is_err());
+            drop(queued);
+            assert_eq!(budget.available_permits(), 8);
+        }
+    }
+
     #[tokio::test]
     async fn queued_payload_ownership_retains_its_transfer_charge() {
         let budget = Arc::new(Semaphore::new(16));
