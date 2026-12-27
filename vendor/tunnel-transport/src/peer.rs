@@ -1543,6 +1543,7 @@ impl ClientConnection {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(PeerTransportError::Cancelled),
+            () = self.planned_remote_closing.cancelled() => Err(PeerTransportError::GoAway),
             _ = self.connection.closed() => {
                 // Local close can race this poll after the first branch ran.
                 if self.cancel.is_cancelled() {

@@ -99,34 +99,48 @@ fn post(path: &str) -> Request<()> {
         .unwrap()
 }
 
-/// The caller can still hold a received frame and both halves when the
-/// connection ends. A different task waiting for its place must be woken.
-#[tokio::test]
-async fn an_ended_link_wakes_stream_permit_waiters() -> TestResult {
+/// Closing admission and closing the connection both wake the queued
+/// task without releasing held stream credit or a retained body charge.
+async fn queued_checkout_on_stop(graceful: bool) -> TestResult {
     use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
 
     timeout(Duration::from_secs(15), async {
         let limits = PeerTransportLimits {
             max_streams_per_connection: 1,
             stream_timeout: Duration::from_secs(60),
+            drain_timeout: Duration::from_secs(60),
             ..PeerTransportLimits::default()
         };
         let (endpoint, pins, client, _) = endpoints(&limits, &limits)?;
         let destination = PeerDestination::new(endpoint.local_addr()?, NAME);
         let shutdown = CancellationToken::new();
+        let planned = CancellationToken::new();
+        let release = CancellationToken::new();
+        let released = release.clone();
         let server = PeerServer::new(
             endpoint,
             pins,
             limits,
             |_: &TlsIdentity, _: &Request<()>| true,
-            |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| async move {
-                assert!(stream.recv_chunk().await?.is_none());
-                stream.send_response(Response::new(())).await?;
-                stream.send_chunk(Bytes::from_static(b"x")).await?;
-                stream.finish().await
+            move |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| {
+                let released = released.clone();
+                async move {
+                    assert!(stream.recv_chunk().await?.is_none());
+                    stream.send_response(Response::new(())).await?;
+                    stream.send_chunk(Bytes::from_static(b"x")).await?;
+                    if graceful {
+                        released.cancelled().await;
+                        stream.send_chunk(Bytes::from_static(b"y")).await?;
+                    }
+                    stream.finish().await
+                }
             },
         )?;
-        let serving = tokio::spawn(server.serve(shutdown.clone()));
+        let serving = if graceful {
+            tokio::spawn(server.serve_with_planned_shutdown(shutdown.clone(), planned.clone()))
+        } else {
+            tokio::spawn(server.serve(shutdown.clone()))
+        };
         let link = client.connect(destination.clone()).await?;
         let mut held = link.open(post("hold")).await?;
         held.finish().await?;
@@ -152,27 +166,59 @@ async fn an_ended_link_wakes_stream_permit_waiters() -> TestResult {
                 progress.stage(),
                 PeerTransportOpenStage::StreamPermitCheckout
             );
-            assert!(matches!(result, Err(PeerTransportError::Quic(_))));
+            if graceful {
+                assert!(matches!(result, Err(PeerTransportError::GoAway)));
+            } else {
+                assert!(matches!(result, Err(PeerTransportError::Quic(_))));
+            }
         });
         parked.await?;
-        shutdown.cancel();
-        serving.await??;
+        if graceful {
+            planned.cancel();
+        } else {
+            shutdown.cancel();
+        }
         waiter.await?;
         let stats = client.pool_stats_for(&destination).await.expect("link");
-        assert!(stats.closed);
+        assert_eq!(stats.closed, !graceful);
         assert_eq!(stats.available_stream_permits, 0);
         assert_eq!(link.body_bytes_charged(), 1);
+        if graceful {
+            assert!(matches!(
+                link.open_until(post("late"), Instant::now()).await,
+                Err(PeerTransportError::GoAway)
+            ));
+            release.cancel();
+            let tail = held.recv_chunk().await?.expect("live response tail");
+            assert_eq!(tail.as_bytes(), b"y");
+            drop(tail);
+            assert!(held.recv_chunk().await?.is_none());
+        }
         drop(held);
-        let stats = client.pool_stats_for(&destination).await.expect("link");
-        assert_eq!(stats.available_stream_permits, 1);
+        // During GOAWAY drain the driver can already own the returned permit.
+        if !graceful {
+            let stats = client.pool_stats_for(&destination).await.expect("link");
+            assert_eq!(stats.available_stream_permits, 1);
+        }
         assert_eq!(link.body_bytes_charged(), 1);
         drop(frame);
         assert_eq!(link.body_bytes_charged(), 0);
         drop(link);
+        serving.await??;
         client.shutdown().await?;
         TestResult::Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn an_ended_link_wakes_stream_permit_waiters() -> TestResult {
+    queued_checkout_on_stop(false).await
+}
+
+#[tokio::test]
+async fn a_live_goaway_wakes_stream_permit_waiters() -> TestResult {
+    queued_checkout_on_stop(true).await
 }
 
 fn payload(kib: usize) -> Vec<u8> {
