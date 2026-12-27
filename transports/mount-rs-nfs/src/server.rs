@@ -440,14 +440,17 @@ impl NfsServer {
         // Let serving tasks observe shutdown and drain their request workers
         // before close returns. Aborting a serving task immediately drops its
         // JoinSet without waiting for those workers to observe cancellation.
-        let graceful = tokio::time::timeout(std::time::Duration::from_millis(200), async {
+        let grace = std::time::Duration::from_millis(200);
+        let graceful = tokio::time::timeout(grace, async {
             while connections.join_next().await.is_some() {}
         })
         .await;
         if graceful.is_err() {
             connections.shutdown().await;
         }
-        let v3_closed = self.session.destroy().await;
+        // Aborted workers may still be dropping a backend read. Let them
+        // finish before closing its descriptor, but bound the extra wait.
+        let v3_closed = self.session.destroy_with_reader_grace(Some(grace)).await;
         debug_assert_eq!(self.connections(), 0);
         if !v3_closed {
             return Err(io::Error::other(

@@ -933,6 +933,9 @@ struct RetainedHandles {
     retired: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
     releasing: AtomicUsize,
     openers: mount_rs_core::drain_gate::DrainGate,
+    // Ungated RPCs can still be using an already published descriptor.
+    // Destruction never blocks on a suspended reader.
+    readers: mount_rs_core::drain_gate::DrainGate<8>,
 }
 
 impl RetainedHandles {
@@ -965,6 +968,12 @@ impl RetainedHandles {
             let Some(old) = current.get(&id) else {
                 return;
             };
+            // A cancelled destroy can leave its close task running. Keep
+            // the same record so a retry joins it instead of closing twice.
+            // The namespace writer or opener excludes a new destroy here.
+            if old.closing.load().is_some() {
+                return;
+            }
             let previous = self
                 .by_id
                 .compare_and_swap(&current, Arc::new(current.without(&id)));
@@ -996,7 +1005,7 @@ impl RetainedHandles {
         runtime: &tokio::runtime::Handle,
     ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
         let entry = self.retired.load().get(&serial).cloned()?;
-        Some(self.schedule_close(&entry, runtime, move |owner, _| {
+        Some(self.schedule_close(&entry, runtime, None, move |owner, _| {
             // The removed table row already took its pins with it.
             owner.retired.rcu(|map| Arc::new(map.without(&serial)));
         }))
@@ -1058,6 +1067,7 @@ impl RetainedHandles {
         self: &Arc<Self>,
         entry: &Arc<CloseEntry>,
         runtime: &tokio::runtime::Handle,
+        pending: Option<CloseAttempt>,
         closed: F,
     ) -> tokio::sync::watch::Receiver<CloseOutcome>
     where
@@ -1086,7 +1096,11 @@ impl RetainedHandles {
             let entry = Arc::clone(entry);
             let owner = Arc::clone(self);
             runtime.spawn(async move {
-                let outcome = if entry.handle.close().await.is_ok() {
+                let result = match pending {
+                    Some(attempt) => attempt.await,
+                    None => entry.handle.close().await,
+                };
+                let outcome = if result.is_ok() {
                     closed(&owner, &entry);
                     CloseOutcome::Succeeded
                 } else {
@@ -1109,7 +1123,7 @@ impl RetainedHandles {
         let mut requests = retained
             .iter()
             .map(|(&id, entry)| {
-                self.schedule_close(entry, runtime, move |owner, entry| {
+                self.schedule_close(entry, runtime, None, move |owner, entry| {
                     if owner.remove_retained(id, entry) {
                         owner.table.unpin(id);
                     }
@@ -1123,7 +1137,7 @@ impl RetainedHandles {
             .chain(
                 provisional
                     .keys()
-                    .filter_map(|&id| self.schedule_provisional(id, runtime)),
+                    .filter_map(|&id| self.schedule_provisional(id, runtime, None)),
             );
 
         if retained.len() + retired.len() + provisional.len() <= WINDOW {
@@ -1165,11 +1179,14 @@ impl RetainedHandles {
         self: &Arc<Self>,
         id: u64,
         runtime: &tokio::runtime::Handle,
+        pending: Option<CloseAttempt>,
     ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
         let entry = self.provisional.by_id.load().get(&id).cloned()?;
-        Some(self.schedule_close(&entry, runtime, move |owner, _| {
-            owner.provisional.remove(id);
-        }))
+        Some(
+            self.schedule_close(&entry, runtime, pending, move |owner, _| {
+                owner.provisional.remove(id);
+            }),
+        )
     }
 
     #[cfg(test)]
@@ -1185,7 +1202,7 @@ impl RetainedHandles {
             .copied()
             .collect::<Vec<_>>();
         ids.into_iter()
-            .filter_map(|id| self.schedule_provisional(id, runtime))
+            .filter_map(|id| self.schedule_provisional(id, runtime, None))
             .collect()
     }
 
@@ -1274,6 +1291,10 @@ struct ProvisionalOpenedHandle {
     retained: Arc<RetainedHandles>,
 }
 
+// The owned outer future pins both the Arc and the backend's borrowing
+// close future. Transferring the box never restarts a partially run close.
+type CloseAttempt = std::pin::Pin<Box<dyn Future<Output = FsResult<()>> + Send>>;
+
 impl ProvisionalOpenedHandle {
     fn new(handle: Arc<dyn FileHandle>, retained: Arc<RetainedHandles>) -> Self {
         Self {
@@ -1298,7 +1319,10 @@ impl ProvisionalOpenedHandle {
         self.handle.take().expect("provisional open handle")
     }
 
-    fn schedule_close(&mut self) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
+    fn schedule_close(
+        &mut self,
+        pending: Option<CloseAttempt>,
+    ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
         let handle = self.handle.take()?;
         let id = self.retained.register_provisional(handle);
         if let Some(runtime) = self
@@ -1306,14 +1330,16 @@ impl ProvisionalOpenedHandle {
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         {
-            self.retained.schedule_provisional(id, &runtime)
+            self.retained.schedule_provisional(id, &runtime, pending)
         } else if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
             // Direct session users may poll on a non-Tokio executor. There
             // is no current runtime to schedule onto, so close synchronously.
-            let wait = self.retained.schedule_provisional(id, runtime.handle())?;
+            let wait = self
+                .retained
+                .schedule_provisional(id, runtime.handle(), pending)?;
             runtime.block_on(RetainedHandles::await_attempts(vec![wait.clone()]));
             Some(wait)
         } else {
@@ -1322,8 +1348,52 @@ impl ProvisionalOpenedHandle {
         }
     }
 
+    // Only a synchronously completed WRITE close can skip the registry.
+    // Poll once on the opening runtime. Pending work still progresses even
+    // when a direct caller stops polling the WRITE without dropping it.
+    async fn close_after_write(&mut self, active: mount_rs_core::drain_gate::DrainShared<'_>) {
+        let wait = self.start_write_close().await;
+        // A stalled waiter no longer owns the descriptor. Once consumed
+        // or registered it is safe to let destroy drain the same attempt.
+        drop(active);
+        Self::wait_for_close(wait).await;
+    }
+
+    async fn start_write_close(&mut self) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
+        use std::task::Poll;
+        if !matches!(
+            (&self.runtime, tokio::runtime::Handle::try_current()),
+            (Some(owner), Ok(current)) if owner.id() == current.id()
+        ) {
+            return self.schedule_close(None);
+        }
+        let handle = Arc::clone(self.handle());
+        let mut attempt = Box::pin(async move { handle.close().await });
+        // Always finish this poll. There is no suspension point before
+        // either consuming the descriptor or scheduling this same future.
+        let first = std::future::poll_fn(|cx| {
+            Poll::Ready(catch_unwind(AssertUnwindSafe(|| attempt.as_mut().poll(cx))))
+        })
+        .await;
+        match first {
+            Ok(Poll::Pending) => self.schedule_close(Some(attempt)),
+            result => {
+                let handle = self.handle.take().expect("write descriptor");
+                // Do not restart a failed or panicked close until destroy.
+                if !matches!(result, Ok(Poll::Ready(Ok(())))) {
+                    self.retained.register_provisional(handle);
+                }
+                None
+            }
+        }
+    }
+
     async fn close(&mut self) {
-        if let Some(mut completed) = self.schedule_close() {
+        Self::wait_for_close(self.schedule_close(None)).await;
+    }
+
+    async fn wait_for_close(wait: Option<tokio::sync::watch::Receiver<CloseOutcome>>) {
+        if let Some(mut completed) = wait {
             // Cancellation only drops this waiter; the single close task
             // continues through backend close_inode and is drained by destroy.
             while *completed.borrow_and_update() == CloseOutcome::Pending {
@@ -1337,7 +1407,7 @@ impl ProvisionalOpenedHandle {
 
 impl Drop for ProvisionalOpenedHandle {
     fn drop(&mut self) {
-        let _ = self.schedule_close();
+        let _ = self.schedule_close(None);
     }
 }
 
@@ -1403,6 +1473,7 @@ impl Nfs3Session {
             retired: ArcSwap::from_pointee(im::HashMap::new()),
             releasing: AtomicUsize::new(0),
             openers: mount_rs_core::drain_gate::DrainGate::new(),
+            readers: mount_rs_core::drain_gate::DrainGate::striped(),
         });
         Self {
             driver,
@@ -1455,6 +1526,13 @@ impl Nfs3Session {
     /// close is incomplete; the caller must retry while the session and a
     /// Tokio runtime remain live. New RPCs are rejected after the first call.
     pub async fn destroy(&self) -> bool {
+        self.destroy_with_reader_grace(None).await
+    }
+
+    pub(crate) async fn destroy_with_reader_grace(
+        &self,
+        grace: Option<std::time::Duration>,
+    ) -> bool {
         let _path_guard = self.path_lock.write().await;
         self.destroyed.store(true, Ordering::SeqCst);
         // An opener counts itself active and then reads this flag, so every
@@ -1462,6 +1540,19 @@ impl Nfs3Session {
         // register its descriptor or provisional close before taking a
         // snapshot of work to close.
         let _drained = self.retained_handles.openers.write().await;
+        let readers = &self.retained_handles.readers;
+        let _idle = match readers.try_write() {
+            Some(idle) => idle,
+            None => {
+                let Some(limit) = grace else {
+                    return false;
+                };
+                let Ok(idle) = tokio::time::timeout(limit, readers.write()).await else {
+                    return false;
+                };
+                idle
+            }
+        };
         // Both sources of retirements are now excluded. A detached entry
         // can still be in use by an ungated read. Never close through it.
         if self.retained_handles.releasing.load(Ordering::SeqCst) != 0 {
@@ -1869,6 +1960,10 @@ impl Nfs3Session {
         if !self.driver.driver.supports_detached_handle_attributes() {
             // An opaque descriptor cannot repair a missing name. Avoid a
             // pointless backend stat and preserve unrelated lookup errors.
+            return None;
+        }
+        let _reader = self.retained_handles.readers.try_read()?;
+        if self.destroyed() {
             return None;
         }
         let retained = self.retained_handle(entry.id)?;
@@ -2807,6 +2902,7 @@ impl Nfs3Session {
     // The descriptor must still name the same inode at this exact path.
     // Neither an fstat alone nor an earlier LOOKUP can establish that.
     fn live_attributes(&self, entry: &ReadEntry, path: &str) -> Option<Fattr3> {
+        let _reader = self.retained_handles.readers.try_read()?;
         let identity = self.live_identity(entry)?;
         let handles = self.retained_handles.by_id.load();
         let stats = handles.get(&entry.id)?.handle.try_live_stat(path)?;
@@ -2902,6 +2998,7 @@ impl Nfs3Session {
         if offset > MAX_OFFSET || !self.driver.driver.supports_live_handle_attributes() {
             return None;
         }
+        let _reader = self.retained_handles.readers.try_read()?;
         let handles = self.retained_handles.by_id.load();
         let retained = handles.get(&entry.id)?;
         if self.destroyed() {
@@ -2949,6 +3046,7 @@ impl Nfs3Session {
             Filled(ReadFrame),
             Partial(PartialFrame),
         }
+        let _reader = self.retained_handles.readers.try_read()?;
         let identity = self.live_identity(entry)?;
         let (data, len, stats) = {
             let handles = self.retained_handles.by_id.load();
@@ -3065,6 +3163,15 @@ impl Nfs3Session {
             return Ok(reply);
         }
         let path = self.read_path(&entry).await.ok();
+        let Some(_reader) = self
+            .retained_handles
+            .readers
+            .try_read()
+            .filter(|_| !self.destroyed())
+        else {
+            self.record_error();
+            return Ok(ReadReply::failure(xid, NFS3ERR_STALE, None));
+        };
         let handle = match path.as_deref() {
             Some(path) => self.retained_for(&entry, path, Some(&entry)).await,
             None => self.retained_handle(entry.id).ok_or_else(|| {
@@ -3255,7 +3362,7 @@ impl Nfs3Session {
             };
             // WRITE can block outside path_lock. Destruction must see its
             // descriptor or its pending close, even when this RPC is cancelled.
-            let _active = self.begin_retention()?;
+            let active = self.begin_retention()?;
             let handle = self.driver.open_flags(&path, flags, 0).await?;
             let mut opened =
                 ProvisionalOpenedHandle::new(handle, Arc::clone(&self.retained_handles));
@@ -3267,9 +3374,8 @@ impl Nfs3Session {
                 Ok::<usize, FsError>(written)
             }
             .await;
-            // The close continues if the caller drops the waiter. A failed
-            // attempt stays registered for destroy to retry.
-            opened.close().await;
+            // Retain the opener gate through close or transfer to its task.
+            opened.close_after_write(active).await;
             result
         }
         .await;
@@ -5747,7 +5853,7 @@ mod tests {
                             barrier.wait();
                             if caller % 2 == 0 {
                                 retained
-                                    .schedule_provisional(id, &runtime)
+                                    .schedule_provisional(id, &runtime, None)
                                     .into_iter()
                                     .collect()
                             } else {
@@ -5786,7 +5892,7 @@ mod tests {
                         .all(|wait| *wait.borrow() == CloseOutcome::Pending)
                 );
                 // Asking again while it runs starts nothing.
-                assert!(retained.schedule_provisional(id, &runtime).is_some());
+                assert!(retained.schedule_provisional(id, &runtime, None).is_some());
                 handle.release.add_permits(1);
                 RetainedHandles::await_attempts(waits.clone()).await;
                 let expected = if attempt == 1 {
@@ -5799,7 +5905,7 @@ mod tests {
                 assert_eq!(retained.all_closed(), attempt == 2);
             }
             // A closed descriptor is forgotten: nothing is left to schedule.
-            assert!(retained.schedule_provisional(id, &runtime).is_none());
+            assert!(retained.schedule_provisional(id, &runtime, None).is_none());
             assert!(retained.schedule_all_provisional(&runtime).is_empty());
             assert_eq!(retained.provisional.by_id.load().capacity(), 0);
             assert_eq!(handle.started.load(Ordering::SeqCst), 2);

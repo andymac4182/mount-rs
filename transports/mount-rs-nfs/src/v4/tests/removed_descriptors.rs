@@ -398,3 +398,198 @@ async fn slow_first_close_does_not_stall_other_shutdown_work() {
     assert_eq!(d.counts.closes.load(SeqCst), FILES);
     assert!((1..=32).contains(&d.counts.peak.load(SeqCst)));
 }
+
+fn write_call(file: &[u8], xid: u32) -> Vec<u8> {
+    let args = crate::xdr::encode_xdr(|w| {
+        crate::write_write_args(
+            w,
+            &crate::Write3args {
+                file: file.to_vec(),
+                offset: 0,
+                count: 1,
+                stable: crate::FILE_SYNC,
+                data: vec![b'!'],
+            },
+        );
+    });
+    crate::encode_call(
+        xid,
+        crate::NFS_PROGRAM,
+        crate::NFS_V3,
+        crate::NFSPROC3_WRITE,
+        None,
+        None,
+        &args,
+    )
+}
+
+#[tokio::test]
+async fn v4_remove_retires_the_reader_during_a_cancelled_write_close() {
+    let (d, v3, v4) = sessions(1);
+    d.fs.write_file("/file", b"original").await.unwrap();
+    let file = lookup(&v3, "file").await;
+    let call = write_call(&file, 97);
+    d.counts.park_close.store(true, SeqCst);
+    let mut writer = Box::pin(v3.handle_call(&call, crate::NfsRequestContext::default()));
+    timeout(LIMIT, async {
+        tokio::select! {
+            _ = d.counts.entered.notified() => {},
+            _ = &mut writer => panic!("WRITE returned before close"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(d.fs.read_file("/file").await.unwrap(), b"!riginal");
+    assert_eq!(d.counts.opens.load(SeqCst), 2);
+    remove(&v4, 0, "file").await;
+    // The retained reader has a separate close. It must finish without
+    // waiting for the write-only descriptor, which is still parked.
+    timeout(LIMIT, d.counts.changed.notified()).await.unwrap();
+    assert_eq!(d.counts.closes.load(SeqCst), 1);
+    assert_eq!(d.counts.active.load(SeqCst), 1);
+    d.fs.write_file("/file", b"replacement").await.unwrap();
+    assert_eq!(read(&v3, &file).await.status, NFS3ERR_STALE);
+
+    drop(writer);
+    let mut drain = Box::pin(v3.destroy());
+    std::future::poll_fn(|cx| {
+        assert!(drain.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    d.counts.resume.notify_one();
+    assert!(timeout(LIMIT, drain).await.unwrap());
+    assert_eq!(d.counts.closes.load(SeqCst), 2);
+    assert_eq!(
+        d.counts.active.load(SeqCst),
+        0,
+        "parked attempt was restarted"
+    );
+    assert_eq!(d.fs.read_file("/file").await.unwrap(), b"replacement");
+    v4.destroy().await;
+}
+
+#[tokio::test]
+async fn failed_write_closes_and_retired_reader_share_the_rolling_retry_window() {
+    const WRITES: usize = 35;
+    let (d, v3, v4) = sessions(1);
+    d.fs.write_file("/file", b"original").await.unwrap();
+    let file = lookup(&v3, "file").await;
+    d.counts.fail_close.store(true, SeqCst);
+    for i in 0..WRITES {
+        let xid = 100 + i as u32;
+        let reply = v3
+            .handle_call(&write_call(&file, xid), crate::NfsRequestContext::default())
+            .await
+            .unwrap();
+        let (header, mut body) = crate::decode_reply(&reply).unwrap();
+        let result = crate::read_write_res(&mut body).unwrap();
+        body.end("WRITE").unwrap();
+        // Data and sync already succeeded. A close failure stays pending
+        // for teardown and does not change the original WRITE result.
+        assert_eq!(header.xid, xid);
+        assert_eq!(
+            (result.status, result.count, result.committed),
+            (NFS3_OK, 1, crate::FILE_SYNC)
+        );
+    }
+    remove(&v4, 0, "file").await;
+    assert_eq!(d.counts.opens.load(SeqCst), WRITES + 1);
+    assert!(!timeout(LIMIT, v3.destroy()).await.unwrap());
+    assert_eq!(d.counts.closes.load(SeqCst), 0);
+    d.counts.fail_close.store(false, SeqCst);
+    assert!(timeout(LIMIT, v3.destroy()).await.unwrap());
+    assert!(timeout(LIMIT, v3.destroy()).await.unwrap());
+    assert_eq!(d.counts.closes.load(SeqCst), WRITES + 1);
+    assert_eq!(d.counts.active.load(SeqCst), 0);
+    assert!((1..=32).contains(&d.counts.peak.load(SeqCst)));
+    v4.destroy().await;
+}
+
+#[tokio::test]
+async fn shutdown_remove_after_cancelled_destroy_keeps_the_same_close() {
+    let (d, v3, v4) = sessions(1);
+    d.fs.write_file("/file", b"original").await.unwrap();
+    let _file = lookup(&v3, "file").await;
+    d.counts.park_close.store(true, SeqCst);
+    let mut first = Box::pin(v3.destroy());
+    timeout(LIMIT, async {
+        tokio::select! {
+            _ = d.counts.entered.notified() => {},
+            _ = &mut first => panic!("destroy did not wait for the close"),
+        }
+    })
+    .await
+    .unwrap();
+    drop(first);
+    remove(&v4, 0, "file").await;
+    // The close task is still running. A retry must join that attempt.
+    let mut retry = Box::pin(v3.destroy());
+    std::future::poll_fn(|cx| {
+        assert!(retry.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    d.counts.resume.notify_one();
+    assert!(timeout(LIMIT, retry).await.unwrap());
+    assert_eq!(d.counts.peak.load(SeqCst), 1);
+    assert_eq!(d.counts.closes.load(SeqCst), 1);
+    assert_eq!(d.counts.active.load(SeqCst), 0);
+    v4.destroy().await;
+}
+
+#[tokio::test]
+async fn shutdown_drains_a_transferred_write_without_repolling_the_caller() {
+    let (d, v3, v4) = sessions(1);
+    d.fs.write_file("/file", b"original").await.unwrap();
+    let file = lookup(&v3, "file").await;
+    let call = write_call(&file, 99);
+    d.counts.park_close.store(true, SeqCst);
+    let mut writer = Box::pin(v3.handle_call(&call, crate::NfsRequestContext::default()));
+    timeout(LIMIT, async {
+        tokio::select! {
+            _ = d.counts.entered.notified() => {},
+            _ = &mut writer => panic!("WRITE did not wait for the close"),
+        }
+    })
+    .await
+    .unwrap();
+    d.counts.resume.notify_one();
+    timeout(LIMIT, d.counts.changed.notified()).await.unwrap();
+    // No poll or cancellation of the caller. The close task already finished.
+    assert!(
+        timeout(LIMIT, v3.destroy())
+            .await
+            .expect("WRITE held the opener gate")
+    );
+    assert_eq!(d.counts.closes.load(SeqCst), 2);
+    drop(writer);
+    assert_eq!(d.counts.active.load(SeqCst), 0);
+    v4.destroy().await;
+}
+
+#[tokio::test]
+async fn shutdown_preserves_a_still_named_read_in_progress() {
+    let (d, v3, v4) = sessions(1);
+    d.fs.write_file("/file", b"original").await.unwrap();
+    let file = lookup(&v3, "file").await;
+    d.counts.park.store(true, SeqCst);
+    let reader = tokio::spawn({
+        let session = v3.clone();
+        async move { read(&session, &file).await }
+    });
+    timeout(LIMIT, d.counts.entered.notified()).await.unwrap();
+    assert!(
+        !timeout(LIMIT, v3.destroy())
+            .await
+            .expect("teardown waited on a borrowed descriptor")
+    );
+    assert_eq!(d.counts.closes.load(SeqCst), 0);
+    d.counts.resume.notify_one();
+    let answer = timeout(LIMIT, reader).await.unwrap().unwrap();
+    assert_eq!(answer.status, NFS3_OK);
+    assert_eq!(answer.data, b"original");
+    assert!(timeout(LIMIT, v3.destroy()).await.unwrap());
+    assert_eq!(d.counts.closes.load(SeqCst), 1);
+    v4.destroy().await;
+}

@@ -339,3 +339,123 @@ fn retired_descriptor_can_be_retried_when_its_final_lease_outlives_the_runtime()
     assert_eq!(driver.open_now(), 0);
     assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
 }
+
+// Waiting inside a backend close is different from dropping its caller
+// before close starts. Count entries to close, not only successful exits.
+fn close_probe(
+    session: &Nfs3Session,
+    permits: usize,
+    fail: bool,
+) -> (ProvisionalOpenedHandle, Arc<CountingCloseHandle>) {
+    let handle = Arc::new(CountingCloseHandle {
+        started: AtomicU64::new(0),
+        fail_next: AtomicBool::new(fail),
+        release: tokio::sync::Semaphore::new(permits),
+    });
+    let opened =
+        ProvisionalOpenedHandle::new(handle.clone(), Arc::clone(&session.retained_handles));
+    (opened, handle)
+}
+
+#[tokio::test]
+async fn write_close_skips_the_registry_only_for_immediate_success() {
+    let session = session().await;
+    let active = session.begin_retention().unwrap();
+    let registry = &session.retained_handles.provisional;
+    let before = registry.next_id.load(Ordering::Relaxed);
+    let (mut opened, handle) = close_probe(&session, 1, false);
+    opened.close_after_write(active).await;
+    drop(opened);
+    assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    assert!(registry.by_id.load().is_empty());
+    assert_eq!(registry.next_id.load(Ordering::Relaxed), before);
+    assert!(session.destroy().await);
+}
+
+#[tokio::test]
+async fn write_close_continues_while_caller_stops_polling() {
+    let session = session().await;
+    let active = session.begin_retention().unwrap();
+    let registry = &session.retained_handles.provisional;
+    let (mut opened, handle) = close_probe(&session, 0, false);
+    let mut close = Box::pin(opened.close_after_write(active));
+    std::future::poll_fn(|cx| {
+        assert!(close.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    let waiter = registry
+        .by_id
+        .load()
+        .values()
+        .next()
+        .unwrap()
+        .closing
+        .load_full()
+        .unwrap()
+        .as_ref()
+        .clone();
+    handle.release.add_permits(1);
+    // No poll of the suspended RPC and no destroy to force a close.
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        RetainedHandles::await_attempts([waiter]),
+    )
+    .await
+    .unwrap();
+    assert!(registry.by_id.load().is_empty());
+    assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    close.await;
+    drop(opened);
+    assert!(session.destroy().await);
+}
+
+#[tokio::test]
+async fn write_close_cancellation_resumes_the_same_attempt() {
+    let session = session().await;
+    let active = session.begin_retention().unwrap();
+    let (mut opened, handle) = close_probe(&session, 0, false);
+    let mut close = Box::pin(opened.close_after_write(active));
+    std::future::poll_fn(|cx| {
+        assert!(close.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    drop(close);
+    drop(opened);
+    assert!(!session.retained_handles.all_closed());
+    let mut drain = Box::pin(session.destroy());
+    std::future::poll_fn(|cx| {
+        assert!(drain.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    handle.release.add_permits(1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), drain)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        handle.started.load(Ordering::SeqCst),
+        1,
+        "close was restarted"
+    );
+    assert_eq!(handle.release.available_permits(), 0);
+}
+
+#[tokio::test]
+async fn write_close_error_stays_registered_for_one_destroy_retry() {
+    let session = session().await;
+    let active = session.begin_retention().unwrap();
+    let (mut opened, handle) = close_probe(&session, 2, true);
+    opened.close_after_write(active).await;
+    drop(opened);
+    assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    assert!(!session.retained_handles.all_closed());
+    assert!(session.destroy().await);
+    assert_eq!(handle.started.load(Ordering::SeqCst), 2);
+    assert!(session.retained_handles.all_closed());
+}
