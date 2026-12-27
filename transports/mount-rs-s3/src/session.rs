@@ -218,6 +218,8 @@ struct ConditionalPutLockGuard {
     _registration: ConditionalPutLockRegistration,
 }
 
+type StagingClose = Pin<Box<dyn Future<Output = mount_rs_core::Result<()>> + Send>>;
+
 /// Remove a private staging path if the owning request is cancelled before it
 /// reaches its normal async cleanup. `Drop` cannot await, so cancellation
 /// schedules the unlink on the current Tokio runtime and ignores a missing
@@ -227,6 +229,7 @@ struct StagedPathCleanup {
     path: String,
     armed: bool,
     handle: Option<Arc<dyn mount_rs_core::FileHandle>>,
+    closing: Option<StagingClose>,
     quota: Option<StagingQuota>,
 }
 
@@ -237,6 +240,7 @@ impl StagedPathCleanup {
             path: path.into(),
             armed: true,
             handle: None,
+            closing: None,
             quota: None,
         }
     }
@@ -246,14 +250,17 @@ impl StagedPathCleanup {
         self
     }
 
-    // Retain ownership through close so cancellation can retry it before
-    // unlinking the staging path and releasing its quota.
+    // A provider may consume the handle before its final await. Transfer
+    // the same close future to cleanup on cancellation, never start it twice.
     async fn close_handle(&mut self) -> mount_rs_core::Result<()> {
-        let Some(handle) = &self.handle else {
+        if let Some(handle) = self.handle.take() {
+            self.closing = Some(Box::pin(async move { handle.close().await }));
+        }
+        let Some(closing) = &mut self.closing else {
             return Ok(());
         };
-        let result = handle.close().await;
-        self.handle = None;
+        let result = closing.await;
+        self.closing = None;
         result
     }
 
@@ -299,8 +306,11 @@ impl Drop for StagedPathCleanup {
         let path = self.path.clone();
         let mut quota = self.quota.take();
         let handle = self.handle.take();
+        let closing = self.closing.take();
         runtime.spawn(async move {
-            if let Some(handle) = handle {
+            if let Some(closing) = closing {
+                let _ = closing.await;
+            } else if let Some(handle) = handle {
                 let _ = handle.close().await;
             }
             Self::remove(driver.as_ref(), &path, &mut quota).await;
@@ -1879,7 +1889,15 @@ impl S3Session {
         let mut cleanup =
             StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
         let result: S3Result<()> = async {
-            write_bytes(&driver, &staging_path, &body, true).await?;
+            let handle = driver
+                .open(&staging_path, "wx", 0o666)
+                .await
+                .map_err(S3Failure::Fs)?;
+            cleanup.handle = Some(Arc::clone(&handle));
+            let mut position = 0;
+            let write = write_stream_chunk(&handle, &mut position, &body).await;
+            let close = cleanup.close_handle().await.map_err(S3Failure::Fs);
+            write.and(close)?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
             driver
                 .rename(&staging_path, &path)
@@ -2033,7 +2051,8 @@ impl S3Session {
                 })?;
         let mut staging_cleanup =
             StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
-        if let Err(error) = reservation.close().await {
+        staging_cleanup.handle = Some(reservation);
+        if let Err(error) = staging_cleanup.close_handle().await {
             staging_cleanup.cleanup_now().await;
             return Err(S3Failure::Fs(error));
         }
@@ -4528,7 +4547,8 @@ async fn claim_multipart_finalization(
     // Only the successful exclusive creator owns the marker. Arm
     // cleanup before close, which can fail or be cancelled.
     let mut cleanup = StagedPathCleanup::new(Arc::clone(driver), marker);
-    if let Err(error) = handle.close().await {
+    cleanup.handle = Some(handle);
+    if let Err(error) = cleanup.close_handle().await {
         cleanup.cleanup_now().await;
         return Err(S3Failure::Fs(error));
     }

@@ -204,6 +204,7 @@ pub struct P9Mount {
 }
 
 struct MountState {
+    identity: MountIdentity,
     stopping: AtomicBool,
     /// Whether the server, its serve task and the socket directory have been
     /// released. Holding the lock is the release in progress, so the
@@ -218,6 +219,7 @@ struct MountState {
 }
 
 struct Release {
+    detach_task: Option<JoinHandle<io::Result<()>>>,
     // EOF can finish server cleanup while the kernel mount still exists.
     detached: bool,
     done: bool,
@@ -236,10 +238,15 @@ impl Release {
 
     async fn detach_once(
         &mut self,
-        detach: impl Future<Output = io::Result<()>>,
+        detach: impl Future<Output = io::Result<()>> + Send + 'static,
     ) -> io::Result<()> {
         if !self.detached {
-            detach.await?;
+            // Keep the entire helper ladder running when a waiter disappears.
+            // The next waiter consumes its result before considering a retry.
+            let task = self.detach_task.get_or_insert_with(|| tokio::spawn(detach));
+            let result = task.await;
+            self.detach_task = None;
+            result.map_err(io::Error::other)??;
             self.detached = true;
         }
         Ok(())
@@ -271,8 +278,11 @@ impl P9Mount {
         let mut release = self.state.release.lock().await;
         // Leave the connection visible until detach succeeds. A failed or
         // cancelled helper must not strand a serving mount as inactive.
+        let path = self.mountpoint.clone();
+        let identity = self.state.identity.clone();
+        let limit = self.state.timeout;
         release
-            .detach_once(unmount_path(&self.mountpoint, self.state.timeout))
+            .detach_once(async move { unmount_path(&path, &identity, limit).await })
             .await
             .map_err(|error| io::Error::other(error.to_string()))?;
         self.state.stopping.store(true, Ordering::Release);
@@ -589,6 +599,7 @@ where
     } else {
         mount_command.output().await
     };
+    let identity = mounted_9p(&mountpoint, &source);
     let output = match output {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
@@ -599,6 +610,7 @@ where
             ));
             let cleanup = cleanup_failed_mount(
                 &mountpoint,
+                identity,
                 &server,
                 serve_task,
                 socket_dir,
@@ -615,6 +627,7 @@ where
         Err(error) => {
             let cleanup = cleanup_failed_mount(
                 &mountpoint,
+                identity,
                 &server,
                 serve_task,
                 socket_dir,
@@ -631,14 +644,24 @@ where
     };
     let _ = output;
 
-    let connection = match server.clients()?.into_iter().find(|connection| {
-        !before.contains(&connection.id())
-            && plausible_mount_connection(&target, &source, connection)
-    }) {
-        Some(connection) => connection,
-        None => {
+    let adopted = server.clients().and_then(|clients| {
+        clients
+            .into_iter()
+            .find(|connection| {
+                !before.contains(&connection.id())
+                    && plausible_mount_connection(&target, &source, connection)
+            })
+            .ok_or_else(|| io::Error::other("mount succeeded but no 9P connection arrived"))
+    });
+    let (connection, identity) = match (adopted, identity) {
+        (Ok(connection), Ok(Some(identity))) => (connection, identity),
+        (connection, identity) => {
+            let error = connection
+                .err()
+                .unwrap_or_else(|| io::Error::other("cannot identify the new 9P mount"));
             let cleanup = cleanup_failed_mount(
                 &mountpoint,
+                identity,
                 &server,
                 serve_task,
                 socket_dir,
@@ -646,11 +669,9 @@ where
             )
             .await;
             return match cleanup {
-                Ok(()) => Err(io::Error::other(
-                    "mount succeeded but no 9P connection arrived",
-                )),
+                Ok(()) => Err(error),
                 Err(cleanup_error) => Err(io::Error::other(format!(
-                    "mount succeeded but no 9P connection arrived; cleanup failed: {cleanup_error}"
+                    "{error}; cleanup failed: {cleanup_error}"
                 ))),
             };
         }
@@ -658,8 +679,10 @@ where
     drop(_adoption);
     let connection_for_monitor = connection.clone();
     let state = Arc::new(MountState {
+        identity,
         stopping: AtomicBool::new(false),
         release: TurnLock::new(Release {
+            detach_task: None,
             detached: false,
             done: false,
             serve_task,
@@ -708,6 +731,7 @@ async fn run_command(
     limit: Option<Duration>,
 ) -> io::Result<std::process::ExitStatus> {
     let mut child = Command::new(command)
+        .kill_on_drop(true)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -730,46 +754,123 @@ async fn run_command(
     Ok(status)
 }
 
-#[cfg(target_os = "linux")]
-async fn unmount_path(path: &Path, limit: Option<Duration>) -> io::Result<()> {
-    if !is_mounted_at(path)? {
-        return Ok(());
-    }
-    let first = run_command("umount", &[path.as_os_str()], limit).await;
-    let detached = match first {
-        Ok(status) if status.success() => !is_mounted_at(path)?,
-        Ok(_) | Err(_) => false,
-    };
-    if detached {
-        return Ok(());
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountIdentity {
+    id: u64,
+    device: String,
+    fs_type: String,
+    source: String,
+}
 
-    // v9fs implements forced cancellation. Lazy detach is the final
-    // kernel-side fallback, but the mount table remains the authority.
-    for args in [
-        vec![std::ffi::OsStr::new("-f"), path.as_os_str()],
-        vec![std::ffi::OsStr::new("-l"), path.as_os_str()],
-    ] {
-        let _ = run_command("umount", &args, limit).await;
-        if !is_mounted_at(path)? {
+// Never choose between stacked mounts by line order. The path-based helper
+// could act on the overmount instead of the instance we own.
+#[cfg(any(target_os = "linux", test))]
+fn mount_at(table: &str, path: &Path) -> io::Result<Option<MountIdentity>> {
+    let mut found = None;
+    for line in table.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next();
+        let device = fields.nth(1);
+        let Some(target) = fields.nth(1) else {
+            return Err(io::Error::other("invalid mountinfo record"));
+        };
+        if Path::new(&unescape_mount_path(target)) != path {
+            continue;
+        }
+        if found.is_some() {
+            return Err(io::Error::other("ambiguous stacked mountpoint"));
+        }
+        if !fields.any(|field| field == "-") {
+            return Err(io::Error::other("missing mountinfo separator"));
+        }
+        let fs = fields
+            .next()
+            .ok_or_else(|| io::Error::other("missing filesystem type"))?;
+        let source = fields
+            .next()
+            .ok_or_else(|| io::Error::other("missing mount source"))?;
+        found = Some(MountIdentity {
+            id: id
+                .and_then(|id| id.parse().ok())
+                .ok_or_else(|| io::Error::other("invalid mount ID"))?,
+            device: device
+                .ok_or_else(|| io::Error::other("missing device"))?
+                .to_owned(),
+            fs_type: fs.to_owned(),
+            source: unescape_mount_path(source),
+        });
+    }
+    Ok(found)
+}
+
+#[cfg(target_os = "linux")]
+fn mounted_9p(path: &Path, source: &str) -> io::Result<Option<MountIdentity>> {
+    let current = mount_at(&std::fs::read_to_string("/proc/self/mountinfo")?, path)?;
+    if current
+        .as_ref()
+        .is_some_and(|entry| entry.fs_type != "9p" || entry.source != source)
+    {
+        return Err(io::Error::other("unexpected mount at 9P target"));
+    }
+    Ok(current)
+}
+
+#[cfg(any(target_os = "linux", test))]
+async fn detach_matching<F: Future<Output = ()>>(
+    expected: &MountIdentity,
+    mut current: impl FnMut() -> io::Result<Option<MountIdentity>>,
+    mut attempt: impl FnMut(Option<&'static str>) -> F,
+) -> io::Result<()> {
+    for flag in [None, Some("-f"), Some("-l")] {
+        if current()?.as_ref() != Some(expected) {
             return Ok(());
         }
+        attempt(flag).await;
     }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        format!("could not unmount 9P mount at {}", path.display()),
-    ))
+    if current()?.as_ref() == Some(expected) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "9P mount remains attached",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+async fn unmount_path(
+    path: &Path,
+    identity: &MountIdentity,
+    limit: Option<Duration>,
+) -> io::Result<()> {
+    detach_matching(
+        identity,
+        || mount_at(&std::fs::read_to_string("/proc/self/mountinfo")?, path),
+        |flag| async move {
+            let mut args = Vec::with_capacity(2);
+            if let Some(flag) = flag {
+                args.push(std::ffi::OsStr::new(flag));
+            }
+            args.push(path.as_os_str());
+            let _ = run_command("umount", &args, limit).await;
+        },
+    )
+    .await
 }
 
 #[cfg(target_os = "linux")]
 async fn cleanup_failed_mount(
     mountpoint: &Path,
+    identity: io::Result<Option<MountIdentity>>,
     server: &P9Server,
     serve_task: Option<JoinHandle<io::Result<()>>>,
     socket_dir: Option<PathBuf>,
     timeout: Option<Duration>,
 ) -> io::Result<()> {
-    let unmount_result = unmount_path(mountpoint, timeout).await;
+    let unmount_result = match identity {
+        Ok(Some(identity)) => unmount_path(mountpoint, &identity, timeout).await,
+        Ok(None) => Ok(()),
+        Err(error) => Err(error),
+    };
     let server_result = server.close().await;
     if let Some(task) = serve_task {
         let _ = task.await;
@@ -788,7 +889,11 @@ async fn cleanup_failed_mount(
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn unmount_path(_path: &Path, _limit: Option<Duration>) -> io::Result<()> {
+async fn unmount_path(
+    _path: &Path,
+    _identity: &MountIdentity,
+    _limit: Option<Duration>,
+) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "native 9P mounts are available on Linux only",
@@ -943,9 +1048,84 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn cancelled_detach_rejoins_running_helper_after_path_reuse() {
+        let mut release = Release {
+            detach_task: None,
+            detached: false,
+            done: false,
+            serve_task: None,
+        };
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut first = std::pin::pin!(release.detach_once(async move {
+                started.send(()).unwrap();
+                wait.await.unwrap();
+                Ok(())
+            }));
+            tokio::select! {
+                _ = running => {},
+                _ = &mut first => panic!("helper should still be running"),
+            }
+        }
+        assert!(release.detach_task.is_some());
+        // The kernel has detached our mount, but the helper has not exited.
+        // A second helper could now detach an unrelated replacement.
+        let mut retry = Box::pin(release.detach_once(async { panic!("duplicate helper") }));
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(retry.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        finish.send(()).unwrap();
+        retry.await.unwrap();
+        assert!(release.detached);
+        assert!(release.detach_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn replacement_mount_blocks_retry_and_both_fallbacks() {
+        let path = Path::new("/mnt/a b");
+        let original = "42 1 0:7 / /mnt/a\\040b rw shared:9 - 9p 127.0.0.1 rw\n";
+        let replacement = "43 1 0:7 / /mnt/a\\040b rw - 9p 127.0.0.1 rw\n";
+        let expected = mount_at(original, path).unwrap().unwrap();
+        assert_eq!(expected.id, 42);
+        assert_eq!(expected.device, "0:7");
+        assert_eq!(expected.fs_type, "9p");
+        assert_eq!(expected.source, "127.0.0.1");
+        assert!(mount_at(&format!("{original}{replacement}"), path).is_err());
+        for allowed in 0..=2 {
+            let mut checks = 0;
+            let mut calls = Vec::new();
+            detach_matching(
+                &expected,
+                || {
+                    checks += 1;
+                    mount_at(
+                        if checks <= allowed {
+                            original
+                        } else {
+                            replacement
+                        },
+                        path,
+                    )
+                },
+                |flag| {
+                    calls.push(flag);
+                    std::future::ready(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls.as_slice(), &[None, Some("-f")][..allowed]);
+        }
+    }
+
+    #[tokio::test]
     async fn cancelled_server_join_preserves_the_task_for_retry() {
         let (finish, wait) = tokio::sync::oneshot::channel();
         let mut release = Release {
+            detach_task: None,
             detached: true,
             done: false,
             serve_task: Some(tokio::spawn(async move {
@@ -970,6 +1150,7 @@ mod tests {
     #[tokio::test]
     async fn detach_retries_failure_but_never_detaches_a_reused_path() {
         let mut release = Release {
+            detach_task: None,
             detached: false,
             done: true,
             serve_task: None,
@@ -1144,10 +1325,17 @@ mod tests {
             .attach(stream, Default::default())
             .expect("attach a client");
         let state = MountState {
+            identity: MountIdentity {
+                id: 1,
+                device: "0:1".into(),
+                fs_type: "9p".into(),
+                source: "test".into(),
+            },
             stopping: AtomicBool::new(false),
             // No serve task: the server is shared, as when a caller passes
             // its own already-serving server to the mount.
             release: TurnLock::new(Release {
+                detach_task: None,
                 detached: false,
                 done: false,
                 serve_task: None,

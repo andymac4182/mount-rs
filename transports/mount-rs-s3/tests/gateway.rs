@@ -2773,8 +2773,17 @@ async fn credentialed_server_refuses_non_loopback_without_tls() {
     ));
 }
 
+#[derive(Default)]
+struct StagingProbe {
+    stall_write: bool,
+    events: StdMutex<Vec<&'static str>>,
+    release_close: Notify,
+    unlinked: Notify,
+}
+
 #[derive(Clone)]
 struct ProbeSignals {
+    staging: Option<Arc<StagingProbe>>,
     first_write: Arc<Notify>,
     first_read: Arc<Notify>,
     second_read: Arc<Notify>,
@@ -2791,6 +2800,7 @@ struct ProbeSignals {
 impl ProbeSignals {
     fn new() -> Self {
         Self {
+            staging: None,
             first_write: Arc::new(Notify::new()),
             first_read: Arc::new(Notify::new()),
             second_read: Arc::new(Notify::new()),
@@ -2813,6 +2823,7 @@ struct ProbeFs {
 }
 
 struct ProbeHandle {
+    exclusive: bool,
     inner: Arc<dyn FileHandle>,
     signals: ProbeSignals,
 }
@@ -2838,6 +2849,14 @@ impl FileHandle for ProbeHandle {
         if count > 0 {
             self.signals.writes.fetch_add(1, Ordering::Relaxed);
             self.signals.first_write.notify_one();
+            if self.exclusive
+                && let Some(probe) = &self.signals.staging
+            {
+                probe.events.lock().unwrap().push("write");
+                if probe.stall_write {
+                    std::future::pending::<()>().await;
+                }
+            }
         }
         Ok(count)
     }
@@ -2852,6 +2871,15 @@ impl FileHandle for ProbeHandle {
 
     async fn close(&self) -> FsResult<()> {
         self.signals.closes.fetch_add(1, Ordering::Relaxed);
+        if self.exclusive
+            && let Some(probe) = &self.signals.staging
+        {
+            probe.events.lock().unwrap().push("closing");
+            probe.release_close.notified().await;
+            self.inner.close().await?;
+            probe.events.lock().unwrap().push("closed");
+            return Ok(());
+        }
         self.inner.close().await
     }
 }
@@ -2878,6 +2906,7 @@ impl FsDriver for ProbeFs {
             self.signals.release_open.notified().await;
         }
         Ok(Arc::new(ProbeHandle {
+            exclusive: flags == "wx",
             inner,
             signals: self.signals.clone(),
         }))
@@ -2900,6 +2929,12 @@ impl FsDriver for ProbeFs {
     }
 
     async fn unlink(&self, path: &str) -> FsResult<()> {
+        if let Some(probe) = &self.signals.staging {
+            probe.events.lock().unwrap().push("unlink");
+            self.inner.unlink(path).await?;
+            probe.unlinked.notify_one();
+            return Ok(());
+        }
         self.inner.unlink(path).await
     }
 }
@@ -3131,6 +3166,83 @@ async fn multipart_publication_rejects_a_replaced_part_of_the_same_length() {
 }
 
 #[tokio::test]
+async fn multipart_cancellation_finishes_one_provider_close_before_unlink() {
+    for (method, stall_write) in [
+        ("PUT", true),
+        ("PUT", false),
+        ("POST", false),
+        ("DELETE", false),
+    ] {
+        let inner = MemoryFs::empty();
+        let seed = S3Session::new(inner.clone());
+        let initiated = seed
+            .handle(request("POST", "/mountx/output?uploads", [], &[]))
+            .await;
+        let id = xml_field(&initiated.body, "UploadId");
+        let url = format!("/mountx/output?uploadId={id}");
+        let part_url = format!("{url}&partNumber=1");
+        let part = seed
+            .handle(request("PUT", &part_url, b"original", &[]))
+            .await;
+        let tag = header(&part, "etag").unwrap();
+        let doc = format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{tag}</ETag></Part></CompleteMultipartUpload>"
+        );
+        let operation = match method {
+            "PUT" => request(method, &part_url, b"replacement", &[]),
+            "POST" => request(method, &url, doc.as_bytes(), &[]),
+            _ => request(method, &url, [], &[]),
+        };
+        let probe = Arc::new(StagingProbe {
+            stall_write,
+            ..Default::default()
+        });
+        let mut signals = ProbeSignals::new();
+        signals.staging = Some(probe.clone());
+        let session = S3Session::new(ProbeFs {
+            inner: inner.clone(),
+            signals,
+        });
+        let mut pending = Box::pin(session.handle(operation));
+        expect_waiting(pending.as_mut()).await;
+        let mut expected = Vec::new();
+        if method == "PUT" {
+            expected.push("write");
+        }
+        if !stall_write {
+            expected.push("closing");
+        }
+        assert_eq!(*probe.events.lock().unwrap(), expected, "{method}");
+        drop(pending);
+        probe.release_close.notify_one();
+        timeout(Duration::from_secs(2), probe.unlinked.notified())
+            .await
+            .expect("staging unlink");
+        if stall_write {
+            expected.push("closing");
+        }
+        expected.extend(["closed", "unlink"]);
+        assert_eq!(*probe.events.lock().unwrap(), expected, "{method}");
+        let directory = format!("/.mountx-multipart/{id}");
+        assert_eq!(
+            inner
+                .read_file(&format!("{directory}/part-1"))
+                .await
+                .unwrap(),
+            b"original"
+        );
+        assert!(inner.stat("/output").await.is_err());
+        assert_eq!(
+            seed.handle(request("POST", &url, doc.as_bytes(), &[]))
+                .await
+                .status,
+            200
+        );
+        assert_eq!(inner.read_file("/output").await.unwrap(), b"original");
+    }
+}
+
+#[tokio::test]
 async fn multipart_publication_releases_the_marker_after_close_error_or_cancellation() {
     for cancel in [false, true] {
         let inner = MemoryFs::empty();
@@ -3152,6 +3264,8 @@ async fn multipart_publication_releases_the_marker_after_close_error_or_cancella
         assert!(inner.stat(&marker).await.is_ok());
         if cancel {
             drop(abort);
+            // The cancelled request handed its pending close to cleanup.
+            signals.release_first_open.notify_one();
         } else {
             signals.release_first_open.notify_one();
             assert_eq!(abort.await.status, 500);
