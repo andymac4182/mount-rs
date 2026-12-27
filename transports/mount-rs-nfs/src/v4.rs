@@ -710,6 +710,9 @@ impl Drop for InFlightSlot {
 
 #[derive(Debug, Default)]
 struct V4State {
+    // Kept behind the existing state Arc so cloning a session for an
+    // unrelated RPC doesn't take a reference on the v3 descriptor registry.
+    retire_v3: crate::session::RetireV3,
     seed: u32,
     next_clientid: u64,
     next_session: u64,
@@ -1870,6 +1873,7 @@ impl Nfs4Session {
             stats: shared.stats.clone(),
             snapshots: DirectorySnapshots::new(options.snapshot_cache),
             state: Arc::new(ParkCell::new(V4State {
+                retire_v3: shared.retire_v3.clone(),
                 seed: options.nfs4.seed,
                 next_clientid: 1,
                 next_session: 1,
@@ -3330,6 +3334,17 @@ impl Nfs4Session {
         Ok(result.into_bytes())
     }
 
+    /// An outstanding OPEN needs its orphaned filehandle. Otherwise only
+    /// the v3 session can own a retained descriptor. Release the state
+    /// guard before changing the handle table or scheduling a close.
+    fn retirement_if_unopened(&self, file_id: u64) -> Option<crate::session::RetireV3> {
+        let state = self.state.lock().expect("NFSv4 state lock");
+        if state.opens.values().any(|open| open.file_id == file_id) {
+            return None;
+        }
+        Some(state.retire_v3.clone())
+    }
+
     fn open_handle_for_file_id(&self, file_id: u64) -> Option<Arc<dyn FileHandle>> {
         self.state
             .lock()
@@ -3692,13 +3707,15 @@ impl Nfs4Session {
         }
         if target.mode & S_IFMT == S_IFDIR {
             self.handles.forget(&path);
-        } else if self.open_handle_for_file_id(target_entry.fileid).is_some() {
+        } else if let Some(retirement) = self.retirement_if_unopened(target_entry.fileid) {
+            if self.handles.unlink_file(&path, target_entry.id) {
+                retirement.removed(target_entry.id);
+            }
+        } else {
             // Keep the opaque filehandle and backend descriptor alive for an
             // outstanding OPEN; the namespace name is gone, so resolution by
             // path must still fail while READ/GETATTR use the held handle.
             self.handles.orphan(&path);
-        } else {
-            self.handles.unlink_file(&path, target_entry.id);
         }
         self.forget_exclusive(&path);
         self.invalidate(&parent);
@@ -5355,6 +5372,8 @@ fn allowed_access4(stats: &Stats, credentials: &RpcCredentials) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    mod removed_descriptors;
+
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 

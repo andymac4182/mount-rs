@@ -227,7 +227,7 @@ async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
         });
         assert!(matches!(
             s.retained_handles.retain(entry.id, &h, &s.destroyed),
-            RetainOutcome::Inserted
+            RetainOutcome::Inserted(_)
         ));
         let args = crate::xdr::encode_xdr(|w| {
             w.var_opaque(&file);

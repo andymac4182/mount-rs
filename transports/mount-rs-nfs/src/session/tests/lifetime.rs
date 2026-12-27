@@ -277,3 +277,65 @@ async fn cancelling_cold_validation_releases_the_open_and_its_pin() {
     assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
     assert!(session.retained_handles.all_closed());
 }
+
+#[tokio::test]
+async fn retired_descriptor_waits_for_a_borrowed_registry_snapshot() {
+    let driver = CountingOpenDriver::new(None);
+    driver.backing.write_file("/file", b"abc").await.unwrap();
+    let session = Nfs3Session::new(driver.clone(), NfsSessionOptions::default());
+    let entry = session.attr_of("/file").await.unwrap().0;
+    // Simulate a synchronous observation paused between lookup and return.
+    // The only remaining owner of this lease will be an old map guard.
+    let observer = session.retained_handles.by_id.load();
+    assert!(observer.contains_key(&entry.id));
+    driver.backing.unlink("/file").await.unwrap();
+    {
+        let _guard = session.path_lock.write().await;
+        assert!(session.handles.unlink_file("/file", entry.id));
+        session.shared_state().retire_v3.removed(entry.id);
+        session.shared_state().retire_v3.removed(entry.id);
+    }
+    assert!(session.retained_handle(entry.id).is_none());
+    assert!(!session.destroy().await);
+    assert_eq!(driver.open_now(), 1);
+    assert_eq!(observer[&entry.id].handle.stat().await.unwrap().size, 3);
+    drop(observer);
+    assert!(session.destroy().await);
+    assert_eq!(driver.open_now(), 0);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn retired_descriptor_can_be_retried_when_its_final_lease_outlives_the_runtime() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let driver = CountingOpenDriver::new(None);
+    let old_runtime = runtime();
+    let (session, lease) = old_runtime.block_on(async {
+        driver.backing.write_file("/file", b"abc").await.unwrap();
+        let session = Nfs3Session::new(driver.clone(), NfsSessionOptions::default());
+        let entry = session.attr_of("/file").await.unwrap().0;
+        let lease = session.retained_handle(entry.id).unwrap();
+        driver.backing.unlink("/file").await.unwrap();
+        {
+            let _guard = session.path_lock.write().await;
+            assert!(session.handles.unlink_file("/file", entry.id));
+            session.shared_state().retire_v3.removed(entry.id);
+        }
+        (session, lease)
+    });
+    drop(old_runtime);
+    drop(lease);
+    assert_eq!(driver.open_now(), 1);
+    assert!(runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), session.destroy())
+            .await
+            .unwrap()
+    }));
+    assert_eq!(driver.open_now(), 0);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
+}

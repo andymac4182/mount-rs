@@ -637,7 +637,7 @@ async fn invalid_resident_observations_never_return_bytes_or_repeat_a_read() {
         let result = session
             .retained_handles
             .retain(entry.id, &probe, &session.destroyed);
-        assert!(matches!(result, RetainOutcome::Inserted));
+        assert!(matches!(result, RetainOutcome::Inserted(_)));
         let args = crate::xdr::encode_xdr(|writer| {
             write_read_args(
                 writer,

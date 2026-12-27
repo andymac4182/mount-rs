@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -564,6 +564,7 @@ impl fmt::Debug for SharedStats {
 /// path lock, and counter set for both versions.
 #[derive(Clone)]
 pub(crate) struct SharedNfsState {
+    pub(crate) retire_v3: RetireV3,
     pub(crate) handles: FileHandleTable,
     pub(crate) stats: SharedStats,
     pub(crate) path_lock: Arc<mount_rs_core::drain_gate::DrainGate>,
@@ -572,6 +573,7 @@ pub(crate) struct SharedNfsState {
 impl SharedNfsState {
     pub(crate) fn new(options: &NfsSessionOptions) -> Self {
         Self {
+            retire_v3: RetireV3::default(),
             handles: FileHandleTable::new(FileHandleTableOptions {
                 use_driver_ino: options.use_driver_ino,
                 verifier: options.verifier,
@@ -826,6 +828,40 @@ fn close_needs_attempt(closing: Option<&tokio::sync::watch::Receiver<CloseOutcom
     }
 }
 
+/// The v4 side can notify its v3 owner without extending the session lifetime.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RetireV3(std::sync::Weak<RetainedHandles>);
+
+impl RetireV3 {
+    pub(crate) fn removed(&self, id: u64) {
+        if let Some(owner) = self.0.upgrade() {
+            owner.retire(id);
+        }
+    }
+}
+
+/// Only attached after the old entry has left by_id. The independent close
+/// record in retired cannot keep this lease alive. Cancellation releases
+/// the lease exactly like finishing a read.
+struct Retirement {
+    owner: Arc<RetainedHandles>,
+    serial: u64,
+    runtime: Option<tokio::runtime::Handle>,
+}
+
+impl Drop for Retirement {
+    fn drop(&mut self) {
+        if let Some(runtime) = tokio::runtime::Handle::try_current()
+            .ok()
+            .or_else(|| self.runtime.take())
+        {
+            let _ = self.owner.schedule_retired(self.serial, &runtime);
+        }
+        // If no runtime is available, destroy will find the pending entry.
+        self.owner.releasing.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One open descriptor the session must close: a retained handle, or a
 /// provisional one waiting to be closed outside the retained table.
 struct CloseEntry {
@@ -833,6 +869,24 @@ struct CloseEntry {
     /// The waiter of the latest close attempt. Whoever replaces it by
     /// compare-and-swap owns that attempt and spawns its one close task.
     closing: ArcSwapOption<tokio::sync::watch::Receiver<CloseOutcome>>,
+    retirement: ArcSwapOption<Retirement>,
+}
+
+impl CloseEntry {
+    fn new(handle: Arc<dyn FileHandle>) -> Self {
+        Self {
+            handle,
+            closing: ArcSwapOption::empty(),
+            retirement: ArcSwapOption::empty(),
+        }
+    }
+}
+
+impl std::ops::Deref for CloseEntry {
+    type Target = dyn FileHandle;
+    fn deref(&self) -> &Self::Target {
+        self.handle.as_ref()
+    }
 }
 
 struct ProvisionalCloses {
@@ -874,6 +928,10 @@ struct RetainedHandles {
     /// the map it replaces. Readers load it; writers compare-and-swap.
     by_id: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
     provisional: ProvisionalCloses,
+    // A distinct serial per close also covers several late opens racing one REMOVE.
+    next_retired: AtomicU64,
+    retired: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
+    releasing: AtomicUsize,
     openers: mount_rs_core::drain_gate::DrainGate,
 }
 
@@ -884,10 +942,7 @@ impl RetainedHandles {
             .next_id
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("provisional close id overflow");
-        let entry = Arc::new(CloseEntry {
-            handle,
-            closing: ArcSwapOption::empty(),
-        });
+        let entry = Arc::new(CloseEntry::new(handle));
         self.provisional.by_id.rcu(|current| {
             let mut next = HashMap::clone(current);
             next.insert(id, Arc::clone(&entry));
@@ -896,11 +951,55 @@ impl RetainedHandles {
         id
     }
 
-    fn retained(&self, id: u64) -> Option<Arc<dyn FileHandle>> {
-        self.by_id
-            .load()
-            .get(&id)
-            .map(|entry| Arc::clone(&entry.handle))
+    // Clone the lease instead of its raw handle. Inline observations
+    // already borrow the lease through their immutable registry snapshot.
+    fn retained(&self, id: u64) -> Option<Arc<CloseEntry>> {
+        self.by_id.load().get(&id).cloned()
+    }
+
+    /// Called under either the namespace writer or an active opener. Both
+    /// exclude destroy through publication. No backend operation runs here.
+    fn retire(self: &Arc<Self>, id: u64) {
+        loop {
+            let current = self.by_id.load_full();
+            let Some(old) = current.get(&id) else {
+                return;
+            };
+            let previous = self
+                .by_id
+                .compare_and_swap(&current, Arc::new(current.without(&id)));
+            if !Arc::ptr_eq(&previous, &current) {
+                continue;
+            }
+            // The current snapshot keeps old alive until after the marker
+            // is visible. Only the final lease drop may start closing it.
+            let serial = self
+                .next_retired
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .expect("retired close id overflow");
+            self.releasing.fetch_add(1, Ordering::SeqCst);
+            let pending = Arc::new(CloseEntry::new(Arc::clone(&old.handle)));
+            self.retired
+                .rcu(|map| Arc::new(map.update(serial, Arc::clone(&pending))));
+            old.retirement.store(Some(Arc::new(Retirement {
+                owner: Arc::clone(self),
+                serial,
+                runtime: tokio::runtime::Handle::try_current().ok(),
+            })));
+            return;
+        }
+    }
+
+    fn schedule_retired(
+        self: &Arc<Self>,
+        serial: u64,
+        runtime: &tokio::runtime::Handle,
+    ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
+        let entry = self.retired.load().get(&serial).cloned()?;
+        Some(self.schedule_close(&entry, runtime, move |owner, _| {
+            // The removed table row already took its pins with it.
+            owner.retired.rcu(|map| Arc::new(map.without(&serial)));
+        }))
     }
 
     /// Retain `handle` for `id` unless the id already has a descriptor or
@@ -913,14 +1012,11 @@ impl RetainedHandles {
         handle: &Arc<dyn FileHandle>,
         destroyed: &AtomicBool,
     ) -> RetainOutcome {
-        let entry = Arc::new(CloseEntry {
-            handle: Arc::clone(handle),
-            closing: ArcSwapOption::empty(),
-        });
+        let entry = Arc::new(CloseEntry::new(Arc::clone(handle)));
         loop {
             let current = self.by_id.load_full();
             if let Some(existing) = current.get(&id) {
-                return RetainOutcome::Existing(Arc::clone(&existing.handle));
+                return RetainOutcome::Existing(Arc::clone(existing));
             }
             // The caller is counted active, and `destroy` sets this flag
             // before it waits for the count to drain and walks the map, so
@@ -931,7 +1027,7 @@ impl RetainedHandles {
             let next = Arc::new(current.update(id, Arc::clone(&entry)));
             let previous = self.by_id.compare_and_swap(&current, next);
             if Arc::ptr_eq(&previous, &current) {
-                return RetainOutcome::Inserted;
+                return RetainOutcome::Inserted(entry);
             }
         }
     }
@@ -1002,12 +1098,15 @@ impl RetainedHandles {
         }
     }
 
-    fn schedule_retained(
-        self: &Arc<Self>,
-        runtime: &tokio::runtime::Handle,
-    ) -> Vec<tokio::sync::watch::Receiver<CloseOutcome>> {
+    // Snapshot cursors stay valid across successful removals. Each free
+    // slot starts the next close, even while an earlier backend is stalled.
+    async fn drain_closes(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
+        use std::task::Poll;
+        const WINDOW: usize = 32;
         let retained = self.by_id.load_full();
-        retained
+        let retired = self.retired.load_full();
+        let provisional = self.provisional.by_id.load_full();
+        let mut requests = retained
             .iter()
             .map(|(&id, entry)| {
                 self.schedule_close(entry, runtime, move |owner, entry| {
@@ -1016,7 +1115,50 @@ impl RetainedHandles {
                     }
                 })
             })
-            .collect()
+            .chain(
+                retired
+                    .keys()
+                    .filter_map(|&id| self.schedule_retired(id, runtime)),
+            )
+            .chain(
+                provisional
+                    .keys()
+                    .filter_map(|&id| self.schedule_provisional(id, runtime)),
+            );
+
+        if retained.len() + retired.len() + provisional.len() <= WINDOW {
+            // Small teardowns can start every close before the first await.
+            Self::await_attempts(requests.collect::<Vec<_>>()).await;
+            return;
+        }
+
+        // Keep one pinned waiter per slot. Reuse its allocation for the
+        // next attempt, without a second task per close or a shared queue.
+        let mut slots = Vec::with_capacity(WINDOW);
+        slots.extend(
+            requests
+                .by_ref()
+                .take(WINDOW)
+                .map(|wait| Box::pin(Self::await_attempts([wait]))),
+        );
+        std::future::poll_fn(|cx| {
+            let mut i = 0;
+            while i < slots.len() {
+                if slots[i].as_mut().poll(cx).is_pending() {
+                    i += 1;
+                } else if let Some(wait) = requests.next() {
+                    slots[i].set(Self::await_attempts([wait]));
+                } else {
+                    drop(slots.swap_remove(i));
+                }
+            }
+            if slots.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     fn schedule_provisional(
@@ -1030,6 +1172,7 @@ impl RetainedHandles {
         }))
     }
 
+    #[cfg(test)]
     fn schedule_all_provisional(
         self: &Arc<Self>,
         runtime: &tokio::runtime::Handle,
@@ -1046,7 +1189,9 @@ impl RetainedHandles {
             .collect()
     }
 
-    async fn await_attempts(waits: Vec<tokio::sync::watch::Receiver<CloseOutcome>>) {
+    async fn await_attempts(
+        waits: impl IntoIterator<Item = tokio::sync::watch::Receiver<CloseOutcome>>,
+    ) {
         for mut wait in waits {
             while *wait.borrow_and_update() == CloseOutcome::Pending {
                 if wait.changed().await.is_err() {
@@ -1057,7 +1202,10 @@ impl RetainedHandles {
     }
 
     fn all_closed(&self) -> bool {
-        self.by_id.load().is_empty() && self.provisional.by_id.load().is_empty()
+        self.releasing.load(Ordering::SeqCst) == 0
+            && self.by_id.load().is_empty()
+            && self.retired.load().is_empty()
+            && self.provisional.by_id.load().is_empty()
     }
 }
 
@@ -1072,8 +1220,8 @@ enum OpenIdentity {
 }
 
 enum RetainOutcome {
-    Inserted,
-    Existing(Arc<dyn FileHandle>),
+    Inserted(Arc<CloseEntry>),
+    Existing(Arc<CloseEntry>),
     Destroyed,
 }
 
@@ -1251,6 +1399,9 @@ impl Nfs3Session {
             table: handles.clone(),
             by_id: ArcSwap::from_pointee(im::HashMap::new()),
             provisional: ProvisionalCloses::new(),
+            next_retired: AtomicU64::new(1),
+            retired: ArcSwap::from_pointee(im::HashMap::new()),
+            releasing: AtomicUsize::new(0),
             openers: mount_rs_core::drain_gate::DrainGate::new(),
         });
         Self {
@@ -1276,6 +1427,7 @@ impl Nfs3Session {
 
     pub(crate) fn shared_state(&self) -> SharedNfsState {
         SharedNfsState {
+            retire_v3: RetireV3(Arc::downgrade(&self.retained_handles)),
             handles: self.handles.clone(),
             stats: self.stats.clone(),
             path_lock: Arc::clone(&self.path_lock),
@@ -1310,6 +1462,11 @@ impl Nfs3Session {
         // register its descriptor or provisional close before taking a
         // snapshot of work to close.
         let _drained = self.retained_handles.openers.write().await;
+        // Both sources of retirements are now excluded. A detached entry
+        // can still be in use by an ungated read. Never close through it.
+        if self.retained_handles.releasing.load(Ordering::SeqCst) != 0 {
+            return false;
+        }
         let current_runtime = tokio::runtime::Handle::try_current().ok();
         let fallback_runtime = if current_runtime.is_none() {
             tokio::runtime::Builder::new_current_thread()
@@ -1332,15 +1489,11 @@ impl Nfs3Session {
         // Keep each Arc in the registry until close succeeds. If a runtime
         // stops midway through teardown, a later destroy can schedule every
         // unfinished descriptor on the new runtime without losing its pin.
-        let mut waits = self.retained_handles.schedule_retained(&close_runtime);
-        waits.extend(
-            self.retained_handles
-                .schedule_all_provisional(&close_runtime),
-        );
+        let drain = self.retained_handles.drain_closes(&close_runtime);
         if let Some(runtime) = fallback_runtime {
-            runtime.block_on(RetainedHandles::await_attempts(waits));
+            runtime.block_on(drain);
         } else {
-            RetainedHandles::await_attempts(waits).await;
+            drain.await;
         }
         if !self.retained_handles.all_closed() {
             // A backend close failed or its runtime stopped. Preserve the
@@ -1675,7 +1828,7 @@ impl Nfs3Session {
         Ok((entry, attr, stats))
     }
 
-    fn retained_handle(&self, id: u64) -> Option<Arc<dyn FileHandle>> {
+    fn retained_handle(&self, id: u64) -> Option<Arc<CloseEntry>> {
         self.retained_handles.retained(id)
     }
 
@@ -1730,7 +1883,7 @@ impl Nfs3Session {
         &self,
         entry: &HandleEntry,
         path: &str,
-    ) -> FsResult<Arc<dyn FileHandle>> {
+    ) -> FsResult<Arc<CloseEntry>> {
         self.retained_for(entry, path, None).await
     }
 
@@ -1741,7 +1894,7 @@ impl Nfs3Session {
         entry: &HandleEntry,
         path: &str,
         ungated: Option<&ReadEntry>,
-    ) -> FsResult<Arc<dyn FileHandle>> {
+    ) -> FsResult<Arc<CloseEntry>> {
         // A retained descriptor is already registered for destruction.
         // Clone before checking the flag. A hit then linearizes before
         // destroy, just as when the opener guard dropped at this return.
@@ -1769,7 +1922,7 @@ impl Nfs3Session {
         mut pin: ProvisionalRetainedPin,
         _active: mount_rs_core::drain_gate::DrainShared<'_>,
         ungated: Option<&ReadEntry>,
-    ) -> FsResult<Arc<dyn FileHandle>> {
+    ) -> FsResult<Arc<CloseEntry>> {
         if let Some(handle) = self.retained_handle(entry.id) {
             return Ok(handle);
         }
@@ -1793,9 +1946,16 @@ impl Nfs3Session {
             .retained_handles
             .retain(entry.id, opened.handle(), &self.destroyed)
         {
-            RetainOutcome::Inserted => {
+            RetainOutcome::Inserted(lease) => {
                 pin.transfer();
-                Ok(opened.transfer())
+                drop(opened.transfer());
+                // An ungated READ can finish a cold open after v4 removed
+                // its ID. If the ID still exists, any later REMOVE sees
+                // the published entry. Either way this reader has a lease.
+                if ungated.is_some() && !self.handles.contains_id(entry.id) {
+                    self.retained_handles.retire(entry.id);
+                }
+                Ok(lease)
             }
             RetainOutcome::Existing(existing) => {
                 opened.close().await;
@@ -2933,12 +3093,13 @@ impl Nfs3Session {
             }
         };
         let result = async {
-            self.check_opened_handle(&entry, handle.as_ref()).await?;
+            self.check_opened_handle(&entry, handle.handle.as_ref())
+                .await?;
             let mut reply = ReadReply::new(count);
             let (len, attributes, eof) = self
                 .read_at_with_attributes(
                     &entry,
-                    handle.as_ref(),
+                    handle.handle.as_ref(),
                     path.as_deref(),
                     reply.payload_mut(),
                     offset,

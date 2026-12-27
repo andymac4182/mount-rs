@@ -457,6 +457,25 @@ impl FileHandleTable {
         touch_locked(&mut state, id);
     }
 
+    pub(crate) fn contains_id(&self, id: u64) -> bool {
+        // A matching slot proves that the ID is still present. Removal
+        // invalidates it before dropping the table row. A miss is ambiguous
+        // because a valid read binding can lose its slot to a collision.
+        if let Some(slots) = &self.reads
+            && read_slot(slots, id)
+                .load()
+                .as_ref()
+                .is_some_and(|v| v.entry.id == id)
+        {
+            return true;
+        }
+        self.state
+            .lock()
+            .expect("handle table lock")
+            .by_id
+            .contains_key(&id)
+    }
+
     pub fn entry(&self, id: u64) -> Option<HandleEntry> {
         let state = self.state.lock().expect("handle table lock");
         state.by_id.get(&id).map(|entry| HandleEntry {
@@ -687,15 +706,16 @@ impl FileHandleTable {
     /// REMOVE without a v4 OPEN retires the last name even if a v3
     /// lookup has pinned its descriptor. Already-started reads keep the
     /// descriptor, but the wire handle cannot resolve a replacement.
-    pub(crate) fn unlink_file(&self, path: &str, id: u64) {
-        self.forget_tree(path, Some(id));
+    /// Return true only if this exact unlink removed the ID itself.
+    pub(crate) fn unlink_file(&self, path: &str, id: u64) -> bool {
+        self.forget_tree(path, Some(id))
     }
 
-    fn forget_tree(&self, path: &str, removed_file: Option<u64>) {
+    fn forget_tree(&self, path: &str, removed_file: Option<u64>) -> bool {
         let mut state = self.state.lock().expect("handle table lock");
         if let Some(id) = removed_file {
             if state.by_path.get(path) != Some(&id) {
-                return;
+                return false;
             }
             // A surviving hard link keeps its wire handle. For the last
             // name, invalidate both the key and any cached read binding.
@@ -710,6 +730,7 @@ impl FileHandleTable {
         for (name, id) in paths {
             detach_locked(&mut state, id, &name);
         }
+        removed_file.is_some_and(|id| !state.by_id.contains_key(&id))
     }
 
     /// Remove a name without invalidating the opaque handle for the object.
