@@ -459,3 +459,137 @@ async fn write_close_error_stays_registered_for_one_destroy_retry() {
     assert_eq!(handle.started.load(Ordering::SeqCst), 2);
     assert!(session.retained_handles.all_closed());
 }
+
+#[tokio::test]
+async fn reader_epoch_spans_replaced_maps_and_cancelled_drain_waits() {
+    let driver = CountingOpenDriver::new(None);
+    driver.backing.write_file("/one", b"abc").await.unwrap();
+    driver.backing.write_file("/two", b"xyz").await.unwrap();
+    let session = Nfs3Session::new(driver.clone(), NfsSessionOptions::default());
+    let first = session.attr_of("/one").await.unwrap().0;
+    let old = session.retained_handles.by_id.load();
+    let second = session.attr_of("/two").await.unwrap().0;
+    assert!(old.contains_key(&first.id));
+    assert!(!old.contains_key(&second.id));
+    assert_eq!(driver.open_now(), 2);
+
+    // Only an earlier registry version is borrowed. The newest version
+    // can be replaced immediately, but neither descriptor may close yet.
+    assert!(!session.destroy().await);
+    assert!(session.destroyed());
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 0);
+    let grace = Some(Duration::from_secs(5));
+    let mut cancelled = Box::pin(session.destroy_with_reader_grace(grace));
+    std::future::poll_fn(|cx| {
+        assert!(cancelled.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(cancelled);
+    assert!(
+        !session
+            .destroy_with_reader_grace(Some(Duration::ZERO))
+            .await
+    );
+    assert_eq!(old[&first.id].handle.stat().await.unwrap().size, 3);
+    // A failed or cancelled destroy never reopens admission. A guard
+    // acquired after the seal cannot keep the retry waiting.
+    let sealed = session.retained_handles.by_id.load();
+    assert!(sealed.contains_key(&second.id));
+    let mut retry = Box::pin(session.destroy_with_reader_grace(grace));
+    std::future::poll_fn(|cx| {
+        assert!(retry.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(old);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), retry)
+            .await
+            .unwrap()
+    );
+    assert_eq!(driver.open_now(), 0);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 2);
+    assert!(sealed.contains_key(&first.id));
+    assert!(session.destroy().await);
+}
+
+#[tokio::test]
+async fn reader_epoch_protects_a_live_visit_and_rejects_post_seal_reads() {
+    use std::task::{Context, Poll, Waker};
+    let fs = MemoryFs::empty();
+    fs.write_file("/file", b"original").await.unwrap();
+    fs.write_file("/next", b"other").await.unwrap();
+    let session = Nfs3Session::new(fs.clone(), NfsSessionOptions::default());
+    let file = session.attr_of("/file").await.unwrap().0;
+    let next = session
+        .handles
+        .bind_pinned("/next", &fs.lstat("/next").await.unwrap());
+    let extra = fs
+        .open_flags("/next", OpenFlags::READ_ONLY, 0)
+        .await
+        .unwrap();
+    let entry = session.read_entry(&session.handles.encode(&file)).unwrap();
+    fs.lstat("/file").await.unwrap();
+    fs.lstat("/file").await.unwrap();
+    let reply = session
+        .visit_live_read(&entry, 0, 8, 91, |_, bytes, attr, eof| {
+            // Publish a different root while the real synchronous callback
+            // still holds the map it used to reach the backend.
+            {
+                let _active = session.begin_retention().unwrap();
+                assert!(matches!(
+                    session
+                        .retained_handles
+                        .retain(next.id, &extra, &session.destroyed),
+                    RetainOutcome::Inserted(_)
+                ));
+            }
+            let destroy = std::pin::pin!(session.destroy());
+            assert_eq!(
+                destroy.poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(false)
+            );
+            assert_eq!(attr.size, 8);
+            assert!(eof);
+            bytes.to_vec()
+        })
+        .expect("resident read");
+    assert_eq!(reply, b"original");
+    assert!(session.live_attributes(&entry, "/file").is_none());
+    assert!(session.local_range_reply(&entry, 0, 8, 92).is_none());
+    assert!(session.live_reply(&entry, 0, 8, 93).is_none());
+    assert!(session.destroy().await);
+}
+
+#[tokio::test]
+async fn reader_epoch_survives_removing_an_unrelated_retained_entry() {
+    let driver = CountingOpenDriver::new(None);
+    driver.backing.write_file("/stay", b"x").await.unwrap();
+    driver.backing.write_file("/gone", b"y").await.unwrap();
+    let session = Nfs3Session::new(driver.clone(), NfsSessionOptions::default());
+    let stay = session.attr_of("/stay").await.unwrap().0;
+    let gone = session.attr_of("/gone").await.unwrap().0;
+    driver.backing.unlink("/gone").await.unwrap();
+    {
+        let _guard = session.path_lock.write().await;
+        assert!(session.handles.unlink_file("/gone", gone.id));
+        session.shared_state().retire_v3.removed(gone.id);
+    }
+    // The active map here was published by retire, not by insertion.
+    let after_remove = session.retained_handles.by_id.load();
+    assert!(after_remove.contains_key(&stay.id));
+    assert!(!after_remove.contains_key(&gone.id));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while driver.closes.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!session.destroy().await);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
+    drop(after_remove);
+    assert!(session.destroy().await);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 2);
+}

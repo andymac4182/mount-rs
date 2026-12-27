@@ -921,24 +921,78 @@ impl ProvisionalCloses {
     }
 }
 
+type RetainedEntries = im::HashMap<u64, Arc<CloseEntry>>;
+
+// Every published version shares one reader admission until teardown.
+// A borrowed ArcSwap guard pins its entire version. Keep the entries first
+// so any final retirement runs before this version releases its admission.
+#[derive(Default)]
+struct RetainedRegistry {
+    entries: RetainedEntries,
+    epoch: Option<Arc<mount_rs_core::drain_gate::OwnedDrainShared<8>>>,
+}
+
+impl RetainedRegistry {
+    fn new(readers: &Arc<mount_rs_core::drain_gate::DrainGate<8>>) -> Self {
+        use std::task::{Context, Poll, Waker};
+        // This gate is fresh and private. Its first read never needs to
+        // wait, including for sessions constructed outside a Tokio runtime.
+        let first = std::pin::pin!(Arc::clone(readers).read_owned());
+        let Poll::Ready(token) = first.poll(&mut Context::from_waker(Waker::noop())) else {
+            unreachable!("new reader gate must be uncontended")
+        };
+        Self {
+            entries: RetainedEntries::new(),
+            epoch: Some(Arc::new(token)),
+        }
+    }
+
+    fn replaced(&self, entries: RetainedEntries) -> Arc<Self> {
+        Arc::new(Self {
+            entries,
+            epoch: self.epoch.clone(),
+        })
+    }
+}
+
+impl std::ops::Deref for RetainedRegistry {
+    type Target = RetainedEntries;
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
 struct RetainedHandles {
     table: FileHandleTable,
     /// One entry per regular filehandle the session has exposed, so the map
     /// is persistent: an insert or removal shares all but one branch with
     /// the map it replaces. Readers load it; writers compare-and-swap.
-    by_id: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
+    by_id: ArcSwap<RetainedRegistry>,
     provisional: ProvisionalCloses,
     // A distinct serial per close also covers several late opens racing one REMOVE.
     next_retired: AtomicU64,
     retired: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
     releasing: AtomicUsize,
     openers: mount_rs_core::drain_gate::DrainGate,
-    // Ungated RPCs can still be using an already published descriptor.
-    // Destruction never blocks on a suspended reader.
-    readers: mount_rs_core::drain_gate::DrainGate<8>,
+    // Async descriptor users hold their own admissions across await.
+    readers: Arc<mount_rs_core::drain_gate::DrainGate<8>>,
 }
 
 impl RetainedHandles {
+    fn seal(&self) {
+        // ArcSwap pays outstanding guards before returning the old version.
+        // Drop our own reference before trying to drain the shared gate.
+        drop(self.by_id.rcu(|current| {
+            if current.epoch.is_none() {
+                return Arc::clone(current);
+            }
+            Arc::new(RetainedRegistry {
+                entries: current.entries.clone(),
+                epoch: None,
+            })
+        }));
+    }
+
     fn register_provisional(&self, handle: Arc<dyn FileHandle>) -> u64 {
         let id = self
             .provisional
@@ -976,7 +1030,7 @@ impl RetainedHandles {
             }
             let previous = self
                 .by_id
-                .compare_and_swap(&current, Arc::new(current.without(&id)));
+                .compare_and_swap(&current, current.replaced(current.without(&id)));
             if !Arc::ptr_eq(&previous, &current) {
                 continue;
             }
@@ -1033,7 +1087,7 @@ impl RetainedHandles {
             if destroyed.load(Ordering::SeqCst) {
                 return RetainOutcome::Destroyed;
             }
-            let next = Arc::new(current.update(id, Arc::clone(&entry)));
+            let next = current.replaced(current.update(id, Arc::clone(&entry)));
             let previous = self.by_id.compare_and_swap(&current, next);
             if Arc::ptr_eq(&previous, &current) {
                 return RetainOutcome::Inserted(entry);
@@ -1050,7 +1104,7 @@ impl RetainedHandles {
                 .get(&id)
                 .is_some_and(|current| Arc::ptr_eq(current, entry));
             if removed {
-                Arc::new(current.without(&id))
+                current.replaced(current.without(&id))
             } else {
                 Arc::clone(current)
             }
@@ -1465,15 +1519,16 @@ impl Nfs3Session {
             handles.trust_stable_inode_ids();
         }
         let write_verifier = handles.verifier();
+        let readers = Arc::new(mount_rs_core::drain_gate::DrainGate::striped());
         let retained_handles = Arc::new(RetainedHandles {
             table: handles.clone(),
-            by_id: ArcSwap::from_pointee(im::HashMap::new()),
+            by_id: ArcSwap::from_pointee(RetainedRegistry::new(&readers)),
             provisional: ProvisionalCloses::new(),
             next_retired: AtomicU64::new(1),
             retired: ArcSwap::from_pointee(im::HashMap::new()),
             releasing: AtomicUsize::new(0),
             openers: mount_rs_core::drain_gate::DrainGate::new(),
-            readers: mount_rs_core::drain_gate::DrainGate::striped(),
+            readers,
         });
         Self {
             driver,
@@ -1540,6 +1595,9 @@ impl Nfs3Session {
         // register its descriptor or provisional close before taking a
         // snapshot of work to close.
         let _drained = self.retained_handles.openers.write().await;
+        // No new opener can publish a live generation. Later close tasks
+        // and retries preserve the sealed state even after cancellation.
+        self.retained_handles.seal();
         let readers = &self.retained_handles.readers;
         let _idle = match readers.try_write() {
             Some(idle) => idle,
@@ -2890,21 +2948,30 @@ impl Nfs3Session {
         Ok(())
     }
 
-    fn live_identity(&self, entry: &ReadEntry) -> Option<PathIdentity> {
+    fn live_snapshot(
+        &self,
+        entry: &ReadEntry,
+    ) -> Option<(PathIdentity, arc_swap::Guard<Arc<RetainedRegistry>>)> {
         let ReadEntry::Bound(view) = entry else {
             return None;
         };
         // Only uncapped, nonshared inode bindings can be Bound.
-        (self.driver.driver.supports_live_handle_attributes() && !self.destroyed())
-            .then_some(view.identity)
+        if !self.driver.driver.supports_live_handle_attributes() {
+            return None;
+        }
+        // Check after acquiring the snapshot. A caller seeing the flag
+        // clear must still hold a version from before the seal.
+        let handles = self.retained_handles.by_id.load();
+        if self.destroyed() {
+            return None;
+        }
+        Some((view.identity, handles))
     }
 
     // The descriptor must still name the same inode at this exact path.
     // Neither an fstat alone nor an earlier LOOKUP can establish that.
     fn live_attributes(&self, entry: &ReadEntry, path: &str) -> Option<Fattr3> {
-        let _reader = self.retained_handles.readers.try_read()?;
-        let identity = self.live_identity(entry)?;
-        let handles = self.retained_handles.by_id.load();
+        let (identity, handles) = self.live_snapshot(entry)?;
         let stats = handles.get(&entry.id)?.handle.try_live_stat(path)?;
         (stats.is_file() && PathIdentity::from_stats(&stats) == Some(identity))
             .then(|| fattr_of(&stats, entry.fileid))
@@ -2992,26 +3059,18 @@ impl Nfs3Session {
         xid: u32,
         encode: impl Fn(u32, &[u8], &Fattr3, bool) -> R,
     ) -> Option<R> {
-        let ReadEntry::Bound(view) = entry else {
-            return None;
-        };
-        if offset > MAX_OFFSET || !self.driver.driver.supports_live_handle_attributes() {
+        if offset > MAX_OFFSET {
             return None;
         }
-        let _reader = self.retained_handles.readers.try_read()?;
-        let handles = self.retained_handles.by_id.load();
+        let (identity, handles) = self.live_snapshot(entry)?;
         let retained = handles.get(&entry.id)?;
-        if self.destroyed() {
-            return None;
-        }
         let mut result = None;
         retained
             .handle
             .try_visit_read_at(&entry.path, offset, limit, &mut |part, stats| {
                 result = Some(if result.is_some() || part.len() > limit {
                     Err(NFS3ERR_IO)
-                } else if !stats.is_file() || PathIdentity::from_stats(stats) != Some(view.identity)
-                {
+                } else if !stats.is_file() || PathIdentity::from_stats(stats) != Some(identity) {
                     Err(NFS3ERR_STALE)
                 } else {
                     // Attributes and data share one observation. A later rename
@@ -3046,10 +3105,8 @@ impl Nfs3Session {
             Filled(ReadFrame),
             Partial(PartialFrame),
         }
-        let _reader = self.retained_handles.readers.try_read()?;
-        let identity = self.live_identity(entry)?;
+        let (identity, handles) = self.live_snapshot(entry)?;
         let (data, len, stats) = {
-            let handles = self.retained_handles.by_id.load();
             let handle = handles.get(&entry.id)?.handle.as_ref();
             if let Some((data, stats)) =
                 handle.try_read_range_at_with_stat(&entry.path, offset, count)
@@ -3070,6 +3127,7 @@ impl Nfs3Session {
                 (Observed::Partial(partial), len, stats)
             }
         };
+        drop(handles);
         if len > count {
             self.record_error();
             return Some(ReadReply::failure(xid, NFS3ERR_IO, None).into());

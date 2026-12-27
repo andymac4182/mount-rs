@@ -3337,9 +3337,10 @@ impl Nfs4Session {
     /// An outstanding OPEN needs its orphaned filehandle. Otherwise only
     /// the v3 session can own a retained descriptor. Release the state
     /// guard before changing the handle table or scheduling a close.
-    fn retirement_if_unopened(&self, file_id: u64) -> Option<crate::session::RetireV3> {
+    /// Directories have no file OPEN but can still contain stale bindings.
+    fn retirement_if_unopened(&self, file_id: Option<u64>) -> Option<crate::session::RetireV3> {
         let state = self.state.lock().expect("NFSv4 state lock");
-        if state.opens.values().any(|open| open.file_id == file_id) {
+        if file_id.is_some_and(|id| state.opens.values().any(|open| open.file_id == id)) {
             return None;
         }
         Some(state.retire_v3.clone())
@@ -3705,12 +3706,12 @@ impl Nfs4Session {
         if let Err(error) = result {
             return V4OpResult::new(OP_REMOVE, error_status(&error));
         }
-        if target.mode & S_IFMT == S_IFDIR {
-            self.handles.forget(&path);
-        } else if let Some(retirement) = self.retirement_if_unopened(target_entry.fileid) {
-            if self.handles.unlink_file(&path, target_entry.id) {
-                retirement.removed(target_entry.id);
-            }
+        let file = (target.mode & S_IFMT != S_IFDIR).then_some(&target_entry);
+        if let Some(retirement) = self.retirement_if_unopened(file.map(|entry| entry.fileid)) {
+            self.handles
+                .forget_tree(&path, file.map(|entry| entry.id), |id| {
+                    retirement.removed(id)
+                });
         } else {
             // Keep the opaque filehandle and backend descriptor alive for an
             // outstanding OPEN; the namespace name is gone, so resolution by

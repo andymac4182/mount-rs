@@ -700,37 +700,51 @@ impl FileHandleTable {
     }
 
     pub fn forget(&self, path: &str) {
-        self.forget_tree(path, None);
+        self.forget_tree(path, None, |_| {});
     }
 
-    /// REMOVE without a v4 OPEN retires the last name even if a v3
-    /// lookup has pinned its descriptor. Already-started reads keep the
-    /// descriptor, but the wire handle cannot resolve a replacement.
-    /// Return true only if this exact unlink removed the ID itself.
+    #[cfg(test)]
     pub(crate) fn unlink_file(&self, path: &str, id: u64) -> bool {
-        self.forget_tree(path, Some(id))
+        let mut removed = false;
+        self.forget_tree(path, Some(id), |gone| removed |= gone == id);
+        removed
     }
 
-    fn forget_tree(&self, path: &str, removed_file: Option<u64>) -> bool {
+    /// Report each erased ID after unlocking. A surviving hard link keeps
+    /// the binding and the descriptor. A delayed file unlink cannot sweep
+    /// a replacement at the same path.
+    pub(crate) fn forget_tree(
+        &self,
+        path: &str,
+        removed_file: Option<u64>,
+        mut removed: impl FnMut(u64),
+    ) {
         let mut state = self.state.lock().expect("handle table lock");
+        let mut direct = None;
         if let Some(id) = removed_file {
             if state.by_path.get(path) != Some(&id) {
-                return false;
+                return;
             }
-            // A surviving hard link keeps its wire handle. For the last
-            // name, invalidate both the key and any cached read binding.
-            detach_locked(&mut state, id, path);
+            // The common case of one file needs no retirement list.
+            if detach_locked(&mut state, id, path) {
+                direct = Some(id);
+            }
         }
-        // A file can replace a directory outside this session. Keep the
-        // descendant sweep and move owned names instead of cloning them.
-        let paths: Vec<_> = state
+        // A file can replace a directory outside this session. Reuse the
+        // extracted names for notifications, keeping only the last alias
+        // of each ID erased by this sweep.
+        let mut paths: Vec<_> = state
             .by_path
             .extract_if(|candidate, _| is_path_or_below(candidate, path))
             .collect();
-        for (name, id) in paths {
-            detach_locked(&mut state, id, &name);
+        paths.retain(|(name, id)| detach_locked(&mut state, *id, name));
+        drop(state);
+        if let Some(id) = direct {
+            removed(id);
         }
-        removed_file.is_some_and(|id| !state.by_id.contains_key(&id))
+        for (_, id) in paths {
+            removed(id);
+        }
     }
 
     /// Remove a name without invalidating the opaque handle for the object.
@@ -914,15 +928,16 @@ fn enforce_limit_locked(state: &mut HandleState, max_handles: usize, protected: 
     }
 }
 
-fn detach_locked(state: &mut HandleState, id: u64, path: &str) {
+fn detach_locked(state: &mut HandleState, id: u64, path: &str) -> bool {
     detach_preserve_locked(state, id, path);
     let remove = state
         .by_id
         .get(&id)
         .is_some_and(|entry| entry.paths.is_empty() && entry.id != ROOT_HANDLE_ID);
-    if remove && id != ROOT_HANDLE_ID {
+    if remove {
         drop_entry_locked(state, id);
     }
+    remove
 }
 
 fn detach_replaced_locked(state: &mut HandleState, id: u64, path: &str, stable_inode_ids: bool) {
@@ -1894,6 +1909,38 @@ mod tests {
         table.unpin(old.id);
         assert_eq!(table.decode(&file).unwrap_err().code, ErrorCode::Estale);
         assert_eq!(table.at("/name").unwrap().id, replacement.id);
+    }
+
+    #[test]
+    fn removal_notifies_once_per_erased_id_after_unlock() {
+        let table = FileHandleTable::default();
+        let child = table.bind_pinned("/dir/child", &stats(11));
+        table.bind("/dir/sub/link", &stats(11));
+        let other = table.bind_pinned("/dir/other", &stats(12));
+        table.bind("/outside", &stats(12));
+        let file = table.bind_pinned("/dir", &stats(13));
+        let mut retired = Vec::new();
+        table.forget_tree("/dir", Some(file.id), |id| {
+            assert!(
+                table.state.try_lock().is_some(),
+                "callback under table lock"
+            );
+            assert!(!table.contains_id(id));
+            retired.push(id);
+        });
+        retired.sort_unstable();
+        assert_eq!(retired, [child.id, file.id]);
+        assert_eq!(table.at("/outside").unwrap().id, other.id);
+
+        // A delayed unlink must not sweep a new parent or its children,
+        // even if the backend immediately recycles both inode numbers.
+        let next = table.bind("/dir", &stats(13));
+        let fresh = table.bind("/dir/child", &stats(11));
+        assert_ne!(next.id, file.id);
+        assert_ne!(fresh.id, child.id);
+        table.forget_tree("/dir", Some(file.id), |_| panic!("stale sweep"));
+        assert_eq!(table.at("/dir").unwrap().id, next.id);
+        assert_eq!(table.at("/dir/child").unwrap().id, fresh.id);
     }
 
     #[test]

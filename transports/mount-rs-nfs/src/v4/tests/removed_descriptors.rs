@@ -97,6 +97,9 @@ impl FsDriver for Driver {
     async fn readdir(&self, path: &str) -> Result<Vec<mount_rs_core::DirEntry>> {
         self.fs.readdir(path).await
     }
+    async fn rmdir(&self, path: &str) -> Result<()> {
+        self.fs.rmdir(path).await
+    }
     async fn unlink(&self, path: &str) -> Result<()> {
         self.fs.unlink(path).await
     }
@@ -202,6 +205,96 @@ async fn expect_drained(d: &Driver, v3: &Nfs3Session, v4: &Nfs4Session, count: u
         before, count,
         "unreachable v3 descriptors survived v4 REMOVE until shutdown"
     );
+}
+
+async fn lookup_child(s: &Nfs3Session) -> Vec<u8> {
+    let dir = lookup(s, "dir").await;
+    let args = crate::xdr::encode_xdr(|w| {
+        crate::protocol::write_dir_op(
+            w,
+            &crate::protocol::DirOpArgs {
+                dir,
+                name: "child".to_owned(),
+            },
+        );
+    });
+    let call = crate::encode_call(
+        97,
+        crate::NFS_PROGRAM,
+        crate::NFS_V3,
+        NFSPROC3_LOOKUP,
+        None,
+        None,
+        &args,
+    );
+    let reply = s
+        .handle_call(&call, crate::NfsRequestContext::default())
+        .await
+        .unwrap();
+    let (_, mut body) = crate::decode_reply(&reply).unwrap();
+    let result = crate::protocol::read_lookup_res(&mut body).unwrap();
+    body.end("LOOKUP").unwrap();
+    assert_eq!(result.status, NFS3_OK);
+    result.object.unwrap()
+}
+
+async fn remove_with_stale_child(replace_directory: bool) {
+    let (d, v3, v4) = sessions(2);
+    d.fs.mkdir("/dir", Default::default()).await.unwrap();
+    d.fs.write_file("/dir/child", b"original").await.unwrap();
+    let child = lookup_child(&v3).await;
+    // Another mount removes the child without updating our handle table.
+    d.fs.unlink("/dir/child").await.unwrap();
+    let file = if replace_directory {
+        d.fs.rmdir("/dir").await.unwrap();
+        d.fs.write_file("/dir", b"file").await.unwrap();
+        Some(lookup(&v3, "dir").await)
+    } else {
+        None
+    };
+    remove(&v4, 0, "dir").await;
+    assert_eq!(read(&v3, &child).await.status, NFS3ERR_STALE);
+    if let Some(file) = &file {
+        assert_eq!(read(&v3, file).await.status, NFS3ERR_STALE);
+    }
+
+    // Recreate both names. A late close must not disturb the new binding.
+    d.fs.mkdir("/dir", Default::default()).await.unwrap();
+    d.fs.write_file("/dir/child", b"new").await.unwrap();
+    let next = lookup_child(&v3).await;
+    assert_ne!(child, next);
+    assert_eq!(read(&v3, &child).await.status, NFS3ERR_STALE);
+    assert_eq!(read(&v3, &next).await.data, b"new");
+    d.fs.unlink("/dir/child").await.unwrap();
+    remove(&v4, 1, "dir").await;
+    expect_drained(&d, &v3, &v4, 2 + usize::from(file.is_some())).await;
+}
+
+#[tokio::test]
+async fn v4_remove_retires_stale_children_under_a_replacement_file() {
+    remove_with_stale_child(true).await;
+}
+
+#[tokio::test]
+async fn v4_remove_retires_stale_children_under_an_empty_directory() {
+    remove_with_stale_child(false).await;
+}
+
+#[tokio::test]
+async fn v4_remove_preserves_a_stale_child_with_a_surviving_alias() {
+    let (d, v3, v4) = sessions(2);
+    d.fs.mkdir("/dir", Default::default()).await.unwrap();
+    d.fs.write_file("/dir/child", b"kept").await.unwrap();
+    d.fs.link("/dir/child", "/keep").await.unwrap();
+    let child = lookup_child(&v3).await;
+    assert_eq!(lookup(&v3, "keep").await, child);
+    d.fs.unlink("/dir/child").await.unwrap();
+    remove(&v4, 0, "dir").await;
+    assert_eq!(read(&v3, &child).await.data, b"kept");
+    assert_eq!(d.counts.closes.load(SeqCst), 0);
+    remove(&v4, 1, "keep").await;
+    assert_eq!(read(&v3, &child).await.status, NFS3ERR_STALE);
+    expect_drained(&d, &v3, &v4, 1).await;
 }
 
 #[tokio::test]
