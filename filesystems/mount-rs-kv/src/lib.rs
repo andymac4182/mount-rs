@@ -28,9 +28,8 @@ use mount_rs_core::turn_gate::{TurnGate, TurnLock};
 use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, now_ms,
 };
-use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
+use tokio::task::AbortHandle;
 
 const BLOCK_SIZE: u64 = 4096;
 const KEY_SEPARATOR: &str = ":";
@@ -326,34 +325,8 @@ struct Deferred {
     path: Arc<str>,
     destination: Option<Arc<str>>,
     write: TurnLock<Option<StoreWrite>>,
-    worker: TurnLock<Option<JoinHandle<()>>>,
-    fallback: TurnLock<Option<JoinHandle<()>>>,
-}
-
-/// Captured before spawning, so even shutdown before the first poll
-/// hands the callback to the shared worker. Driver teardown is terminal.
-struct ResumeOnShutdown(Option<Arc<Deferred>>);
-
-impl ResumeOnShutdown {
-    async fn run(mut self) {
-        self.0
-            .as_ref()
-            .expect("scheduled callback")
-            .complete()
-            .await;
-        self.0 = None;
-    }
-}
-
-impl Drop for ResumeOnShutdown {
-    fn drop(&mut self) {
-        if !std::thread::panicking()
-            && let Some(pending) = self.0.take()
-            && let Some(_owner) = pending.owner.upgrade()
-        {
-            pending.start_fallback();
-        }
-    }
+    draining: Arc<DrainGate>,
+    worker: OnceLock<AbortHandle>,
 }
 
 impl Deferred {
@@ -361,34 +334,15 @@ impl Deferred {
         std::iter::once(&self.path).chain(&self.destination)
     }
 
-    fn start_fallback(self: &Arc<Self>) {
-        // Only the original worker, or its creator when no runtime was
-        // entered, can reach this point. Waiters join that worker first.
-        if let Some(runtime) = fallback_runtime() {
-            let pending = Arc::clone(self);
-            let mut task = self.fallback.try_lock().expect("unscheduled fallback");
-            *task = Some(runtime.spawn(async move { pending.complete().await }));
-        }
-    }
-
     async fn wait(self: &Arc<Self>) {
-        // A waiter may be parked or dropped at any point. Leave the
-        // callback running independently even if the waiter got here
-        // before the scheduled worker had its first poll.
-        for slot in [&self.worker, &self.fallback] {
-            let mut worker = slot.lock().await;
-            if let Some(task) = worker.as_mut() {
-                let finished = task.await.is_ok();
-                *worker = None;
-                if finished {
-                    return;
-                }
-            }
+        // Waiters share this barrier. A parked waiter must never own the
+        // callback or prevent another waiter from observing completion.
+        let _finished = self.draining.read().await;
+        if self.worker.get().is_none() {
+            // Worker creation failed. Keep the callback in its slot even
+            // if a foreground waiter is also cancelled.
+            self.complete().await;
         }
-        // The fallback worker could not be created, or a previous waiter
-        // already joined it and completed the operation.
-        // The callback stays in its slot if this waiter also goes away.
-        self.complete().await;
     }
 
     async fn complete(self: &Arc<Self>) {
@@ -436,10 +390,13 @@ impl Drop for InFlight<'_> {
             path: Arc::from(self.path),
             destination: self.destination.take(),
             write: TurnLock::new(Some(write)),
-            worker: TurnLock::default(),
-            fallback: TurnLock::default(),
+            draining: Arc::new(DrainGate::default()),
+            worker: OnceLock::new(),
         });
-        let mut worker = pending.worker.try_lock().expect("unpublished callback");
+        let draining = pending
+            .draining
+            .try_write_owned()
+            .expect("unpublished callback");
         {
             // The original publication or saving turn is still held.
             let mut writes = self.owner.writes.lock_recovered();
@@ -448,27 +405,30 @@ impl Drop for InFlight<'_> {
             }
             self.owner.any.store(true, Ordering::Release);
         }
-        // A provider can hold the last permit needed by unrelated calls.
-        // Do not wait for another operation on this path to poll it again.
-        if let Ok(runtime) = Handle::try_current() {
-            let operation = ResumeOnShutdown(Some(Arc::clone(&pending)));
-            *worker = Some(runtime.spawn(operation.run()));
-        } else {
-            pending.start_fallback();
+        // The caller's runtime may stay alive without ever being polled
+        // again. Drive this exact mutation independently so that unrelated
+        // operations can recover any shared permit held by the provider.
+        if let Some(runtime) = completion_runtime() {
+            let operation = Arc::clone(&pending);
+            let task = runtime.spawn(async move {
+                let _draining = draining;
+                operation.complete().await;
+            });
+            let _ = pending.worker.set(task.abort_handle());
         }
     }
 }
 
-/// Synchronous callers need no runtime. For a cancellation from a non-Tokio
-/// executor, share one worker lazily, only if a callback actually suspended.
-/// If worker creation fails the original future remains available to waiters.
-fn fallback_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    static FALLBACK: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    FALLBACK
+/// One lazy worker for all drivers. A provider can create timers and I/O
+/// resources when it resumes, even if its first poll needed neither.
+fn completion_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .thread_name("kv-cancel")
+                .enable_all()
                 .build()
                 .ok()
         })
@@ -481,12 +441,8 @@ impl Drop for Interrupted {
         // teardown a never-resolving callback must not keep its provider.
         let writes = std::mem::take(&mut *self.writes.lock_recovered());
         for pending in writes.into_values() {
-            for slot in [&pending.worker, &pending.fallback] {
-                if let Some(worker) = slot.try_lock()
-                    && let Some(task) = worker.as_ref()
-                {
-                    task.abort();
-                }
+            if let Some(worker) = pending.worker.get() {
+                worker.abort();
             }
         }
     }
@@ -2760,6 +2716,9 @@ mod tests {
             .close()
             .await
             .unwrap();
+        // The callback may release the slot on a different thread just
+        // before removing its two names from the cancellation table.
+        owner.settle("/one").await;
         assert_eq!(owner.slots.available_permits(), 1);
         assert!(owner.writes.lock_recovered().is_empty());
         assert!(!owner.any.load(Ordering::Acquire));
@@ -2777,7 +2736,7 @@ mod tests {
             let (release, wait) = tokio::sync::oneshot::channel();
             let (done, observed) = std::sync::mpsc::channel();
             {
-                // An entered runtime accepts the worker but never polls it.
+                // The caller can shut down without running any queued work.
                 let _entered = runtime.as_ref().map(|runtime| runtime.enter());
                 let mut pending = std::pin::pin!(
                     InFlight {

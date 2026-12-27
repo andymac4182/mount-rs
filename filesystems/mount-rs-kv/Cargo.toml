@@ -11,7 +11,7 @@ arc-swap = "1.9"
 async-trait = "0.1"
 im = "15.1"
 mount-rs-core = { path = "../.." }
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

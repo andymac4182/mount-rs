@@ -26,6 +26,7 @@ struct MemoryStore {
 /// snapshot. Dispatched mutations wait inside an independent task.
 #[derive(Default)]
 struct HeldSet {
+    exercise_runtime: bool,
     armed: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -40,6 +41,19 @@ impl HeldSet {
         if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
+            if self.exercise_runtime {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                #[cfg(unix)]
+                {
+                    let (writer, reader) = tokio::net::UnixStream::pair().unwrap();
+                    writer.writable().await.unwrap();
+                    assert_eq!(writer.try_write(b"x").unwrap(), 1);
+                    reader.readable().await.unwrap();
+                    let mut byte = [0];
+                    assert_eq!(reader.try_read(&mut byte).unwrap(), 1);
+                    assert_eq!(byte, *b"x");
+                }
+            }
         }
     }
 }
@@ -1426,6 +1440,102 @@ async fn cancelled_rename_copy_orphans_old_destination_only_on_success() {
     assert_eq!(store.bytes("to").unwrap(), b"source");
 }
 
+#[test]
+fn cancelled_save_drains_while_the_origin_runtime_is_alive_but_idle() {
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let store = MemoryStore {
+        write_permit: Some(permit.clone()),
+        ..Default::default()
+    };
+    let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
+    store.put("file", b"old");
+    let origin = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let handle = origin.block_on(async {
+        let handle = fs.open("/file", "r+", 0).await.unwrap();
+        handle.write(b"new", Some(0)).await.unwrap();
+        store.held_set.arm();
+        {
+            let mut sync = std::pin::pin!(handle.sync());
+            assert_pending_once(sync.as_mut()).await;
+            store.held_set.entered.notified().await;
+        }
+        handle
+    });
+    assert_eq!(permit.available_permits(), 0);
+
+    // Do not enter, poll or shut down the originating runtime. Its queue
+    // cannot make progress while both operations run on this executor.
+    let other = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    other.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut retry = std::pin::pin!(handle.sync());
+            let mut sibling = std::pin::pin!(fs.write_file("/other", b"next"));
+            assert_pending_once(retry.as_mut()).await;
+            assert_pending_once(sibling.as_mut()).await;
+            store.held_set.resume.notify_one();
+            tokio::try_join!(retry, sibling).unwrap();
+            handle.close().await.unwrap();
+        })
+        .await
+        .expect("cleanup depended on the idle origin runtime");
+    });
+    assert_eq!(store.bytes("file").unwrap(), b"new");
+    assert_eq!(store.bytes("other").unwrap(), b"next");
+    assert_eq!(permit.available_permits(), 1);
+    drop(origin);
+}
+
+#[test]
+fn cancelled_provider_can_start_a_timer_and_io_after_handoff() {
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let store = MemoryStore {
+        write_permit: Some(permit.clone()),
+        held_set: Arc::new(HeldSet {
+            exercise_runtime: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
+    store.held_set.arm();
+    {
+        // Poll and abandon the caller with no runtime entered. All timer
+        // and socket operations must be created by the cleanup worker.
+        let mut create = std::pin::pin!(fs.open("/timed", "wx", 0o600));
+        assert!(
+            create
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(permit.available_permits(), 0);
+    store.held_set.resume.notify_one();
+    let observer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    observer.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let _released = permit.acquire().await.unwrap();
+            // A panicked provider could also release its permit. Verify
+            // that it committed the value and the driver applied the mode.
+            assert_eq!(store.bytes("timed"), Some(Vec::new()));
+            let handle = fs.open("/timed", "r", 0).await.unwrap();
+            assert_eq!(handle.stat().await.unwrap().mode & 0o777, 0o600);
+            handle.close().await.unwrap();
+        })
+        .await
+        .expect("cleanup retained the provider permit");
+    });
+    assert_eq!(permit.available_permits(), 1);
+}
+
 #[tokio::test]
 async fn cancelled_provider_call_releases_its_permit_even_with_a_parked_waiter() {
     let permit = Arc::new(tokio::sync::Semaphore::new(1));
@@ -1444,8 +1554,8 @@ async fn cancelled_provider_call_releases_its_permit_even_with_a_parked_waiter()
         store.dispatched_set.entered.notified().await;
     }
     assert_eq!(permit.available_permits(), 0);
-    // Let a matching waiter arrive before the cleanup worker runs,
-    // then stop polling it until after an unrelated write completes.
+    // Park a matching waiter while the callback is suspended. Leave it
+    // unpolled until after an unrelated write completes.
     let mut retry = std::pin::pin!(handle.datasync());
     assert_pending_once(retry.as_mut()).await;
     let mut sibling = std::pin::pin!(fs.write_file("/other", b"next"));
