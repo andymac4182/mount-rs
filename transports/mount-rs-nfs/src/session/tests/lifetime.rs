@@ -605,6 +605,156 @@ async fn close_window_queues_unstarted_write_and_retries_failure_only_at_destroy
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provisional_close_burst_survives_cancelled_writes_and_repeated_failures() {
+    const PRODUCERS: usize = 4;
+    const EACH: usize = 2 * CLOSE_WINDOW;
+    const TOTAL: usize = PRODUCERS * EACH;
+    let s = session().await;
+    let retained = &s.retained_handles;
+    let registry = &retained.provisional.by_id;
+    let barrier = Arc::new(tokio::sync::Barrier::new(PRODUCERS));
+    let mut callers = tokio::task::JoinSet::new();
+    for _ in 0..PRODUCERS {
+        let s = s.clone();
+        let barrier = Arc::clone(&barrier);
+        callers.spawn(async move {
+            barrier.wait().await;
+            let mut probes = Vec::new();
+            for i in 0..EACH {
+                let (mut opened, handle) = close_probe(&s, 0, i % 4 == 0);
+                let mut close = Box::pin(opened.close_after_write(s.begin_retention().unwrap()));
+                std::future::poll_fn(|cx| {
+                    assert!(close.as_mut().poll(cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                // Cancel both the first suspended attempts and queued WRITEs.
+                drop(close);
+                drop(opened);
+                probes.push((i, handle));
+            }
+            probes
+        });
+    }
+    let mut probes = Vec::new();
+    while let Some(result) = callers.join_next().await {
+        probes.extend(result.unwrap());
+    }
+    let old = registry.load_full();
+    assert_eq!(old.len(), TOTAL);
+    assert_eq!(retained.closes.active.load(Ordering::SeqCst), CLOSE_WINDOW);
+    assert_eq!(
+        retained.closes.queued.load(Ordering::SeqCst),
+        TOTAL - CLOSE_WINDOW
+    );
+    let waits = retained.schedule_all_provisional(&tokio::runtime::Handle::current());
+    assert_eq!(waits.len(), TOTAL);
+    for (_, h) in &probes {
+        h.release.add_permits(1);
+    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        RetainedHandles::await_attempts(waits),
+    )
+    .await
+    .unwrap();
+    // The old snapshot remains intact. Only failed IDs survive, with the
+    // original watch state. Releasing a slot never retries an error.
+    let failed = registry.load_full();
+    assert_eq!(old.len(), TOTAL);
+    assert_eq!(failed.len(), TOTAL / 4);
+    for (id, entry) in failed.iter() {
+        assert!(Arc::ptr_eq(entry, old.get(id).unwrap()));
+        assert!(*entry.closing.load_full().unwrap().borrow() == CloseOutcome::Failed);
+    }
+    for (i, h) in &probes {
+        assert_eq!(h.started.load(Ordering::SeqCst), 1);
+        if i % 4 == 0 {
+            h.fail_next.store(*i == 0, Ordering::SeqCst);
+            h.release.add_permits(1);
+        }
+    }
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), s.destroy())
+            .await
+            .unwrap()
+    );
+    assert_eq!(registry.load().len(), PRODUCERS);
+    for (i, h) in &probes {
+        assert_eq!(
+            h.started.load(Ordering::SeqCst),
+            if i % 4 == 0 { 2 } else { 1 }
+        );
+        if *i == 0 {
+            h.release.add_permits(1);
+        }
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), s.destroy())
+            .await
+            .unwrap()
+    );
+    for (i, h) in probes {
+        assert_eq!(
+            h.started.load(Ordering::SeqCst),
+            if i == 0 {
+                3
+            } else if i % 4 == 0 {
+                2
+            } else {
+                1
+            }
+        );
+    }
+    assert!(retained.all_closed());
+    assert_eq!(failed.len(), TOTAL / 4);
+}
+
+#[tokio::test]
+async fn provisional_close_burst_rejoins_partial_retry_after_cancelled_destroy() {
+    let s = session().await;
+    let retained = &s.retained_handles;
+    let mut probes = Vec::new();
+    for _ in 0..(3 * CLOSE_WINDOW + 1) {
+        let (mut opened, h) = close_probe(&s, 1, true);
+        // A synchronous error registers an entry without a running task.
+        tokio::task::unconstrained(opened.close_after_write(s.begin_retention().unwrap())).await;
+        assert_eq!(h.started.load(Ordering::SeqCst), 1);
+        probes.push(h);
+    }
+    let before = retained.provisional.by_id.load_full();
+    assert_eq!(before.len(), probes.len());
+    assert!(before.iter().all(|(_, e)| e.closing.load().is_none()));
+    let mut drain = Box::pin(tokio::task::unconstrained(s.destroy()));
+    std::future::poll_fn(|cx| {
+        assert!(drain.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(drain);
+    assert_eq!(retained.closes.active.load(Ordering::SeqCst), CLOSE_WINDOW);
+    assert_eq!(
+        before
+            .iter()
+            .filter(|(_, e)| e.closing.load().is_some())
+            .count(),
+        CLOSE_WINDOW
+    );
+    for h in &probes {
+        h.release.add_permits(1);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), s.destroy())
+            .await
+            .unwrap()
+    );
+    for h in probes {
+        assert_eq!(h.started.load(Ordering::SeqCst), 2);
+    }
+    assert!(retained.all_closed());
+}
+
 #[tokio::test]
 async fn write_close_skips_the_registry_only_for_immediate_success() {
     let session = session().await;
@@ -636,9 +786,10 @@ async fn write_close_continues_while_caller_stops_polling() {
     let waiter = registry
         .by_id
         .load()
-        .values()
+        .iter()
         .next()
         .unwrap()
+        .1
         .closing
         .load_full()
         .unwrap()

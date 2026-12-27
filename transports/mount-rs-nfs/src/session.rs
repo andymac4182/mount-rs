@@ -973,35 +973,101 @@ impl Drop for CloseSlot {
     }
 }
 
+// A typical WRITE closes inline. A short burst of suspended descriptors
+// fits in a compact list, with the most recently published ID at the end.
+// Larger bursts and repeated failures must not copy the whole backlog on
+// each registration or completion. Share unchanged map branches instead.
+enum ProvisionalEntries {
+    Flat(Vec<(u64, Arc<CloseEntry>)>),
+    Shared(RetainedEntries),
+}
+
+impl ProvisionalEntries {
+    fn len(&self) -> usize {
+        match self {
+            Self::Flat(entries) => entries.len(),
+            Self::Shared(entries) => entries.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, id: &u64) -> Option<&Arc<CloseEntry>> {
+        match self {
+            Self::Flat(entries) => entries.iter().rev().find(|(k, _)| k == id).map(|(_, v)| v),
+            Self::Shared(entries) => entries.get(id),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Arc<CloseEntry>)> {
+        let (flat, shared) = match self {
+            Self::Flat(entries) => (Some(entries.as_slice()), None),
+            Self::Shared(entries) => (None, Some(entries)),
+        };
+        flat.into_iter()
+            .flatten()
+            .map(|(k, v)| (k, v))
+            .chain(shared.into_iter().flatten())
+    }
+
+    fn with(&self, id: u64, entry: &Arc<CloseEntry>) -> Self {
+        match self {
+            Self::Flat(entries) if entries.len() < CLOSE_WINDOW => {
+                let mut next = Vec::with_capacity(entries.len() + 1);
+                next.extend_from_slice(entries);
+                next.push((id, Arc::clone(entry)));
+                Self::Flat(next)
+            }
+            Self::Flat(entries) => {
+                let mut next: RetainedEntries = entries.iter().cloned().collect();
+                next.insert(id, Arc::clone(entry));
+                Self::Shared(next)
+            }
+            Self::Shared(entries) => Self::Shared(entries.update(id, Arc::clone(entry))),
+        }
+    }
+
+    fn without(&self, id: u64) -> Self {
+        match self {
+            Self::Flat(entries) => {
+                let mut next = Vec::with_capacity(entries.len().saturating_sub(1));
+                next.extend(entries.iter().filter(|(k, _)| *k != id).cloned());
+                Self::Flat(next)
+            }
+            // Leave a gap between promotion and demotion to avoid repeated
+            // conversions when one slot keeps opening and filling.
+            Self::Shared(entries) if entries.len() <= CLOSE_WINDOW / 2 + 1 => {
+                let mut next = Vec::with_capacity(entries.len() - 1);
+                next.extend(
+                    entries
+                        .iter()
+                        .filter(|(k, _)| **k != id)
+                        .map(|(&k, v)| (k, Arc::clone(v))),
+                );
+                Self::Flat(next)
+            }
+            Self::Shared(entries) => Self::Shared(entries.without(&id)),
+        }
+    }
+}
+
 struct ProvisionalCloses {
     next_id: AtomicU64,
-    /// Holds only descriptors whose close has not succeeded yet, so it is
-    /// small; replaced whole on each change.
-    by_id: ArcSwap<HashMap<u64, Arc<CloseEntry>>>,
+    by_id: ArcSwap<ProvisionalEntries>,
 }
 
 impl ProvisionalCloses {
     fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
-            by_id: ArcSwap::from_pointee(HashMap::new()),
+            by_id: ArcSwap::from_pointee(ProvisionalEntries::Flat(Vec::new())),
         }
     }
 
     fn remove(&self, id: u64) {
-        self.by_id.rcu(|current| {
-            if !current.contains_key(&id) {
-                return Arc::clone(current);
-            }
-            // The final successful close needs no table copy. Release
-            // peak capacity before the next burst of provisional opens.
-            if current.len() == 1 {
-                return Arc::default();
-            }
-            let mut next = HashMap::clone(current);
-            next.remove(&id);
-            Arc::new(next)
-        });
+        self.by_id.rcu(|current| current.without(id));
     }
 }
 
@@ -1085,11 +1151,9 @@ impl RetainedHandles {
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("provisional close id overflow");
         let entry = Arc::new(CloseEntry::new(handle));
-        self.provisional.by_id.rcu(|current| {
-            let mut next = HashMap::clone(current);
-            next.insert(id, Arc::clone(&entry));
-            next
-        });
+        self.provisional
+            .by_id
+            .rcu(|current| current.with(id, &entry));
         id
     }
 
@@ -1324,8 +1388,8 @@ impl RetainedHandles {
             )
             .chain(
                 provisional
-                    .keys()
-                    .filter_map(|&id| self.schedule_provisional(id, runtime, None)),
+                    .iter()
+                    .filter_map(|(&id, _)| self.schedule_provisional(id, runtime, None)),
             );
 
         if retained.len() + retired.len() + provisional.len() <= WINDOW {
@@ -1382,8 +1446,8 @@ impl RetainedHandles {
             .provisional
             .by_id
             .load()
-            .keys()
-            .copied()
+            .iter()
+            .map(|(&id, _)| id)
             .collect::<Vec<_>>();
         ids.into_iter()
             .filter_map(|id| self.schedule_provisional(id, runtime, None))
@@ -6114,7 +6178,11 @@ mod tests {
             // A closed descriptor is forgotten: nothing is left to schedule.
             assert!(retained.schedule_provisional(id, &runtime, None).is_none());
             assert!(retained.schedule_all_provisional(&runtime).is_empty());
-            assert_eq!(retained.provisional.by_id.load().capacity(), 0);
+            let empty = retained.provisional.by_id.load();
+            let ProvisionalEntries::Flat(entries) = &**empty else {
+                panic!("last close retained a shared map");
+            };
+            assert_eq!(entries.capacity(), 0);
             assert_eq!(handle.started.load(Ordering::SeqCst), 2);
         }
         assert!(session.destroy().await);
