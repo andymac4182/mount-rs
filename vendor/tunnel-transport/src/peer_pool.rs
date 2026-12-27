@@ -155,15 +155,34 @@ pub(super) fn acquire_dial_entry<C>(
     max_destinations: usize,
 ) -> Result<Arc<DialEntry>, PeerTransportError> {
     loop {
-        let current = locks.load_full();
+        let current = locks.load();
         let existing = current.get_key_value(destination);
         if let Some((_, gate)) = existing
             && let Some(live) = gate.upgrade()
         {
             return Ok(live);
         }
+        let full = existing.is_none() && current.len() >= max_destinations;
+        if full {
+            // A snapshot can establish that the table is full without
+            // copying keys and weak handles just to reject a caller.
+            let published = pool.directory.load();
+            // If published destinations alone exhaust the limit, no
+            // unlisted destination can enter, even if all gates expired.
+            if published.len() >= max_destinations && !published.contains_key(destination) {
+                return Err(PeerTransportError::Capacity);
+            }
+            if current
+                .iter()
+                .all(|(peer, gate)| gate.strong_count() > 0 || published.contains_key(peer))
+            {
+                return Err(PeerTransportError::Capacity);
+            }
+        }
         let mut next = HashMap::clone(&current);
-        if existing.is_none() && next.len() >= max_destinations {
+        if full {
+            // A dial can publish between the snapshot and its last
+            // strong reference disappearing. Check again before removal.
             next.retain(|peer, gate| {
                 gate.strong_count() > 0 || pool.inspect(peer, |_| ()).is_some()
             });
@@ -473,6 +492,63 @@ mod tests {
             assert_eq!(removed, (1..=DESTINATIONS).collect::<Vec<_>>());
             assert!(pool.values().is_empty());
         }
+    }
+
+    #[test]
+    fn rejection_preserves_live_and_published_markers_and_admits_only_after_release() {
+        let pool = PublishedPool::<usize>::default();
+        let locks = DialLocks::default();
+        let cancel = CancellationToken::new();
+        let live = acquire_dial_entry(&locks, &pool, &destination(1), 2).unwrap();
+        let published = acquire_dial_entry(&locks, &pool, &destination(2), 2).unwrap();
+        pool.insert(&published.try_lock().unwrap(), Arc::new(22), &cancel)
+            .unwrap();
+        drop(published);
+        let full = locks.load_full();
+        for _ in 0..32 {
+            assert!(matches!(
+                acquire_dial_entry(&locks, &pool, &destination(3), 2),
+                Err(PeerTransportError::Capacity)
+            ));
+            assert!(Arc::ptr_eq(&full, &locks.load()));
+            let shared = acquire_dial_entry(&locks, &pool, &destination(1), 2).unwrap();
+            assert!(Arc::ptr_eq(&shared, &live));
+        }
+        let redial = acquire_dial_entry(&locks, &pool, &destination(2), 2).unwrap();
+        assert_eq!(**redial.try_lock().unwrap(), destination(2));
+        drop(redial);
+        drop(live);
+        let added = acquire_dial_entry(&locks, &pool, &destination(3), 2).unwrap();
+        assert_eq!(**added.try_lock().unwrap(), destination(3));
+        assert_eq!(locks.load().len(), 2);
+        assert!(locks.load().contains_key(&destination(2)));
+        assert_eq!(*pool.get(&destination(2)).unwrap(), 22);
+    }
+
+    #[test]
+    fn a_full_published_directory_still_allows_redial_and_reclaims_closed_peers() {
+        let pool = PublishedPool::<usize>::default();
+        let locks = DialLocks::default();
+        let cancel = CancellationToken::new();
+        for i in [1, 2] {
+            let turn = acquire_dial_entry(&locks, &pool, &destination(i), 2).unwrap();
+            pool.insert(&turn.try_lock().unwrap(), Arc::new(7), &cancel)
+                .unwrap();
+        }
+        let full = locks.load_full();
+        assert!(matches!(
+            acquire_dial_entry(&locks, &pool, &destination(3), 2),
+            Err(PeerTransportError::Capacity)
+        ));
+        assert!(Arc::ptr_eq(&full, &locks.load()));
+        let again = acquire_dial_entry(&locks, &pool, &destination(2), 2).unwrap();
+        assert!(pool.remove(&destination(1)).is_some());
+        let admitted = acquire_dial_entry(&locks, &pool, &destination(3), 2).unwrap();
+        assert_eq!(**admitted.try_lock().unwrap(), destination(3));
+        assert!(Arc::ptr_eq(
+            &again,
+            &acquire_dial_entry(&locks, &pool, &destination(2), 2).unwrap()
+        ));
     }
 
     #[test]
