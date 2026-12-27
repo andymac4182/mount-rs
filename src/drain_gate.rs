@@ -18,7 +18,7 @@
 //! Exclusive entry is first-come-first-served and takes priority: once a
 //! transition is queued, new shared entries wait until every queued
 //! transition has finished. Both futures are cancellation-safe.
-use crate::turn_gate::{OnDemand, TurnGate, TurnWait, Waiters};
+use crate::turn_gate::{OnDemand, TurnGate, TurnWait, Waiters, cancel_on_unwind};
 use atomic_waker::AtomicWaker;
 use std::{
     future::Future,
@@ -54,6 +54,8 @@ pub struct DrainGate<const N: usize = 1> {
     turn: TurnGate,
     /// The transition that has its turn, waiting for shared holders to leave.
     drain: AtomicWaker,
+    // Created only after a failed clone inside AtomicWaker.
+    fallback: OnDemand<WriterSlot>,
     /// Shared entries waiting for the transitions to finish.
     shared: Readers,
 }
@@ -77,6 +79,7 @@ impl<const N: usize> Default for DrainGate<N> {
             draining: AtomicUsize::new(0),
             turn: TurnGate::new(),
             drain: AtomicWaker::new(),
+            fallback: OnDemand::default(),
             shared: Readers::default(),
         }
     }
@@ -203,7 +206,18 @@ impl<const N: usize> DrainGate<N> {
 
     #[cold]
     fn wake_drain(&self) {
-        self.drain.wake();
+        // A synchronous re-poll may immediately register again while
+        // a second stripe is busy. Consume only one notification.
+        if let Some(task) = self.take_drain() {
+            task.wake();
+        }
+    }
+
+    fn take_drain(&self) -> Option<std::task::Waker> {
+        match self.fallback.get() {
+            Some(slot) => slot.0.pop(),
+            None => self.drain.take(),
+        }
     }
 
     /// One transition fewer is queued or running. The last one re-opens
@@ -220,9 +234,34 @@ impl<const N: usize> DrainGate<N> {
     /// Leave exclusive: the next queued transition gets its turn, or shared
     /// entry re-opens.
     fn release(&self) {
-        drop(self.drain.take());
+        let _settle = Settle(self);
         self.turn.release();
-        self.settle();
+    }
+}
+
+// Only the writer holding the turn can register. Keep the latest
+// task in one slot, running clone, drop and wake outside the queue.
+struct WriterSlot(crossbeam_queue::ArrayQueue<std::task::Waker>);
+impl Default for WriterSlot {
+    fn default() -> Self {
+        Self(crossbeam_queue::ArrayQueue::new(1))
+    }
+}
+
+// A failed clone can leave AtomicWaker permanently registering.
+struct Fallback<'a>(&'a OnDemand<WriterSlot>);
+impl Drop for Fallback<'_> {
+    fn drop(&mut self) {
+        self.0.get_or_init();
+    }
+}
+
+// Return the writer count even if removing a queued waiter or notifying
+// the next one drops a caller-supplied task that unwinds.
+struct Settle<'a, const N: usize>(&'a DrainGate<N>);
+impl<const N: usize> Drop for Settle<'_, N> {
+    fn drop(&mut self) {
+        self.0.settle();
     }
 }
 
@@ -477,13 +516,22 @@ pub struct DrainWrite<'a, const N: usize = 1> {
 impl<'a, const N: usize> Future for DrainWrite<'a, N> {
     type Output = DrainExclusive<'a, N>;
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        cancel_on_unwind(self.get_mut(), Self::cancel, |writer| {
+            writer.poll_stage(context)
+        })
+    }
+}
+
+impl<'a, const N: usize> DrainWrite<'a, N> {
+    fn poll_stage(&mut self, context: &mut Context<'_>) -> Poll<DrainExclusive<'a, N>> {
         let gate = self.gate;
         if matches!(self.stage, Stage::New) {
             // From here shared entry waits, so this transition cannot starve.
             gate.draining.fetch_add(1, Ordering::SeqCst);
             self.stage = Stage::Queued(gate.turn.lock());
         }
+        let replacing = matches!(self.stage, Stage::Draining);
         if let Stage::Queued(wait) = &mut self.stage {
             match Pin::new(wait).poll(context) {
                 // The turn is given back by `release`, not by a guard.
@@ -491,13 +539,29 @@ impl<'a, const N: usize> Future for DrainWrite<'a, N> {
                 Poll::Pending => return Poll::Pending,
             }
             self.stage = Stage::Draining;
+        } else if !replacing {
+            panic!("polled a completed writer");
         }
-        // Register before checking, so a holder leaving now wakes this task.
-        gate.drain.register(context.waker());
+        // Recheck after publication so that a racing last reader either
+        // takes the current task or is already visible to this poll.
         if gate.occupied() {
-            return Poll::Pending;
+            if let Some(slot) = gate.fallback.get() {
+                drop(slot.0.force_push(context.waker().clone()));
+            } else {
+                if replacing {
+                    drop(gate.drain.take());
+                }
+                let quarantine = Fallback(&gate.fallback);
+                gate.drain.register(context.waker());
+                std::mem::forget(quarantine);
+            }
+            if gate.occupied() {
+                return Poll::Pending;
+            }
+            drop(gate.take_drain());
+        } else if replacing {
+            drop(gate.take_drain());
         }
-        drop(gate.drain.take());
         self.stage = Stage::Done;
         Poll::Ready(DrainExclusive(gate))
     }
@@ -505,14 +569,23 @@ impl<'a, const N: usize> Future for DrainWrite<'a, N> {
 
 impl<const N: usize> Drop for DrainWrite<'_, N> {
     fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+impl<const N: usize> DrainWrite<'_, N> {
+    fn cancel(&mut self) {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::New | Stage::Done => {}
-            Stage::Draining => self.gate.release(),
+            Stage::Draining => {
+                let _owner = DrainExclusive(self.gate);
+                drop(self.gate.take_drain());
+            }
             Stage::Queued(wait) => {
                 // Dropping the wait leaves the queue, or passes the turn on
                 // if it was already handed over.
+                let _settle = Settle(self.gate);
                 drop(wait);
-                self.gate.settle();
             }
         }
     }
@@ -577,6 +650,272 @@ mod tests {
         match poll(&mut future) {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("future must be ready"),
+        }
+    }
+
+    #[test]
+    fn writer_task_replacement_and_last_reader_release_do_not_miss_a_wake() {
+        fn verify(gate: &DrainGate) {
+            for racing in [false, true] {
+                for n in 0..96 {
+                    let reader = gate.try_read().expect("writer count leaked");
+                    let first = Arc::new(Flag(AtomicBool::new(false)));
+                    let latest = Arc::new(Flag(AtomicBool::new(false)));
+                    let mut call = gate.write();
+                    for _ in 0..4 {
+                        let waker = Waker::from(Arc::clone(&first));
+                        assert!(
+                            Pin::new(&mut call)
+                                .poll(&mut Context::from_waker(&waker))
+                                .is_pending()
+                        );
+                    }
+                    assert_eq!(Arc::strong_count(&first), 2);
+                    if !racing {
+                        let replacement = Waker::from(Arc::clone(&latest));
+                        assert!(
+                            Pin::new(&mut call)
+                                .poll(&mut Context::from_waker(&replacement))
+                                .is_pending()
+                        );
+                        drop(replacement);
+                        assert_eq!(Arc::strong_count(&first), 1);
+                        assert_eq!(Arc::strong_count(&latest), 2);
+                        if n % 2 == 0 {
+                            drop(call);
+                            assert_eq!(Arc::strong_count(&latest), 1);
+                            drop(reader);
+                            assert!(!latest.0.load(Ordering::SeqCst));
+                        } else {
+                            drop(reader);
+                            assert!(latest.0.load(Ordering::SeqCst));
+                            drop(ready(call));
+                        }
+                        assert!(!first.0.load(Ordering::SeqCst));
+                    } else {
+                        let go = std::sync::Barrier::new(2);
+                        std::thread::scope(|scope| {
+                            let go = &go;
+                            let release = scope.spawn(move || {
+                                go.wait();
+                                drop(reader);
+                            });
+                            let waker = Waker::from(Arc::clone(&latest));
+                            go.wait();
+                            let state = Pin::new(&mut call).poll(&mut Context::from_waker(&waker));
+                            release.join().unwrap();
+                            match state {
+                                Poll::Ready(guard) => drop(guard),
+                                Poll::Pending => {
+                                    assert!(
+                                        latest.0.load(Ordering::SeqCst),
+                                        "lost wake on replacement {n}"
+                                    );
+                                    drop(ready(&mut call));
+                                }
+                            }
+                        });
+                        drop(call);
+                    }
+                    assert_eq!(Arc::strong_count(&first), 1);
+                    assert_eq!(Arc::strong_count(&latest), 1);
+                }
+            }
+            assert!(gate.try_write().is_some());
+        }
+        let gate = DrainGate::new();
+        verify(&gate);
+        gate.fallback.get_or_init();
+        verify(&gate);
+    }
+    #[test]
+    fn a_synchronous_writer_repoll_can_wait_for_the_other_stripe() {
+        type Writer = Pin<Box<dyn Future<Output = OwnedDrainExclusive<2>> + Send>>;
+        struct Immediate {
+            calls: AtomicUsize,
+            work: crossbeam_queue::ArrayQueue<Writer>,
+        }
+        impl Wake for Immediate {
+            fn wake(self: Arc<Self>) {
+                // Bound the callback so a broken implementation reports a
+                // second premature wake instead of hanging the test.
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut waiting = self.work.pop().unwrap();
+                    let waker = Waker::from(self.clone());
+                    assert!(
+                        waiting
+                            .as_mut()
+                            .poll(&mut Context::from_waker(&waker))
+                            .is_pending()
+                    );
+                    assert!(self.work.push(waiting).is_ok());
+                }
+            }
+        }
+        let gate = Arc::new(DrainGate::<2>::striped());
+        // Simulate a failed task clone on an earlier transition.
+        gate.fallback.get_or_init();
+        for stripe in &gate.active {
+            stripe.0.store(1, Ordering::SeqCst);
+        }
+        let left = DrainShared(&gate, 0);
+        let right = DrainShared(&gate, 1);
+        let signal = Arc::new(Immediate {
+            calls: AtomicUsize::new(0),
+            work: crossbeam_queue::ArrayQueue::new(1),
+        });
+        let waker = Waker::from(signal.clone());
+        let mut writer: Writer = Box::pin(Arc::clone(&gate).write_owned());
+        assert!(
+            writer
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(signal.work.push(writer).is_ok());
+        drop(left);
+        let early = signal.calls.load(Ordering::SeqCst);
+        drop(right);
+        let mut writer = signal.work.pop().unwrap();
+        let Poll::Ready(owner) = writer.as_mut().poll(&mut Context::from_waker(&waker)) else {
+            panic!("writer stalled")
+        };
+        drop(owner);
+        assert_eq!(early, 1, "one release re-consumed its own re-registration");
+        assert_eq!(signal.calls.load(Ordering::SeqCst), 2);
+        assert!(gate.try_read().is_some());
+    }
+
+    #[test]
+    fn later_writers_are_woken_after_repeated_clone_failures() {
+        use std::task::{RawWaker, RawWakerVTable};
+        unsafe fn fail(_: *const ()) -> RawWaker {
+            panic!("clone rejected")
+        }
+        unsafe fn noop(_: *const ()) {}
+        static OPS: RawWakerVTable = RawWakerVTable::new(fail, noop, noop, noop);
+        // SAFETY: no callback touches the pointer or owns any data.
+        // The only nontrivial callback is clone, which always unwinds.
+        let bad = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &OPS)) };
+        let gate = DrainGate::new();
+        let mut failed = Vec::new();
+        for n in 0..40 {
+            let reader = gate.try_read().unwrap();
+            let mut candidate = gate.write();
+            if n % 2 == 1 {
+                assert!(poll(&mut candidate).is_pending());
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(Pin::new(&mut candidate).poll(&mut Context::from_waker(&bad)));
+            }));
+            assert!(result.is_err());
+            failed.push(candidate);
+            let mut waiting = gate.write();
+            let task = Arc::new(Flag(AtomicBool::new(false)));
+            let waker = Waker::from(task.clone());
+            assert!(
+                Pin::new(&mut waiting)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(reader);
+            assert!(task.0.load(Ordering::SeqCst), "lost next writer at {n}");
+            drop(ready(waiting));
+            assert!(gate.try_read().is_some());
+        }
+        drop(failed);
+        assert!(gate.try_write().is_some());
+    }
+
+    struct PanicsOnDrop;
+    impl Wake for PanicsOnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("old writer task dropped")
+        }
+    }
+
+    fn pending_writer(gate: &DrainGate) -> DrainWrite<'_> {
+        let mut failed = gate.write();
+        let old = Waker::from(Arc::new(PanicsOnDrop));
+        assert!(
+            Pin::new(&mut failed)
+                .poll(&mut Context::from_waker(&old))
+                .is_pending()
+        );
+        failed
+    }
+
+    #[test]
+    fn retained_failed_queued_writer_does_not_keep_shared_entry_closed() {
+        let gate = DrainGate::new();
+        let owner = gate.try_write().unwrap();
+        let mut failed = pending_writer(&gate);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(poll(&mut failed));
+        }));
+        assert!(result.is_err());
+        drop(owner);
+        assert!(
+            gate.try_read().is_some(),
+            "failed queued writer retained draining"
+        );
+        drop(failed);
+        assert!(gate.try_write().is_some());
+    }
+
+    #[test]
+    fn retained_failed_draining_writer_does_not_disable_future_notifications() {
+        for retain in [false, true] {
+            let gate = DrainGate::new();
+            let reader = gate.try_read().unwrap();
+            let mut failed = pending_writer(&gate);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(poll(&mut failed));
+            }));
+            assert!(result.is_err());
+            let kept = retain.then_some(failed);
+            let mut next = gate.write();
+            let signal = Arc::new(Flag(AtomicBool::new(false)));
+            let waker = Waker::from(signal.clone());
+            assert!(
+                Pin::new(&mut next)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(reader);
+            assert!(
+                signal.0.load(Ordering::SeqCst),
+                "next writer missed wake with retained={retain}"
+            );
+            drop(ready(next));
+            assert!(gate.try_read().is_some());
+            drop(kept);
+        }
+    }
+
+    #[test]
+    fn retained_failed_cancellation_removes_queued_writer_and_draining_count() {
+        for queued in [false, true] {
+            let gate = DrainGate::new();
+            let reader = gate.try_read().unwrap();
+            let mut before = queued.then(|| gate.write());
+            if let Some(wait) = before.as_mut() {
+                assert!(poll(wait).is_pending());
+            }
+            let failed = pending_writer(&gate);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failed)));
+            assert!(result.is_err());
+            drop(before);
+            drop(reader);
+            assert!(
+                gate.try_read().is_some(),
+                "failed cancellation retained draining, queued={queued}"
+            );
+            assert!(gate.try_write().is_some());
         }
     }
 

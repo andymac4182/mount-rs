@@ -474,36 +474,63 @@ pub struct TurnUnless<'a> {
     interest: Interest,
 }
 
+// A caller can catch a panic from a waker and retain its future.
+// Cancel on unwind without moving the entire future on every poll.
+#[inline]
+pub(crate) fn cancel_on_unwind<T, R>(
+    value: &mut T,
+    cancel: fn(&mut T),
+    poll: impl FnOnce(&mut T) -> R,
+) -> R {
+    struct Guard<'a, T>(&'a mut T, fn(&mut T));
+    impl<T> Drop for Guard<'_, T> {
+        fn drop(&mut self) {
+            (self.1)(self.0);
+        }
+    }
+    let guard = Guard(value, cancel);
+    let result = poll(guard.0);
+    std::mem::forget(guard);
+    result
+}
+
+impl TurnUnless<'_> {
+    fn cancel(&mut self) {
+        // A listener destructor may itself unwind. Move the queued
+        // turn onto the stack before withdrawing it.
+        let wait = self.wait.take();
+        self.served.listeners.withdraw(&mut self.interest);
+        drop(wait);
+    }
+}
+
 impl<'a> Future for TurnUnless<'a> {
     type Output = Option<Turn<'a>>;
-
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let wait = this.wait.as_mut().expect("polled a completed turn");
-        let result = if this.served.is_marked() {
-            None
-        } else if let Poll::Ready(turn) = Pin::new(wait).poll(context) {
-            Some(turn)
-        } else {
-            // Register only when the gate is busy. A simultaneous mark
-            // either observes this registration or is visible here.
-            this.served.listeners.register(&mut this.interest, context);
-            if !this.served.is_marked() {
-                return Poll::Pending;
-            }
-            None
-        };
-        // A completed future may be kept indefinitely. Return the queue
-        // position or an unused grant and detach the task right now.
-        this.served.listeners.withdraw(&mut this.interest);
-        drop(this.wait.take());
-        Poll::Ready(result)
+        cancel_on_unwind(self.get_mut(), Self::cancel, |this| {
+            let wait = this.wait.as_mut().expect("polled a completed turn");
+            let result = if this.served.is_marked() {
+                None
+            } else if let Poll::Ready(turn) = Pin::new(wait).poll(context) {
+                Some(turn)
+            } else {
+                // Register only when the gate is busy. A simultaneous mark
+                // either observes this registration or is visible here.
+                this.served.listeners.register(&mut this.interest, context);
+                if !this.served.is_marked() {
+                    return Poll::Pending;
+                }
+                None
+            };
+            this.cancel();
+            Poll::Ready(result)
+        })
     }
 }
 
 impl Drop for TurnUnless<'_> {
     fn drop(&mut self) {
-        self.served.listeners.withdraw(&mut self.interest);
+        self.cancel();
     }
 }
 
@@ -719,6 +746,57 @@ mod tests {
         assert_eq!(Arc::strong_count(&caller), 1);
         assert_eq!(caller.0.load(Ordering::SeqCst), 0);
         drop(held);
+    }
+
+    #[test]
+    fn retained_failed_served_listener_replacement_cannot_hold_a_turn() {
+        struct Old;
+        impl Wake for Old {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for Old {
+            fn drop(&mut self) {
+                panic!("last listener dropped")
+            }
+        }
+        let gate = TurnGate::new();
+        let served = Served::new();
+        let owner = gate.try_lock().unwrap();
+        let mut failed = gate.lock_unless(&served);
+        let original = Waker::from(Arc::new(Old));
+        assert!(
+            Pin::new(&mut failed)
+                .poll(&mut Context::from_waker(&original))
+                .is_pending()
+        );
+        drop(original);
+        let mut next = gate.lock();
+        let signal = wakes();
+        assert!(poll(&mut next, &signal).is_pending());
+        let replacement = wakes();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(poll(&mut failed, &replacement));
+        }));
+        assert!(result.is_err());
+        drop(owner);
+        assert_eq!(
+            signal.0.load(Ordering::SeqCst),
+            1,
+            "failed waiter kept a grant"
+        );
+        assert_eq!(
+            Arc::strong_count(&replacement),
+            1,
+            "listener retained replacement task"
+        );
+        let Poll::Ready(turn) = poll(&mut next, &signal) else {
+            panic!("next grant missing")
+        };
+        drop(turn);
+        assert!(gate.try_lock().is_some());
+        drop(failed);
+        served.mark();
+        assert_eq!(replacement.0.load(Ordering::SeqCst), 0);
     }
 
     #[test]
