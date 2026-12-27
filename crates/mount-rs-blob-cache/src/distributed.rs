@@ -304,6 +304,7 @@ struct Directory {
     bytes: Vec<u8>,
     first_pair: usize,
     peer_len: usize,
+    holder_len: usize,
     reply_bytes: Vec<u8>,
 }
 impl Directory {
@@ -313,6 +314,7 @@ impl Directory {
             bytes: Vec::new(),
             first_pair: 0,
             peer_len: 0,
+            holder_len: 0,
             reply_bytes: Vec::new(),
         }
     }
@@ -340,7 +342,8 @@ impl Directory {
             .clamp(1, LOOKUP_WINDOW)
     }
 
-    fn frame(&mut self, namespace: &str, (scope, block): &LookupPair) -> Result<&[u8]> {
+    fn frame(&mut self, namespace: &str, pair: &LookupPair) -> Result<&[u8]> {
+        let (scope, block) = pair;
         use crate::local::hex_key_bytes;
         use std::io::Write;
 
@@ -374,7 +377,9 @@ impl Directory {
                 self.bytes.extend_from_slice(block);
                 self.bytes.push(b':');
                 self.bytes.extend_from_slice(&hash);
-                self.bytes.extend_from_slice(b"\r\n$");
+                self.bytes.extend_from_slice(b"\r\n");
+                let holder_len = self.bytes.len() - start;
+                self.bytes.push(b'$');
                 self.bytes.extend_from_slice(lease);
                 self.bytes.extend_from_slice(b"\r\n");
                 self.bytes.extend_from_slice(namespace.as_bytes());
@@ -383,6 +388,7 @@ impl Directory {
                 self.bytes.extend_from_slice(b"\r\n");
                 if self.peer_len == 0 {
                     self.first_pair = pair_at;
+                    self.holder_len = holder_len;
                     self.peer_len = self.bytes.len() - start;
                 }
                 debug_assert_eq!(self.bytes.len() - start, self.peer_len);
@@ -391,21 +397,23 @@ impl Directory {
             // Peer IDs always occupy 64 hex bytes. Both keys have the
             // same widths for every peer, regardless of the original IDs.
             // Only the request template is reused. Redis is still queried.
-            let slots = &mut self.bytes[self.first_pair..];
-            let new_scope = slots[..64] != *scope;
-            let new_block = slots[65..129] != *block;
-            if new_scope || new_block {
-                for slot in slots.chunks_mut(self.peer_len) {
-                    if new_scope {
-                        slot[..64].copy_from_slice(scope);
-                    }
-                    if new_block {
-                        slot[65..129].copy_from_slice(block);
-                    }
+            Self::replace_pairs(&mut self.bytes[self.first_pair..], self.peer_len, pair);
+        }
+        Ok(&self.bytes)
+    }
+    fn replace_pairs(slots: &mut [u8], stride: usize, (scope, block): &LookupPair) {
+        let new_scope = slots[..64] != *scope;
+        let new_block = slots[65..129] != *block;
+        if new_scope || new_block {
+            for slot in slots.chunks_mut(stride) {
+                if new_scope {
+                    slot[..64].copy_from_slice(scope);
+                }
+                if new_block {
+                    slot[65..129].copy_from_slice(block);
                 }
             }
         }
-        Ok(&self.bytes)
     }
 }
 
@@ -514,6 +522,223 @@ async fn lookup_pipeline(
             let _ = job.reply.send(Ok(answer));
         }
     }
+    Some(stream)
+}
+
+// A single ordinary frame is a safe upper bound for one pair of rows.
+// The larger MGET count can take two additional decimal digits.
+const SHARED_COMMAND_LIMIT: usize = 64 * 1024;
+
+impl Directory {
+    fn group_width(&mut self, namespace: &str, reads: &VecDeque<Exchange>) -> Result<usize> {
+        let peers = self.fallback.peers.len();
+        if !(2..=u64::BITS as usize).contains(&peers) || reads.len() < 4 {
+            return Ok(1);
+        }
+        if self.bytes.is_empty() {
+            self.frame(namespace, lookup_pair_for(&reads[0]))?;
+        }
+        let spare = SHARED_COMMAND_LIMIT.saturating_sub(self.bytes.len() + 2);
+        let limit = 1 + spare / (self.holder_len * peers);
+        if limit < 4 {
+            return Ok(1);
+        }
+        // Balance the groups instead of leaving a small trailing command.
+        let groups = reads.len().div_ceil(limit);
+        Ok(reads.len().div_ceil(groups))
+    }
+
+    // One atomic MGET per group. Lay out the leases once and replicate a
+    // contiguous row of holders. Rewrite only the changing digest fields.
+    fn encode_group<'a>(
+        &self,
+        jobs: impl ExactSizeIterator<Item = &'a Exchange>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.peer_len == 0 || jobs.len() == 0 {
+            return Err(error());
+        }
+        let peers = self.fallback.peers.len();
+        let offset = self.bytes.len() - peers * self.peer_len;
+        let slots = self.bytes[offset..].chunks_exact(self.peer_len);
+        let row = self.holder_len * peers;
+        out.clear();
+        out.reserve_exact(self.bytes.len() + 2 + (jobs.len() - 1) * row);
+        out.push(b'*');
+        append_number(out, 1 + peers * (1 + jobs.len()));
+        out.extend_from_slice(b"\r\n$4\r\nMGET\r\n");
+        for slot in slots.clone() {
+            out.extend_from_slice(&slot[self.holder_len..]);
+        }
+        let first = out.len();
+        for slot in slots {
+            out.extend_from_slice(&slot[..self.holder_len]);
+        }
+        for (i, job) in jobs.enumerate() {
+            if i > 0 {
+                out.extend_from_within(first..first + row);
+            }
+            let from = first + i * row + (self.first_pair - offset);
+            Self::replace_pairs(&mut out[from..], self.holder_len, lookup_pair_for(job));
+        }
+        debug_assert!(out.len() <= SHARED_COMMAND_LIMIT);
+        Ok(())
+    }
+}
+
+fn lookup_pair_for(job: &Exchange) -> &LookupPair {
+    let Request::Lookup(pair) = &job.request else {
+        unreachable!("adjacent lookups")
+    };
+    pair
+}
+
+// Consume each full sequence from the existing buffer. Fall back to
+// streaming only where a value crosses a buffer boundary or is unusual.
+async fn peer_mask<S: AsyncBufRead + Unpin + ?Sized>(
+    stream: &mut S,
+    peers: &[PeerId],
+    mut remaining: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(u64, usize)> {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < peers.len() {
+        if remaining == 0 {
+            return Err(error());
+        }
+        let chunk = stream.fill_buf().await.map_err(|_| error())?;
+        let allowed = remaining.min(chunk.len());
+        if allowed == 0 {
+            return Err(error());
+        }
+        let mut tail = &chunk[..allowed];
+        while let Some(peer) = peers.get(i)
+            && let Some((matched, rest)) = buffered_peer(tail, peer)
+        {
+            mask |= u64::from(matched) << i;
+            i += 1;
+            tail = rest;
+        }
+        let used = allowed - tail.len();
+        if used != 0 {
+            stream.consume(used);
+            remaining -= used;
+            continue;
+        }
+        if scalar(stream, &mut remaining, bytes, true).await? == Some(peers[i].0.as_str()) {
+            mask |= 1u64 << i;
+        }
+        i += 1;
+    }
+    Ok((mask, remaining))
+}
+
+/// Only queued reads share a snapshot. The ordinary lookup window still
+/// bounds total reply bytes. Retire completed slots in order and discard the
+/// stream on failure so the owner can retry leftover reads before a write.
+async fn lookup_window(
+    config: &RedisConfig,
+    mut stream: Connection,
+    directory: &mut Directory,
+    reads: &mut VecDeque<Exchange>,
+    frame: &mut Vec<u8>,
+) -> Option<Connection> {
+    let now = Instant::now();
+    reads.retain(|job| job.deadline > now && !job.reply.is_closed());
+    let width = directory.group_width(&config.namespace, reads).ok()?;
+    if width == 1 {
+        return lookup_pipeline(config, stream, directory, reads).await;
+    }
+    let peer_count = directory.fallback.peers.len();
+    let mut bytes = std::mem::take(&mut directory.reply_bytes);
+    let mut sent = 0usize;
+    let mut offset = 0;
+    while !reads.is_empty() {
+        while sent < reads.len() {
+            // Keep a partially written command intact until flush. Only
+            // unsent commands can skip abandoned slots.
+            if offset == 0 {
+                let now = Instant::now();
+                for i in (sent..reads.len()).rev() {
+                    if reads[i].deadline <= now || reads[i].reply.is_closed() {
+                        reads.remove(i);
+                    }
+                }
+                if sent == reads.len() {
+                    break;
+                }
+            }
+            let end = (sent + width).min(reads.len());
+            if offset == 0 {
+                directory.encode_group(reads.range(sent..end), frame).ok()?;
+            }
+            let deadline = reads.range(..end).map(|job| job.deadline).min()?;
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let flushed = tokio::select! {
+                biased;
+                _ = abandoned(reads) => return None,
+                result = timeout_at(deadline, write_lookup(&mut stream, frame, &mut offset, sent > 0)) => result.ok()?.ok()?,
+            };
+            if !flushed {
+                break;
+            }
+            offset = 0;
+            sent = end;
+        }
+        if sent == 0 {
+            break;
+        }
+        let group = sent.min(width);
+        let peers = &directory.fallback.peers;
+        let count = peer_count * (group + 1);
+        let deadline = reads.front()?.deadline;
+        let first = async {
+            // Charge each original reply its own header and all leases.
+            let extra = count.ilog10() - (peer_count * 2).ilog10();
+            let mut budget = config.max_reply_bytes + extra as usize;
+            read_line(&mut stream, &mut budget, &mut bytes).await?;
+            if array_count(&bytes)? != count {
+                return Err(error());
+            }
+            peer_mask(&mut stream, peers, budget, &mut bytes).await
+        };
+        let prefix = tokio::select! {
+            biased;
+            _ = abandoned(reads) => return None,
+            result = timeout_at(deadline, first) => result.ok()?,
+        };
+        let Ok((live, budget)) = prefix else {
+            reads.pop_front();
+            return None;
+        };
+        for _ in 0..group {
+            let deadline = reads.front()?.deadline;
+            let answer = tokio::select! {
+                biased;
+                _ = abandoned(reads) => return None,
+                result = timeout_at(deadline, peer_mask(&mut stream, peers, budget, &mut bytes)) => result,
+            };
+            let job = reads.pop_front().unwrap();
+            let Ok(Ok((held, _))) = answer else {
+                return None;
+            };
+            if !job.reply.is_closed() && Instant::now() < deadline {
+                let limit = directory.fallback.max_queries.min(peer_count);
+                let mut found = Vec::with_capacity(limit);
+                let mut available = live & held;
+                while available != 0 && found.len() < limit {
+                    found.push(peers[available.trailing_zeros() as usize].clone());
+                    available &= available - 1;
+                }
+                let _ = job.reply.send(Ok(Reply::Holders(found)));
+            }
+        }
+        sent -= group;
+    }
+    recycle_reply_bytes(directory, bytes);
     Some(stream)
 }
 
@@ -627,7 +852,16 @@ async fn own_connection(
                     }
                     pending.push_back(next);
                 }
-                kept = if pending.len() > 1 {
+                kept = if pending.len() >= 4 {
+                    lookup_window(
+                        &config,
+                        stream,
+                        &mut directory,
+                        &mut pending,
+                        &mut hint_bytes,
+                    )
+                    .await
+                } else if pending.len() > 1 {
                     lookup_pipeline(&config, stream, &mut directory, &mut pending).await
                 } else {
                     Some(stream)
@@ -1461,6 +1695,15 @@ fn buffered_peer<'a>(input: &'a [u8], peer: &PeerId) -> Option<(bool, &'a [u8])>
     Some((matched, &input[end + 2..]))
 }
 
+fn array_count(bytes: &[u8]) -> Result<usize> {
+    std::str::from_utf8(bytes)
+        .map_err(|_| error())?
+        .strip_prefix('*')
+        .ok_or_else(error)?
+        .parse::<usize>()
+        .map_err(|_| error())
+}
+
 async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     s: &mut S,
     mut remaining: usize,
@@ -1471,12 +1714,7 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
     let mut bytes = std::mem::take(&mut directory.reply_bytes);
     let fallback = &directory.fallback;
     read_line(s, &mut remaining, &mut bytes).await?;
-    let count = std::str::from_utf8(&bytes)
-        .map_err(|_| error())?
-        .strip_prefix('*')
-        .ok_or_else(error)?
-        .parse::<usize>()
-        .map_err(|_| error())?;
+    let count = array_count(&bytes)?;
     if count != fallback.peers.len() * 2 || count > remaining {
         return Err(error());
     }
@@ -2687,6 +2925,400 @@ mod tests {
             reply,
         });
         (expected_lookup(d, &s, &id), receiver)
+    }
+
+    const GROUP: [&str; 4] = ["first", "second", "third", "last"];
+
+    fn expected_group(d: &RedisDiscovery, blocks: &[&str]) -> Vec<u8> {
+        let mut args = vec!["MGET".to_owned()];
+        for peer in &d.fallback.peers {
+            args.push(d.lease(peer));
+        }
+        for block in blocks {
+            for peer in &d.fallback.peers {
+                args.push(d.key(&scope(), &BlockId((*block).into()), peer));
+            }
+        }
+        let mut wire = Vec::new();
+        encode(&mut wire, &args).unwrap();
+        wire
+    }
+
+    async fn expect_holder(rx: oneshot::Receiver<Result<Reply>>, expected: &str) {
+        let Reply::Holders(found) = rx.await.unwrap().unwrap() else {
+            panic!("expected a directory reply")
+        };
+        assert_eq!(found, [PeerId(expected.into())]);
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_replies_stream_in_order_and_never_reuse_a_lease() {
+        timeout(Duration::from_secs(5), async {
+            let (d, _listener, mut stream) = warm_directory().await;
+            let end = Instant::now() + d.config.deadline;
+            let [first, cancel, third, last] = GROUP.map(|name| queue_lookup(&d, name, end).1);
+            let frame = expected_group(&d, &GROUP);
+            expect_frame(&mut stream, &frame).await;
+            drop(cancel);
+            // Both peers claim the first block. Only a has a current lease.
+            stream
+                .write_all(b"*10\r\n$1\r\na\r\n$-1\r\n$1\r\na\r\n$1\r\nb\r\n")
+                .await
+                .unwrap();
+            expect_holder(first, "a").await;
+            // The second slot remains on the wire. The b-only third must miss.
+            stream
+                .write_all(b"$-1\r\n$1\r\nb\r\n$-1\r\n$1\r\nb\r\n$1\r\na\r\n$-1\r\n")
+                .await
+                .unwrap();
+            assert!(matches!(third.await.unwrap().unwrap(), Reply::Holders(p) if p.is_empty()));
+            expect_holder(last, "a").await;
+
+            let again = GROUP.map(|name| queue_lookup(&d, name, end).1);
+            expect_frame(&mut stream, &frame).await;
+            stream
+                .write_all(b"*10\r\n$-1\r\n$1\r\nb\r\n")
+                .await
+                .unwrap();
+            for answer in again {
+                stream.write_all(b"$1\r\na\r\n$1\r\nb\r\n").await.unwrap();
+                expect_holder(answer, "b").await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_bills_each_original_budget_then_recovers_before_a_write() {
+        timeout(Duration::from_secs(5), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = loopback(
+                listener.local_addr().unwrap().to_string(),
+                Duration::from_secs(3),
+            );
+            config.max_reply_bytes = HIT_A.len();
+            let d = RedisDiscovery::new(
+                config,
+                vec![PeerId("a".into()), PeerId("b".into())],
+                1,
+                DiscoveryMode::Directory,
+            )
+            .unwrap();
+            let end = Instant::now() + d.config.deadline;
+            let [first, bad, third, last] = GROUP.map(|name| queue_lookup(&d, name, end).1);
+            let id = BlockId("publish".into());
+            let peer = PeerId("a".into());
+            let (reply, ack) = oneshot::channel();
+            d.submit(Exchange {
+                request: d
+                    .hint_request(&[(Arc::new(scope()), id.clone())], &peer)
+                    .unwrap(),
+                deadline: end,
+                reply,
+            });
+            let (frame, after) = queue_lookup(&d, "after", end);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            expect_frame(&mut stream, &expected_group(&d, &GROUP)).await;
+            // The first block fits exactly despite the *10 header. The next
+            // has a second live value past the result limit and exceeds it.
+            stream
+                .write_all(b"*10\r\n$1\r\na\r\n$-1\r\n$1\r\na\r\n$-1\r\n$1\r\na\r\n$1\r\nb\r\n")
+                .await
+                .unwrap();
+            expect_holder(first, "a").await;
+            assert!(bad.await.is_err());
+            let (mut retry, _) = listener.accept().await.unwrap();
+            for (name, rx) in [("third", third), ("last", last)] {
+                expect_frame(
+                    &mut retry,
+                    &expected_lookup(&d, &scope(), &BlockId(name.into())),
+                )
+                .await;
+                retry.write_all(HIT_B).await.unwrap();
+                expect_holder(rx, "b").await;
+            }
+            let mut bytes = Vec::new();
+            encode(
+                &mut bytes,
+                &["SET", &d.key(&scope(), &id, &peer), "a", "PX", "1000"],
+            )
+            .unwrap();
+            expect_frame(&mut retry, &bytes).await;
+            retry.write_all(b"+OK\r\n").await.unwrap();
+            assert!(matches!(ack.await.unwrap().unwrap(), Reply::Acknowledged));
+            expect_frame(&mut retry, &frame).await;
+            retry.write_all(HIT_A).await.unwrap();
+            expect_holder(after, "a").await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_timeout_preserves_later_live_slots() {
+        timeout(Duration::from_secs(5), async {
+            let (d, listener, mut stream) = warm_directory().await;
+            let now = Instant::now();
+            let (_, early) = queue_lookup(&d, "first", now + Duration::from_millis(300));
+            let rest = GROUP[1..]
+                .iter()
+                .map(|name| queue_lookup(&d, name, now + d.config.deadline))
+                .collect::<Vec<_>>();
+            expect_frame(&mut stream, &expected_group(&d, &GROUP)).await;
+            stream.write_all(b"*10\r\n$1\r\na\r\n").await.unwrap();
+            assert!(early.await.is_err());
+            let (mut retry, _) = listener.accept().await.unwrap();
+            for (frame, rx) in rest {
+                expect_frame(&mut retry, &frame).await;
+                retry.write_all(HIT_A).await.unwrap();
+                expect_holder(rx, "a").await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MOUNT_RS_CACHE_REDIS_ADDRESS pointing to an isolated Redis fixture"]
+    async fn shared_snapshot_reads_existing_holders_again_after_lease_removal() {
+        let mut config = loopback(
+            std::env::var("MOUNT_RS_CACHE_REDIS_ADDRESS").unwrap(),
+            Duration::from_secs(3),
+        );
+        config.namespace = format!("shared-test-{}", std::process::id());
+        config.ttl = Duration::from_secs(10);
+        let peer = PeerId("a".into());
+        let d = RedisDiscovery::new(
+            config,
+            vec![peer.clone(), PeerId("b".into())],
+            1,
+            DiscoveryMode::Directory,
+        )
+        .unwrap();
+        d.heartbeat(&peer).await.unwrap();
+        for name in GROUP {
+            d.advertise(&scope(), &BlockId(name.into()), &peer)
+                .await
+                .unwrap();
+        }
+        for live in [true, false] {
+            if !live {
+                d.command(vec!["DEL".into(), d.lease(&peer)]).await.unwrap();
+            }
+            let end = Instant::now() + d.config.deadline;
+            let slots = GROUP.map(|name| queue_lookup(&d, name, end).1);
+            for slot in slots {
+                let Reply::Holders(found) = slot.await.unwrap().unwrap() else {
+                    panic!("expected holders")
+                };
+                assert_eq!(
+                    found.as_slice(),
+                    if live {
+                        std::slice::from_ref(&peer)
+                    } else {
+                        &[]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_snapshot_never_builds_a_row_for_empty_or_local_only_discovery() {
+        for peers in [Vec::new(), vec![PeerId("a".into())]] {
+            let mut directory = Directory::new(FixedDiscovery::new(peers, 1).unwrap());
+            let mut reads = VecDeque::new();
+            for name in GROUP {
+                let (reply, _) = oneshot::channel();
+                reads.push_back(Exchange {
+                    reply,
+                    deadline: Instant::now(),
+                    request: Request::Lookup(
+                        Directory::lookup_pair(&scope(), &BlockId(name.into())).0,
+                    ),
+                });
+            }
+            assert_eq!(directory.group_width("owner", &reads).unwrap(), 1);
+            assert!(directory.bytes.is_empty());
+            assert!(
+                directory
+                    .encode_group(reads.iter(), &mut Vec::new())
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_resumes_a_partial_later_write_across_an_earlier_reply() {
+        // A bounded duplex requires the writer to stop and read the first
+        // response. A wide duplex verifies that all commands pipeline.
+        for capacity in [64usize, 128 * 1024] {
+            let config = loopback("127.0.0.1:1".to_owned(), Duration::from_secs(5));
+            let names = [
+                "first", "second", "third", "fourth", "fifth", "sixth", "last",
+            ];
+            let peers = (0..64).map(|n| PeerId(format!("{n:02}"))).collect();
+            let d = RedisDiscovery::new(config, peers, 1, DiscoveryMode::Directory).unwrap();
+            let mut directory = Directory::new(d.fallback.clone());
+            let mut reads = VecDeque::new();
+            let mut answers = Vec::new();
+            let config = d.config.clone();
+            let deadline = Instant::now() + config.deadline;
+            for name in std::iter::once("expired").chain(names) {
+                let (reply, rx) = oneshot::channel();
+                let slot = if name == "expired" {
+                    Instant::now()
+                } else {
+                    deadline
+                };
+                reads.push_back(Exchange {
+                    reply,
+                    deadline: slot,
+                    request: Request::Lookup(
+                        Directory::lookup_pair(&scope(), &BlockId(name.into())).0,
+                    ),
+                });
+                answers.push(Some(rx));
+            }
+            let expired = answers.remove(0).unwrap();
+            let cancelled = answers[4].take().unwrap();
+            let (client, mut server) = tokio::io::duplex(capacity);
+            let stream: Connection = BufReader::new(Box::new(tokio::io::BufWriter::with_capacity(
+                capacity, client,
+            )));
+            let mut frame = Vec::new();
+            let responder = async move {
+                let mut cancelled = Some(cancelled);
+                let mut pending = Vec::new();
+                for (i, group) in names.chunks(4).enumerate() {
+                    let expected = expected_group(&d, group);
+                    let mut got = vec![0; expected.len()];
+                    if i > 0 {
+                        // The header has left the writer. Cancel a slot
+                        // after that prefix and before accepting its tail.
+                        server.read_exact(&mut got[..13]).await.unwrap();
+                        drop(cancelled.take());
+                        if capacity == 64 {
+                            server.write_all(&pending).await.unwrap();
+                            pending.clear();
+                        }
+                        server.read_exact(&mut got[13..]).await.unwrap();
+                    } else {
+                        server.read_exact(&mut got).await.unwrap();
+                    }
+                    assert_eq!(got, expected);
+                    let mut response = format!("*{}\r\n", 64 * (1 + group.len()));
+                    for _ in 0..=group.len() {
+                        for j in 0..64 {
+                            if j == i {
+                                response.push_str(&format!("$2\r\n{j:02}\r\n"));
+                            } else {
+                                response.push_str("$-1\r\n");
+                            }
+                        }
+                    }
+                    pending.extend_from_slice(response.as_bytes());
+                }
+                server.write_all(&pending).await.unwrap();
+            };
+            let (kept, ()) = timeout_at(deadline, async {
+                tokio::join!(
+                    lookup_window(&config, stream, &mut directory, &mut reads, &mut frame),
+                    responder
+                )
+            })
+            .await
+            .unwrap();
+            assert!(kept.is_some() && reads.is_empty());
+            assert!(frame.capacity() <= SHARED_COMMAND_LIMIT);
+            assert!(expired.await.is_err());
+            for (i, rx) in answers.into_iter().enumerate() {
+                let Some(rx) = rx else { continue };
+                assert!(
+                    matches!(rx.await.unwrap().unwrap(),Reply::Holders(p) if p==[PeerId(format!("{:02}",i/4))])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_snapshot_frames_keep_each_scope_and_exact_bulk_length() {
+        let mut config = loopback("127.0.0.1:1".into(), Duration::from_secs(2));
+        config.namespace = "ns\0\r\nβ".into();
+        let peers = vec![
+            PeerId("a".into()),
+            PeerId("z".into()),
+            PeerId("peer:β".into()),
+        ];
+        let d = RedisDiscovery::new(config, peers, 2, DiscoveryMode::Directory).unwrap();
+        let mut directory = Directory::new(d.fallback.clone());
+        let mut jobs = VecDeque::new();
+        let mut args = vec![String::from("MGET")];
+        args.extend(d.fallback.peers.iter().map(|peer| d.lease(peer)));
+        for (drive, id) in [("a", "x"), ("b", "x"), ("a", "y"), ("b", "z"), ("a", "x")] {
+            let mut s = scope();
+            s.identity.drive = drive.into();
+            let id = BlockId(id.into());
+            args.extend(d.fallback.peers.iter().map(|peer| d.key(&s, &id, peer)));
+            let (reply, _) = oneshot::channel();
+            jobs.push_back(Exchange {
+                request: Request::Lookup(Directory::lookup_pair(&s, &id).0),
+                deadline: Instant::now() + d.config.deadline,
+                reply,
+            });
+        }
+        let namespace = &d.config.namespace;
+        let pair = Directory::lookup_pair(&scope(), &BlockId("before".into())).0;
+        directory.frame(namespace, &pair).unwrap();
+        assert_eq!(directory.group_width(namespace, &jobs).unwrap(), jobs.len());
+        let mut expected = Vec::new();
+        encode(&mut expected, &args).unwrap();
+        let mut frame = Vec::new();
+        directory.encode_group(jobs.iter(), &mut frame).unwrap();
+        assert_eq!(frame, expected);
+        let ordinary = directory.frame(namespace, &pair).unwrap();
+        assert_eq!(
+            ordinary,
+            expected_lookup(&d, &scope(), &BlockId("before".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_snapshot_masks_validate_late_values_and_leave_the_next_reply() {
+        let peers = [PeerId("a".into()), PeerId("b".into()), PeerId("c".into())];
+        let values = b"$1\r\na\r\n$-1\r\n$01\r\nc\r\n";
+        let mut all = values.to_vec();
+        all.extend_from_slice(b"+OK\r\n");
+        for capacity in 1..=all.len() {
+            let mut stream = BufReader::with_capacity(capacity, all.as_slice());
+            let mut bytes = Vec::new();
+            assert_eq!(
+                peer_mask(&mut stream, &peers, values.len(), &mut bytes)
+                    .await
+                    .unwrap(),
+                (5, 0)
+            );
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            assert_eq!(rest, b"+OK\r\n");
+            let mut stream = BufReader::with_capacity(capacity, all.as_slice());
+            assert!(
+                peer_mask(&mut stream, &peers, values.len() - 1, &mut bytes)
+                    .await
+                    .is_err()
+            );
+            for suffix in [b"$1\r\n\xff\r\n".as_slice(), b"+OK\r\n", b"$1\r\nc\r!"] {
+                let mut bad = b"$1\r\na\r\n$1\r\nb\r\n".to_vec();
+                bad.extend_from_slice(suffix);
+                let mut stream = BufReader::with_capacity(capacity, bad.as_slice());
+                assert!(
+                    peer_mask(&mut stream, &peers, bad.len(), &mut bytes)
+                        .await
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[tokio::test]
