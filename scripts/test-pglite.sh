@@ -188,9 +188,12 @@ step "$cargo_limit" "SQLite VFS round trip" \
     pglite_sqlite_vfs_round_trip_and_fresh_provider_reconnect -- --ignored \
     --nocapture
 
+# Each case boots its own two-slot Node/Wasm server. Starting both together
+# can exhaust their 30 s readiness budget on Intel macOS. The concurrent
+# close callers within each case still run together.
 step "$cargo_limit" "cancellation-safe close" \
   "$cargo_shared" test --locked -p mount-rs-pglite \
-    close_is_shared_cancellation_safe -- --ignored --nocapture
+    close_is_shared_cancellation_safe -- --ignored --nocapture --test-threads=1
 
 step "$cargo_limit" "server lifecycle and restart recovery" \
   env MOUNT_RS_RUN_PGLITE_SERVER_LIFECYCLE=1 \
