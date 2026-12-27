@@ -808,26 +808,6 @@ where
     }
 }
 
-/// Wait for one request-stream permit without confusing a bounded capacity
-/// wait with a later HTTP/3 setup timeout.
-///
-/// A closed semaphore and an exhausted checkout deadline both mean that this
-/// connection cannot admit another request stream.  Cancellation remains a
-/// distinct result so shutdown and pin revocation still interrupt waiters.
-async fn acquire_stream_permit_until(
-    cancel: &CancellationToken,
-    deadline: Instant,
-    permits: Arc<Semaphore>,
-) -> Result<OwnedSemaphorePermit, PeerTransportError> {
-    tokio::select! {
-        _ = cancel.cancelled() => Err(PeerTransportError::Cancelled),
-        result = timeout_at(deadline, permits.acquire_owned()) => match result {
-            Ok(Ok(permit)) => Ok(permit),
-            Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
-        },
-    }
-}
-
 fn spawn_pin_watcher(
     identity: &TlsIdentity,
     pins: &SharedPeerPins,
@@ -1541,6 +1521,45 @@ impl ClientConnection {
         let _ = self.shutdown_until(deadline).await;
     }
 
+    /// Keep a parked checkout's place in the same FIFO queue. Register
+    /// QUIC's close notification only if the first acquisition is pending.
+    /// The stream semaphore also belongs to admitted streams and drains.
+    async fn acquire_stream_permit_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        use std::task::Poll;
+
+        if self.cancel.is_cancelled() {
+            return Err(PeerTransportError::Cancelled);
+        }
+        let permit = self.stream_permits.clone().acquire_owned();
+        tokio::pin!(permit);
+        let first = std::future::poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await;
+        if let Poll::Ready(result) = first {
+            return result.map_err(|_| PeerTransportError::Capacity);
+        }
+
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(PeerTransportError::Cancelled),
+            _ = self.connection.closed() => {
+                // Local close can race this poll after the first branch ran.
+                if self.cancel.is_cancelled() {
+                    Err(PeerTransportError::Cancelled)
+                } else if self.planned_remote_closing.is_cancelled() {
+                    Err(PeerTransportError::GoAway)
+                } else {
+                    Err(PeerTransportError::Quic("peer connection is closed".to_owned()))
+                }
+            }
+            result = timeout_at(deadline, permit) => match result {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
+            },
+        }
+    }
+
     async fn open(
         self: &Arc<Self>,
         request: Request<()>,
@@ -1594,9 +1613,7 @@ impl ClientConnection {
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
-        let permit =
-            acquire_stream_permit_until(&self.cancel, permit_deadline, self.stream_permits.clone())
-                .await?;
+        let permit = self.acquire_stream_permit_until(permit_deadline).await?;
         let permit_done = traced.then(Instant::now);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::SenderClone);

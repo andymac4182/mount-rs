@@ -99,6 +99,82 @@ fn post(path: &str) -> Request<()> {
         .unwrap()
 }
 
+/// The caller can still hold a received frame and both halves when the
+/// connection ends. A different task waiting for its place must be woken.
+#[tokio::test]
+async fn an_ended_link_wakes_stream_permit_waiters() -> TestResult {
+    use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
+
+    timeout(Duration::from_secs(15), async {
+        let limits = PeerTransportLimits {
+            max_streams_per_connection: 1,
+            stream_timeout: Duration::from_secs(60),
+            ..PeerTransportLimits::default()
+        };
+        let (endpoint, pins, client, _) = endpoints(&limits, &limits)?;
+        let destination = PeerDestination::new(endpoint.local_addr()?, NAME);
+        let shutdown = CancellationToken::new();
+        let server = PeerServer::new(
+            endpoint,
+            pins,
+            limits,
+            |_: &TlsIdentity, _: &Request<()>| true,
+            |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| async move {
+                assert!(stream.recv_chunk().await?.is_none());
+                stream.send_response(Response::new(())).await?;
+                stream.send_chunk(Bytes::from_static(b"x")).await?;
+                stream.finish().await
+            },
+        )?;
+        let serving = tokio::spawn(server.serve(shutdown.clone()));
+        let link = client.connect(destination.clone()).await?;
+        let mut held = link.open(post("hold")).await?;
+        held.finish().await?;
+        assert_eq!(held.recv_response().await?.status(), StatusCode::OK);
+        let frame = held.recv_chunk().await?.expect("held response body");
+        assert_eq!(frame.as_bytes(), b"x");
+        assert_eq!(link.body_bytes_charged(), 1);
+        assert!(matches!(
+            link.open_until(post("capacity"), Instant::now()).await,
+            Err(PeerTransportError::Capacity)
+        ));
+
+        let waiting = link.clone();
+        let (ready, parked) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let progress = PeerOpenProgress::new();
+            let open = waiting.open_with_progress(post("pending"), &progress);
+            tokio::pin!(open);
+            assert!(futures_util::poll!(&mut open).is_pending());
+            ready.send(()).expect("parked checkout");
+            let result = open.await;
+            assert_eq!(
+                progress.stage(),
+                PeerTransportOpenStage::StreamPermitCheckout
+            );
+            assert!(matches!(result, Err(PeerTransportError::Quic(_))));
+        });
+        parked.await?;
+        shutdown.cancel();
+        serving.await??;
+        waiter.await?;
+        let stats = client.pool_stats_for(&destination).await.expect("link");
+        assert!(stats.closed);
+        assert_eq!(stats.available_stream_permits, 0);
+        assert_eq!(link.body_bytes_charged(), 1);
+        drop(held);
+        let stats = client.pool_stats_for(&destination).await.expect("link");
+        assert_eq!(stats.available_stream_permits, 1);
+        assert_eq!(link.body_bytes_charged(), 1);
+        drop(frame);
+        assert_eq!(link.body_bytes_charged(), 0);
+        drop(link);
+        client.shutdown().await?;
+        TestResult::Ok(())
+    })
+    .await?
+}
+
 fn payload(kib: usize) -> Vec<u8> {
     (0..(kib * 1024 / 8) as u64)
         .flat_map(u64::to_le_bytes)
