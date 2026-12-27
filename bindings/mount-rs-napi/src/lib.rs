@@ -3976,9 +3976,12 @@ impl Filesystem {
             .map_err(to_js_error)?;
         let operation = async {
             let mut output = Vec::new();
+            // Keep one caller-owned read buffer for the whole live read. Only
+            // the returned prefix is copied, so a short read cannot expose a
+            // stale tail on the next iteration.
+            let mut buffer = vec![0_u8; 64 * 1024];
             let mut position = 0_u64;
             loop {
-                let mut buffer = vec![0_u8; 64 * 1024];
                 let count = handle
                     .read(&mut buffer, Some(position))
                     .await
@@ -4940,6 +4943,24 @@ mod tests {
             before + 1,
             "the N-API forwarding layer must preserve the atomic one-publication path"
         );
+    }
+
+    #[test]
+    fn node_read_file_preserves_empty_exact_and_short_final_chunks() {
+        let memory = Arc::new(MemoryFs::empty());
+        let driver = Filesystem::from_driver(Arc::clone(&memory) as Arc<dyn FsDriver>, None, None);
+        for (name, length) in [
+            ("/empty", 0),
+            ("/one", 1),
+            ("/exact", 64 * 1024),
+            ("/short", 64 * 1024 + 1),
+        ] {
+            let bytes: Vec<u8> = (0..length).map(|index| (index % 251) as u8).collect();
+            block_on(driver.write_file(name.to_owned(), Either::B(Buffer::from(bytes.clone()))))
+                .unwrap();
+            let result = block_on(driver.read_file(name.to_owned())).unwrap();
+            assert_eq!(result.as_ref(), bytes.as_slice(), "{name}");
+        }
     }
 
     #[test]
