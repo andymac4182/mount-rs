@@ -26,6 +26,7 @@ struct Counts {
     failed: Notify,
     active: AtomicUsize,
     peak: AtomicUsize,
+    hold_closes: std::sync::OnceLock<tokio::sync::Semaphore>,
     entered: Notify,
     resume: Notify,
 }
@@ -66,6 +67,10 @@ impl FileHandle for Handle {
         }
         let active = self.counts.active.fetch_add(1, SeqCst) + 1;
         self.counts.peak.fetch_max(active, SeqCst);
+        if let Some(gate) = self.counts.hold_closes.get() {
+            self.counts.entered.notify_one();
+            gate.acquire().await.unwrap().forget();
+        }
         if self.counts.park_close.swap(false, SeqCst) {
             self.counts.entered.notify_one();
             self.counts.resume.notified().await;
@@ -440,6 +445,69 @@ async fn failed_retired_close_remains_retryable_after_remove() {
     assert!(v3.destroy().await);
     assert_eq!(d.counts.closes.load(SeqCst), 1);
     v4.destroy().await;
+}
+
+#[tokio::test]
+async fn remove_flood_shares_the_close_window_with_cancelled_destroy() {
+    const FILES: usize = 79;
+    for shutdown in [false, true] {
+        let (d, v3, v4) = sessions(FILES);
+        let gate = d
+            .counts
+            .hold_closes
+            .get_or_init(|| tokio::sync::Semaphore::new(0));
+        for i in 0..FILES {
+            d.fs.write_file("/file", &[i as u8]).await.unwrap();
+            let old = lookup(&v3, "file").await;
+            remove(&v4, i as u32, "file").await;
+            assert!(v3.handles.decode(&old).is_err());
+        }
+        timeout(LIMIT, async {
+            while d.counts.active.load(SeqCst) < 32 {
+                d.counts.entered.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+        if shutdown {
+            // A retained descriptor also wants a slot. Starting and then
+            // cancelling destroy must not grant it a second window.
+            d.fs.write_file("/kept", b"live").await.unwrap();
+            lookup(&v3, "kept").await;
+            let mut drain = Box::pin(v3.destroy());
+            std::future::poll_fn(|cx| {
+                assert!(drain.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(drain);
+        }
+        gate.add_permits(1);
+        timeout(LIMIT, async {
+            while d.counts.closes.load(SeqCst) < 1 {
+                d.counts.changed.notified().await;
+            }
+            while d.counts.active.load(SeqCst) < 32 {
+                d.counts.entered.notified().await;
+            }
+        })
+        .await
+        .expect("one completed slot should admit one queued close");
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert_eq!(d.counts.active.load(SeqCst), 32);
+        assert_eq!(d.counts.peak.load(SeqCst), 32);
+        let expected = FILES + usize::from(shutdown);
+        gate.add_permits(expected - 1);
+        if shutdown {
+            assert!(timeout(LIMIT, v3.destroy()).await.unwrap());
+            v4.destroy().await;
+        } else {
+            expect_drained(&d, &v3, &v4, FILES).await;
+        }
+        assert_eq!(d.counts.closes.load(SeqCst), expected);
+        assert_eq!(d.counts.active.load(SeqCst), 0);
+        assert_eq!(d.counts.peak.load(SeqCst), 32);
+    }
 }
 
 #[tokio::test]

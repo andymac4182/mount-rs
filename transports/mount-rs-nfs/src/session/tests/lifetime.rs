@@ -357,6 +357,254 @@ fn close_probe(
     (opened, handle)
 }
 
+fn poll_direct(f: impl Future<Output = bool>) -> std::task::Poll<bool> {
+    use std::task::{Context, Waker};
+    assert!(tokio::runtime::Handle::try_current().is_err());
+    std::pin::pin!(f).poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[test]
+fn close_window_direct_grace_does_not_create_a_timer_outside_tokio() {
+    let s = Nfs3Session::new(MemoryFs::empty(), NfsSessionOptions::default());
+    let old = s.retained_handles.by_id.load_full();
+    let grace = Some(Duration::from_secs(1));
+    assert_eq!(
+        poll_direct(s.destroy_with_reader_grace(grace)),
+        std::task::Poll::Ready(false)
+    );
+    drop(old);
+    assert_eq!(poll_direct(s.destroy()), std::task::Poll::Ready(true));
+}
+
+fn dormant_runtime(occupied: usize) {
+    let old = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let s = old.block_on(session());
+    let mut probes = old.block_on(async {
+        (0..occupied)
+            .map(|_| {
+                let (opened, handle) = close_probe(&s, 1, false);
+                drop(opened);
+                handle
+            })
+            .collect::<Vec<_>>()
+    });
+    // Every backend is ready, but no task owned by old can run between
+    // block_on calls. A new current-thread runtime cannot drive those tasks.
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let other = s.clone();
+    let direct = std::thread::spawn(move || {
+        let extra = if occupied == CLOSE_WINDOW {
+            let _active = other.begin_retention().unwrap();
+            let (opened, h) = close_probe(&other, 1, false);
+            drop(opened);
+            Some(h)
+        } else {
+            assert_eq!(
+                poll_direct(other.destroy_with_reader_grace(Some(Duration::from_secs(1)))),
+                std::task::Poll::Ready(false)
+            );
+            None
+        };
+        tx.send(()).unwrap();
+        extra
+    });
+    // Always let a regressed implementation unwind, even on timeout.
+    let early = rx.recv_timeout(Duration::from_secs(2));
+    drop(old);
+    probes.extend(direct.join().unwrap());
+    early.expect("synchronous fallback blocked on the dormant runtime");
+    assert_eq!(poll_direct(s.destroy()), std::task::Poll::Ready(true));
+    assert!(s.retained_handles.all_closed());
+    for handle in probes {
+        assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn close_window_direct_drop_cannot_wait_for_a_foreign_slot() {
+    dormant_runtime(CLOSE_WINDOW);
+}
+
+#[test]
+fn close_window_direct_destroy_cannot_drive_a_foreign_attempt() {
+    dormant_runtime(1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_window_many_publishers_drain_through_one_permit() {
+    const PRODUCERS: usize = 8;
+    const FIRST: usize = 8;
+    const EXTRA: usize = 16;
+    let s = session().await;
+    let mut held = Vec::new();
+    for _ in 0..CLOSE_WINDOW {
+        let (opened, handle) = close_probe(&s, 0, false);
+        drop(opened);
+        held.push(handle);
+    }
+    let budget = &s.retained_handles.closes;
+    let ready = Arc::new(tokio::sync::Barrier::new(PRODUCERS + 1));
+    let go = Arc::new(tokio::sync::Barrier::new(PRODUCERS + 1));
+    let mut producers = Vec::new();
+    for _ in 0..PRODUCERS {
+        let s = s.clone();
+        let ready = Arc::clone(&ready);
+        let go = Arc::clone(&go);
+        producers.push(tokio::spawn(async move {
+            let mut handles = Vec::new();
+            for i in 0..FIRST + EXTRA {
+                if i == FIRST {
+                    ready.wait().await;
+                    go.wait().await;
+                }
+                let (mut opened, handle) = close_probe(&s, 1, false);
+                if i % 2 == 0 {
+                    // Drop the caller's watch immediately after publication.
+                    drop(opened.schedule_close(None));
+                }
+                drop(opened);
+                handles.push(handle);
+            }
+            handles
+        }));
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        ready.wait().await;
+        assert_eq!(budget.active.load(Ordering::SeqCst), CLOSE_WINDOW);
+        assert_eq!(budget.queued.load(Ordering::SeqCst), FIRST * PRODUCERS);
+        held[0].release.add_permits(1);
+        go.wait().await;
+        let mut handles = Vec::new();
+        for producer in producers {
+            handles.extend(producer.await.unwrap());
+        }
+        // No destroy to repair a lost wake. Keep every other slot occupied.
+        while budget.queued.load(Ordering::SeqCst) != 0
+            || budget.active.load(Ordering::SeqCst) != CLOSE_WINDOW - 1
+            || budget.pump.load(Ordering::Acquire) != 0
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(budget.ready.get().unwrap().is_empty());
+        assert_eq!(
+            s.retained_handles.provisional.by_id.load().len(),
+            CLOSE_WINDOW - 1
+        );
+        for h in handles {
+            assert_eq!(h.started.load(Ordering::SeqCst), 1);
+            assert_eq!(h.release.available_permits(), 0);
+        }
+        for h in &held[1..] {
+            h.release.add_permits(1);
+        }
+        assert!(s.destroy().await);
+        for h in held {
+            assert_eq!(h.started.load(Ordering::SeqCst), 1);
+        }
+    })
+    .await
+    .expect("a published job did not get the next free permit");
+}
+
+#[test]
+fn close_window_releases_unpolled_slots_and_queued_waiters_on_runtime_stop() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let old = runtime();
+    let (session, probes) = old.block_on(async {
+        let s = session().await;
+        let mut probes = Vec::new();
+        for _ in 0..(3 * CLOSE_WINDOW + 1) {
+            let (opened, h) = close_probe(&s, 0, false);
+            drop(opened);
+            probes.push(h);
+        }
+        let window = &s.retained_handles.closes;
+        assert_eq!(window.active.load(Ordering::SeqCst), CLOSE_WINDOW);
+        assert_eq!(
+            window.queued.load(Ordering::SeqCst),
+            probes.len() - CLOSE_WINDOW
+        );
+        assert_eq!(
+            window.ready.get().unwrap().len(),
+            probes.len() - CLOSE_WINDOW
+        );
+        (s, probes)
+    });
+    // No spawned task can have been polled by the current-thread runtime.
+    drop(old);
+    let window = &session.retained_handles.closes;
+    assert_eq!(window.active.load(Ordering::SeqCst), 0);
+    assert_eq!(window.queued.load(Ordering::SeqCst), 0);
+    for h in &probes {
+        assert_eq!(h.started.load(Ordering::SeqCst), 0);
+        h.release.add_permits(1);
+    }
+    // Cancellation must drop the watch senders of queued jobs too.
+    assert!(window.ready.get().unwrap().is_empty());
+    runtime().block_on(async {
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), session.destroy())
+                .await
+                .unwrap()
+        );
+    });
+    for h in probes {
+        assert_eq!(h.started.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn close_window_queues_unstarted_write_and_retries_failure_only_at_destroy() {
+    let s = session().await;
+    let mut held = Vec::new();
+    for _ in 0..CLOSE_WINDOW {
+        let (opened, h) = close_probe(&s, 0, false);
+        drop(opened);
+        held.push(h);
+    }
+    let (mut write, h) = close_probe(&s, 2, true);
+    let mut close = Box::pin(write.close_after_write(s.begin_retention().unwrap()));
+    std::future::poll_fn(|cx| {
+        assert!(close.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert_eq!(h.started.load(Ordering::SeqCst), 0);
+    drop(close);
+    drop(write);
+    let (mut tail, last) = close_probe(&s, 1, false);
+    let wait = tail.schedule_close(None).unwrap();
+    held[0].release.add_permits(1);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        RetainedHandles::await_attempts([wait]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(last.started.load(Ordering::SeqCst), 1);
+    assert_eq!(h.started.load(Ordering::SeqCst), 1);
+    for handle in &held[1..] {
+        handle.release.add_permits(1);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), s.destroy())
+            .await
+            .unwrap()
+    );
+    assert_eq!(h.started.load(Ordering::SeqCst), 2);
+    for handle in held {
+        assert_eq!(handle.started.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[tokio::test]
 async fn write_close_skips_the_registry_only_for_immediate_success() {
     let session = session().await;

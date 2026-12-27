@@ -2192,6 +2192,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "crossbeam-queue",
  "im",
  "mount-rs-chunked",
  "mount-rs-core",

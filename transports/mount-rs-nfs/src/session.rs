@@ -867,7 +867,7 @@ impl Drop for Retirement {
 struct CloseEntry {
     handle: Arc<dyn FileHandle>,
     /// The waiter of the latest close attempt. Whoever replaces it by
-    /// compare-and-swap owns that attempt and spawns its one close task.
+    /// compare-and-swap owns that attempt and starts it when a slot is free.
     closing: ArcSwapOption<tokio::sync::watch::Receiver<CloseOutcome>>,
     retirement: ArcSwapOption<Retirement>,
 }
@@ -886,6 +886,90 @@ impl std::ops::Deref for CloseEntry {
     type Target = dyn FileHandle;
     fn deref(&self) -> &Self::Target {
         self.handle.as_ref()
+    }
+}
+
+// Runtime-owned tasks and first-poll WRITE closes share one limit. A ready
+// descriptor can own a waiter without owning a task or a semaphore waiter.
+const CLOSE_WINDOW: usize = 32;
+
+#[derive(Default)]
+struct CloseBudget {
+    active: AtomicUsize,
+    queued: AtomicUsize,
+    pump: AtomicUsize,
+    // Allocate one FIFO lazily, only on contention. One entry at most
+    // per descriptor pending in the existing ownership registries.
+    ready: std::sync::OnceLock<Box<crossbeam_queue::SegQueue<CloseJob>>>,
+}
+
+#[derive(Clone, Copy)]
+enum CloseTarget {
+    Retained(u64),
+    Retired(u64),
+    Provisional(u64),
+}
+
+struct CloseJob {
+    entry: Arc<CloseEntry>,
+    target: CloseTarget,
+    completed: tokio::sync::watch::Sender<CloseOutcome>,
+    runtime: tokio::runtime::Handle,
+}
+
+// The task owns the slot even before its first poll. Cancellation on a
+// stopped runtime releases it just like an error or a normal completion.
+struct CloseSlot {
+    owner: Arc<RetainedHandles>,
+    pending: Option<CloseAttempt>,
+}
+
+impl CloseSlot {
+    fn launch(mut self, job: CloseJob) {
+        let CloseJob {
+            entry,
+            target,
+            completed,
+            runtime,
+        } = job;
+        runtime.spawn(async move {
+            let result = match self.pending.take() {
+                Some(attempt) => attempt.await,
+                None => entry.handle.close().await,
+            };
+            let owner = &self.owner;
+            let outcome = if result.is_ok() {
+                match target {
+                    CloseTarget::Retained(id) => {
+                        if owner.remove_retained(id, &entry) {
+                            owner.table.unpin(id);
+                        }
+                    }
+                    CloseTarget::Retired(serial) => {
+                        // The removed table row already took its pins with it.
+                        owner.retired.rcu(|map| Arc::new(map.without(&serial)));
+                    }
+                    CloseTarget::Provisional(id) => owner.provisional.remove(id),
+                }
+                CloseOutcome::Succeeded
+            } else {
+                CloseOutcome::Failed
+            };
+            let _ = completed.send(outcome);
+        });
+    }
+}
+
+impl Drop for CloseSlot {
+    fn drop(&mut self) {
+        // When a WRITE's runtime stops before polling its continuation,
+        // drop the backend future before handing the permit to another job.
+        drop(self.pending.take());
+        let budget = &self.owner.closes;
+        budget.active.fetch_sub(1, Ordering::SeqCst);
+        if budget.queued.load(Ordering::SeqCst) != 0 {
+            self.owner.pump_closes();
+        }
     }
 }
 
@@ -972,6 +1056,7 @@ struct RetainedHandles {
     // A distinct serial per close also covers several late opens racing one REMOVE.
     next_retired: AtomicU64,
     retired: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
+    closes: CloseBudget,
     releasing: AtomicUsize,
     openers: mount_rs_core::drain_gate::DrainGate,
     // Async descriptor users hold their own admissions across await.
@@ -1053,16 +1138,78 @@ impl RetainedHandles {
         }
     }
 
+    fn claim_close(self: &Arc<Self>) -> Option<CloseSlot> {
+        self.closes
+            .active
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < CLOSE_WINDOW).then_some(n + 1)
+            })
+            .ok()?;
+        Some(CloseSlot {
+            owner: Arc::clone(self),
+            pending: None,
+        })
+    }
+
+    fn try_close(self: &Arc<Self>) -> Option<CloseSlot> {
+        if self.closes.queued.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        self.claim_close()
+    }
+
+    fn enqueue_close(self: &Arc<Self>, job: CloseJob) {
+        let budget = &self.closes;
+        budget.ready.get_or_init(Box::default).push(job);
+        // Publication and slot release use a paired check. If the last
+        // release didn't see us, we must see its vacancy or a full window
+        // whose next release will signal the pump.
+        budget.queued.fetch_add(1, Ordering::SeqCst);
+        if budget.active.load(Ordering::SeqCst) < CLOSE_WINDOW {
+            self.pump_closes();
+        }
+    }
+
+    fn pump_closes(self: &Arc<Self>) {
+        const IDLE: usize = 0;
+        const RUNNING: usize = 1;
+        const NOTIFIED: usize = 2;
+        let budget = &self.closes;
+        if budget.pump.swap(NOTIFIED, Ordering::AcqRel) != IDLE {
+            return;
+        }
+        let queue = budget.ready.get().expect("published close queue");
+        loop {
+            // Only the IDLE winner pops. A simultaneous publisher or slot
+            // release forces another pass, including synchronous cancellation
+            // when spawning onto a stopped runtime. Never recursively drain.
+            budget.pump.swap(RUNNING, Ordering::AcqRel);
+            while budget.queued.load(Ordering::SeqCst) != 0 {
+                let Some(slot) = self.claim_close() else {
+                    break;
+                };
+                // Only this pump pops. Every increment follows a push.
+                let job = queue.pop().expect("queued close");
+                budget.queued.fetch_sub(1, Ordering::SeqCst);
+                slot.launch(job);
+            }
+            if budget
+                .pump
+                .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
     fn schedule_retired(
         self: &Arc<Self>,
         serial: u64,
         runtime: &tokio::runtime::Handle,
     ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
         let entry = self.retired.load().get(&serial).cloned()?;
-        Some(self.schedule_close(&entry, runtime, None, move |owner, _| {
-            // The removed table row already took its pins with it.
-            owner.retired.rcu(|map| Arc::new(map.without(&serial)));
-        }))
+        Some(self.schedule_close(&entry, runtime, None, CloseTarget::Retired(serial)))
     }
 
     /// Retain `handle` for `id` unless the id already has a descriptor or
@@ -1112,21 +1259,16 @@ impl RetainedHandles {
         removed
     }
 
-    /// Return the waiter of this descriptor's current close attempt,
-    /// starting one if none is running. The drop path and `destroy` can both
-    /// ask at once; only the caller whose compare-and-swap installs the new
-    /// waiter spawns the close task, so a handle is never closed twice by
-    /// one attempt. `closed` runs in that task after a successful close.
-    fn schedule_close<F>(
+    /// The compare-and-swap winner publishes the single waiter before
+    /// either starting or queueing this attempt. A failed attempt stays
+    /// registered until an explicit destroy schedules its retry.
+    fn schedule_close(
         self: &Arc<Self>,
         entry: &Arc<CloseEntry>,
         runtime: &tokio::runtime::Handle,
-        pending: Option<CloseAttempt>,
-        closed: F,
-    ) -> tokio::sync::watch::Receiver<CloseOutcome>
-    where
-        F: FnOnce(&RetainedHandles, &Arc<CloseEntry>) + Send + 'static,
-    {
+        pending: Option<CloseSlot>,
+        target: CloseTarget,
+    ) -> tokio::sync::watch::Receiver<CloseOutcome> {
         loop {
             let current = entry.closing.load_full();
             if let Some(wait) = current.as_deref()
@@ -1147,21 +1289,17 @@ impl RetainedHandles {
                 // Another caller owns this attempt: use its waiter.
                 continue;
             }
-            let entry = Arc::clone(entry);
-            let owner = Arc::clone(self);
-            runtime.spawn(async move {
-                let result = match pending {
-                    Some(attempt) => attempt.await,
-                    None => entry.handle.close().await,
-                };
-                let outcome = if result.is_ok() {
-                    closed(&owner, &entry);
-                    CloseOutcome::Succeeded
-                } else {
-                    CloseOutcome::Failed
-                };
-                let _ = completed.send(outcome);
-            });
+            let job = CloseJob {
+                entry: Arc::clone(entry),
+                target,
+                completed,
+                runtime: runtime.clone(),
+            };
+            if let Some(slot) = pending.or_else(|| self.try_close()) {
+                slot.launch(job);
+            } else {
+                self.enqueue_close(job);
+            }
             return wait;
         }
     }
@@ -1170,18 +1308,14 @@ impl RetainedHandles {
     // slot starts the next close, even while an earlier backend is stalled.
     async fn drain_closes(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
         use std::task::Poll;
-        const WINDOW: usize = 32;
+        const WINDOW: usize = CLOSE_WINDOW;
         let retained = self.by_id.load_full();
         let retired = self.retired.load_full();
         let provisional = self.provisional.by_id.load_full();
         let mut requests = retained
             .iter()
             .map(|(&id, entry)| {
-                self.schedule_close(entry, runtime, None, move |owner, entry| {
-                    if owner.remove_retained(id, entry) {
-                        owner.table.unpin(id);
-                    }
-                })
+                self.schedule_close(entry, runtime, None, CloseTarget::Retained(id))
             })
             .chain(
                 retired
@@ -1201,7 +1335,7 @@ impl RetainedHandles {
         }
 
         // Keep one pinned waiter per slot. Reuse its allocation for the
-        // next attempt, without a second task per close or a shared queue.
+        // next attempt, without a second task per close.
         let mut slots = Vec::with_capacity(WINDOW);
         slots.extend(
             requests
@@ -1233,14 +1367,10 @@ impl RetainedHandles {
         self: &Arc<Self>,
         id: u64,
         runtime: &tokio::runtime::Handle,
-        pending: Option<CloseAttempt>,
+        pending: Option<CloseSlot>,
     ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
         let entry = self.provisional.by_id.load().get(&id).cloned()?;
-        Some(
-            self.schedule_close(&entry, runtime, pending, move |owner, _| {
-                owner.provisional.remove(id);
-            }),
-        )
+        Some(self.schedule_close(&entry, runtime, pending, CloseTarget::Provisional(id)))
     }
 
     #[cfg(test)]
@@ -1375,7 +1505,7 @@ impl ProvisionalOpenedHandle {
 
     fn schedule_close(
         &mut self,
-        pending: Option<CloseAttempt>,
+        pending: Option<CloseSlot>,
     ) -> Option<tokio::sync::watch::Receiver<CloseOutcome>> {
         let handle = self.handle.take()?;
         let id = self.retained.register_provisional(handle);
@@ -1385,20 +1515,20 @@ impl ProvisionalOpenedHandle {
             .or_else(|| tokio::runtime::Handle::try_current().ok())
         {
             self.retained.schedule_provisional(id, &runtime, pending)
-        } else if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            // Direct session users may poll on a non-Tokio executor. There
-            // is no current runtime to schedule onto, so close synchronously.
+        } else {
+            // This thread may also be the sole driver of the runtime
+            // holding all the slots. Never block it waiting for a slot.
+            // If none is free, destroy owns the registered descriptor.
+            let slot = pending.or_else(|| self.retained.try_close())?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
             let wait = self
                 .retained
-                .schedule_provisional(id, runtime.handle(), pending)?;
-            runtime.block_on(RetainedHandles::await_attempts(vec![wait.clone()]));
+                .schedule_provisional(id, runtime.handle(), Some(slot))?;
+            runtime.block_on(RetainedHandles::await_attempts([wait.clone()]));
             Some(wait)
-        } else {
-            // Keep the descriptor registered for a later destroy retry.
-            None
         }
     }
 
@@ -1421,6 +1551,10 @@ impl ProvisionalOpenedHandle {
         ) {
             return self.schedule_close(None);
         }
+        let Some(mut slot) = self.retained.try_close() else {
+            // Register first. A saturated window cannot poll one extra close.
+            return self.schedule_close(None);
+        };
         let handle = Arc::clone(self.handle());
         let mut attempt = Box::pin(async move { handle.close().await });
         // Always finish this poll. There is no suspension point before
@@ -1430,7 +1564,10 @@ impl ProvisionalOpenedHandle {
         })
         .await;
         match first {
-            Ok(Poll::Pending) => self.schedule_close(Some(attempt)),
+            Ok(Poll::Pending) => {
+                slot.pending = Some(attempt);
+                self.schedule_close(Some(slot))
+            }
             result => {
                 let handle = self.handle.take().expect("write descriptor");
                 // Do not restart a failed or panicked close until destroy.
@@ -1526,6 +1663,7 @@ impl Nfs3Session {
             provisional: ProvisionalCloses::new(),
             next_retired: AtomicU64::new(1),
             retired: ArcSwap::from_pointee(im::HashMap::new()),
+            closes: CloseBudget::default(),
             releasing: AtomicUsize::new(0),
             openers: mount_rs_core::drain_gate::DrainGate::new(),
             readers,
@@ -1602,7 +1740,9 @@ impl Nfs3Session {
         let _idle = match readers.try_write() {
             Some(idle) => idle,
             None => {
-                let Some(limit) = grace else {
+                // A direct caller without a runtime cannot use a Tokio
+                // timer. Keep the seal and let it retry once readers leave.
+                let (Some(limit), Ok(_)) = (grace, tokio::runtime::Handle::try_current()) else {
                     return false;
                 };
                 let Ok(idle) = tokio::time::timeout(limit, readers.write()).await else {
@@ -1618,6 +1758,15 @@ impl Nfs3Session {
         }
         let current_runtime = tokio::runtime::Handle::try_current().ok();
         let fallback_runtime = if current_runtime.is_none() {
+            // A local runtime cannot drive tasks owned by another one.
+            // Publishers are excluded. Check the queue first, since the
+            // pump claims an active slot before decrementing queued.
+            let budget = &self.retained_handles.closes;
+            if budget.queued.load(Ordering::SeqCst) != 0
+                || budget.active.load(Ordering::SeqCst) != 0
+            {
+                return false;
+            }
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

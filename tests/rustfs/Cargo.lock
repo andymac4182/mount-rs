@@ -1524,6 +1524,7 @@ name = "mount-rs-nfs"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "crossbeam-queue",
  "im",
  "mount-rs-core",
  "tokio",
