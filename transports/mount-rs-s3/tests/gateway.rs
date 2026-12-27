@@ -2775,10 +2775,15 @@ async fn credentialed_server_refuses_non_loopback_without_tls() {
 
 #[derive(Default)]
 struct StagingProbe {
+    stall_mkdir: bool,
+    stall_read_close: bool,
     stall_write: bool,
+    fail_unlink: bool,
     events: StdMutex<Vec<&'static str>>,
     release_close: Notify,
-    unlinked: Notify,
+    unlink_attempted: Notify,
+    close_started: Notify,
+    handle_dropped: Notify,
 }
 
 #[derive(Clone)]
@@ -2823,9 +2828,20 @@ struct ProbeFs {
 }
 
 struct ProbeHandle {
-    exclusive: bool,
+    probe_close: bool,
     inner: Arc<dyn FileHandle>,
     signals: ProbeSignals,
+}
+
+impl Drop for ProbeHandle {
+    fn drop(&mut self) {
+        if self.probe_close
+            && let Some(probe) = &self.signals.staging
+        {
+            probe.events.lock().unwrap().push("dropped");
+            probe.handle_dropped.notify_one();
+        }
+    }
 }
 
 #[async_trait]
@@ -2849,7 +2865,7 @@ impl FileHandle for ProbeHandle {
         if count > 0 {
             self.signals.writes.fetch_add(1, Ordering::Relaxed);
             self.signals.first_write.notify_one();
-            if self.exclusive
+            if self.probe_close
                 && let Some(probe) = &self.signals.staging
             {
                 probe.events.lock().unwrap().push("write");
@@ -2871,10 +2887,11 @@ impl FileHandle for ProbeHandle {
 
     async fn close(&self) -> FsResult<()> {
         self.signals.closes.fetch_add(1, Ordering::Relaxed);
-        if self.exclusive
+        if self.probe_close
             && let Some(probe) = &self.signals.staging
         {
             probe.events.lock().unwrap().push("closing");
+            probe.close_started.notify_one();
             probe.release_close.notified().await;
             self.inner.close().await?;
             probe.events.lock().unwrap().push("closed");
@@ -2906,7 +2923,14 @@ impl FsDriver for ProbeFs {
             self.signals.release_open.notified().await;
         }
         Ok(Arc::new(ProbeHandle {
-            exclusive: flags == "wx",
+            probe_close: if flags == "r" {
+                self.signals
+                    .staging
+                    .as_ref()
+                    .is_some_and(|probe| probe.stall_read_close)
+            } else {
+                path.starts_with("/.mountx-put-") || path.starts_with("/.mountx-multipart/")
+            },
             inner,
             signals: self.signals.clone(),
         }))
@@ -2921,6 +2945,13 @@ impl FsDriver for ProbeFs {
         path: &str,
         options: mount_rs_core::MkdirOptions,
     ) -> FsResult<Option<String>> {
+        if path.starts_with("/.mountx-multipart/")
+            && let Some(probe) = &self.signals.staging
+            && probe.stall_mkdir
+        {
+            probe.events.lock().unwrap().push("mkdir");
+            std::future::pending::<()>().await;
+        }
         self.inner.mkdir(path, options).await
     }
 
@@ -2931,9 +2962,13 @@ impl FsDriver for ProbeFs {
     async fn unlink(&self, path: &str) -> FsResult<()> {
         if let Some(probe) = &self.signals.staging {
             probe.events.lock().unwrap().push("unlink");
-            self.inner.unlink(path).await?;
-            probe.unlinked.notify_one();
-            return Ok(());
+            let result = if probe.fail_unlink {
+                Err(mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Eio))
+            } else {
+                self.inner.unlink(path).await
+            };
+            probe.unlink_attempted.notify_one();
+            return result;
         }
         self.inner.unlink(path).await
     }
@@ -3167,79 +3202,345 @@ async fn multipart_publication_rejects_a_replaced_part_of_the_same_length() {
 
 #[tokio::test]
 async fn multipart_cancellation_finishes_one_provider_close_before_unlink() {
-    for (method, stall_write) in [
-        ("PUT", true),
-        ("PUT", false),
-        ("POST", false),
-        ("DELETE", false),
-    ] {
-        let inner = MemoryFs::empty();
-        let seed = S3Session::new(inner.clone());
-        let initiated = seed
-            .handle(request("POST", "/mountx/output?uploads", [], &[]))
-            .await;
-        let id = xml_field(&initiated.body, "UploadId");
-        let url = format!("/mountx/output?uploadId={id}");
-        let part_url = format!("{url}&partNumber=1");
-        let part = seed
-            .handle(request("PUT", &part_url, b"original", &[]))
-            .await;
-        let tag = header(&part, "etag").unwrap();
-        let doc = format!(
-            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{tag}</ETag></Part></CompleteMultipartUpload>"
+    check_multipart_cancelled_close(true).await;
+}
+
+#[tokio::test]
+async fn multipart_cancellation_recovers_from_permanently_stalled_close() {
+    check_multipart_cancelled_close(false).await;
+}
+
+async fn check_multipart_cancelled_close(finish_close: bool) {
+    tokio::join!(
+        check_cancelled_part_or_marker("PUT", true, finish_close),
+        check_cancelled_part_or_marker("PUT", false, finish_close),
+        check_cancelled_part_or_marker("POST", false, finish_close),
+        check_cancelled_part_or_marker("DELETE", false, finish_close),
+    );
+}
+
+async fn check_cancelled_part_or_marker(method: &str, stall_write: bool, finish_close: bool) {
+    let inner = MemoryFs::empty();
+    let seed = S3Session::new(inner.clone());
+    let initiated = seed
+        .handle(request("POST", "/mountx/output?uploads", [], &[]))
+        .await;
+    let id = xml_field(&initiated.body, "UploadId");
+    let url = format!("/mountx/output?uploadId={id}");
+    let part_url = format!("{url}&partNumber=1");
+    let part = seed
+        .handle(request("PUT", &part_url, b"original", &[]))
+        .await;
+    let tag = header(&part, "etag").unwrap();
+    let doc = format!(
+        "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{tag}</ETag></Part></CompleteMultipartUpload>"
+    );
+    let operation = match method {
+        "PUT" => request(method, &part_url, b"replacement", &[]),
+        "POST" => request(method, &url, doc.as_bytes(), &[]),
+        _ => request(method, &url, [], &[]),
+    };
+    let probe = Arc::new(StagingProbe {
+        stall_write,
+        ..Default::default()
+    });
+    let mut signals = ProbeSignals::new();
+    signals.staging = Some(probe.clone());
+    let session = S3Session::new(ProbeFs {
+        inner: inner.clone(),
+        signals,
+    });
+    let mut pending = Box::pin(session.handle(operation));
+    expect_waiting(pending.as_mut()).await;
+    let mut expected = Vec::new();
+    if method == "PUT" {
+        expected.push("write");
+    }
+    if !stall_write {
+        expected.push("closing");
+    }
+    assert_eq!(*probe.events.lock().unwrap(), expected, "{method}");
+    drop(pending);
+    if finish_close {
+        probe.release_close.notify_one();
+    } else if method == "DELETE" {
+        // No second terminal owner while the first close can still finish.
+        assert_eq!(
+            seed.handle(request("DELETE", &url, [], &[])).await.status,
+            404
         );
-        let operation = match method {
-            "PUT" => request(method, &part_url, b"replacement", &[]),
-            "POST" => request(method, &url, doc.as_bytes(), &[]),
-            _ => request(method, &url, [], &[]),
-        };
-        let probe = Arc::new(StagingProbe {
-            stall_write,
-            ..Default::default()
-        });
-        let mut signals = ProbeSignals::new();
-        signals.staging = Some(probe.clone());
-        let session = S3Session::new(ProbeFs {
+    }
+    timeout(Duration::from_secs(10), probe.unlink_attempted.notified())
+        .await
+        .expect("staging unlink");
+    if stall_write {
+        expected.push("closing");
+    }
+    if finish_close {
+        expected.push("closed");
+    }
+    expected.extend(["dropped", "unlink"]);
+    assert_eq!(*probe.events.lock().unwrap(), expected, "{method}");
+    let directory = format!("/.mountx-multipart/{id}");
+    assert_eq!(
+        inner
+            .read_file(&format!("{directory}/part-1"))
+            .await
+            .unwrap(),
+        b"original"
+    );
+    assert!(inner.stat("/output").await.is_err());
+    assert_eq!(
+        seed.handle(request("POST", &url, doc.as_bytes(), &[]))
+            .await
+            .status,
+        200
+    );
+    assert_eq!(inner.read_file("/output").await.unwrap(), b"original");
+}
+
+fn stalled_staging_session(inner: &MemoryFs, probe: &Arc<StagingProbe>) -> S3Session {
+    let mut signals = ProbeSignals::new();
+    signals.staging = Some(probe.clone());
+    S3Session::new_with_options(
+        ProbeFs {
             inner: inner.clone(),
             signals,
-        });
-        let mut pending = Box::pin(session.handle(operation));
+        },
+        S3SessionOptions {
+            multipart_staging_max_bytes: 64,
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn repeated_stalled_closes_release_quota_without_a_rescan() {
+    let inner = MemoryFs::empty();
+    inner.write_file("/object", b"old").await.unwrap();
+    let probe = Arc::new(StagingProbe::default());
+    let session = stalled_staging_session(&inner, &probe);
+    let head = || S3RequestHead::new("PUT", "/mountx/object").with_header("content-length", "64");
+    // Pin the quota group. A new scan on each retry would hide a lost charge.
+    let (sender, body) = controlled_body();
+    let mut waiting = Box::pin(session.handle_request_stream(head(), body));
+    expect_waiting(waiting.as_mut()).await;
+
+    // The manifest and three private objects overlap in one quota group.
+    let mut creating = Box::pin(session.handle(request("POST", "/mountx/object?uploads", [], &[])));
+    expect_waiting(creating.as_mut()).await;
+    drop(creating);
+    for _ in 0..3 {
+        let mut pending = Box::pin(session.handle_request_stream(
+            S3RequestHead::new("PUT", "/mountx/object").with_header("content-length", "8"),
+            Box::pin(ReadyBody {
+                body: Some(vec![1; 8]),
+            }),
+        ));
         expect_waiting(pending.as_mut()).await;
-        let mut expected = Vec::new();
-        if method == "PUT" {
-            expected.push("write");
-        }
-        if !stall_write {
-            expected.push("closing");
-        }
-        assert_eq!(*probe.events.lock().unwrap(), expected, "{method}");
         drop(pending);
-        probe.release_close.notify_one();
-        timeout(Duration::from_secs(2), probe.unlinked.notified())
-            .await
-            .expect("staging unlink");
-        if stall_write {
-            expected.push("closing");
-        }
-        expected.extend(["closed", "unlink"]);
-        assert_eq!(*probe.events.lock().unwrap(), expected, "{method}");
-        let directory = format!("/.mountx-multipart/{id}");
-        assert_eq!(
-            inner
-                .read_file(&format!("{directory}/part-1"))
-                .await
-                .unwrap(),
-            b"original"
-        );
-        assert!(inner.stat("/output").await.is_err());
-        assert_eq!(
-            seed.handle(request("POST", &url, doc.as_bytes(), &[]))
-                .await
-                .status,
-            200
-        );
-        assert_eq!(inner.read_file("/output").await.unwrap(), b"original");
     }
+    assert_eq!(
+        *probe.events.lock().unwrap(),
+        ["write", "closing"].repeat(4)
+    );
+    // The reservations still count until removal is confirmed.
+    let blocked = timeout(
+        Duration::from_secs(1),
+        session.handle(request("POST", "/mountx/other?uploads", [], &[])),
+    )
+    .await
+    .expect("quota admission waited for a cancelled close");
+    assert_eq!(blocked.status, 503);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let next = probe.unlink_attempted.notified();
+            let unlinks = probe
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&event| event == "unlink")
+                .count();
+            if unlinks == 4 {
+                break;
+            }
+            next.await;
+        }
+    })
+    .await
+    .expect("cancelled staging close kept its quota");
+    assert!(
+        inner
+            .readdir("/.mountx-multipart")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !inner
+            .readdir("/")
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name.starts_with(".mountx-put-"))
+    );
+    assert_eq!(inner.read_file("/object").await.unwrap(), b"old");
+
+    // The original waiter can use the whole budget. It still waits for
+    // its own close before publishing.
+    sender.try_send(vec![2; 64]).unwrap();
+    drop(sender);
+    expect_waiting(waiting.as_mut()).await;
+    assert_eq!(inner.read_file("/object").await.unwrap(), b"old");
+    probe.release_close.notify_one();
+    assert_eq!(waiting.await.status, 200);
+    assert_eq!(inner.read_file("/object").await.unwrap(), vec![2; 64]);
+}
+
+#[tokio::test]
+async fn cancelled_manifest_and_download_reads_do_not_restart_stalled_close() {
+    let inner = MemoryFs::empty();
+    inner.write_file("/object", b"data").await.unwrap();
+    let seed = S3Session::new(inner.clone());
+    let initiated = seed
+        .handle(request("POST", "/mountx/object?uploads", [], &[]))
+        .await;
+    let url = format!(
+        "/mountx/object?uploadId={}",
+        xml_field(&initiated.body, "UploadId")
+    );
+    let verify = async |download: bool| {
+        let probe = Arc::new(StagingProbe {
+            stall_read_close: true,
+            ..Default::default()
+        });
+        let session = stalled_staging_session(&inner, &probe);
+        if download {
+            let response = session
+                .handle_request_stream(
+                    S3RequestHead::new("GET", "/mountx/object"),
+                    Box::pin(ReadyBody { body: None }),
+                )
+                .await;
+            assert_eq!(response.status, 200);
+            timeout(Duration::from_secs(2), probe.close_started.notified())
+                .await
+                .expect("download close");
+            drop(response);
+        } else {
+            let mut abort = Box::pin(session.handle(request("DELETE", &url, [], &[])));
+            expect_waiting(abort.as_mut()).await;
+            assert_eq!(*probe.events.lock().unwrap(), ["closing"]);
+            drop(abort);
+        }
+        timeout(Duration::from_secs(10), probe.handle_dropped.notified())
+            .await
+            .expect("cancelled read retained a handle");
+        assert_eq!(*probe.events.lock().unwrap(), ["closing", "dropped"]);
+    };
+    tokio::join!(verify(false), verify(true));
+    assert_eq!(
+        seed.handle(request("DELETE", &url, [], &[])).await.status,
+        204
+    );
+}
+
+#[tokio::test]
+async fn cancelled_multipart_creation_refunds_quota_before_any_write() {
+    let inner = MemoryFs::empty();
+    let probe = Arc::new(StagingProbe {
+        stall_mkdir: true,
+        ..Default::default()
+    });
+    let session = stalled_staging_session(&inner, &probe);
+    let (sender, body) = controlled_body();
+    let mut waiting = Box::pin(session.handle_request_stream(
+        S3RequestHead::new("PUT", "/mountx/retry").with_header("content-length", "64"),
+        body,
+    ));
+    expect_waiting(waiting.as_mut()).await;
+    for _ in 0..3 {
+        let mut creating =
+            Box::pin(session.handle(request("POST", "/mountx/object?uploads", [], &[])));
+        expect_waiting(creating.as_mut()).await;
+        drop(creating);
+    }
+    assert_eq!(*probe.events.lock().unwrap(), ["mkdir"; 3]);
+    sender.try_send(vec![3; 64]).unwrap();
+    drop(sender);
+    probe.release_close.notify_one();
+    assert_eq!(waiting.await.status, 200);
+}
+
+#[test]
+fn incomplete_upload_cleanup_works_without_tokio_timers() {
+    // Embedders can drive an in-process session without enabling time.
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let inner = MemoryFs::empty();
+            let probe = Arc::new(StagingProbe::default());
+            let session = stalled_staging_session(&inner, &probe);
+            let mut incomplete = Box::pin(session.handle_request_stream(
+                S3RequestHead::new("PUT", "/mountx/partial").with_header("content-length", "4"),
+                Box::pin(ReadyBody {
+                    body: Some(vec![1; 3]),
+                }),
+            ));
+            expect_waiting(incomplete.as_mut()).await;
+            assert_eq!(*probe.events.lock().unwrap(), ["write", "closing"]);
+            probe.release_close.notify_one();
+            assert_eq!(incomplete.await.status, 400);
+            assert_eq!(
+                *probe.events.lock().unwrap(),
+                ["write", "closing", "closed", "dropped", "unlink"]
+            );
+            assert!(inner.readdir("/").await.unwrap().is_empty());
+        });
+}
+
+#[tokio::test]
+async fn failed_upload_bounds_stalled_close_but_keeps_quota_on_unlink_error() {
+    tokio::join!(
+        check_failed_upload_cleanup(false),
+        check_failed_upload_cleanup(true)
+    );
+}
+
+async fn check_failed_upload_cleanup(fail_unlink: bool) {
+    let inner = MemoryFs::empty();
+    let probe = Arc::new(StagingProbe {
+        fail_unlink,
+        ..Default::default()
+    });
+    let session = stalled_staging_session(&inner, &probe);
+    let (sender, body) = controlled_body();
+    let mut waiting = Box::pin(session.handle_request_stream(
+        S3RequestHead::new("PUT", "/mountx/retry").with_header("content-length", "64"),
+        body,
+    ));
+    expect_waiting(waiting.as_mut()).await;
+    let incomplete = session.handle_request_stream(
+        S3RequestHead::new("PUT", "/mountx/partial").with_header("content-length", "65"),
+        Box::pin(ReadyBody {
+            body: Some(vec![0; 64]),
+        }),
+    );
+    let response = timeout(Duration::from_secs(10), incomplete)
+        .await
+        .expect("short upload stuck in close");
+    assert_eq!(response.status, 400);
+    assert_eq!(
+        *probe.events.lock().unwrap(),
+        ["write", "closing", "dropped", "unlink"]
+    );
+    assert!(inner.stat("/partial").await.is_err());
+    sender.try_send(vec![3; 64]).unwrap();
+    drop(sender);
+    probe.release_close.notify_one();
+    assert_eq!(waiting.await.status, if fail_unlink { 503 } else { 200 });
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_core::Stream;
@@ -49,6 +49,9 @@ const DEFAULT_READ_CHUNK: usize = 128 * 1024;
 const DEFAULT_MAX_BODY: usize = 512 * 1024 * 1024;
 const DEFAULT_MULTIPART_STAGING_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
 const DEFAULT_MULTIPART_STAGING_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+// Only abandoned work gets this deadline. A valid slow upload
+// still waits for its provider's close before it can publish.
+const ABANDONED_CLOSE_GRACE: Duration = Duration::from_secs(5);
 const MANIFEST_NAME: &str = "upload.json";
 // The marker is created with exclusive-open so Complete and Abort have one
 // filesystem-visible terminal winner even when different session instances
@@ -98,6 +101,20 @@ struct StreamWriteRequest<'a> {
 type StagingSlots = TurnCell<HashMap<usize, Arc<TurnLock<Weak<AtomicU64>>>>>;
 const WRITE_SHARDS: usize = 64;
 
+// There may be awaits between admission and opening a staging file
+// (mkdir, a marker check, or reserving a completion inode). No payload
+// can exist yet. Cancellation here must refund even if another request
+// keeps the shared counter alive indefinitely.
+struct PendingStagingQuota(Option<StagingQuota>);
+
+impl Drop for PendingStagingQuota {
+    fn drop(&mut self) {
+        if let Some(quota) = self.0.take() {
+            quota.release();
+        }
+    }
+}
+
 struct StagingQuota {
     limit: u64,
     used: Arc<AtomicU64>,
@@ -128,10 +145,10 @@ impl StagingQuota {
         )
     }
 
-    // Only after publication to a public key or confirmed cleanup. A
-    // completed part still occupies staging space. Leaving its charge
-    // in the counter is conservative until the last upload leaves and
-    // the next group measures actual storage again.
+    // After attachment, only publication to a public key or confirmed
+    // cleanup frees space. A completed part still occupies staging space.
+    // Keep that charge until the last upload leaves and the next group
+    // measures actual storage again.
     fn release(self) {
         self.used.fetch_sub(self.charged, Ordering::AcqRel);
     }
@@ -218,7 +235,51 @@ struct ConditionalPutLockGuard {
     _registration: ConditionalPutLockRegistration,
 }
 
-type StagingClose = Pin<Box<dyn Future<Output = mount_rs_core::Result<()>> + Send>>;
+type FileClose = Pin<Box<dyn Future<Output = mount_rs_core::Result<()>> + Send>>;
+
+fn owned_close(handle: Arc<dyn mount_rs_core::FileHandle>) -> FileClose {
+    Box::pin(async move { handle.close().await })
+}
+
+// An embedded session need not have a Tokio timer. Only acquire a clock
+// when the provider actually blocks, and poll the close on its own executor.
+async fn finish_abandoned_close(close: impl Future<Output = mount_rs_core::Result<()>>) {
+    tokio::select! {
+        biased;
+        _ = close => {},
+        () = abandoned_close_deadline() => {},
+    }
+}
+
+async fn abandoned_close_deadline() {
+    // Share a single timer driver across all stalled operations. Enter it
+    // only to construct the timer, never to run a provider or its cleanup.
+    static TIMER: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    let Some(timer) = TIMER.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("s3-close-timer")
+            .enable_time()
+            .build()
+            .ok()
+    }) else {
+        // If a clock cannot be started, still attempt removal.
+        return;
+    };
+    let deadline = {
+        let _entered = timer.enter();
+        tokio::time::sleep(ABANDONED_CLOSE_GRACE)
+    };
+    deadline.await;
+}
+
+#[derive(Clone)]
+enum StagingTarget {
+    File(String),
+    // The caller has not received an upload ID yet. The entire newly
+    // created directory, including its manifest, belongs to this request.
+    NewUpload(String),
+}
 
 /// Remove a private staging path if the owning request is cancelled before it
 /// reaches its normal async cleanup. `Drop` cannot await, so cancellation
@@ -226,18 +287,22 @@ type StagingClose = Pin<Box<dyn Future<Output = mount_rs_core::Result<()>> + Sen
 /// path or a driver that has already removed it.
 struct StagedPathCleanup {
     driver: Arc<dyn FsDriver>,
-    path: String,
+    target: StagingTarget,
     armed: bool,
     handle: Option<Arc<dyn mount_rs_core::FileHandle>>,
-    closing: Option<StagingClose>,
+    closing: Option<FileClose>,
     quota: Option<StagingQuota>,
 }
 
 impl StagedPathCleanup {
     fn new(driver: Arc<dyn FsDriver>, path: impl Into<String>) -> Self {
+        Self::for_target(driver, StagingTarget::File(path.into()))
+    }
+
+    fn for_target(driver: Arc<dyn FsDriver>, target: StagingTarget) -> Self {
         Self {
             driver,
-            path: path.into(),
+            target,
             armed: true,
             handle: None,
             closing: None,
@@ -245,17 +310,21 @@ impl StagedPathCleanup {
         }
     }
 
-    fn charged(mut self, quota: StagingQuota) -> Self {
-        self.quota = Some(quota);
+    fn charged(mut self, mut pending: PendingStagingQuota) -> Self {
+        self.quota = pending.0.take();
         self
     }
 
     // A provider may consume the handle before its final await. Transfer
     // the same close future to cleanup on cancellation, never start it twice.
-    async fn close_handle(&mut self) -> mount_rs_core::Result<()> {
+    fn start_close(&mut self) {
         if let Some(handle) = self.handle.take() {
-            self.closing = Some(Box::pin(async move { handle.close().await }));
+            self.closing = Some(owned_close(handle));
         }
+    }
+
+    async fn close_handle(&mut self) -> mount_rs_core::Result<()> {
+        self.start_close();
         let Some(closing) = &mut self.closing else {
             return Ok(());
         };
@@ -264,10 +333,37 @@ impl StagedPathCleanup {
         result
     }
 
-    async fn remove(driver: &dyn FsDriver, path: &str, quota: &mut Option<StagingQuota>) {
-        let removed = match driver.unlink(path).await {
-            Ok(()) => true,
-            Err(error) => error.code == mount_rs_core::ErrorCode::Enoent,
+    async fn write_bytes(&mut self, path: &str, flags: &str, bytes: &[u8]) -> S3Result<()> {
+        let handle = self
+            .driver
+            .open(path, flags, 0o666)
+            .await
+            .map_err(S3Failure::Fs)?;
+        let handle = self.handle.insert(handle);
+        let mut position = 0;
+        write_stream_chunk(handle, &mut position, bytes).await?;
+        self.close_handle().await.map_err(S3Failure::Fs)
+    }
+
+    async fn remove(
+        driver: &Arc<dyn FsDriver>,
+        target: &StagingTarget,
+        closing: &mut Option<FileClose>,
+        quota: &mut Option<StagingQuota>,
+    ) {
+        if let Some(close) = closing.as_mut() {
+            // The cancelled request may own the only finalization marker
+            // or the whole byte budget. Don't let a stuck provider keep
+            // either forever. Drop the close (and its handle) before unlink.
+            finish_abandoned_close(close).await;
+            *closing = None;
+        }
+        let removed = match target {
+            StagingTarget::File(path) => match driver.unlink(path).await {
+                Ok(()) => true,
+                Err(error) => error.code == mount_rs_core::ErrorCode::Enoent,
+            },
+            StagingTarget::NewUpload(directory) => remove_tree(driver, directory).await.is_ok(),
         };
         if removed && let Some(allocation) = quota.take() {
             allocation.release();
@@ -276,8 +372,14 @@ impl StagedPathCleanup {
 
     async fn cleanup_now(&mut self) {
         if self.armed {
-            let _ = self.close_handle().await;
-            Self::remove(self.driver.as_ref(), &self.path, &mut self.quota).await;
+            self.start_close();
+            Self::remove(
+                &self.driver,
+                &self.target,
+                &mut self.closing,
+                &mut self.quota,
+            )
+            .await;
             self.armed = false;
         }
     }
@@ -302,18 +404,13 @@ impl Drop for StagedPathCleanup {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.start_close();
         let driver = Arc::clone(&self.driver);
-        let path = self.path.clone();
+        let target = self.target.clone();
         let mut quota = self.quota.take();
-        let handle = self.handle.take();
-        let closing = self.closing.take();
+        let mut closing = self.closing.take();
         runtime.spawn(async move {
-            if let Some(closing) = closing {
-                let _ = closing.await;
-            } else if let Some(handle) = handle {
-                let _ = handle.close().await;
-            }
-            Self::remove(driver.as_ref(), &path, &mut quota).await;
+            Self::remove(&driver, &target, &mut closing, &mut quota).await;
         });
     }
 }
@@ -1194,7 +1291,7 @@ impl S3Session {
         &self,
         driver: &Arc<dyn FsDriver>,
         length: u64,
-    ) -> S3Result<StagingQuota> {
+    ) -> S3Result<PendingStagingQuota> {
         let id = Arc::as_ptr(driver).cast::<()>() as usize;
         let index = self.conditional_put_locks.hash.hash_one(id) as usize % self.staging.len();
         let slot = Arc::clone(self.staging[index].lock_recovered().entry(id).or_default());
@@ -1212,7 +1309,7 @@ impl S3Session {
             charged: 0,
         };
         quota.reserve(length)?;
-        Ok(quota)
+        Ok(PendingStagingQuota(Some(quota)))
     }
 
     async fn list_buckets(&self) -> S3Result<S3Response> {
@@ -1668,7 +1765,7 @@ impl S3Session {
                 .map_err(S3Failure::Fs)?;
             cleanup.handle = Some(destination_handle.clone());
             let mut destination_position = 0_u64;
-            let copy_result = copy_file_between_drivers(
+            copy_file_between_drivers(
                 &source_driver,
                 &source.path,
                 &destination_handle,
@@ -1677,9 +1774,8 @@ impl S3Session {
                 self.options.read_chunk_bytes,
                 &mut destination_position,
             )
-            .await;
-            let close_result = cleanup.close_handle().await.map_err(S3Failure::Fs);
-            copy_result.and(close_result)?;
+            .await?;
+            cleanup.close_handle().await.map_err(S3Failure::Fs)?;
             apply_mtime(&destination_driver, &staging_path, mtime).await?;
             let guard = self.publication(&destination_driver, destination).await;
             destination_driver
@@ -1820,7 +1916,7 @@ impl S3Session {
         };
         let bytes = serde_json::to_vec(&manifest)
             .map_err(|error| S3Failure::Internal(error.to_string()))?;
-        let _quota = self.staging_quota(&driver, bytes.len() as u64).await?;
+        let quota = self.staging_quota(&driver, bytes.len() as u64).await?;
         let upload_id = new_upload_id();
         let directory = upload_directory(&upload_id);
         driver
@@ -1833,18 +1929,20 @@ impl S3Session {
             )
             .await
             .map_err(S3Failure::Fs)?;
-        if let Err(error) = write_bytes(
-            &driver,
-            &format!("{directory}/{MANIFEST_NAME}"),
-            &bytes,
-            false,
-        )
-        .await
-        {
-            let _ = remove_tree(&driver, &directory).await;
+        let manifest_path = format!("{directory}/{MANIFEST_NAME}");
+        let mut cleanup =
+            StagedPathCleanup::for_target(Arc::clone(&driver), StagingTarget::NewUpload(directory))
+                .charged(quota);
+        let result = async {
+            cleanup.write_bytes(&manifest_path, "w", &bytes).await?;
+            durability_barrier(&driver).await
+        }
+        .await;
+        if let Err(error) = result {
+            cleanup.cleanup_now().await;
             return Err(error);
         }
-        durability_barrier(&driver).await?;
+        cleanup.disarm();
         Ok(xml_response(
             200,
             initiate_multipart_xml(&target.bucket, &target.key, &upload_id),
@@ -1889,15 +1987,7 @@ impl S3Session {
         let mut cleanup =
             StagedPathCleanup::new(Arc::clone(&driver), staging_path.clone()).charged(quota);
         let result: S3Result<()> = async {
-            let handle = driver
-                .open(&staging_path, "wx", 0o666)
-                .await
-                .map_err(S3Failure::Fs)?;
-            cleanup.handle = Some(Arc::clone(&handle));
-            let mut position = 0;
-            let write = write_stream_chunk(&handle, &mut position, &body).await;
-            let close = cleanup.close_handle().await.map_err(S3Failure::Fs);
-            write.and(close)?;
+            cleanup.write_bytes(&staging_path, "wx", &body).await?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
             driver
                 .rename(&staging_path, &path)
@@ -2085,27 +2175,25 @@ impl S3Session {
                     .map_err(S3Failure::Fs)?;
                 staging_cleanup.handle = Some(destination.clone());
                 let mut position = 0_u64;
-                let copy_result: S3Result<()> = async {
-                    // A replacement can already be past its marker check.
-                    // Verify the opened inode against the requested ETag,
-                    // even if the new part has exactly the same size.
-                    for part in &parts {
-                        copy_file_between_drivers(
-                            &driver,
-                            &part.path,
-                            &destination,
-                            part.size,
-                            &part.etag,
-                            self.options.read_chunk_bytes,
-                            &mut position,
-                        )
-                        .await?;
-                    }
-                    Ok(())
+                // A replacement can already be past its marker check.
+                // Verify the opened inode against the requested ETag,
+                // even if the new part has exactly the same size.
+                for part in &parts {
+                    copy_file_between_drivers(
+                        &driver,
+                        &part.path,
+                        &destination,
+                        part.size,
+                        &part.etag,
+                        self.options.read_chunk_bytes,
+                        &mut position,
+                    )
+                    .await?;
                 }
-                .await;
-                let close_result = staging_cleanup.close_handle().await.map_err(S3Failure::Fs);
-                copy_result.and(close_result)?;
+                staging_cleanup
+                    .close_handle()
+                    .await
+                    .map_err(S3Failure::Fs)?;
                 if let Some(mtime) = manifest.mtime_ms {
                     apply_mtime(&driver, &staging_path, mtime).await?;
                 }
@@ -2782,6 +2870,7 @@ async fn copy_file_between_drivers(
     destination_position: &mut u64,
 ) -> S3Result<()> {
     let (source, stats) = ReadFile::open(source_driver, source_path).await?;
+    let source_handle = source.handle();
     let mut source_position = 0_u64;
     let copy_result: S3Result<()> = async {
         // The key can change between checking the copy source and
@@ -2793,8 +2882,7 @@ async fn copy_file_between_drivers(
         let mut buffer = vec![0_u8; size.min(chunk_bytes.max(1) as u64) as usize];
         while source_position < size {
             let requested = (size - source_position).min(buffer.len() as u64) as usize;
-            let count = source
-                .handle()
+            let count = source_handle
                 .read(&mut buffer[..requested], Some(source_position))
                 .await
                 .map_err(S3Failure::Fs)?;
@@ -2988,8 +3076,9 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
         Ok(())
     }
     .await;
-    let close_result = cleanup.close_handle().await.map_err(S3Failure::Fs);
-    operation.and(close_result).map(|()| position)
+    operation?;
+    cleanup.close_handle().await.map_err(S3Failure::Fs)?;
+    Ok(position)
 }
 
 async fn consume_stream_body(
@@ -3060,13 +3149,19 @@ async fn consume_stream_body(
 
 /// Keep the open handle owned across awaits, including cancellation while
 /// preparing headers, reading into memory, or waiting for a body consumer.
-struct ReadFile(Option<Arc<dyn mount_rs_core::FileHandle>>);
+struct ReadFile {
+    handle: Option<Arc<dyn mount_rs_core::FileHandle>>,
+    closing: Option<FileClose>,
+}
 
 impl ReadFile {
     async fn open(driver: &Arc<dyn FsDriver>, path: &str) -> S3Result<(Self, Stats)> {
         let handle = driver.open(path, "r", 0).await.map_err(S3Failure::Fs)?;
-        let file = Self(Some(handle));
-        match file.download_stats().await {
+        let file = Self {
+            handle: Some(handle),
+            closing: None,
+        };
+        match Self::download_stats(file.handle()).await {
             Ok(stats) => Ok((file, stats)),
             Err(error) => {
                 let _ = file.close().await;
@@ -3076,28 +3171,25 @@ impl ReadFile {
     }
 
     fn handle(&self) -> &dyn mount_rs_core::FileHandle {
-        self.0.as_deref().expect("open download")
+        self.handle.as_deref().expect("open download")
     }
 
-    async fn download_stats(&self) -> S3Result<Stats> {
-        match self
-            .handle()
-            .pin_read_version()
-            .await
-            .map_err(S3Failure::Fs)?
-        {
+    async fn download_stats(handle: &dyn mount_rs_core::FileHandle) -> S3Result<Stats> {
+        match handle.pin_read_version().await.map_err(S3Failure::Fs)? {
             Some(stats) => Ok(stats),
-            None => self.handle().stat().await.map_err(S3Failure::Fs),
+            None => handle.stat().await.map_err(S3Failure::Fs),
         }
     }
 
     async fn close(mut self) -> S3Result<()> {
-        let result = self.handle().close().await;
-        self.0 = None;
+        let handle = self.handle.take().expect("open download");
+        let result = self.closing.insert(owned_close(handle)).await;
+        self.closing = None;
         result.map_err(S3Failure::Fs)
     }
 
     async fn read_range(self, range: ByteRange, chunk_bytes: usize) -> S3Result<Vec<u8>> {
+        let handle = self.handle();
         let read_result = async {
             let expected = usize::try_from(range.end - range.start + 1)
                 .map_err(|_| S3Failure::s3("InternalError"))?;
@@ -3109,8 +3201,7 @@ impl ReadFile {
             while filled < expected {
                 let wanted = (expected - filled).min(chunk_bytes.max(1));
                 output.resize(filled + wanted, 0);
-                let count = self
-                    .handle()
+                let count = handle
                     .read(&mut output[filled..], Some(range.start + filled as u64))
                     .await
                     .map_err(S3Failure::Fs)?;
@@ -3131,11 +3222,15 @@ impl ReadFile {
 
 impl Drop for ReadFile {
     fn drop(&mut self) {
-        if let (Some(handle), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current())
+        // Manifest reads and part copies can be cancelled during close too.
+        // Continue the original future once, without retaining a stuck task.
+        if let Some(close) = self
+            .closing
+            .take()
+            .or_else(|| self.handle.take().map(owned_close))
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(async move {
-                let _ = handle.close().await;
-            });
+            runtime.spawn(finish_abandoned_close(close));
         }
     }
 }
@@ -3203,7 +3298,10 @@ fn stream_file(file: ReadFile, range: ByteRange, chunk_bytes: usize) -> S3Respon
                 break;
             }
         }
-        let _ = file.close().await;
+        tokio::select! {
+            _ = sender.closed() => {},
+            _ = file.close() => {},
+        }
     });
     Box::pin(FileBodyStream { receiver })
 }
