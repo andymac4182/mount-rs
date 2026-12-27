@@ -15,6 +15,12 @@ use tokio::{
 pub struct PeerId(pub String);
 #[async_trait]
 pub trait Discovery: Send + Sync {
+    /// An optional read path for providers with immutable membership.
+    /// Dynamic discovery continues to use locate for every block.
+    #[doc(hidden)]
+    fn read_source(self: Arc<Self>) -> Option<ReadSource> {
+        None
+    }
     fn advertisement_refresh_interval(&self) -> Option<Duration> {
         None
     }
@@ -150,9 +156,7 @@ impl FixedDiscovery {
         peers
     }
 
-    /// The same ordering as sorting by digest and taking two, followed
-    /// by the other peers in their original (sorted) order.
-    fn ordered(&self, scope_hash: &[u8], id: &BlockId) -> impl Iterator<Item = &PeerId> {
+    fn preferred(&self, scope_hash: &[u8], id: &BlockId) -> [Option<&PeerId>; 2] {
         // Match digest's length prefixes. Comparing the raw bytes gives
         // the same order as lowercase hex. Peer IDs are sorted and unique,
         // so tie-breaking by peer ID preserves the original index order.
@@ -161,12 +165,18 @@ impl FixedDiscovery {
             prefix.update((part.len() as u64).to_be_bytes());
             prefix.update(part);
         }
-        let owners = mesh_cache_distributed::read::preferred_pair(&self.peers, |peer| {
+        mesh_cache_distributed::read::preferred_pair(&self.peers, |peer| {
             let mut hash = prefix.clone();
             hash.update((peer.0.len() as u64).to_be_bytes());
             hash.update(peer.0.as_bytes());
             <[u8; 32]>::from(hash.finalize())
-        });
+        })
+    }
+
+    /// The same ordering as sorting by digest and taking two, followed
+    /// by the other peers in their original (sorted) order.
+    fn ordered(&self, scope_hash: &[u8], id: &BlockId) -> impl Iterator<Item = &PeerId> {
+        let owners = self.preferred(scope_hash, id);
         // Both owners borrow this slice. Compare addresses to skip them
         // in the remaining sorted tail without re-reading peer names.
         owners
@@ -182,12 +192,12 @@ impl FixedDiscovery {
 }
 #[async_trait]
 impl Discovery for FixedDiscovery {
+    fn read_source(self: Arc<Self>) -> Option<ReadSource> {
+        self.can_share_table()
+            .then(|| ReadSource(Source::Fixed(self)))
+    }
     async fn locate(&self, scope: &CacheScope, id: &BlockId) -> Result<Vec<PeerId>> {
-        let limit = match self.mode {
-            DiscoveryMode::Deterministic => self.max_queries.min(2),
-            _ => self.max_queries,
-        };
-        Ok(self.candidates(scope, id, limit))
+        Ok(self.candidates(scope, id, self.query_limit()))
     }
     fn placement(&self, scope: &CacheScope, id: &BlockId) -> Vec<PeerId> {
         self.candidates(scope, id, 2)
@@ -280,6 +290,8 @@ enum Request {
     // their complete frames and keeps one response per caller.
     Direct(Prepared),
     Lookup(Box<LookupPair>),
+    // Same query and deadline. Return a mask over this owner's stable table.
+    Indexed(Box<LookupPair>),
     Placement {
         key: Box<HintKey>,
         peer_index: usize,
@@ -333,12 +345,22 @@ impl Directory {
     }
 
     fn lookup_pair(scope: &CacheScope, id: &BlockId) -> (Box<LookupPair>, [u8; 64]) {
-        // Render outside the connection owner, in parallel across callers.
-        // Ranking after a miss uses the same scope prefix.
+        let (pair, _) = Self::lookup_key(scope, id);
+        let hash = pair[0];
+        (pair, hash)
+    }
+
+    #[inline]
+    fn lookup_key(scope: &CacheScope, id: &BlockId) -> (Box<LookupPair>, [u8; 32]) {
+        // Render before queueing. The lazy ranking cursor retains only the
+        // raw scope digest and reuses it even if the first holder misses.
         let (scope, block) = hint_key(scope, id);
-        let hash = crate::local::hex_key_bytes(&scope.into());
+        let hash = scope.into();
         (
-            Box::new([hash, crate::local::hex_key_bytes(&block.into())]),
+            Box::new([
+                crate::local::hex_key_bytes(&hash),
+                crate::local::hex_key_bytes(&block.into()),
+            ]),
             hash,
         )
     }
@@ -484,9 +506,7 @@ async fn lookup_pipeline(
     while !reads.is_empty() {
         while sent < reads.len() {
             let job = &reads[sent];
-            let Request::Lookup(pair) = &job.request else {
-                unreachable!("only directory lookups can share a pipeline")
-            };
+            let pair = lookup_pair_for(job);
             // No later lookup can reuse the outgoing frame until this one
             // finishes. Reading an earlier reply has separate scratch space.
             let frame = if offset == 0 {
@@ -523,10 +543,11 @@ async fn lookup_pipeline(
         let Some(job) = reads.front() else { break };
         debug_assert!(sent > 0);
         let deadline = job.deadline;
+        let indexed = matches!(job.request, Request::Indexed(_));
         let result = tokio::select! {
             biased;
             _ = abandoned(reads) => return None,
-            result = timeout_at(deadline, directory_reply(&mut stream, config.max_reply_bytes, directory)) => result,
+            result = timeout_at(deadline, read_holders(&mut stream, config.max_reply_bytes, directory, indexed)) => result,
         };
         let job = reads.pop_front().unwrap();
         sent -= 1;
@@ -600,10 +621,10 @@ impl Directory {
 }
 
 fn lookup_pair_for(job: &Exchange) -> &LookupPair {
-    let Request::Lookup(pair) = &job.request else {
-        unreachable!("adjacent lookups")
-    };
-    pair
+    match &job.request {
+        Request::Lookup(pair) | Request::Indexed(pair) => pair,
+        _ => unreachable!("adjacent lookups"),
+    }
 }
 
 // The complete command is on the wire and this lookup cannot be replayed.
@@ -754,6 +775,10 @@ async fn lookup_window(
                 return None;
             };
             if !job.reply.is_closed() && Instant::now() < deadline {
+                if matches!(job.request, Request::Indexed(_)) {
+                    let _ = job.reply.send(Ok(Reply::Indexed(live & held)));
+                    continue;
+                }
                 let limit = directory.fallback.max_queries.min(peer_count);
                 let mut found = Vec::with_capacity(limit);
                 let mut available = live & held;
@@ -857,7 +882,8 @@ async fn own_connection(
             if first.reply.is_closed() || first.deadline <= Instant::now() {
                 continue;
             }
-            let may_pipeline = window > 1 && matches!(first.request, Request::Lookup(_));
+            let may_pipeline =
+                window > 1 && matches!(first.request, Request::Lookup(_) | Request::Indexed(_));
             if may_pipeline && kept.is_none() {
                 // Dial on the first caller's deadline before draining the queue.
                 // A failed dial affects only that caller. A successful one can
@@ -884,7 +910,7 @@ async fn own_connection(
                 pending.push_back(first);
                 for _ in 1..window {
                     let Ok(next) = jobs.try_recv() else { break };
-                    if !matches!(next.request, Request::Lookup(_)) {
+                    if !matches!(next.request, Request::Lookup(_) | Request::Indexed(_)) {
                         barrier = Some(next);
                         break;
                     }
@@ -1029,7 +1055,7 @@ async fn exchange(
             send(&mut stream, args, hint_bytes).await?;
             reply(&mut stream, config.max_reply_bytes).await?
         }
-        Request::Lookup(pair) => {
+        Request::Lookup(pair) | Request::Indexed(pair) => {
             let frame = directory.frame(&config.namespace, pair)?;
             // Building the first frame is synchronous. A very short deadline
             // can expire during that work before timeout_at next runs.
@@ -1038,7 +1064,13 @@ async fn exchange(
             }
             stream.write_all(frame).await.map_err(|_| WireError)?;
             stream.flush().await.map_err(|_| WireError)?;
-            directory_reply(&mut stream, config.max_reply_bytes, directory).await?
+            read_holders(
+                &mut stream,
+                config.max_reply_bytes,
+                directory,
+                matches!(request, Request::Indexed(_)),
+            )
+            .await?
         }
         Request::Hints { keys, peer_index } => {
             let peer = &directory.fallback.peers[*peer_index];
@@ -1122,6 +1154,10 @@ impl RedisDiscovery {
             owner: ArcSwapOption::empty(),
             direct_peer: ArcSwapOption::empty(),
         }))
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owner.load().is_some()
     }
     #[cfg(test)]
     fn key(&self, scope: &CacheScope, id: &BlockId, peer: &PeerId) -> String {
@@ -1225,8 +1261,128 @@ impl RedisDiscovery {
         Ok(())
     }
 }
+/// An optional stable source of candidates. It owns the immutable membership,
+/// never the result of a directory query.
+#[doc(hidden)]
+pub struct ReadSource(Source);
+
+enum Source {
+    Fixed(Arc<FixedDiscovery>),
+    Directory(Arc<RedisDiscovery>),
+}
+
+// Only a launched task owns a reference. Unused and local candidates need
+// neither a name copy nor a reference count increment.
+pub(crate) struct SharedPeer(Arc<FixedDiscovery>, usize);
+impl std::borrow::Borrow<PeerId> for SharedPeer {
+    fn borrow(&self) -> &PeerId {
+        &self.0.peers[self.1]
+    }
+}
+
+impl ReadSource {
+    // Once discovery includes both members, filtering out the local
+    // peer leaves the same sole remote for every possible holder order.
+    // A clipped list may contain only the local member, so never widen it.
+    pub(crate) fn only_remote(&self, local: &PeerId) -> Option<SharedPeer> {
+        let table = match &self.0 {
+            Source::Fixed(table) => table,
+            Source::Directory(redis) => &redis.fallback,
+        };
+        if table.peers.len() != 2 || table.query_limit() < 2 {
+            return None;
+        }
+        let local = table.peers.iter().position(|p| p == local)?;
+        Some(SharedPeer(table.clone(), 1 - local))
+    }
+
+    pub(crate) async fn for_read<'a>(
+        &'a self,
+        keys: impl Fn() -> (&'a CacheScope, &'a BlockId, &'a PeerId) + 'a,
+    ) -> impl Iterator<Item = SharedPeer> + 'a {
+        let (scope, id, _) = keys();
+        let (table, holders, limit, hash) = match &self.0 {
+            Source::Fixed(table) => (table, 0, table.query_limit(), LocalCache::scope_hash(scope)),
+            Source::Directory(redis) => {
+                let (pair, hash) = Directory::lookup_key(scope, id);
+                let deadline = Instant::now() + redis.config.deadline;
+                let holders = match redis.request(Request::Indexed(pair), deadline).await {
+                    Ok(Reply::Indexed(mask)) => mask,
+                    _ => 0,
+                };
+                (&redis.fallback, holders, redis.fallback.max_queries, hash)
+            }
+        };
+        table.select(keys, holders, limit, hash)
+    }
+}
+
+impl FixedDiscovery {
+    // A cancelled transport may keep this table until it next yields.
+    // Oversized spare capacity can survive deduplication and name truncation.
+    // Keep such tables on the ordinary path that copies launched peer names.
+    fn can_share_table(&self) -> bool {
+        (2..=64).contains(&self.peers.len())
+            && self.peers.capacity() <= 128
+            && self.peers.iter().all(|peer| peer.0.capacity() <= 1024)
+    }
+
+    fn query_limit(&self) -> usize {
+        match self.mode {
+            DiscoveryMode::Deterministic => self.max_queries.min(2),
+            _ => self.max_queries,
+        }
+    }
+
+    // Membership is sorted and unique. Visit the matching holders in order,
+    // then the two preferred peers, then the remaining sorted peers. Keep
+    // the discovery limit before filtering out the local peer, just as
+    // locate followed by unique does. Rank only when a fallback is needed.
+    fn select<'a>(
+        self: &'a Arc<Self>,
+        keys: impl Fn() -> (&'a CacheScope, &'a BlockId, &'a PeerId) + 'a,
+        mut holders: u64,
+        limit: usize,
+        hash: [u8; 32],
+    ) -> impl Iterator<Item = SharedPeer> + 'a {
+        let count = self.peers.len();
+        debug_assert!((2..=64).contains(&count));
+        let mut others = (u64::MAX >> (64 - count)) & !holders;
+        let mut priority = None;
+        (0..limit.min(count) as u8).filter_map(move |_| {
+            let (_, id, local) = keys();
+            let index = if holders != 0 {
+                let i = holders.trailing_zeros() as usize;
+                holders &= holders - 1;
+                i
+            } else {
+                let owners = priority.get_or_insert_with(|| {
+                    let hash = crate::local::hex_key_bytes(&hash);
+                    self.preferred(&hash, id).map(|peer| {
+                        let peer = peer.expect("at least two peers");
+                        self.peers.binary_search(peer).expect("preferred member") as u8
+                    })
+                });
+                let i = owners
+                    .iter()
+                    .copied()
+                    .find(|i| others & (1_u64 << *i) != 0)
+                    .map(usize::from)
+                    .unwrap_or_else(|| others.trailing_zeros() as usize);
+                others &= !(1_u64 << i);
+                i
+            };
+            (&self.peers[index] != local).then(|| SharedPeer(self.clone(), index))
+        })
+    }
+}
+
 #[async_trait]
 impl Discovery for RedisDiscovery {
+    fn read_source(self: Arc<Self>) -> Option<ReadSource> {
+        (matches!(self.mode, DiscoveryMode::Directory) && self.fallback.can_share_table())
+            .then(|| ReadSource(Source::Directory(self)))
+    }
     fn advertisement_refresh_interval(&self) -> Option<Duration> {
         Some(self.heartbeat_interval())
     }
@@ -1628,6 +1784,7 @@ enum Reply {
     Text(String),
     Nil,
     Holders(Vec<PeerId>),
+    Indexed(u64),
 }
 
 // Bound the read before scanning for a delimiter. The same buffered
@@ -1749,10 +1906,11 @@ fn array_count(bytes: &[u8]) -> WireResult<usize> {
         .map_err(|_| WireError)
 }
 
-async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
+async fn read_holders<S: AsyncBufRead + Unpin + ?Sized>(
     s: &mut S,
     mut remaining: usize,
     directory: &mut Directory,
+    indexed: bool,
 ) -> WireResult<Reply> {
     // Returning the scratch only on success drops it with the future if
     // this read is cancelled, times out or encounters malformed RESP.
@@ -1764,7 +1922,29 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
         return Err(WireError);
     }
     // The caller fills every vacant slot from this same fixed peer set.
-    let mut found = Vec::with_capacity(fallback.max_queries.min(fallback.peers.len()));
+    let total = fallback.peers.len();
+    if indexed && total > 64 {
+        return Err(WireError);
+    }
+    let limit = fallback.max_queries.min(total);
+    let mut answer = if indexed {
+        Reply::Indexed(0)
+    } else {
+        Reply::Holders(Vec::with_capacity(limit))
+    };
+    // Accumulate directly in the result. No closure borrows the output
+    // or directory across a pending read.
+    fn remember(answer: &mut Reply, peer: &PeerId, index: usize, limit: usize) {
+        match answer {
+            Reply::Indexed(mask) => *mask |= 1_u64 << index,
+            Reply::Holders(peers) => {
+                if peers.len() < limit {
+                    peers.push(peer.clone());
+                }
+            }
+            _ => unreachable!("directory response"),
+        }
+    }
     let mut peers = fallback.peers.as_slice();
     while !peers.is_empty() {
         if remaining == 0 {
@@ -1782,8 +1962,8 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
             && let Some((holder, after_holder)) = buffered_peer(tail, peer)
             && let Some((lease, after_pair)) = buffered_peer(after_holder, peer)
         {
-            if holder && lease && found.len() < fallback.max_queries {
-                found.push(peer.clone());
+            if holder && lease {
+                remember(&mut answer, peer, total - rest.len() - 1, limit);
             }
             tail = after_pair;
             peers = rest;
@@ -1800,16 +1980,18 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
         let expected = Some(peer.0.as_str());
         let holder = scalar(s, &mut remaining, &mut bytes, true).await? == expected;
         let lease = scalar(s, &mut remaining, &mut bytes, true).await? == expected;
-        if holder && lease && found.len() < fallback.max_queries {
-            found.push(peer.clone());
+        if holder && lease {
+            remember(&mut answer, peer, total - peers.len() - 1, limit);
         }
     }
     recycle_reply_bytes(directory, bytes);
-    Ok(Reply::Holders(found))
+    Ok(answer)
 }
 
 #[cfg(test)]
 mod tests {
+    mod indexed_reads;
+
     use super::*;
     use mesh_cache_distributed::read::unique;
     use std::collections::BTreeSet;
@@ -1836,6 +2018,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
+        s: &mut S,
+        remaining: usize,
+        directory: &mut Directory,
+    ) -> WireResult<Reply> {
+        read_holders(s, remaining, directory, false).await
     }
 
     async fn line<S: AsyncBufRead + Unpin + ?Sized>(

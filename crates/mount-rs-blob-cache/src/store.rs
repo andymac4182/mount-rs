@@ -148,6 +148,7 @@ impl maintenance::Handler for Placer {
 /// Bounded placement workers and miss budget shared by all server drives.
 pub struct DistributedRuntime {
     discovery: Arc<dyn Discovery>,
+    read_source: Option<ReadSource>,
     transport: Arc<dyn PeerTransport>,
     local: PeerId,
     config: DistributedConfig,
@@ -200,8 +201,10 @@ impl DistributedRuntime {
                 .max(Duration::from_millis(100)),
             deadline: config.deadline,
         };
+        let read_source = discovery.clone().read_source();
         let worker = tokio::spawn(maintenance::run(placer, receiver, hints, stopped, schedule));
         Ok(Arc::new(Self {
+            read_source,
             discovery,
             transport,
             local,
@@ -333,6 +336,95 @@ impl Drop for InflightPut<'_> {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
+// The three read callbacks share this borrowed context. A spawned
+// attempt takes ownership of just its transport, scope, block and peer.
+struct PeerRead<'a> {
+    store: &'a CachedBlockStore,
+    d: &'a DistributedRuntime,
+    scope: &'a Arc<CacheScope>,
+    id: &'a BlockId,
+}
+impl<'a> PeerRead<'a> {
+    fn keys(&self) -> (&CacheScope, &BlockId, &PeerId) {
+        (self.scope, self.id, &self.d.local)
+    }
+    fn launch<P: std::borrow::Borrow<PeerId> + Send + 'static>(
+        &self,
+        peer: P,
+    ) -> impl Future<Output = Result<Option<bytes::Bytes>>> + Send + use<P> {
+        let transport = self.d.transport.clone();
+        let scope = self.scope.clone();
+        let id = self.id.clone();
+        async move { transport.get_shared(peer.borrow(), &scope, &id).await }
+    }
+    fn valid(&self, bytes: &bytes::Bytes) -> bool {
+        bytes.len() <= self.store.cache.max_blob_bytes()
+            && self.store.policy.verify(self.id, bytes).is_ok()
+    }
+    fn fault(&self) {
+        self.store
+            .metrics
+            .cache_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn try_peers<P: std::borrow::Borrow<PeerId> + Send + 'static>(
+        &self,
+        deadline: tokio::time::Instant,
+        peers: impl IntoIterator<Item = P>,
+    ) -> impl std::future::Future<
+        Output = std::result::Result<
+            Option<bytes::Bytes>,
+            mesh_cache_distributed::read::ReadTimeout,
+        >,
+    > {
+        use mesh_cache_distributed::read::get_from_peers;
+        let d = self.d;
+        let limits = mesh_cache_distributed::read::ReadLimits {
+            deadline,
+            hedge_after: d.config.hedge_delay.min(d.config.deadline / 4),
+            max_attempts: d.config.max_peer_queries,
+        };
+        get_from_peers(
+            peers,
+            limits,
+            move |peer| self.launch(peer),
+            move |bytes| self.valid(bytes),
+            move |_| self.fault(),
+        )
+    }
+    async fn run(self) -> Option<bytes::Bytes> {
+        use mesh_cache_distributed::read::unique;
+        use tokio::time::{Instant, timeout_at};
+
+        let d = self.d;
+        let deadline = Instant::now().checked_add(d.config.deadline)?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(source) = &d.read_source {
+            if let Some(peer) = source.only_remote(&d.local) {
+                return self
+                    .try_peers(deadline, std::iter::once(peer))
+                    .await
+                    .ok()
+                    .flatten();
+            }
+            let mut peers = timeout_at(deadline, source.for_read(|| self.keys()))
+                .await
+                .ok()?;
+            return self.try_peers(deadline, &mut peers).await.ok().flatten();
+        }
+        let peers = timeout_at(deadline, d.discovery.locate(self.scope, self.id))
+            .await
+            .ok()?
+            .ok()?;
+        self.try_peers(deadline, unique(peers, &d.local, d.config.max_peer_queries))
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
 impl CachedBlockStore {
     pub fn new(
         backing: Arc<dyn BlockStore>,
@@ -591,48 +683,19 @@ impl CachedBlockStore {
         }
     }
 
-    async fn peer_read(
-        &self,
-        d: &DistributedRuntime,
-        scope: &Arc<CacheScope>,
-        id: &BlockId,
-    ) -> Option<bytes::Bytes> {
-        use mesh_cache_distributed::read::{ReadLimits, get_from_peers, unique};
-        use tokio::time::{Instant, timeout_at};
-
-        // Discovery and all peer attempts share one budget.
-        let deadline = Instant::now().checked_add(d.config.deadline)?;
-        if Instant::now() >= deadline {
-            return None;
+    fn peer_read<'a>(
+        &'a self,
+        d: &'a DistributedRuntime,
+        scope: &'a Arc<CacheScope>,
+        id: &'a BlockId,
+    ) -> impl Future<Output = Option<bytes::Bytes>> + 'a {
+        PeerRead {
+            store: self,
+            d,
+            scope,
+            id,
         }
-        let peers = timeout_at(deadline, d.discovery.locate(scope, id))
-            .await
-            .ok()?
-            .ok()?;
-        let limits = ReadLimits {
-            deadline,
-            hedge_after: d.config.hedge_delay.min(d.config.deadline / 4),
-            max_attempts: d.config.max_peer_queries,
-        };
-        get_from_peers(
-            unique(peers, &d.local, limits.max_attempts),
-            limits,
-            |peer| {
-                let transport = d.transport.clone();
-                let scope = scope.clone();
-                let id = id.clone();
-                async move { transport.get_shared(&peer, &scope, &id).await }
-            },
-            |bytes| {
-                bytes.len() <= self.cache.max_blob_bytes() && self.policy.verify(id, bytes).is_ok()
-            },
-            |_| {
-                self.metrics.cache_errors.fetch_add(1, Ordering::Relaxed);
-            },
-        )
-        .await
-        .ok()
-        .flatten()
+        .run()
     }
 
     async fn fetch<T>(
@@ -861,6 +924,8 @@ impl BlockStore for CachedBlockStore {
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod indexed_reads;
+
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Mutex;

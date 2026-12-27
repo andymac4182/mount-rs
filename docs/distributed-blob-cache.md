@@ -106,7 +106,11 @@ The production `checked_buffer_reservation` arithmetic used by shared staging ad
 
 The isolated 4KiB RAM-hit allocator profile served **100,000 reads with zero backing GETs**. Both the uncached synthetic memory provider and warm cache perform **2 allocations/read** under the existing boxed-future/`Vec` contract. Separating the ready hit future from the cold-path future reduced cached allocated bytes from **4,656 to 4,200/read** (the provider baseline is 4,112). The extra 88 bytes are future/result representation, not another allocation. The final run observed about 2.27 million warm reads/s on this laptop (the preceding run was about 2.75 million); this is a component microbenchmark, excludes metadata/RPC/network/storage, and is not evidence of end-to-end 100,000 IOPS or production capacity. Run `cargo-shared run -p mount-rs-blob-cache --example cache_profile --release --offline --locked`.
 
-Run `CARGO_TARGET_DIR=/path/to/isolated-target scripts/test-cache-redis.py` for the explicit plain directory and TLS/auth tests. The script starts only isolated loopback Redis processes, generates fixture credentials, and terminates owned processes on success or failure. Standard Cargo tests ignore these two fixtures so development does not require Redis installed.
+Run `CARGO_TARGET_DIR=/path/to/isolated-target scripts/test-cache-redis.py` for the explicit plain directory and TLS/auth tests. The script starts only isolated loopback Redis processes, generates fixture credentials, and terminates owned processes on success or failure. The runner also checks grouped lookups after lease removal and the two-member read shortcut. Standard Cargo tests skip these isolated Redis fixtures.
+
+## Two-member reads
+
+With one configured remote and the local server, a discovery limit of at least two always includes both members. Filtering out the local server leaves one candidate, so a cache miss can contact the remote directly and skip the Redis read. A limit of one still needs the holder order because the local server can occupy the only slot. The peer request keeps the original deadline and verification checks. Public directory lookups, heartbeats and advertisements still use Redis.
 
 ## QUIC transfer and scheduling bounds
 

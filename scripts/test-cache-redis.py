@@ -63,5 +63,7 @@ def run_fixture(test_name, authenticated):
 
 
 if __name__ == "__main__":
+    run_fixture("shared_snapshot_reads_existing_holders_again_after_lease_removal", False)
+    run_fixture("indexed_reads_only_remote_skips_redis_unless_the_list_is_clipped", False)
     run_fixture("real_redis_hints_leases_expire_and_untrusted_ids_never_enter", False)
     run_fixture("real_redis_tls_auth_and_certificate_validation", True)
