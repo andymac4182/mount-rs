@@ -334,6 +334,7 @@ pub fn encode_rpc_mismatch(xid: u32, low: u32, high: u32) -> Vec<u8> {
     writer.into_bytes()
 }
 
+#[inline]
 pub fn record_mark(length: usize) -> Result<[u8; 4], XdrError> {
     if length > RM_LENGTH_MASK as usize {
         return Err(XdrError::new("RPC fragment is too large", 0));

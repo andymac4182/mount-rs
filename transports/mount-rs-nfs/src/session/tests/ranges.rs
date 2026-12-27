@@ -142,6 +142,7 @@ async fn queued_local_range_is_immutable_across_overwrite_and_teardown() {
 async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
     use mount_rs_core::{ReadRange, Stats};
     struct BadRange {
+        count: usize,
         stats: Stats,
         len: usize,
         fill: bool,
@@ -167,7 +168,7 @@ async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
             output: &mut [u8],
         ) -> Option<(usize, Stats)> {
             assert!(self.fill);
-            assert_eq!(output.len(), 4096);
+            assert_eq!(output.len(), self.count);
             output.fill(17);
             Some((self.len, self.stats.clone()))
         }
@@ -197,11 +198,16 @@ async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
         }
     }
 
-    for (len, status, fill) in [
-        (5, NFS3ERR_IO, false),
-        (4, NFS3ERR_STALE, false),
-        (4097, NFS3ERR_IO, true),
-        (4096, NFS3ERR_STALE, true),
+    for (count, len, status, fill) in [
+        (4, 5, NFS3ERR_IO, false),
+        (4, 4, NFS3ERR_STALE, false),
+        (0, 1, NFS3ERR_IO, true),
+        (4, 5, NFS3ERR_IO, true),
+        (4, 4, NFS3ERR_STALE, true),
+        (257, 258, NFS3ERR_IO, true),
+        (257, 257, NFS3ERR_STALE, true),
+        (4096, 4097, NFS3ERR_IO, true),
+        (4096, 4096, NFS3ERR_STALE, true),
     ] {
         let fs = MemoryFs::empty();
         fs.write_file("/data", b"xyzzy").await.unwrap();
@@ -213,7 +219,12 @@ async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
         if status == NFS3ERR_STALE {
             stats.ino += 1;
         }
-        let h: Arc<dyn FileHandle> = Arc::new(BadRange { stats, len, fill });
+        let h: Arc<dyn FileHandle> = Arc::new(BadRange {
+            count,
+            stats,
+            len,
+            fill,
+        });
         assert!(matches!(
             s.retained_handles.retain(entry.id, &h, &s.destroyed),
             RetainOutcome::Inserted
@@ -221,7 +232,7 @@ async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
         let args = crate::xdr::encode_xdr(|w| {
             w.var_opaque(&file);
             w.u64(0);
-            w.u32(if fill { 4096 } else { 4 });
+            w.u32(count as u32);
         });
         let call =
             crate::rpc::encode_call(7, NFS_PROGRAM, NFS_V3, NFSPROC3_READ, None, None, &args);
@@ -322,4 +333,50 @@ async fn shared_reads_cannot_reuse_the_local_binding_front() {
         Ok(ReadEntry::Ordinary(_))
     ));
     assert!(session.destroy().await);
+}
+
+#[tokio::test]
+async fn direct_small_counts_hit_a_large_file_and_preserve_queued_bytes() {
+    let fs = MemoryFs::empty();
+    let data = (0..1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    fs.write_file("/data", &data).await.unwrap();
+    let s = Nfs3Session::new(fs.clone(), NfsSessionOptions::default());
+    let stats = fs.lstat("/data").await.unwrap();
+    let entry = s.handles.bind("/data", &stats);
+    let file = s.handles.encode(&entry);
+    s.ensure_retained_handle(&entry, "/data").await.unwrap();
+    s.read_entry(&file).unwrap();
+    fs.lstat("/data").await.unwrap();
+    let mut held = Vec::new();
+    for count in [
+        0usize, 1, 7, 16, 17, 32, 33, 256, 257, 320, 512, 513, 2049, 4095,
+    ] {
+        for start in [13, data.len() - 3, data.len()] {
+            let args = crate::xdr::encode_xdr(|w| {
+                w.var_opaque(&file);
+                w.u64(start as u64);
+                w.u32(count as u32);
+            });
+            let call =
+                crate::rpc::encode_call(7, NFS_PROGRAM, NFS_V3, NFSPROC3_READ, None, None, &args);
+            let reply = s
+                .try_local_read(&call)
+                .expect("large live file must answer synchronously");
+            held.push((reply, start, count));
+        }
+    }
+    fs.write_file("/data", b"replacement").await.unwrap();
+    assert!(s.destroy().await);
+    for (reply, start, count) in held {
+        let frame = reply.framed().unwrap();
+        let (_, mut body) = crate::rpc::decode_reply(&frame[4..]).unwrap();
+        let observed = read_read_res(&mut body, 4096).unwrap();
+        let end = (start + count).min(data.len());
+        assert_eq!(observed.data.as_slice(), &data[start..end]);
+        assert_eq!(observed.eof, end == data.len());
+        assert_eq!(observed.attributes.unwrap().size, data.len() as u64);
+        body.end("small positional read").unwrap();
+    }
 }

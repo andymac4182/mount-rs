@@ -478,8 +478,6 @@ const GETATTR_REPLY_SIZE: usize = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 4 + F
 const READ_PAGE: usize = 4096;
 const PAGE_FRAME: usize = 4 + ReadReply::DATA + READ_PAGE;
 const FRAME_SLOTS: usize = 64;
-// Cap the free buffers plus slot metadata even if the reply format changes.
-const _: () = assert!(FRAME_SLOTS * PAGE_FRAME + std::mem::size_of::<FreeFrames>() <= 272 * 1024);
 // Fit inside the existing shared variant on 32- and 64-bit targets.
 const SHORT_MAX: usize = 4 * std::mem::size_of::<usize>();
 const SHORT_FRAME: usize = 4 + ReadReply::DATA + SHORT_MAX;
@@ -488,12 +486,22 @@ const _: () = assert!(SHORT_FRAME <= u8::MAX as usize);
 struct FreeFrames {
     len: Cell<usize>,
     slots: [Cell<Vec<u8>>; FRAME_SLOTS],
+    tail_frames: [Cell<Vec<u8>>; TAIL_SLOTS],
+    tails: TailSlots,
+    tail_bytes: Cell<usize>,
+    limit: Cell<usize>,
+    spills: Cell<usize>,
 }
 
 thread_local! {
     static READ_FRAMES: FreeFrames = const { FreeFrames {
         len: Cell::new(0),
         slots: [const { Cell::new(Vec::new()) }; FRAME_SLOTS],
+        tail_frames: [const { Cell::new(Vec::new()) }; TAIL_SLOTS],
+        tails: TailSlots::new(),
+        tail_bytes: Cell::new(0),
+        limit: Cell::new(FRAME_SLOTS),
+        spills: Cell::new(0),
     } };
 }
 
@@ -531,8 +539,11 @@ impl ReadFrame {
 
     pub(crate) fn finish(mut self, xid: u32, len: usize, attr: &Fattr3, eof: bool) -> ReplyBytes {
         if len != READ_PAGE {
-            // Return the page to the pool immediately. Never send old bytes
-            // or retain a full page for a tiny reply or an EOF observation.
+            // A nearly full page already fits its own size class.
+            if len > READ_PAGE - TAIL_STEP {
+                return TailFrame(std::mem::take(&mut self.0)).finish(xid, len, attr, eof);
+            }
+            // Return this page immediately for smaller replies and EOF.
             return ReplyBytes::read_slice(xid, &self.payload_mut()[..len], attr, eof);
         }
         ReadReply::write_prefix(
@@ -556,10 +567,231 @@ impl Drop for ReadFrame {
         let _ = READ_FRAMES.try_with(|pool| {
             let next = pool.len.get();
             if let Some(slot) = pool.slots.get(next) {
+                if next == pool.limit.get() && !pool.recover_page() {
+                    return;
+                }
                 slot.set(std::mem::take(&mut self.0));
                 pool.len.set(next + 1);
             }
         });
+    }
+}
+
+// A short reply owns only its initialized wire image, with at most 63
+// spare payload bytes. Reserve the TCP marker even for scalar transports.
+const TAIL_STEP: usize = 64;
+const TAIL_PREFIX: usize = 4 + ReadReply::DATA;
+const TAIL_SLOTS: usize = 64;
+const TAIL_CACHE: usize = READ_PAGE - TAIL_STEP;
+const TAIL_CLASSES: usize = TAIL_CACHE / TAIL_STEP;
+const _: () = assert!(READ_PAGE.is_multiple_of(TAIL_STEP));
+const _: () = assert!(TAIL_SLOTS <= 64);
+
+// A bit denotes ownership by a free slot of that class. Taking the slot
+// removes the bit before handing the allocation to an in-flight reply.
+struct TailSlots {
+    available: Cell<u64>,
+    classes: [Cell<u64>; TAIL_CLASSES],
+    victim: Cell<usize>,
+}
+
+impl TailSlots {
+    const fn new() -> Self {
+        Self {
+            available: Cell::new(u64::MAX >> (64 - TAIL_SLOTS)),
+            classes: [const { Cell::new(0) }; TAIL_CLASSES],
+            victim: Cell::new(0),
+        }
+    }
+
+    fn class(&self, capacity: usize) -> &Cell<u64> {
+        &self.classes[(capacity - TAIL_PREFIX).div_ceil(TAIL_STEP) - 1]
+    }
+
+    fn remove(&self, i: usize, capacity: usize) {
+        let bit = 1_u64 << i;
+        let class = self.class(capacity);
+        debug_assert_ne!(class.get() & bit, 0);
+        class.set(class.get() & !bit);
+        self.available.set(self.available.get() | bit);
+    }
+
+    fn destination(&self) -> usize {
+        let free = self.available.get();
+        if free != 0 {
+            return (63 - free.leading_zeros()) as usize;
+        }
+        // If sizes change, gradually replace stale free entries.
+        let i = self.victim.get();
+        self.victim.set((i + 1) % TAIL_SLOTS);
+        i
+    }
+
+    fn insert(&self, i: usize, capacity: usize) {
+        let bit = 1_u64 << i;
+        debug_assert_ne!(self.available.get() & bit, 0);
+        let class = self.class(capacity);
+        class.set(class.get() | bit);
+        self.available.set(self.available.get() & !bit);
+    }
+}
+
+// Tail allocations and page allocations share a byte budget. The limit
+// is updated only by tail activity and cold full-page misses.
+const FREE_PAYLOAD: usize = 272 * 1024 - std::mem::size_of::<FreeFrames>();
+const _: () = assert!(FRAME_SLOTS * PAGE_FRAME <= FREE_PAYLOAD);
+const _: () = assert!(TAIL_SLOTS * (TAIL_PREFIX + TAIL_CACHE) + PAGE_FRAME <= FREE_PAYLOAD);
+const _: () = assert!(TAIL_SLOTS == 64);
+
+impl FreeFrames {
+    fn update_limit(&self, bytes: usize) {
+        let limit = ((FREE_PAYLOAD - bytes) / PAGE_FRAME).min(FRAME_SLOTS);
+        self.tail_bytes.set(bytes);
+        self.limit.set(limit);
+        let pages = self.len.get();
+        if pages > limit {
+            // Inserting a single tail can displace at most one free page.
+            debug_assert_eq!(pages, limit + 1);
+            self.len.set(limit);
+            drop(self.slots[limit].take());
+        }
+    }
+
+    fn take_tail(&self, i: usize) -> Vec<u8> {
+        let bytes = self.tail_frames[i].take();
+        self.tails.remove(i, bytes.capacity());
+        self.update_limit(self.tail_bytes.get() - bytes.capacity());
+        bytes
+    }
+
+    fn put_tail(&self, bytes: Vec<u8>) {
+        self.spills.set(0);
+        let i = self.tails.destination();
+        let capacity = bytes.capacity();
+        let old = self.tail_frames[i].replace(bytes);
+        if old.capacity() != 0 {
+            self.tails.remove(i, old.capacity());
+        }
+        self.tails.insert(i, capacity);
+        self.update_limit(self.tail_bytes.get() - old.capacity() + capacity);
+    }
+
+    #[cold]
+    fn recover_page(&self) -> bool {
+        // Preserve compact buffers across an alternating full group.
+        // Sustained page demand earns the entire page pool back on the
+        // next group, independent of the number of cached compact sizes.
+        let spills = self.spills.get();
+        if spills < FRAME_SLOTS - self.limit.get() {
+            self.spills.set(spills + 1);
+            return false;
+        }
+        while self.limit.get() == self.len.get() {
+            let occupied = !self.tails.available.get();
+            debug_assert_ne!(occupied, 0);
+            drop(self.take_tail(occupied.trailing_zeros() as usize));
+        }
+        true
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TailFrame(Vec<u8>);
+
+impl TailFrame {
+    fn take(len: usize) -> Vec<u8> {
+        if len > READ_PAGE - TAIL_STEP {
+            return std::mem::take(&mut ReadFrame::take().0);
+        }
+        let capacity = TAIL_PREFIX + xdr_align(len);
+        let cached = READ_FRAMES
+            .try_with(|pool| {
+                let members = pool.tails.class(capacity).get();
+                (members != 0).then(|| pool.take_tail(members.trailing_zeros() as usize))
+            })
+            .ok()
+            .flatten();
+        let Some(mut bytes) = cached else {
+            return Vec::with_capacity(capacity);
+        };
+        // Allocate for actual bytes first. A changing tail can grow once
+        // to the end of its class, never beyond the class boundary.
+        if bytes.capacity() < capacity {
+            bytes.clear();
+            bytes.reserve_exact(TAIL_PREFIX + len.next_multiple_of(TAIL_STEP));
+        }
+        bytes
+    }
+
+    fn finish(mut self, xid: u32, len: usize, attr: &Fattr3, eof: bool) -> ReplyBytes {
+        let bytes = &mut self.0;
+        ReadReply::write_prefix(&mut bytes[4..TAIL_PREFIX], xid, len, Some(attr), eof);
+        // Neither a reused frame nor a provider's unused suffix is padding.
+        bytes.truncate(TAIL_PREFIX + len);
+        bytes.resize(TAIL_PREFIX + xdr_align(len), 0);
+        ReplyBytes::Tail(self)
+    }
+}
+
+impl Drop for TailFrame {
+    fn drop(&mut self) {
+        let capacity = self.0.capacity();
+        if capacity == PAGE_FRAME {
+            drop(ReadFrame(std::mem::take(&mut self.0)));
+            return;
+        }
+        // Direct fills may finish just below a class boundary. Recycle
+        // by actual allocation size, even when the wire image is shorter.
+        if capacity > TAIL_PREFIX + TAIL_CACHE || capacity - self.0.len() >= TAIL_STEP {
+            return;
+        }
+        let _ = READ_FRAMES.try_with(|pool| pool.put_tail(std::mem::take(&mut self.0)));
+    }
+}
+
+// Small requested counts also use a direct provider observation. Avoid
+// creating a whole page when a caller asks for a few bytes.
+pub(crate) enum PartialFrame {
+    Inline([u8; SHORT_MAX]),
+    Compact(TailFrame),
+}
+
+impl PartialFrame {
+    pub(crate) fn for_read(count: usize) -> Option<Self> {
+        if count >= READ_PAGE {
+            return None;
+        }
+        if count <= SHORT_MAX {
+            return Some(Self::Inline([0; SHORT_MAX]));
+        }
+        let mut bytes = TailFrame::take(count);
+        bytes.resize(TAIL_PREFIX + count, 0);
+        Some(Self::Compact(TailFrame(bytes)))
+    }
+
+    pub(crate) fn payload_mut(&mut self, count: usize) -> &mut [u8] {
+        match self {
+            Self::Inline(bytes) => &mut bytes[..count],
+            Self::Compact(frame) => &mut frame.0[TAIL_PREFIX..],
+        }
+    }
+
+    pub(crate) fn finish(self, xid: u32, len: usize, attr: &Fattr3, eof: bool) -> ReplyBytes {
+        match self {
+            Self::Inline(bytes) => ReplyBytes::short_read(xid, &bytes[..len], attr, eof),
+            Self::Compact(frame) => {
+                // A tiny completion may not keep a much larger request buffer.
+                if len <= SHORT_MAX || frame.0.capacity() >= TAIL_PREFIX + len + TAIL_STEP {
+                    return ReplyBytes::read_slice(
+                        xid,
+                        &frame.0[TAIL_PREFIX..TAIL_PREFIX + len],
+                        attr,
+                        eof,
+                    );
+                }
+                frame.finish(xid, len, attr, eof)
+            }
+        }
     }
 }
 
@@ -569,6 +801,7 @@ pub(crate) enum ReplyBytes {
     Inline([u8; 4 + GETATTR_REPLY_SIZE]),
     Heap(Vec<u8>),
     Page(ReadFrame),
+    Tail(TailFrame),
     Short {
         frame: [u8; SHORT_FRAME],
         wire_len: u8,
@@ -608,6 +841,12 @@ impl ReplyBytes {
             if data.len() <= SHORT_MAX {
                 return Self::short_read(xid, data, attr, eof);
             }
+            if data.len() < READ_PAGE {
+                let mut frame = TailFrame::take(data.len());
+                frame.resize(TAIL_PREFIX, 0);
+                frame.extend_from_slice(data);
+                return TailFrame(frame).finish(xid, data.len(), attr, eof);
+            }
             return Self::Heap(ReadReply::from_slice(xid, data, attr, eof));
         }
         let mut frame = ReadFrame::take();
@@ -640,6 +879,7 @@ impl ReplyBytes {
             Self::Inline(bytes) => (&bytes[4..], &[]),
             Self::Heap(bytes) => (bytes, &[]),
             Self::Page(frame) => (&frame.0[4..], &[]),
+            Self::Tail(frame) => (&frame.0[4..], &[]),
             Self::Short { frame, wire_len } => (&frame[4..usize::from(*wire_len)], &[]),
             Self::Shared { header, data } => (&header[4..], data.as_ref()),
         }
@@ -650,6 +890,7 @@ impl ReplyBytes {
             Self::Inline(_) => GETATTR_REPLY_SIZE,
             Self::Heap(bytes) => bytes.len(),
             Self::Page(_) => PAGE_FRAME - 4,
+            Self::Tail(frame) => frame.0.len() - 4,
             Self::Short { wire_len, .. } => usize::from(*wire_len) - 4,
             Self::Shared { data, .. } => ReadReply::DATA + data.len(),
         }
@@ -657,23 +898,31 @@ impl ReplyBytes {
 
     // Commit the marker only after the ordinary RPC length check. Heap
     // replies have no prefix space and keep the marker in the queue entry.
+    #[inline]
     pub(crate) fn prepare_vectored(&mut self) -> Result<[u8; 4], XdrError> {
-        let mark = crate::rpc::record_mark(self.len())?;
-        match self {
-            Self::Inline(bytes) => bytes[..4].copy_from_slice(&mark),
-            Self::Shared { header, .. } => header[..4].copy_from_slice(&mark),
-            Self::Page(frame) => frame.0[..4].copy_from_slice(&mark),
-            Self::Short { frame, .. } => frame[..4].copy_from_slice(&mark),
-            Self::Heap(_) => {}
-        }
+        use crate::rpc::record_mark;
+        let (frame, mark): (&mut [u8], [u8; 4]) = match self {
+            Self::Inline(bytes) => (bytes, record_mark(GETATTR_REPLY_SIZE)?),
+            Self::Page(frame) => (&mut frame.0, record_mark(PAGE_FRAME - 4)?),
+            Self::Tail(frame) => {
+                let mark = record_mark(frame.0.len() - 4)?;
+                (&mut frame.0, mark)
+            }
+            Self::Short { frame, wire_len } => (frame, record_mark(usize::from(*wire_len) - 4)?),
+            Self::Shared { header, data } => (header, record_mark(ReadReply::DATA + data.len())?),
+            Self::Heap(bytes) => return record_mark(bytes.len()),
+        };
+        frame[..4].copy_from_slice(&mark);
         Ok(mark)
     }
 
+    #[inline]
     pub(crate) fn vectored_parts<'a>(&'a self, mark: &'a [u8; 4]) -> (&'a [u8], &'a [u8]) {
         match self {
             Self::Inline(bytes) => (bytes, &[]),
             Self::Heap(bytes) => (mark, bytes),
             Self::Page(frame) => (&frame.0, &[]),
+            Self::Tail(frame) => (&frame.0, &[]),
             Self::Short { frame, wire_len } => (&frame[..usize::from(*wire_len)], &[]),
             Self::Shared { header, data } => (header, data.as_ref()),
         }

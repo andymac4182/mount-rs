@@ -759,22 +759,24 @@ where
         let mut records = records;
         while let Some(record) = records.next() {
             let mut trace = RequestTrace::new("nfs", "rpc");
-            let rpc = if trace.is_enabled() {
-                match decode_call(&record) {
+            let tracing = trace.is_enabled();
+            let rpc = if tracing {
+                let rpc = match decode_call(&record) {
                     Ok((call, _)) => format!(
                         "xid={} program={} version={} procedure={}",
                         call.xid, call.program, call.version, call.procedure
                     ),
                     Err(_) => "undecodable=true".to_owned(),
-                }
+                };
+                trace.stage(
+                    "received",
+                    format_args!("{rpc} peer={peer} bytes={}", record.len()),
+                );
+                trace.stage("permit_wait", format_args!("{rpc}"));
+                rpc
             } else {
                 String::new()
             };
-            trace.stage(
-                "received",
-                format_args!("{rpc} peer={peer} bytes={}", record.len()),
-            );
-            trace.stage("permit_wait", format_args!("{rpc}"));
             let permit = tokio::select! {
                 biased;
                 _ = &mut stop_wait => {
@@ -791,7 +793,7 @@ where
                     }
                 }
             };
-            let ready = if local && !trace.is_enabled() && record.len() <= 512 {
+            let ready = if local && !tracing && record.len() <= 512 {
                 use std::panic::{AssertUnwindSafe, catch_unwind};
                 match catch_unwind(AssertUnwindSafe(|| session.try_local_read(&record))) {
                     Ok(reply) => reply,

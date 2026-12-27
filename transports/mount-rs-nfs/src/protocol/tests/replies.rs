@@ -81,7 +81,13 @@ fn directly_filled_pages_hide_the_unused_suffix_and_zero_xdr_padding() {
             assert!(matches!(&reply, ReplyBytes::Short { .. }));
             assert!(tail.is_empty());
         } else {
-            assert!(matches!(&reply,ReplyBytes::Heap(v) if v.capacity()==expected.len()));
+            assert!(
+                matches!(&reply,ReplyBytes::Tail(v) if v.0.capacity()>=wire.len() && v.0.capacity()<wire.len()+TAIL_STEP)
+            );
+            assert!(tail.is_empty());
+            if n > READ_PAGE - TAIL_STEP {
+                assert_eq!(head[TAIL_PREFIX..].as_ptr(), original);
+            }
         }
     }
 }
@@ -174,11 +180,19 @@ fn page_frames_recycle_only_when_released_and_overwrite_every_byte() {
         for n in [0, 1, 257, 4095, 4097, 16384] {
             let bytes = vec![0xee; n];
             let reply = ReplyBytes::read_slice(7, &bytes, &attr, true);
-            assert_eq!(matches!(reply, ReplyBytes::Heap(_)), n > SHORT_MAX);
+            assert_eq!(matches!(reply, ReplyBytes::Heap(_)), n > READ_PAGE);
+            assert_eq!(
+                matches!(reply, ReplyBytes::Tail(_)),
+                n > SHORT_MAX && n < READ_PAGE
+            );
             assert_eq!(
                 reply.parts().0,
                 ReadReply::from_slice(7, &bytes, &attr, true).as_slice()
             );
+            if n > READ_PAGE - TAIL_STEP && n < READ_PAGE {
+                assert_eq!(size(), FRAME_SLOTS - 1);
+            }
+            drop(reply);
             assert_eq!(size(), FRAME_SLOTS);
         }
     })
@@ -240,6 +254,10 @@ fn retained_read_replies_preserve_the_slice_and_match_the_wire_codec() {
                     );
                 } else if len <= SHORT_MAX {
                     assert!(matches!(reply, ReplyBytes::Short { .. }));
+                } else if len < READ_PAGE {
+                    assert!(
+                        matches!(&reply,ReplyBytes::Tail(v) if v.0.capacity() < v.0.len()+TAIL_STEP)
+                    );
                 } else {
                     assert!(matches!(&reply,ReplyBytes::Heap(v) if v.capacity()==v.len()));
                 }
@@ -370,6 +388,195 @@ fn resident_read_uses_only_the_returned_length_and_matches_the_public_codec() {
 }
 
 #[test]
+fn tail_reuse_tracks_the_allocation_across_a_short_completion() {
+    std::thread::spawn(|| {
+        let attr = fattr_of(&sample_stats(), 9);
+        let free = || READ_FRAMES.with(|pool| pool.tail_bytes.get());
+        let mut frame = PartialFrame::for_read(257).unwrap();
+        let original = frame.payload_mut(257).as_ptr();
+        frame.payload_mut(257).fill(0xe2);
+        let actual = frame.finish(1, 240, &attr, true);
+        assert_eq!(actual.parts().0[ReadReply::DATA..].as_ptr(), original);
+        assert_eq!(free(), 0);
+        drop(actual);
+        assert_eq!(free(), TAIL_PREFIX + 260);
+        let mut again = PartialFrame::for_read(257).unwrap();
+        assert_eq!(again.payload_mut(257).as_ptr(), original);
+        assert_eq!(free(), 0);
+        // A much shorter completion goes back to inline storage.
+        let tiny = again.finish(2, 1, &attr, true);
+        assert!(matches!(tiny, ReplyBytes::Short { .. }));
+        assert_eq!(free(), TAIL_PREFIX + 260);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn partial_frames_hide_provider_suffixes_and_bound_held_bytes() {
+    let attr = fattr_of(&sample_stats(), 991);
+    for count in [
+        0,
+        1,
+        SHORT_MAX,
+        SHORT_MAX + 1,
+        65,
+        256,
+        257,
+        320,
+        511,
+        512,
+        513,
+        4032,
+        4033,
+        4095,
+    ] {
+        for n in [0, 1, 17, 33, 257, count.saturating_sub(1), count] {
+            if n > count {
+                continue;
+            }
+            let mut partial = PartialFrame::for_read(count).unwrap();
+            let out = partial.payload_mut(count);
+            assert_eq!(out.len(), count);
+            out.fill(0xea);
+            out[..n].fill(0x98);
+            let original = out.as_ptr();
+            let expected = ReadReply::from_slice(7, &vec![0x98; n], &attr, true);
+            let mut reply = partial.finish(7, n, &attr, true);
+            let mark = reply.prepare_vectored().unwrap();
+            let (head, tail) = reply.vectored_parts(&mark);
+            assert_eq!(head, crate::rpc::frame_record(&expected).unwrap());
+            assert!(tail.is_empty());
+            if n <= SHORT_MAX {
+                assert!(matches!(reply, ReplyBytes::Short { .. }));
+            } else {
+                let ReplyBytes::Tail(ref frame) = reply else {
+                    panic!("expected compact frame")
+                };
+                assert!(frame.0.capacity() < TAIL_PREFIX + n + TAIL_STEP);
+                if count == n {
+                    assert_eq!(head[TAIL_PREFIX..].as_ptr(), original);
+                }
+            }
+        }
+    }
+    for n in [4096, 4097, 16384, usize::MAX] {
+        assert!(PartialFrame::for_read(n).is_none());
+    }
+}
+
+#[test]
+fn elastic_tail_classes_account_for_all_free_bytes_and_recover_after_a_scan() {
+    std::thread::spawn(|| {
+        let attr = fattr_of(&sample_stats(), 42);
+        let pages = || {
+            (0..FRAME_SLOTS)
+                .map(|_| ReadFrame::for_read(READ_PAGE).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let group = |n: usize| {
+            (0..TAIL_SLOTS)
+                .map(|i| {
+                    let mut frame = ReadFrame::for_read(READ_PAGE).unwrap();
+                    frame.payload_mut().fill(i as u8);
+                    frame.finish(i as u32, n, &attr, true)
+                })
+                .collect::<Vec<_>>()
+        };
+        let addresses = |v: &[ReplyBytes]| {
+            let mut ids = v
+                .iter()
+                .map(|r| r.parts().0.as_ptr() as usize)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        let audit = || {
+            READ_FRAMES.with(|pool| {
+                let pages = pool.len.get();
+                let mut sum = 0;
+                for (i, slot) in pool.slots.iter().enumerate() {
+                    let bytes = slot.take();
+                    assert_eq!(bytes.capacity(), if i < pages { PAGE_FRAME } else { 0 });
+                    sum += bytes.capacity();
+                    slot.set(bytes);
+                }
+                let mut bins = [0_u64; TAIL_CLASSES];
+                let mut available = 0_u64;
+                let mut tail_bytes = 0;
+                for (i, slot) in pool.tail_frames.iter().enumerate() {
+                    let bytes = slot.take();
+                    let cap = bytes.capacity();
+                    if cap == 0 {
+                        available |= 1_u64 << i;
+                    } else {
+                        assert!(cap >= bytes.len() && cap <= TAIL_PREFIX + TAIL_CACHE);
+                        let class = (cap - TAIL_PREFIX).div_ceil(TAIL_STEP) - 1;
+                        bins[class] |= 1_u64 << i;
+                        tail_bytes += cap;
+                    }
+                    slot.set(bytes);
+                }
+                for (actual, expected) in pool.tails.classes.iter().zip(bins) {
+                    assert_eq!(actual.get(), expected);
+                }
+                assert_eq!(pool.tails.available.get(), available);
+                assert_eq!(pool.tail_bytes.get(), tail_bytes);
+                assert_eq!(
+                    pool.limit.get(),
+                    ((FREE_PAYLOAD - tail_bytes) / PAGE_FRAME).min(FRAME_SLOTS)
+                );
+                assert!(pages <= pool.limit.get());
+                assert!(sum + tail_bytes + std::mem::size_of::<FreeFrames>() <= 272 * 1024);
+                (pages, tail_bytes)
+            })
+        };
+        drop(pages());
+        assert_eq!(audit(), (FRAME_SLOTS, 0));
+        let first = group(257);
+        let ids = addresses(&first);
+        drop(first);
+        let expected = TAIL_SLOTS * (TAIL_PREFIX + xdr_align(257));
+        let retained = (FREE_PAYLOAD - expected) / PAGE_FRAME;
+        assert!(retained >= FRAME_SLOTS - 6);
+        for _ in 0..5 {
+            assert_eq!(audit(), (retained, expected));
+            drop(pages());
+            assert_eq!(audit(), (retained, expected));
+            let again = group(257);
+            assert_eq!(addresses(&again), ids);
+            drop(again);
+        }
+        // A larger observation in the same class may grow its allocation.
+        drop(group(320));
+        assert_eq!(audit().1, TAIL_SLOTS * (TAIL_PREFIX + 320));
+        drop(pages());
+        drop(pages());
+        assert_eq!(audit().0, FRAME_SLOTS);
+        // Fill every size class in arbitrary release order and force repeated
+        // replacements, including when a formerly cold size returns.
+        let mut held = Vec::new();
+        for i in 0..2048usize {
+            let n = (i * 977) % (READ_PAGE + 1);
+            let mut frame = ReadFrame::for_read(READ_PAGE).unwrap();
+            frame.payload_mut().fill(i as u8);
+            held.push((frame.finish(i as u32, n, &attr, true), i as u8, n));
+            if held.len() > 117 {
+                let (r, value, count) = held.swap_remove((i * 37) % held.len());
+                let bytes = &r.parts().0[ReadReply::DATA..];
+                assert!(bytes[..count].iter().all(|&b| b == value));
+                assert!(bytes[count..].iter().all(|&b| b == 0));
+            }
+            audit();
+        }
+        drop(held);
+        audit();
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn full_read_uses_the_backend_buffer_without_reallocation() {
     let attr = fattr_of(&sample_stats(), 42);
     let mut packet = ReadReply::new(4096);
@@ -377,4 +584,148 @@ fn full_read_uses_the_backend_buffer_without_reallocation() {
     let bytes = packet.finish(7, 4096, Some(&attr), false);
     assert_eq!(bytes.len(), 4224);
     assert_eq!(bytes[ReadReply::DATA..].as_ptr(), pointer);
+}
+
+#[test]
+fn tail_frames_keep_exact_wire_bytes_for_every_length_and_path() {
+    use std::sync::Arc;
+    let bytes = (0..READ_PAGE)
+        .map(|i| (i % 251 + 1) as u8)
+        .collect::<Vec<_>>();
+    let mut attr = fattr_of(&sample_stats(), 42);
+    for n in (0..=READ_PAGE).rev() {
+        let xid = 0x4000_0000 | n as u32;
+        attr.uid = xid;
+        let data = &bytes[..n];
+        let eof = n % 2 == 1;
+        let mut page = ReadFrame::for_read(READ_PAGE).unwrap();
+        page.payload_mut().fill(0xe7);
+        page.payload_mut()[..n].copy_from_slice(data);
+        // Force copying even for aligned positions. The oversized owner
+        // must be released before the frame is queued.
+        let mut backing = Vec::with_capacity(READ_PAGE + 256);
+        backing.extend_from_slice(data);
+        let owner = Arc::new(backing);
+        let weak = Arc::downgrade(&owner);
+        let range = mount_rs_core::ReadRange::new(owner, 0, n).unwrap();
+        let expected = ReadReply::from_slice(xid, data, &attr, eof);
+        let wire = crate::rpc::frame_record(&expected).unwrap();
+        for mut reply in [
+            page.finish(xid, n, &attr, eof),
+            ReplyBytes::read_slice(xid, data, &attr, eof),
+            ReplyBytes::read_range(xid, &attr, eof, range),
+        ] {
+            assert!(weak.upgrade().is_none());
+            assert_eq!(reply.parts(), (expected.as_slice(), &[][..]));
+            assert_eq!(reply.len(), expected.len());
+            if n <= SHORT_MAX {
+                assert!(matches!(reply, ReplyBytes::Short { .. }));
+            } else if n < READ_PAGE {
+                let ReplyBytes::Tail(ref frame) = reply else {
+                    panic!("expected a compact framed reply")
+                };
+                assert!(frame.0.capacity() >= wire.len());
+                assert!(frame.0.capacity() < TAIL_PREFIX + n + TAIL_STEP);
+                assert!(frame.0[TAIL_PREFIX + n..].iter().all(|b| *b == 0));
+            }
+            let mark = reply.prepare_vectored().unwrap();
+            let (head, tail) = reply.vectored_parts(&mark);
+            assert_eq!(head, wire.as_slice());
+            assert!(tail.is_empty());
+        }
+    }
+}
+
+#[test]
+fn tail_frames_reuse_mixed_groups_then_rebuild_every_full_slot() {
+    for mix in [false, true] {
+        std::thread::spawn(move || {
+            let attr = fattr_of(&sample_stats(), 7);
+            let pages = || {
+                (0..FRAME_SLOTS)
+                    .map(|_| ReadFrame::for_read(READ_PAGE).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let full_count = || READ_FRAMES.with(|pool| pool.len.get());
+            let group = |mix: bool| {
+                (0..TAIL_SLOTS)
+                    .map(|i| {
+                        let n = if mix {
+                            [33, 65, 129, 193, 257, 360, 400, 511][i % 8]
+                        } else {
+                            257
+                        };
+                        let mut frame = ReadFrame::for_read(READ_PAGE).unwrap();
+                        frame.payload_mut().fill(i as u8);
+                        let reply = frame.finish(i as u32, n, &attr, true);
+                        assert_eq!(
+                            reply.parts().0[ReadReply::DATA..ReadReply::DATA + n],
+                            vec![i as u8; n]
+                        );
+                        reply
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let pointers = |set: &[ReplyBytes]| {
+                let mut addresses = set
+                    .iter()
+                    .map(|r| r.parts().0.as_ptr() as usize)
+                    .collect::<Vec<_>>();
+                addresses.sort_unstable();
+                addresses.dedup();
+                assert_eq!(addresses.len(), set.len());
+                addresses
+            };
+            {
+                drop(pages());
+                assert_eq!(full_count(), FRAME_SLOTS);
+                // One complete warm group is sufficient on a fresh worker.
+                let first = group(mix);
+                let ids = pointers(&first);
+                drop(first);
+                let second = group(mix);
+                assert_eq!(pointers(&second), ids);
+                let overflow = group(mix);
+                assert!(
+                    pointers(&overflow)
+                        .iter()
+                        .all(|pos| ids.binary_search(pos).is_err())
+                );
+                drop(overflow);
+                drop(second);
+                for phase in [!mix, mix, !mix] {
+                    drop(group(phase));
+                }
+                // First spill group preserves the current tail cache.
+                drop(pages());
+                drop(pages());
+                assert_eq!(full_count(), FRAME_SLOTS);
+                let full = pages();
+                assert!(full.iter().all(|v| v.0.capacity() == PAGE_FRAME));
+                assert_eq!(full_count(), 0);
+                drop(full);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+#[test]
+fn tail_frames_recycle_on_the_thread_that_releases_the_last_owner() {
+    let attr = fattr_of(&sample_stats(), 8);
+    let mut reply = ReplyBytes::read_slice(1, &[0xb5; 320], &attr, true);
+    let marker = reply.prepare_vectored().unwrap();
+    let original = reply.vectored_parts(&marker).0.as_ptr() as usize;
+    std::thread::spawn(move || {
+        drop(reply);
+        let mut new = ReplyBytes::read_slice(3, &[0x91; 257], &attr, true);
+        let mark = new.prepare_vectored().unwrap();
+        let (head, tail) = new.vectored_parts(&mark);
+        assert!(tail.is_empty());
+        assert_eq!(head.as_ptr() as usize, original);
+        assert_eq!(&head[TAIL_PREFIX + 257..], &[0, 0, 0]);
+    })
+    .join()
+    .unwrap();
 }

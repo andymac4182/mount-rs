@@ -596,7 +596,7 @@ fn vectored_reply_keeps_getattr_inline_and_matches_scalar_wire() {
 #[test]
 fn scalar_page_keeps_the_queued_allocation_and_exact_wire_length() {
     let attr = crate::protocol::read_fattr(&mut crate::xdr::XdrReader::new(&[0; 84])).unwrap();
-    for n in [0, 1, 27, 257, 4095, 4096] {
+    for n in [0, 1, 27, 33, 257, 512, 513, 4032, 4033, 4095, 4096] {
         let data = vec![0xa7; n];
         let body = ReplyBytes::read_slice(19, &data, &attr, true);
         let expected = body.framed().unwrap();
@@ -606,6 +606,9 @@ fn scalar_page_keeps_the_queued_allocation_and_exact_wire_length() {
         assert_eq!(frame, expected.as_slice());
         if n == 4096 {
             assert!(matches!(scalar, ReplyBytes::Page(_)));
+            assert_eq!(frame[4..].as_ptr(), original);
+        } else if n >= 33 {
+            assert!(matches!(scalar, ReplyBytes::Tail(_)));
             assert_eq!(frame[4..].as_ptr(), original);
         }
     }
@@ -1252,17 +1255,30 @@ async fn cancelling_a_writer_waiting_for_publication_keeps_late_senders_off_the_
 
 #[tokio::test(flavor = "current_thread")]
 async fn paused_pages_cannot_reenter_the_recycler_before_flush_or_cancel() {
+    paused_recycling::<4096>(4229, 64).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn paused_tails_cannot_reenter_the_recycler_before_flush_or_cancel() {
+    paused_recycling::<257>(393, 64).await;
+}
+
+async fn paused_recycling<const LEN: usize>(second_marker: usize, recycled: usize) {
     use std::task::Waker;
 
     let attr = crate::protocol::read_fattr(&mut crate::xdr::XdrReader::new(&[0; 84])).unwrap();
-    let page = |i: usize| ReplyBytes::read_slice(i as u32, &[i as u8; 4096], &attr, true);
+    let page = |i: usize| ReplyBytes::read_slice(i as u32, &[i as u8; LEN], &attr, true);
     let address = |body: &ReplyBytes| body.parts().0.as_ptr() as usize;
     let n = 64;
     assert!(n <= READY_BATCH);
     for stopped_in_flush in [false, true] {
         let replies = Arc::new(ReplyWriter::new(
             ReplyProbe {
-                width: if stopped_in_flush { usize::MAX } else { 4229 },
+                width: if stopped_in_flush {
+                    usize::MAX
+                } else {
+                    second_marker
+                },
                 wait: true,
                 blocked_flush: true,
                 ..ReplyProbe::default()
@@ -1316,16 +1332,19 @@ async fn paused_pages_cannot_reenter_the_recycler_before_flush_or_cancel() {
         );
         drop(owner);
         assert_eq!(replies.permits.available_permits(), 2 * n);
-        // After cancellation a whole group fits in the bounded free
-        // list, irrespective of which of the two groups dropped first.
-        let fresh = (0..n).map(page).collect::<Vec<_>>();
+        // Cancellation releases the frames whichever group drops first.
+        let fresh = (0..recycled).map(page).collect::<Vec<_>>();
         assert!(
             fresh
                 .iter()
                 .all(|p| queued_addresses.binary_search(&address(p)).is_ok())
         );
         for (index, reply) in independent.iter().enumerate() {
-            assert_eq!(&reply.parts().0[128..], &[(index + 2 * n) as u8; 4096]);
+            assert_eq!(
+                &reply.parts().0[128..128 + LEN],
+                &[(index + 2 * n) as u8; LEN]
+            );
+            assert!(reply.parts().0[128 + LEN..].iter().all(|b| *b == 0));
         }
     }
 }

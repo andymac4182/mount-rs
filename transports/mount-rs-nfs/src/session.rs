@@ -2787,6 +2787,7 @@ impl Nfs3Session {
         enum Observed {
             Shared(mount_rs_core::ReadRange),
             Filled(ReadFrame),
+            Partial(PartialFrame),
         }
         let identity = self.live_identity(entry)?;
         let (data, len, stats) = {
@@ -2797,11 +2798,18 @@ impl Nfs3Session {
             {
                 let len = data.len();
                 (Observed::Shared(data), len, stats)
-            } else {
-                let mut page = ReadFrame::for_read(count)?;
+            } else if let Some(mut page) = ReadFrame::for_read(count) {
                 let (len, stats) =
                     handle.try_read_into_at_with_stat(&entry.path, offset, page.payload_mut())?;
                 (Observed::Filled(page), len, stats)
+            } else {
+                let mut partial = PartialFrame::for_read(count)?;
+                let (len, stats) = handle.try_read_into_at_with_stat(
+                    &entry.path,
+                    offset,
+                    partial.payload_mut(count),
+                )?;
+                (Observed::Partial(partial), len, stats)
             }
         };
         if len > count {
@@ -2817,6 +2825,7 @@ impl Nfs3Session {
         Some(match data {
             Observed::Shared(data) => ReplyBytes::read_range(xid, &attr, eof, data),
             Observed::Filled(page) => page.finish(xid, len, &attr, eof),
+            Observed::Partial(partial) => partial.finish(xid, len, &attr, eof),
         })
     }
 
