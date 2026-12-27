@@ -54,6 +54,15 @@ pub struct KeyValueMetadata {
 /// visible key below that prefix, including the prefix itself when a backend
 /// chooses to do so; the adapter filters metadata keys ending in `$` and
 /// interprets the remaining flat key space as a directory tree.
+///
+/// A mutation can finish after its caller is cancelled. The driver polls
+/// mutations inline with its shared Tokio runtime entered when available.
+/// This lets default Tokio spawns, timers and I/O created during the call
+/// progress while the caller's runtime is idle. Providers that use an
+/// explicit executor, a local task set or previously created background
+/// workers must keep those resources running until the mutation settles.
+/// The driver orders mutations through completion of the returned future,
+/// so a provider must await any work that can still change the key.
 #[async_trait]
 pub trait KeyValueStore: Send + Sync + 'static {
     type Error: fmt::Display + Send + Sync + 'static;
@@ -419,8 +428,21 @@ impl Drop for InFlight<'_> {
     }
 }
 
-/// One lazy worker for all drivers. A provider can create timers and I/O
-/// resources when it resumes, even if its first poll needed neither.
+/// Keep the caller's task and waker. Only switch the default Tokio context
+/// for the duration of each provider poll. A child spawned before cancellation
+/// cannot be moved later by transferring the future that waits for it.
+async fn poll_mutation<F: Future>(operation: F) -> F::Output {
+    let runtime = completion_runtime();
+    let mut operation = std::pin::pin!(operation);
+    std::future::poll_fn(|cx| {
+        let _entered = runtime.map(|runtime| runtime.enter());
+        operation.as_mut().poll(cx)
+    })
+    .await
+}
+
+/// One lazy worker for all drivers, shared by provider work from its first
+/// poll and by the completion tasks for cancelled calls.
 fn completion_runtime() -> Option<&'static tokio::runtime::Runtime> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
@@ -1376,10 +1398,15 @@ where
         let name = path.to_owned();
         let write = Box::pin(async move {
             let _slot = slot;
-            match data {
-                Some(bytes) => store.set_item_raw(&key, bytes).await,
-                None => store.remove_item(&key).await,
-            }
+            // Construct the provider future inside the entered context too:
+            // a manual trait implementation may dispatch before returning it.
+            poll_mutation(async move {
+                match data {
+                    Some(bytes) => store.set_item_raw(&key, bytes).await,
+                    None => store.remove_item(&key).await,
+                }
+            })
+            .await
             .map_err(backend_error)?;
             // The driver retains interrupted writes, so hold it weakly
             // across provider I/O. No suspension between success and commit.
@@ -2722,6 +2749,40 @@ mod tests {
         assert_eq!(owner.slots.available_permits(), 1);
         assert!(owner.writes.lock_recovered().is_empty());
         assert!(!owner.any.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mutation_poll_respects_an_explicit_executor_and_restores_the_caller_context() {
+        use tokio::runtime::{Builder, Handle, RuntimeFlavor};
+
+        let origin = Builder::new_current_thread().build().unwrap();
+        let explicit = origin.handle().clone();
+        let caller = std::thread::current().id();
+        let mut mutation = std::pin::pin!(poll_mutation(async move {
+            // Provider code still runs inline. A captured handle deliberately
+            // selects its own executor, even inside the shared context.
+            assert_eq!(std::thread::current().id(), caller);
+            explicit
+                .spawn(async { std::thread::current().id() })
+                .await
+                .unwrap()
+        }));
+        {
+            let _entered = origin.enter();
+            assert!(
+                mutation
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            assert!(matches!(
+                Handle::current().runtime_flavor(),
+                RuntimeFlavor::CurrentThread
+            ));
+        }
+        // Only driving the explicitly selected runtime can run this child.
+        assert_eq!(origin.block_on(mutation), caller);
+        assert!(Handle::try_current().is_err());
     }
 
     #[test]

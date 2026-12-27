@@ -120,6 +120,10 @@ impl KeyValueStore for MemoryStore {
     }
 
     async fn remove_item(&self, key: &str) -> Result<(), Self::Error> {
+        let _permit = match &self.write_permit {
+            Some(permit) => Some(permit.acquire().await.unwrap()),
+            None => None,
+        };
         if self
             .dispatched_remove
             .armed
@@ -1442,6 +1446,28 @@ async fn cancelled_rename_copy_orphans_old_destination_only_on_success() {
 
 #[test]
 fn cancelled_save_drains_while_the_origin_runtime_is_alive_but_idle() {
+    check_idle_origin(DelayedMutation::InlineSave, false);
+}
+
+#[test]
+fn cancelled_dispatched_save_drains_while_the_origin_runtime_is_alive_but_idle() {
+    // Spawn both on the first poll and after an earlier suspension.
+    check_idle_origin(DelayedMutation::DispatchedSave, false);
+    check_idle_origin(DelayedMutation::DispatchedSave, true);
+}
+
+#[test]
+fn cancelled_dispatched_unlink_drains_while_the_origin_runtime_is_alive_but_idle() {
+    check_idle_origin(DelayedMutation::DispatchedUnlink, false);
+}
+
+enum DelayedMutation {
+    InlineSave,
+    DispatchedSave,
+    DispatchedUnlink,
+}
+
+fn check_idle_origin(mutation: DelayedMutation, wait_for_permit: bool) {
     let permit = Arc::new(tokio::sync::Semaphore::new(1));
     let store = MemoryStore {
         write_permit: Some(permit.clone()),
@@ -1449,17 +1475,36 @@ fn cancelled_save_drains_while_the_origin_runtime_is_alive_but_idle() {
     };
     let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
     store.put("file", b"old");
+    let unlink = matches!(mutation, DelayedMutation::DispatchedUnlink);
+    let callback = match mutation {
+        DelayedMutation::InlineSave => &store.held_set,
+        DelayedMutation::DispatchedSave => &store.dispatched_set,
+        DelayedMutation::DispatchedUnlink => &store.dispatched_remove,
+    };
     let origin = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let handle = origin.block_on(async {
         let handle = fs.open("/file", "r+", 0).await.unwrap();
         handle.write(b"new", Some(0)).await.unwrap();
-        store.held_set.arm();
+        callback.arm();
         {
-            let mut sync = std::pin::pin!(handle.sync());
-            assert_pending_once(sync.as_mut()).await;
-            store.held_set.entered.notified().await;
+            let busy = wait_for_permit.then(|| permit.try_acquire().unwrap());
+            let mut operation = std::pin::pin!(async {
+                if unlink {
+                    fs.unlink("/file").await
+                } else {
+                    handle.sync().await
+                }
+            });
+            assert_pending_once(operation.as_mut()).await;
+            if let Some(busy) = busy {
+                drop(busy);
+                assert_pending_once(operation.as_mut()).await;
+            }
+            // The child itself signals entry. Cancellation must happen
+            // after dispatch and before its externally controlled release.
+            callback.entered.notified().await;
         }
         handle
     });
@@ -1477,14 +1522,18 @@ fn cancelled_save_drains_while_the_origin_runtime_is_alive_but_idle() {
             let mut sibling = std::pin::pin!(fs.write_file("/other", b"next"));
             assert_pending_once(retry.as_mut()).await;
             assert_pending_once(sibling.as_mut()).await;
-            store.held_set.resume.notify_one();
+            callback.resume.notify_one();
             tokio::try_join!(retry, sibling).unwrap();
             handle.close().await.unwrap();
         })
         .await
         .expect("cleanup depended on the idle origin runtime");
     });
-    assert_eq!(store.bytes("file").unwrap(), b"new");
+    if unlink {
+        assert_eq!(store.bytes("file"), None);
+    } else {
+        assert_eq!(store.bytes("file").unwrap(), b"new");
+    }
     assert_eq!(store.bytes("other").unwrap(), b"next");
     assert_eq!(permit.available_permits(), 1);
     drop(origin);
