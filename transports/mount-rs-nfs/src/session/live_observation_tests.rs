@@ -564,8 +564,60 @@ async fn local_read_does_not_join_the_namespace_wait_queue() {
     assert_eq!(reply.data, b"nten");
     assert!(!reply.eof);
     drop(write);
+    let stats = session.stats();
+    assert_eq!((stats.requests, stats.replies), (2, 2));
+    assert_eq!(stats.procedures["NFS:GETATTR"], 1);
+    assert_eq!(stats.procedures["NFS:READ"], 1);
+    // A miss does not count twice when the worker subsequently replies.
+    assert!(
+        session
+            .handle_call(&getattr, NfsRequestContext::default())
+            .await
+            .is_some()
+    );
     assert!(session.destroy().await);
     assert!(session.try_local_read(&read).is_none());
+    let stats = session.stats();
+    assert_eq!((stats.requests, stats.replies), (3, 3));
+    assert_eq!((stats.errors, stats.dropped), (0, 0));
+    assert_eq!(stats.procedures["NFS:GETATTR"], 2);
+    assert_eq!(stats.procedures["NFS:READ"], 1);
+}
+
+#[test]
+fn local_reply_counts_are_consistent_during_concurrent_snapshots() {
+    let stats = SharedStats::default();
+    // An ordinary dropped request and a completed v4 request stay separate.
+    stats.record_request();
+    stats.record_dropped();
+    stats.record_request();
+    stats.record_procedure(ProcedureSlot::v4(crate::v4::NFSPROC4_COMPOUND));
+    stats.record_reply();
+    let check = || {
+        let view = stats.snapshot();
+        assert_eq!(view.requests, view.replies + 1);
+        assert_eq!(view.dropped, 1);
+        assert_eq!(view.procedures["NFS4:COMPOUND"], 1);
+        assert_eq!(view.procedures.values().sum::<u64>(), view.replies);
+    };
+    std::thread::scope(|scope| {
+        for procedure in [NFSPROC3_GETATTR, NFSPROC3_READ] {
+            let counters = stats.clone();
+            scope.spawn(move || {
+                for _ in 0..4096 {
+                    counters.record_local_reply(procedure);
+                }
+            });
+        }
+        for _ in 0..128 {
+            check();
+        }
+    });
+    check();
+    let view = stats.snapshot();
+    assert_eq!(view.procedures["NFS:GETATTR"], 4096);
+    assert_eq!(view.procedures["NFS:READ"], 4096);
+    assert_eq!(view.replies, 8193);
 }
 
 enum InvalidObservation {

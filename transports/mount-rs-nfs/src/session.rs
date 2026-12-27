@@ -420,8 +420,8 @@ pub struct NfsSessionStats {
 
 /// Request counters shared by every connection of a server.
 ///
-/// Every counter is its own atomic, so recording a request takes no lock.
-/// Each counter is exact; a snapshot reads them one after another and so may
+/// A synchronous local reply records the request, procedure and reply
+/// together. Other paths count them separately, so a snapshot can still
 /// show a request whose reply is not yet counted.
 #[derive(Clone, Default)]
 pub(crate) struct SharedStats(Arc<StatCounters>);
@@ -432,6 +432,8 @@ struct StatCounters {
     errors: AtomicU64,
     dropped: AtomicU64,
     procedures: [AtomicU64; PROCEDURE_SLOTS],
+    local_getattr: AtomicU64,
+    local_read: AtomicU64,
 }
 
 impl Default for StatCounters {
@@ -442,6 +444,8 @@ impl Default for StatCounters {
             errors: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             procedures: std::array::from_fn(|_| AtomicU64::new(0)),
+            local_getattr: AtomicU64::new(0),
+            local_read: AtomicU64::new(0),
         }
     }
 }
@@ -529,12 +533,26 @@ impl SharedStats {
         self.0.procedures[slot.0].fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_local_reply(&self, procedure: u32) {
+        let counter = match procedure {
+            NFSPROC3_GETATTR => &self.0.local_getattr,
+            NFSPROC3_READ => &self.0.local_read,
+            _ => unreachable!("only local GETATTR and READ replies"),
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The counters as they are now. A procedure appears once it has been
     /// called.
     pub(crate) fn snapshot(&self) -> NfsSessionStats {
+        // Use the same observation in all three fields. Local replies include
+        // protocol errors, as on the worker path. Misses are counted there.
+        let getattr = self.0.local_getattr.load(Ordering::Relaxed);
+        let read = self.0.local_read.load(Ordering::Relaxed);
+        let local = getattr.wrapping_add(read);
         NfsSessionStats {
-            requests: self.0.requests.load(Ordering::Relaxed),
-            replies: self.0.replies.load(Ordering::Relaxed),
+            requests: self.0.requests.load(Ordering::Relaxed).wrapping_add(local),
+            replies: self.0.replies.load(Ordering::Relaxed).wrapping_add(local),
             errors: self.0.errors.load(Ordering::Relaxed),
             dropped: self.0.dropped.load(Ordering::Relaxed),
             procedures: self
@@ -543,7 +561,13 @@ impl SharedStats {
                 .iter()
                 .enumerate()
                 .filter_map(|(slot, count)| {
-                    let count = count.load(Ordering::Relaxed);
+                    // NFSv3 occupies the first slots, indexed by procedure.
+                    let completed = match slot as u32 {
+                        NFSPROC3_GETATTR => getattr,
+                        NFSPROC3_READ => read,
+                        _ => 0,
+                    };
+                    let count = count.load(Ordering::Relaxed).wrapping_add(completed);
                     (count > 0).then(|| (ProcedureSlot(slot).name(), count))
                 })
                 .collect(),
@@ -3562,10 +3586,7 @@ impl Nfs3Session {
             }
             _ => return None,
         };
-        self.stats.record_request();
-        self.stats
-            .record_procedure(ProcedureSlot::v3(call.program, call.procedure));
-        self.stats.record_reply();
+        self.stats.record_local_reply(call.procedure);
         Some(reply)
     }
 
