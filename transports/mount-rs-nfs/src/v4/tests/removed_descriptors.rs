@@ -433,7 +433,9 @@ async fn server_close_reports_v4_failure_before_clearing_the_shared_table() {
         add_race_client(v4);
         let _open = open_v4(v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_READ).await;
         let id = v4.handles.at("/file").unwrap().id;
-        v4.handles.forget("/file");
+        add_wire_session(v4, 1);
+        remove(v4, 0, "file").await;
+        assert!(v4.handles.entry(id).is_some(), "REMOVE preserved the pin");
         d.counts.fail_close.store(true, SeqCst);
         assert!(server.close().await.is_err());
         assert!(server.session().handles.entry(id).is_some());
