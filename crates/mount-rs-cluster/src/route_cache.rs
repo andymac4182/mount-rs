@@ -19,27 +19,54 @@ pub(crate) struct CachedRoute {
     // The pool key belongs to this immutable route, never to a connection.
     pub(crate) destination: PeerDestination,
     pub(crate) header: Option<http::HeaderValue>,
-    expires: ArcSwap<Instant>,
+    initial_expiry: Instant,
+    extension_ns: AtomicU64,
 }
 impl CachedRoute {
+    fn expires_at(&self) -> Instant {
+        let extra = self.extension_ns.load(Ordering::Acquire);
+        if extra == 0 {
+            self.initial_expiry
+        } else {
+            self.initial_expiry + Duration::from_nanos(extra)
+        }
+    }
+
+    // An entry can only extend its initial deadline. Compare the cutoff
+    // inside the CAS so a racing confirmation cannot reopen an older window.
+    fn extend_before(&self, until: Instant, cutoff: Instant) -> bool {
+        let elapsed = until.saturating_duration_since(self.initial_expiry);
+        let Ok(next) = u64::try_from(elapsed.as_nanos()) else {
+            // After 584 years on one entry use a fresh registry lookup.
+            return false;
+        };
+        let _ = self
+            .extension_ns
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (old < next && self.initial_expiry + Duration::from_nanos(old) <= cutoff)
+                    .then_some(next)
+            });
+        true
+    }
+
     // Renewal may extend expiry without a new registry lookup. Equal clock
     // ticks cannot prove that this entry was created after the caller began.
     pub(crate) fn published_after(&self, since: Instant) -> bool {
         self.born > since
     }
     fn can_refresh(&self, now: Instant, idle: Duration) -> bool {
-        now < **self.expires.load()
+        now < self.expires_at()
             && now.saturating_duration_since(
                 self.born + Duration::from_nanos(self.last_use_ns.load(Ordering::Relaxed)),
             ) < idle
     }
     pub(crate) fn confirm(&self, started: Instant, ttl: Duration) -> bool {
         let now = Instant::now();
-        if now >= **self.expires.load() || now >= started + ttl {
+        if now >= self.expires_at() || now >= started + ttl {
             return false;
         }
-        self.expires.rcu(|old| Arc::new((**old).max(started + ttl)));
-        true
+        let until = started + ttl;
+        self.extend_before(until, until)
     }
 }
 
@@ -84,7 +111,7 @@ impl RouteCache {
         self.routes
             .load()
             .get(volume)
-            .filter(|entry| now < **entry.expires.load())
+            .filter(|entry| now < entry.expires_at())
             .cloned()
     }
     pub(crate) fn can_refresh(
@@ -141,7 +168,7 @@ impl RouteCache {
     pub(crate) fn get_active(&self, volume: &str, now: Instant) -> Option<Arc<CachedRoute>> {
         let snapshot = self.routes.load();
         let entry = snapshot.get(volume)?;
-        if now >= **entry.expires.load() {
+        if now >= entry.expires_at() {
             return None;
         }
         entry.last_use_ns.fetch_max(
@@ -191,7 +218,8 @@ impl RouteCache {
                 .and_then(|json| json.parse().ok()),
             destination: PeerDestination::new(route.address, route.tls_server_name.clone()),
             route,
-            expires: ArcSwap::from_pointee(expires),
+            initial_expiry: expires,
+            extension_ns: AtomicU64::new(0),
         });
         let route = &entry.route;
         let mut current = self.routes.load();
@@ -200,7 +228,7 @@ impl RouteCache {
             // A delayed reply must not displace a live successor or
             // shorten a newer observation of the exact same route.
             if let Some(winner) = current.get(route.volume.as_str()) {
-                let until = **winner.expires.load();
+                let until = winner.expires_at();
                 if now < until
                     && (winner.route.fence > route.fence
                         || (expires < until && winner.route == *route))
@@ -220,7 +248,7 @@ impl RouteCache {
                 let mut live = ExpiryHint::default();
                 routes
                     .entries
-                    .retain(|_, entry| live.retain_if(now, **entry.expires.load(), || true));
+                    .retain(|_, entry| live.retain_if(now, entry.expires_at(), || true));
                 routes.expiry = live;
             }
             if routes.len() >= maximum && !routes.contains_key(route.volume.as_str()) {
@@ -281,19 +309,13 @@ impl RouteCache {
         let Some(entry) = routes.get(route.volume.as_str()) else {
             return;
         };
-        if entry.route != *route || **entry.expires.load() > refresh_before {
+        if entry.route != *route || entry.expires_at() > refresh_before {
             return;
         }
         // Route identity is immutable. Renew only this entry, without copying
         // the volume map. Concurrent invalidation/replacement can detach it;
         // updating a detached entry cannot resurrect it or affect its successor.
-        entry.expires.rcu(|previous| {
-            if **previous <= refresh_before && **previous < expires {
-                Arc::new(expires)
-            } else {
-                previous.clone()
-            }
-        });
+        entry.extend_before(expires, refresh_before);
         self.revision.fetch_add(1, Ordering::Release);
     }
 }
@@ -532,6 +554,50 @@ mod tests {
         assert!(!cache.can_refresh(&other, now, ttl));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn expiry_extensions_keep_exact_cutoffs_and_never_round_up() {
+        let cache = RouteCache::default();
+        let now = Instant::now();
+        let ns = Duration::from_nanos;
+        let first = now + ns(13);
+        let entry = cache.insert(route("v".into(), 1), first, 1);
+        assert!(entry.confirm(now, ns(14)));
+        assert!(cache.get("v", first).is_some());
+        assert!(cache.get("v", now + ns(14)).is_none());
+        assert!(entry.confirm(now, ns(9)));
+        assert_eq!(entry.expires_at(), now + ns(14));
+        // A short response saw the first deadline before the confirmation.
+        entry.extend_before(now + ns(21), first);
+        assert_eq!(entry.expires_at(), now + ns(14));
+        entry.extend_before(now + ns(21), now + ns(14));
+        assert_eq!(entry.expires_at(), now + ns(21));
+        assert!(cache.get("v", now + ns(20)).is_some());
+        assert!(cache.get("v", now + ns(21)).is_none());
+        if let Some(far) = first.checked_add(Duration::from_nanos(u64::MAX) + ns(1)) {
+            assert!(!entry.extend_before(far, far));
+            assert_eq!(entry.expires_at(), now + ns(21));
+        }
+    }
+
+    #[test]
+    fn competing_confirmations_keep_the_latest_deadline_on_the_original_route() {
+        let cache = RouteCache::default();
+        let now = Instant::now();
+        let ttl = Duration::from_secs(60);
+        let entry = cache.insert(route("v".into(), 1), now + ttl, 1);
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let entry = &entry;
+                scope.spawn(move || {
+                    for j in 0..128 {
+                        assert!(entry.confirm(now, ttl + Duration::from_nanos(8 * j + i)));
+                    }
+                });
+            }
+        });
+        assert_eq!(entry.expires_at(), now + ttl + Duration::from_nanos(1023));
+    }
+
     #[test]
     fn background_confirmation_is_bounded_and_cannot_modify_a_replacement() {
         let cache = RouteCache::default();
@@ -572,7 +638,7 @@ mod tests {
             };
             assert!(Arc::ptr_eq(&newer, &retained));
             assert_eq!(cache.revision(), revision);
-            assert_eq!(**newer.expires.load(), fresh_until);
+            assert_eq!(newer.expires_at(), fresh_until);
         }
         assert!(cache.get("volume", Instant::now()).is_some());
         assert!(cache.get("volume", fresh_until).is_none());
@@ -608,7 +674,7 @@ mod tests {
         .await;
         assert_eq!(reads.len(), 3);
         // The last read took too long. Only the first two refreshed.
-        assert_eq!(**entry.expires.load(), start + reads[1] + ttl);
+        assert_eq!(entry.expires_at(), start + reads[1] + ttl);
         assert!(cache.get("active", Instant::now()).is_none());
     }
 
