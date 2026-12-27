@@ -21,7 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::protocol::ReplyBytes;
+use crate::protocol::{MAX_LOCAL_READ, ReadReply, ReplyBytes};
 use crate::rpc::{DEFAULT_RECORD_LIMIT, RecordAssembler, decode_call};
 use crate::session::{
     Nfs3Session, NfsRequestContext, NfsSessionErrorHook, NfsSessionHooks, NfsSessionOptions,
@@ -668,6 +668,7 @@ where
     let local = hooks.on_transport_error.is_none() && session.has_local_reads();
     let mut sending = FirstPoll(None);
     let mut completed = Vec::new();
+    let mut completed_bytes = 0;
     // The reader is the only waiter. A socket failure and an explicit
     // close both stop admission. Keep one registration across reads.
     let mut stop_wait = std::pin::pin!(stop.notified());
@@ -819,6 +820,7 @@ where
             };
             let mut spawned = false;
             if let Some(reply) = ready {
+                completed_bytes += reply.len();
                 if let Some(reply) = permit.prepare(reply, trace, rpc) {
                     completed.push(reply);
                 }
@@ -846,6 +848,7 @@ where
                 // the next reservation. Only this loop reserves a permit.
                 if !completed.is_empty()
                     && (completed.len() == READY_BATCH
+                        || completed_bytes > READY_HIGH_WATER
                         || replies.permits.available_permits() == 0
                         // An otherwise ready reservation must yield when
                         // out of budget. Publish the replies we already have.
@@ -854,6 +857,7 @@ where
                 {
                     let writer = Arc::clone(&replies);
                     let mut batch = std::mem::take(&mut completed);
+                    completed_bytes = 0;
                     sending.set(async move {
                         writer.enqueue(Submission::Batch(&mut batch)).await;
                         batch
@@ -1017,9 +1021,12 @@ struct QueuedReply {
 
 /// Large worker replies retain the existing bound when draining the queue.
 const REPLY_BATCH: usize = 16;
-/// Local hits have small headers and at most 16 KiB of file contents.
 /// Group only what is ready. In-flight slots and budget still end the group.
 const READY_BATCH: usize = 64;
+/// Preserve the previous 64 × 16 KiB ready group plus its reply headers.
+/// Leave room for the next maximum READ. Record markers are stored separately.
+const READY_HIGH_WATER: usize =
+    READY_BATCH * (16 * 1024 + ReadReply::DATA) - (MAX_LOCAL_READ + ReadReply::DATA);
 
 /// Tokio allocates an entire block of reply slots per channel. Only create
 /// one on the first competing send, without blocking a worker on first use.

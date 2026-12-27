@@ -1,6 +1,10 @@
 use super::*;
 
 async fn ready_getattr_arguments() -> (NfsServer, Vec<u8>) {
+    ready_file_arguments(b"abc").await
+}
+
+async fn ready_file_arguments(data: &[u8]) -> (NfsServer, Vec<u8>) {
     use crate::constants::{
         MOUNTPROC3_MNT, NFS_PROGRAM, NFS_V3, NFSPROC3_GETATTR, NFSPROC3_LOOKUP,
     };
@@ -8,7 +12,7 @@ async fn ready_getattr_arguments() -> (NfsServer, Vec<u8>) {
     use crate::xdr::encode_xdr;
 
     let fs = MemoryFs::empty();
-    fs.write_file("/data", b"abc").await.unwrap();
+    fs.write_file("/data", data).await.unwrap();
     let server = NfsServer::new(fs, NfsServerOptions::default());
     let session = server.session();
     let mount = encode_call(
@@ -1346,6 +1350,100 @@ async fn paused_recycling<const LEN: usize>(second_marker: usize, recycled: usiz
             );
             assert!(reply.parts().0[128 + LEN..].iter().all(|b| *b == 0));
         }
+    }
+}
+
+#[tokio::test]
+async fn wide_reads_bound_the_ready_batch_and_hold_permits_to_flush_or_cancel() {
+    use crate::constants::{NFS_PROGRAM, NFS_V3, NFSPROC3_READ};
+    use crate::protocol::read_read_res;
+    if RequestTrace::configured() {
+        return;
+    }
+    const WIDTH: usize = 32 * 1024;
+    const SLOTS: usize = 33;
+    let data = (0..1024 * 1024)
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let (server, mut args) = ready_file_arguments(&data).await;
+    args.extend_from_slice(&13_u64.to_be_bytes());
+    args.extend_from_slice(&(WIDTH as u32).to_be_bytes());
+    let read = |id| encode_call(id, NFS_PROGRAM, NFS_V3, NFSPROC3_READ, None, None, &args);
+    let session = server.session();
+    let probe = session
+        .try_local_read(&read(20))
+        .expect("synchronous wide fill");
+    let original = probe.parts().0.as_ptr();
+    let (mark, scalar) = prepare_reply(probe, false).unwrap();
+    assert_eq!(scalar_frame(&scalar, &mark)[4..].as_ptr(), original);
+    drop(scalar);
+    for cancel in [false, true] {
+        let before = session.stats().requests;
+        let mut input = Vec::new();
+        for xid in 1..=SLOTS + 1 {
+            input.extend(frame_record(&read(xid as u32)).unwrap());
+        }
+        assert!(input.len() <= 4096);
+        let (output, mut peer) = tokio::io::duplex(4096);
+        let widest = Arc::new(AtomicUsize::new(0));
+        let control = Arc::new(NfsConnectionControl::new());
+        let task = tokio::spawn(serve_connection(NfsConnectionRuntime {
+            reader: FaultStream::new(input, None, None, None),
+            writer: MarkerWriter {
+                output,
+                widest: Arc::clone(&widest),
+            },
+            peer: SocketAddr::from(([127, 0, 0, 1], 12345)),
+            session: session.clone(),
+            v4_session: server.v4_session.clone(),
+            record_limit: DEFAULT_RECORD_LIMIT,
+            max_in_flight: SLOTS,
+            hooks: NfsServerHooks::default(),
+            reported: Arc::new(AtomicBool::new(false)),
+            control: Arc::clone(&control),
+        }));
+        let wait = Duration::from_secs(5);
+        timeout(wait, async {
+            while widest.load(Ordering::Relaxed) == 0
+                || session.stats().requests < before + SLOTS as u64
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // Thirty-two wide records carry a MiB. The next sits behind
+        // the owner. An unread socket cannot admit the next request.
+        assert_eq!(widest.load(Ordering::Relaxed), 32);
+        assert_eq!(session.stats().requests, before + SLOTS as u64);
+        if !cancel {
+            timeout(wait, async {
+                let mut seen = [false; SLOTS + 1];
+                for _ in 0..seen.len() {
+                    let len = peer.read_u32().await.unwrap();
+                    assert_eq!(len, 0x8000_0000 | (128 + WIDTH) as u32);
+                    let mut frame = vec![0; 128 + WIDTH];
+                    peer.read_exact(&mut frame).await.unwrap();
+                    let (header, mut body) = decode_reply(&frame).unwrap();
+                    let index = header.xid as usize - 1;
+                    assert!(!std::mem::replace(&mut seen[index], true));
+                    let reply = read_read_res(&mut body, WIDTH).unwrap();
+                    assert_eq!(reply.data, &data[13..13 + WIDTH]);
+                    assert!(!reply.eof);
+                    assert_eq!(reply.attributes.unwrap().size, data.len() as u64);
+                    body.end("wide read").unwrap();
+                }
+                assert!(seen.into_iter().all(|v| v));
+            })
+            .await
+            .unwrap();
+        }
+        control.stop();
+        timeout(wait, task).await.unwrap().unwrap();
+        assert_eq!(
+            session.stats().requests - before,
+            (SLOTS + usize::from(!cancel)) as u64
+        );
     }
 }
 

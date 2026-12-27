@@ -3547,7 +3547,7 @@ impl Nfs3Session {
                 let (file, offset, requested) = read_read_args_ref(&mut args).ok()?;
                 args.end("READ arguments").ok()?;
                 let count = (requested as usize).min(self.options.rtmax);
-                if count > 16 * 1024 {
+                if count > MAX_LOCAL_READ {
                     return None;
                 }
                 // READ never waits on the namespace lock in dispatch.

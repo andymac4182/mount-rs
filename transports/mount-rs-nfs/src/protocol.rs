@@ -749,8 +749,11 @@ impl Drop for TailFrame {
     }
 }
 
-// Small requested counts also use a direct provider observation. Avoid
-// creating a whole page when a caller asks for a few bytes.
+// Bound the work done by one synchronous observation on the reader.
+pub(crate) const MAX_LOCAL_READ: usize = 32 * 1024;
+
+// A non-page request lends exactly its requested bytes to the provider.
+// Keep short results compact even when the original read was much larger.
 pub(crate) enum PartialFrame {
     Inline([u8; SHORT_MAX]),
     Compact(TailFrame),
@@ -759,7 +762,15 @@ pub(crate) enum PartialFrame {
 impl PartialFrame {
     pub(crate) fn for_read(count: usize) -> Option<Self> {
         if count >= READ_PAGE {
-            return None;
+            if count == READ_PAGE || count > MAX_LOCAL_READ {
+                return None;
+            }
+            // Use the final marker-prefixed allocation. Reserve XDR padding
+            // without exposing it to the provider. TailFrame drops allocations
+            // above a page instead of retaining them in the thread-local pool.
+            let mut bytes = vec![0; TAIL_PREFIX + xdr_align(count)];
+            bytes.truncate(TAIL_PREFIX + count);
+            return Some(Self::Compact(TailFrame(bytes)));
         }
         if count <= SHORT_MAX {
             return Some(Self::Inline([0; SHORT_MAX]));
@@ -1161,7 +1172,7 @@ pub(crate) struct ReadReply {
 
 impl ReadReply {
     // RPC + status + post-op presence + attributes + count + eof + opaque length.
-    const DATA: usize = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 5 * 4 + FATTR3_SIZE;
+    pub(crate) const DATA: usize = crate::rpc::ACCEPTED_REPLY_HEADER_SIZE + 5 * 4 + FATTR3_SIZE;
 
     pub(crate) fn new(count: usize) -> Self {
         Self {

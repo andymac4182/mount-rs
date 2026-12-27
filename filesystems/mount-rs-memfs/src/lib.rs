@@ -2073,9 +2073,10 @@ impl FileHandle for MemoryHandle {
             let (_, stats) = view.range_in(&[], 0, 0)?;
             return Some((0, stats));
         }
-        if output.len() == BLOCK_SIZE as usize
-            && let Some(slot) = view.copies.get()
-        {
+        // Keep the copy bounded while the source can delay a writer.
+        // A single short read never publishes a large-file source.
+        let direct = matches!(output.len(), 4096 | 8192 | 16384 | 32768);
+        if direct && let Some(slot) = view.copies.get() {
             // A writer may be waiting outside the state guard for this copy.
             // Never acquire that guard or invoke a callback inside here.
             let live = slot.load();
@@ -2090,10 +2091,7 @@ impl FileHandle for MemoryHandle {
         }
         let mut state = self.fs.inner.0.try_lock()?.ok()?;
         let read = self.read_uncached_data(view, output, position, &state)?;
-        if output.len() == BLOCK_SIZE as usize
-            && read.0 == output.len()
-            && view.stats.size > VIEW_BYTES as u64
-        {
+        if direct && read.0 == output.len() && view.stats.size > VIEW_BYTES as u64 {
             // Avoid allocating a copy source during isolated reads or
             // alternating reads and writes. The state guard serializes
             // these hints, and every version starts with a fresh hint.

@@ -460,7 +460,7 @@ fn partial_frames_hide_provider_suffixes_and_bound_held_bytes() {
             }
         }
     }
-    for n in [4096, 4097, 16384, usize::MAX] {
+    for n in [4096, 32769, usize::MAX] {
         assert!(PartialFrame::for_read(n).is_none());
     }
 }
@@ -728,4 +728,46 @@ fn tail_frames_recycle_on_the_thread_that_releases_the_last_owner() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn wide_reads_keep_full_fills_and_release_short_or_failed_storage() {
+    let attr = fattr_of(&sample_stats(), 991);
+    let free = || READ_FRAMES.with(|pool| (pool.len.get(), pool.tail_bytes.get()));
+    for count in [4097usize, 8192, 16384, 32767, 32768] {
+        let before = free();
+        drop(PartialFrame::for_read(count).unwrap());
+        assert_eq!(free(), before, "provider miss retained a wide frame");
+        for n in [0, 1, 257, 4096, 4097, count - 64, count - 1, count] {
+            let before = free();
+            let mut frame = PartialFrame::for_read(count).unwrap();
+            let bytes = frame.payload_mut(count);
+            assert_eq!(bytes.len(), count);
+            bytes.fill(0xea);
+            bytes[..n].fill(0x98);
+            let dest = bytes.as_ptr();
+            let expected = ReadReply::from_slice(7, &vec![0x98; n], &attr, true);
+            let mut reply = frame.finish(7, n, &attr, true);
+            assert_eq!(reply.parts(), (expected.as_slice(), &[][..]));
+            if n == count {
+                let mark = reply.prepare_vectored().unwrap();
+                let (head, tail) = reply.vectored_parts(&mark);
+                assert!(tail.is_empty());
+                assert_eq!(head[TAIL_PREFIX..].as_ptr(), dest);
+                assert_eq!(head, crate::rpc::frame_record(&expected).unwrap());
+            }
+            let capacity = match &reply {
+                ReplyBytes::Short { .. } => 0,
+                ReplyBytes::Tail(frame) => frame.0.capacity(),
+                ReplyBytes::Page(frame) => frame.0.capacity(),
+                ReplyBytes::Heap(bytes) => 4 + bytes.capacity(),
+                _ => panic!("unexpected direct frame"),
+            };
+            assert!(capacity < TAIL_PREFIX + n + TAIL_STEP);
+            drop(reply);
+            if n == count {
+                assert_eq!(free(), before, "completed wide read grew the pool");
+            }
+        }
+    }
 }

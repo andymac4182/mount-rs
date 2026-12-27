@@ -81,7 +81,7 @@ async fn queued_local_range_is_immutable_across_overwrite_and_teardown() {
         )
     };
     let call = read(4, 4096);
-    assert!(s.try_local_read(&read(0, 16385)).is_none());
+    assert!(s.try_local_read(&read(0, 32769)).is_none());
     let mut trailing = call.clone();
     trailing.push(0);
     assert!(s.try_local_read(&trailing).is_none());
@@ -104,6 +104,8 @@ async fn queued_local_range_is_immutable_across_overwrite_and_teardown() {
     assert_eq!(held.parts().1, &source[4..]);
     for (offset, count, shared) in [
         (0u64, 4096u32, true),
+        (0, 16385, true),
+        (0, 32768, true),
         (1, 4096, false),
         (128, 4096, true),
         (132, 4096, false),
@@ -123,8 +125,8 @@ async fn queued_local_range_is_immutable_across_overwrite_and_teardown() {
         assert_eq!(r.attributes.unwrap().size, 4096);
         body.end("local range reply").unwrap();
     }
-    assert_eq!(s.stats().requests, 7);
-    assert_eq!(s.stats().replies, 7);
+    assert_eq!(s.stats().requests, 9);
+    assert_eq!(s.stats().replies, 9);
     driver.write_file("/data", &[9; 4096]).await.unwrap();
     let fresh = s
         .handle_call(&call, NfsRequestContext::default())
@@ -208,6 +210,9 @@ async fn malformed_local_ranges_do_not_fall_through_to_a_second_read() {
         (257, 257, NFS3ERR_STALE, true),
         (4096, 4097, NFS3ERR_IO, true),
         (4096, 4096, NFS3ERR_STALE, true),
+        (16385, 16386, NFS3ERR_IO, true),
+        (32768, 32769, NFS3ERR_IO, true),
+        (32768, 32768, NFS3ERR_STALE, true),
     ] {
         let fs = MemoryFs::empty();
         fs.write_file("/data", b"xyzzy").await.unwrap();
@@ -336,7 +341,7 @@ async fn shared_reads_cannot_reuse_the_local_binding_front() {
 }
 
 #[tokio::test]
-async fn direct_small_counts_hit_a_large_file_and_preserve_queued_bytes() {
+async fn direct_small_and_wide_reads_hit_a_large_file_and_preserve_queued_bytes() {
     let fs = MemoryFs::empty();
     let data = (0..1024 * 1024)
         .map(|i| (i % 251) as u8)
@@ -351,9 +356,10 @@ async fn direct_small_counts_hit_a_large_file_and_preserve_queued_bytes() {
     fs.lstat("/data").await.unwrap();
     let mut held = Vec::new();
     for count in [
-        0usize, 1, 7, 16, 17, 32, 33, 256, 257, 320, 512, 513, 2049, 4095,
+        0usize, 1, 7, 16, 17, 32, 33, 256, 257, 320, 512, 513, 2049, 4095, 4096, 4097, 8192, 16384,
+        32768,
     ] {
-        for start in [13, data.len() - 3, data.len()] {
+        for start in [13, data.len() - count, data.len() - 3, data.len()] {
             let args = crate::xdr::encode_xdr(|w| {
                 w.var_opaque(&file);
                 w.u64(start as u64);
@@ -371,12 +377,13 @@ async fn direct_small_counts_hit_a_large_file_and_preserve_queued_bytes() {
     assert!(s.destroy().await);
     for (reply, start, count) in held {
         let frame = reply.framed().unwrap();
-        let (_, mut body) = crate::rpc::decode_reply(&frame[4..]).unwrap();
-        let observed = read_read_res(&mut body, 4096).unwrap();
+        let (header, mut body) = crate::rpc::decode_reply(&frame[4..]).unwrap();
+        assert_eq!(header.xid, 7);
+        let observed = read_read_res(&mut body, count).unwrap();
         let end = (start + count).min(data.len());
         assert_eq!(observed.data.as_slice(), &data[start..end]);
         assert_eq!(observed.eof, end == data.len());
         assert_eq!(observed.attributes.unwrap().size, data.len() as u64);
-        body.end("small positional read").unwrap();
+        body.end("direct positional read").unwrap();
     }
 }

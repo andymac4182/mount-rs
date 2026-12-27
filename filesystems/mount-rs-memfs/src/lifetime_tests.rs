@@ -1994,6 +1994,53 @@ fn create_capable_open_retires_only_when_it_changes_a_file_or_name() {
 }
 
 #[test]
+fn direct_copy_widths_are_bounded_and_read_a_single_live_version() {
+    for width in [4096, 8192, 16384, 32768] {
+        let fs = MemoryFs::empty();
+        let len = 2 * VIEW_BYTES + 5;
+        run(fs.write_file_owned("/file", vec![3; len])).unwrap();
+        let h = run(fs.open("/file", "r+", 0)).unwrap();
+        let ino = run(fs.lstat("/file")).unwrap().ino;
+        let view = view_of(&fs, ino).unwrap();
+        let mut page = vec![0; width];
+        for _ in 0..2 {
+            let (n, stats) = h
+                .try_read_into_at_with_stat("/file", 13, &mut page)
+                .unwrap();
+            assert_eq!((n, stats.size), (width, len as u64));
+        }
+        let active = view.copies.get().unwrap().load();
+        let guard = fs.state_guard().unwrap();
+        // A direct read must not need the guard. Leave the caller's suffix
+        // intact at EOF and decline widths above the synchronous limit.
+        page.fill(0);
+        let (n, stats) = h
+            .try_read_into_at_with_stat("/file", (len - 3) as u64, &mut page)
+            .unwrap();
+        assert_eq!((n, stats.ino), (3, ino));
+        assert_eq!(page[..4], [3, 3, 3, 0]);
+        let mut large = vec![17; 65536];
+        assert!(
+            h.try_read_into_at_with_stat("/file", 0, &mut large)
+                .is_none()
+        );
+        assert!(large.iter().all(|&b| b == 17));
+        drop(guard);
+
+        let mut writer = h.write(b"!", Some(0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        let snapshot = fs.snapshot_bytes().unwrap();
+        drop(active);
+        assert_eq!(run(writer).unwrap(), 1);
+        let old = MemoryFs::from_snapshot(&snapshot).unwrap();
+        assert_eq!(run(old.read_file("/file")).unwrap()[0], 3);
+        assert_eq!(run(h.read(&mut page, Some(0))).unwrap(), width);
+        assert_eq!(page[0], b'!');
+    }
+}
+
+#[test]
 fn direct_copy_source_stays_local_and_never_enters_a_reply_or_callback() {
     let fs = MemoryFs::empty();
     let size = 16 * VIEW_TOTAL + 257;
