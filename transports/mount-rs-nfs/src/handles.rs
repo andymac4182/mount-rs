@@ -842,6 +842,13 @@ impl FileHandleTable {
         let mut state = self.state.lock().expect("handle table lock");
         if let Some(slots) = &state.reads {
             for slot in slots.iter() {
+                // Fills also hold the table cell. Once we see an empty
+                // slot here it cannot be populated until clear releases it.
+                // Avoid an ArcSwap exchange and reader scan in that case.
+                #[cfg(feature = "sparse-handle-clear")]
+                if slot.load().is_none() {
+                    continue;
+                }
                 slot.store(None);
             }
         }
@@ -1609,6 +1616,124 @@ mod tests {
             assert_ne!(unrelated.id, fresh.id);
             assert!(table.decode(&table.encode(&fresh)).is_err());
         }
+    }
+
+    const OCCUPANCIES: [usize; 4] = [0, 1, READ_SLOTS / 2, READ_SLOTS];
+
+    // Fix the number of indexed names. Vary only the number of populated
+    // read slots, leaving holes between them until the table is half full.
+    fn seed_read_slots(table: &FileHandleTable, count: usize) -> Vec<Vec<u8>> {
+        let handles: Vec<_> = (0..READ_SLOTS)
+            .map(|i| table.encode(&table.bind(&format!("/name-{i}"), &stats(i as u64 + 2))))
+            .collect();
+        for handle in handles
+            .iter()
+            .step_by(2)
+            .chain(handles.iter().skip(1).step_by(2))
+            .take(count)
+        {
+            drop(read_view(table, handle));
+        }
+        handles
+    }
+
+    #[test]
+    #[ignore = "isolated handle-table clear timing"]
+    fn bench_handle_clear_density() {
+        const WARM: usize = 64;
+        const SAMPLES: usize = 1024;
+        let arm = if cfg!(feature = "sparse-handle-clear") {
+            "sparse"
+        } else {
+            "base"
+        };
+        println!("\nNFS_CLEAR,arm,occupied,index,clear_ns");
+        for count in OCCUPANCIES {
+            let mut timings = Vec::with_capacity(SAMPLES);
+            for i in 0..WARM + SAMPLES {
+                let table = FileHandleTable::default();
+                let _handles = seed_read_slots(&table, count);
+                let slots = table.reads.as_ref().unwrap();
+                assert_eq!(slots.iter().filter(|s| s.load().is_some()).count(), count);
+                let begin = std::time::Instant::now();
+                table.clear();
+                let elapsed = begin.elapsed().as_nanos();
+                assert_eq!(table.size(), 1);
+                assert!(slots.iter().all(|s| s.load().is_none()));
+                if i >= WARM {
+                    timings.push(elapsed);
+                }
+            }
+            for (i, ns) in timings.into_iter().enumerate() {
+                println!("NFS_CLEAR,{arm},{count},{i},{ns}");
+            }
+        }
+    }
+
+    #[test]
+    fn clear_retires_sparse_and_full_read_slots_across_clones() {
+        for count in OCCUPANCIES {
+            let table = FileHandleTable::default();
+            let handles = seed_read_slots(&table, count);
+            let bindings: Vec<_> = table
+                .reads
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter_map(|slot| slot.load().as_ref().map(Arc::downgrade))
+                .collect();
+            assert_eq!(bindings.len(), count);
+            assert!(bindings.iter().all(|view| view.upgrade().is_some()));
+
+            let other = table.clone();
+            other.clear();
+            assert_eq!(table.size(), 1);
+            assert!(bindings.iter().all(|view| view.upgrade().is_none()));
+            for handle in &handles {
+                assert!(table.with_bound_read(handle, |_| Some(())).is_none());
+                assert!(matches!(table.read_entry(handle), Err(e) if e.code == ErrorCode::Estale));
+            }
+            // Including the never-populated case, the table still resets
+            // its indices and preserves the root on a second clear.
+            other.clear();
+            assert_eq!(table.root().id, ROOT_HANDLE_ID);
+        }
+    }
+
+    #[test]
+    fn clear_and_refill_the_same_slot_during_a_borrowed_read() {
+        let table = FileHandleTable::default();
+        let writer = table.clone();
+        let first = table.bind("/victim", &stats(7));
+        let wire = table.encode(&first);
+        let retired = Arc::downgrade(&read_view(&table, &wire));
+        let seen = table.with_bound_read(&wire, |view| {
+            writer.clear();
+            assert!(retired.upgrade().is_some());
+            assert!(table.with_bound_read(&wire, |_| Some(())).is_none());
+
+            // Force the replacement into the exact slot still observed by
+            // this callback. The old verifier and path alone cannot revive it.
+            for i in 1..READ_SLOTS {
+                writer.bind(&format!("/padding-{i}"), &stats(i as u64 + 100));
+            }
+            let fresh = writer.bind("/victim", &stats(8));
+            assert_eq!(fresh.id - first.id, READ_SLOTS as u64);
+            let new_wire = writer.encode(&fresh);
+            let replacement = read_view(&table, &new_wire);
+            assert_eq!(replacement.entry.fileid, 8);
+            assert!(writer.read_is_current(&replacement));
+            assert!(matches!(table.read_entry(&wire), Err(e) if e.code == ErrorCode::Estale));
+            assert_eq!(view.entry.fileid, 7);
+            Some((new_wire, replacement))
+        });
+        let (wire, held) = seen.unwrap();
+        assert!(retired.upgrade().is_none());
+        assert!(table.read_is_current(&held));
+        writer.clear();
+        assert!(!table.read_is_current(&held));
+        assert!(table.with_bound_read(&wire, |_| Some(())).is_none());
+        assert_eq!(held.entry.path, "/victim");
     }
 
     #[test]

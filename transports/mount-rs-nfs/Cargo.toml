@@ -6,6 +6,10 @@ rust-version = "1.95"
 description = "NFSv3 and MOUNTv3 transport for mount-rs"
 license = "Apache-2.0"
 
+[features]
+# Opt in to skipping empty read bindings during handle-table teardown.
+sparse-handle-clear = []
+
 [dependencies]
 arc-swap = "1.9"
 crossbeam-queue = "0.3"
