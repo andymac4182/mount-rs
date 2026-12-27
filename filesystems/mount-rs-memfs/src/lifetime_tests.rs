@@ -567,6 +567,542 @@ fn view_of(fs: &MemoryFs, ino: u64) -> Option<Arc<ReadView>> {
         .filter(|v| v.stats.ino == ino)
 }
 
+// Pause a real copy owner after accepting its observation. No filesystem
+// state guard, callback or mutable file data is carried into the pause.
+mod nonparking_copy {
+    use super::*;
+    use std::pin::Pin;
+    use std::sync::mpsc;
+    use std::task::Wake;
+    use std::time::Duration;
+
+    const FILE_SIZE: usize = 2 * VIEW_TOTAL;
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const INITIAL: &[u8] = b"0123456789";
+
+    struct Case {
+        fs: MemoryFs,
+        file: Arc<dyn FileHandle>,
+        view: Arc<ReadView>,
+        original: (usize, usize),
+    }
+
+    impl Case {
+        fn backing(fs: &MemoryFs, ino: u64) -> (usize, usize) {
+            let state = fs.state_guard().unwrap();
+            let data = &state.nodes[&ino].data;
+            (Arc::as_ptr(data) as usize, data.bytes.as_ptr() as usize)
+        }
+
+        fn assert_original(&self) {
+            assert_eq!(Self::backing(&self.fs, self.view.stats.ino), self.original);
+        }
+
+        fn check_replacement(&self) {
+            assert_eq!(
+                &run(self.fs.read_file("/file")).unwrap()[..],
+                b"replacement"
+            );
+            assert_eq!(run(self.fs.stat("/alias")).unwrap().size, FILE_SIZE as u64);
+            self.assert_original();
+        }
+    }
+
+    fn exercise(body: impl FnOnce(&Case, &mut dyn FnMut())) {
+        let fs = MemoryFs::empty();
+        let mut bytes = vec![0x6b; FILE_SIZE];
+        bytes[..INITIAL.len()].copy_from_slice(INITIAL);
+        run(fs.write_file_owned("/file", bytes)).unwrap();
+        run(fs.link("/file", "/alias")).unwrap();
+        run(fs.write_file("/other", b"replacement")).unwrap();
+        let file = run(fs.open("/file", "r+", 0)).unwrap();
+        let ino = run(fs.lstat("/file")).unwrap().ino;
+        let view = view_of(&fs, ino).unwrap();
+        for pos in [0, 4096] {
+            let mut buf = [0; 4096];
+            assert_eq!(
+                file.try_read_into_at_with_stat("/file", pos, &mut buf)
+                    .unwrap()
+                    .0,
+                4096
+            );
+        }
+        let original = Case::backing(&fs, ino);
+        let case = Case {
+            fs,
+            file,
+            view,
+            original,
+        };
+        std::thread::scope(|scope| {
+            let (started, ready) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let view = &case.view;
+            let worker = scope.spawn(move || {
+                let guard = view.copies.get().unwrap().load();
+                let src = guard.as_ref().unwrap().data.as_ref().unwrap();
+                let (part, stats) = view.range_in(&src.bytes, 0, 4096).unwrap();
+                assert_eq!(stats.ino, ino);
+                started.send(()).unwrap();
+                // A regression to parking the caller must fail this test
+                // instead of leaving its owning test process hung forever.
+                match wait.recv_timeout(TIMEOUT) {
+                    Ok(()) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        panic!("caller blocked behind an active copy")
+                    }
+                }
+                assert_eq!(&part[..INITIAL.len()], INITIAL);
+                assert_eq!(src.bytes.len(), FILE_SIZE);
+                assert_eq!(src.bytes[FILE_SIZE - 1], 0x6b);
+            });
+            ready.recv_timeout(TIMEOUT).unwrap();
+            let mut worker = Some(worker);
+            body(&case, &mut || {
+                let t = worker.take().expect("already released");
+                release.send(()).unwrap();
+                t.join().unwrap();
+            });
+            assert!(worker.is_none(), "test left a copy held");
+        });
+    }
+
+    #[derive(Default)]
+    struct Signaled(AtomicBool);
+
+    impl Wake for Signaled {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn suspend<F: Future + ?Sized>(future: Pin<&mut F>) -> Arc<Signaled> {
+        let signal = Arc::new(Signaled::default());
+        let waker = Waker::from(signal.clone());
+        assert!(future.poll(&mut Context::from_waker(&waker)).is_pending());
+        signal
+    }
+
+    fn finish<F: Future>(signal: &Signaled, future: F) -> F::Output {
+        assert!(
+            signal.0.load(Ordering::Acquire),
+            "a waiting mutation was not woken"
+        );
+        run(future)
+    }
+
+    #[test]
+    fn parked_copy_is_local_to_the_inode_and_cancelled_writes_never_advance_the_cursor() {
+        for cancel_after_wake in [false, true] {
+            exercise(|c, release| {
+                let mut cancelled = c.file.write(b"!", None);
+                let _cancelled_signal = suspend(cancelled.as_mut());
+                assert!(c.view.stats().is_none());
+                assert!(c.view.copies.get().unwrap().load().is_none());
+                let mut a = c.file.write(b"X", None);
+                let mut b = c.file.write(b"Y", None);
+                let wake_a = suspend(a.as_mut());
+                let wake_b = suspend(b.as_mut());
+                let after = if cancel_after_wake {
+                    Some(cancelled)
+                } else {
+                    drop(cancelled);
+                    None
+                };
+
+                // Mutation of an independent path has to finish before the
+                // original owner is released, including namespace retirement.
+                assert!(c.fs.inner.0.try_lock().unwrap().is_ok());
+                run(c.fs.rename("/other", "/moved")).unwrap();
+                run(c.fs.unlink("/moved")).unwrap();
+                run(c.fs.write_file("/other", b"independent")).unwrap();
+                assert_eq!(&run(c.fs.read_file("/other")).unwrap()[..], b"independent");
+                c.assert_original();
+
+                release();
+                drop(after);
+                assert_eq!(finish(&wake_a, a).unwrap(), 1);
+                assert_eq!(finish(&wake_b, b).unwrap(), 1);
+                let mut next = [0; 1];
+                assert_eq!(run(c.file.read(&mut next, None)).unwrap(), 1);
+                assert_eq!(next, *b"2");
+                let mut prefix = [0; 4];
+                assert_eq!(run(c.file.read(&mut prefix, Some(0))).unwrap(), 4);
+                assert_eq!(&prefix, b"XY23");
+                c.assert_original();
+            });
+        }
+    }
+
+    #[test]
+    fn delayed_handle_truncate_follows_the_descriptor_across_rename() {
+        exercise(|c, release| {
+            let mut change = c.file.truncate((FILE_SIZE - 17) as u64);
+            let wake = suspend(change.as_mut());
+            run(c.fs.rename("/other", "/file")).unwrap();
+            c.check_replacement();
+            release();
+            finish(&wake, change).unwrap();
+            assert_eq!(
+                run(c.fs.stat("/alias")).unwrap().size,
+                (FILE_SIZE - 17) as u64
+            );
+            assert_eq!(&run(c.fs.read_file("/file")).unwrap()[..], b"replacement");
+            c.assert_original();
+        });
+    }
+
+    #[test]
+    fn delayed_append_recomputes_eof_and_never_reserves_space_before_the_copy_finishes() {
+        exercise(|c, release| {
+            let appender = run(c.fs.open("/file", "a+", 0)).unwrap();
+            let mut truncate = c.file.truncate((FILE_SIZE - 8) as u64);
+            let truncate_wake = suspend(truncate.as_mut());
+            let mut append = appender.write(b"done", Some(0));
+            let append_wake = suspend(append.as_mut());
+            c.assert_original();
+            release();
+            finish(&truncate_wake, truncate).unwrap();
+            assert_eq!(finish(&append_wake, append).unwrap(), 4);
+            assert_eq!(run(appender.stat()).unwrap().size, (FILE_SIZE - 4) as u64);
+            let mut tail = [0; 5];
+            assert_eq!(
+                run(c.file.read(&mut tail, Some((FILE_SIZE - 8) as u64))).unwrap(),
+                4
+            );
+            assert_eq!(&tail, b"done\0");
+            c.assert_original();
+        });
+    }
+
+    #[test]
+    fn a_close_while_a_handle_write_waits_must_be_observed_on_retry() {
+        exercise(|c, release| {
+            let mut write = c.file.write(b"bad", Some(0));
+            let wake = suspend(write.as_mut());
+            run(c.file.close()).unwrap();
+            release();
+            assert_eq!(finish(&wake, write).unwrap_err().code, ErrorCode::Ebadf);
+            let state = c.fs.state_guard().unwrap();
+            let node = &state.nodes[&c.view.stats.ino];
+            assert_eq!(node.opens, 0);
+            assert_eq!(&node.data.bytes[..INITIAL.len()], INITIAL);
+        });
+    }
+
+    #[test]
+    fn path_truncate_rechecks_a_missing_or_replaced_name() {
+        for replaced in [false, true] {
+            exercise(|c, release| {
+                let mut resize = c.fs.truncate("/file", 7);
+                let wake = suspend(resize.as_mut());
+                run(c.fs.unlink("/file")).unwrap();
+                if replaced {
+                    run(c.fs.rename("/other", "/file")).unwrap();
+                }
+                release();
+                let error = finish(&wake, resize).unwrap_err();
+                assert_eq!(
+                    error.code,
+                    if replaced {
+                        ErrorCode::Estale
+                    } else {
+                        ErrorCode::Enoent
+                    }
+                );
+                if replaced {
+                    c.check_replacement();
+                } else {
+                    assert_eq!(
+                        run(c.fs.lstat("/file")).unwrap_err().code,
+                        ErrorCode::Enoent
+                    );
+                    assert_eq!(run(c.fs.stat("/alias")).unwrap().size, FILE_SIZE as u64);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn size_setattr_rechecks_both_the_original_inode_and_its_change_time() {
+        for replace in [false, true] {
+            exercise(|c, release| {
+                let target = guarded_path(&c.fs, "/file");
+                let before = run(c.fs.stat("/file")).unwrap();
+                let mut pending = c.fs.guarded_mutation(GuardedMutation::Setattr {
+                    target: target.clone(),
+                    change: GuardedSetattr {
+                        size: Some(7),
+                        mtime_ms: Some(919),
+                        expected_ctime_ms: Some(before.ctime_ms),
+                        ..Default::default()
+                    },
+                });
+                let signal = suspend(pending.as_mut());
+                if replace {
+                    run(c.fs.rename("/other", "/file")).unwrap();
+                } else {
+                    let changed = GuardedMutation::Setattr {
+                        target,
+                        change: GuardedSetattr {
+                            mtime_ms: Some(402),
+                            ..Default::default()
+                        },
+                    };
+                    assert!(matches!(
+                        run(c.fs.guarded_mutation(changed)),
+                        Ok(GuardedMutationResult::Applied)
+                    ));
+                    assert_ne!(run(c.fs.stat("/file")).unwrap().ctime_ms, before.ctime_ms);
+                }
+                release();
+                let Err(error) = finish(&signal, pending) else {
+                    panic!("stale SETATTR committed")
+                };
+                if replace {
+                    assert_eq!(error.code, ErrorCode::Estale);
+                    c.check_replacement();
+                } else {
+                    assert_eq!(error.code, ErrorCode::Eagain);
+                    let after = run(c.fs.stat("/file")).unwrap();
+                    assert_eq!(after.size, before.size);
+                    assert_eq!(after.mtime_ms, 402);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn delayed_truncating_open_never_rebinds_to_a_replacement() {
+        for route in 0..4 {
+            exercise(|c, release| {
+                let target = guarded_path(&c.fs, "/file");
+                let parent = guarded_path(&c.fs, "/");
+                let flags = OpenFlags {
+                    write: true,
+                    truncate: true,
+                    create: true,
+                    ..OpenFlags::READ_ONLY
+                };
+                let fs = &c.fs;
+                let mut call = Box::pin(async move {
+                    match route {
+                        0 => fs.open("/file", "w+", 0).await.map(drop),
+                        1 => fs.open_flags("/file", flags, 0).await.map(drop),
+                        2 => fs
+                            .try_open_with_create_owner("/file", flags, 0, 1, 1)
+                            .await
+                            .map(drop),
+                        _ => fs
+                            .guarded_mutation(GuardedMutation::Open {
+                                parent,
+                                name: "file".into(),
+                                observed: ObservedEntry::Identity(target.identity),
+                                flags,
+                                mode: 0,
+                            })
+                            .await
+                            .map(drop),
+                    }
+                });
+                let signal = suspend(call.as_mut());
+                run(c.fs.rename("/other", "/file")).unwrap();
+                release();
+                assert_eq!(finish(&signal, call).unwrap_err().code, ErrorCode::Estale);
+                c.check_replacement();
+                let state = c.fs.state_guard().unwrap();
+                assert_eq!(state.nodes[&c.view.stats.ino].opens, 1);
+            });
+        }
+    }
+
+    #[test]
+    fn delayed_truncating_create_does_not_resurrect_a_deleted_name() {
+        exercise(|c, release| {
+            let mut call = c.fs.open("/file", "w+", 0);
+            let signal = suspend(call.as_mut());
+            run(c.fs.unlink("/file")).unwrap();
+            release();
+            assert_eq!(
+                finish(&signal, call).map(drop).unwrap_err().code,
+                ErrorCode::Enoent
+            );
+            assert_eq!(
+                run(c.fs.lstat("/file")).unwrap_err().code,
+                ErrorCode::Enoent
+            );
+            assert_eq!(run(c.fs.stat("/alias")).unwrap().size, FILE_SIZE as u64);
+            c.assert_original();
+        });
+    }
+
+    #[test]
+    fn truncating_open_assigns_a_single_fd_only_on_success() {
+        exercise(|c, release| {
+            let before = c.fs.state_guard().unwrap().next_fd;
+            let mut cancel = c.file.truncate(0);
+            let _wake = suspend(cancel.as_mut());
+            drop(cancel);
+            let mut call = c.fs.open("/file", "w+", 0);
+            let signal = suspend(call.as_mut());
+            {
+                let state = c.fs.state_guard().unwrap();
+                let old = &state.nodes[&c.view.stats.ino];
+                assert_eq!(state.next_fd, before);
+                assert_eq!((old.opens, old.data.len()), (1, FILE_SIZE));
+            }
+            release();
+            let opened = finish(&signal, call).unwrap();
+            assert_eq!(run(opened.stat()).unwrap().size, 0);
+            let state = c.fs.state_guard().unwrap();
+            assert_eq!(state.next_fd, before + 1);
+            assert_eq!(state.nodes[&c.view.stats.ino].opens, 2);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_waiter_leaves_no_stale_owner_or_permanent_promotion_barrier() {
+        exercise(|c, release| {
+            let mut cancelled = c.file.write(b"!", Some(0));
+            let _wake = suspend(cancelled.as_mut());
+            drop(cancelled);
+            run(c.fs.lstat("/file")).unwrap();
+            let fresh = view_of(&c.fs, c.view.stats.ino).unwrap();
+            let check = || {
+                let mut page = [0; 4096];
+                for _ in 0..3 {
+                    let (n, stats) = c
+                        .file
+                        .try_read_into_at_with_stat("/file", 0, &mut page)
+                        .unwrap();
+                    assert_eq!((n, stats.ino), (4096, c.view.stats.ino));
+                    assert_eq!(&page[..INITIAL.len()], INITIAL);
+                }
+            };
+            check();
+            assert!(fresh.copies.get().is_none());
+            release();
+            check();
+            assert!(fresh.copies.get().unwrap().load().is_some());
+            assert_eq!(run(c.file.write(b"Z", None)).unwrap(), 1);
+            c.assert_original();
+        });
+    }
+
+    #[test]
+    fn the_last_unlinked_owner_is_freed_when_the_preempted_copy_returns() {
+        exercise(|c, release| {
+            let ino = c.view.stats.ino;
+            // Weak would itself force COW in mutation tests. This case only
+            // detaches the old file and observes when it is actually freed.
+            let old = Arc::downgrade(&c.fs.state_guard().unwrap().nodes[&ino].data);
+            run(c.fs.unlink("/file")).unwrap();
+            run(c.fs.unlink("/alias")).unwrap();
+            run(c.file.close()).unwrap();
+            assert!(!c.fs.state_guard().unwrap().nodes.contains_key(&ino));
+            assert!(old.upgrade().is_some());
+            release();
+            assert!(old.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn a_woken_writer_cannot_be_delayed_by_new_page_copies_after_another_writer_retries() {
+        exercise(|c, release| {
+            let mut first = c.file.write(b"x", Some(0));
+            let mut last = c.file.write(b"y", Some(1));
+            let first_wake = suspend(first.as_mut());
+            let last_wake = suspend(last.as_mut());
+            release();
+            assert_eq!(finish(&first_wake, first).unwrap(), 1);
+
+            // Re-observe and warm this inode in between retries. If the
+            // first writer forgot about the last one, the next reader
+            // could retain a fresh source and force another wait.
+            let ino = run(c.fs.lstat("/file")).unwrap().ino;
+            let warmed = view_of(&c.fs, ino).unwrap();
+            let mut page = [0; 4096];
+            for _ in 0..3 {
+                let (n, stats) = c
+                    .file
+                    .try_read_into_at_with_stat("/file", 0, &mut page)
+                    .unwrap();
+                assert_eq!((n, stats.ino), (4096, ino));
+                assert_eq!(&page[..3], b"x12");
+            }
+            assert!(
+                warmed.copies.get().is_none(),
+                "new source overtook a notified writer"
+            );
+            assert_eq!(finish(&last_wake, last).unwrap(), 1);
+            c.assert_original();
+            run(c.fs.lstat("/file")).unwrap();
+            let after = view_of(&c.fs, ino).unwrap();
+            for _ in 0..3 {
+                c.file
+                    .try_read_into_at_with_stat("/file", 0, &mut page)
+                    .unwrap();
+            }
+            assert_eq!(&page[..3], b"xy2");
+            assert!(after.copies.get().unwrap().load().is_some());
+        });
+    }
+
+    #[test]
+    fn cancelled_and_live_mutations_span_inline_waiters_and_the_overflow_queue() {
+        exercise(|c, release| {
+            // Cross the 32 inline waiter boundary twice. Create them all
+            // before cancelling any so this exercises the overflow queue.
+            const N: usize = 70;
+            let mut pending = Vec::with_capacity(N);
+            for index in 0..N {
+                let mut write = c.file.write(b"!", Some(index as u64));
+                let wake = suspend(write.as_mut());
+                pending.push((index, wake, write));
+            }
+            let mut waiting = Vec::new();
+            for (index, wake, write) in pending {
+                if index % 4 == 0 {
+                    let observed = Arc::downgrade(&wake);
+                    drop(wake);
+                    drop(write);
+                    assert!(
+                        observed.upgrade().is_none(),
+                        "cancelled waiter retained a task"
+                    );
+                } else {
+                    waiting.push((index, wake, write));
+                }
+            }
+            assert!(
+                waiting
+                    .iter()
+                    .all(|(_, wake, _)| !wake.0.load(Ordering::Acquire))
+            );
+            release();
+            let mut expected = [0x6b; N];
+            expected[..INITIAL.len()].copy_from_slice(INITIAL);
+            for (index, wake, write) in waiting.into_iter().rev() {
+                assert!(
+                    wake.0.load(Ordering::Acquire),
+                    "missed wake for writer {index}"
+                );
+                if index % 4 == 1 {
+                    drop(write);
+                } else {
+                    assert_eq!(finish(&wake, write).unwrap(), 1);
+                    expected[index] = b'!';
+                }
+            }
+            let mut got = [0; N];
+            assert_eq!(run(c.file.read(&mut got, None)).unwrap(), N);
+            assert_eq!(got, expected);
+            c.assert_original();
+        });
+    }
+}
+
 #[test]
 fn nofollow_observation_promotes_a_following_view_and_keeps_its_atime() {
     for initial in ["/file", "/link"] {
@@ -1455,4 +1991,530 @@ fn create_capable_open_retires_only_when_it_changes_a_file_or_name() {
         run(fs.lstat("/existing")).unwrap().atime_ms,
         observed.atime_ms
     );
+}
+
+#[test]
+fn direct_copy_source_stays_local_and_never_enters_a_reply_or_callback() {
+    let fs = MemoryFs::empty();
+    let size = 16 * VIEW_TOTAL + 257;
+    let mut data = vec![0x5b; size];
+    data[16 * VIEW_TOTAL..].fill(0xa3);
+    run(fs.write_file_owned("/file", data)).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let ino = run(fs.lstat("/file")).unwrap().ino;
+    let view = view_of(&fs, ino).unwrap();
+    assert!(view.data.is_none() && view.copies.get().is_none());
+    let mut out = [0xff; 4096];
+    assert_eq!(
+        h.try_read_into_at_with_stat("/file", 0, &mut out)
+            .unwrap()
+            .0,
+        4096
+    );
+    assert!(view.copies.get().is_none());
+    h.try_read_into_at_with_stat("/file", 4096, &mut out)
+        .unwrap();
+    let state = fs.state_guard().unwrap();
+    let owner = &state.nodes[&ino].data;
+    assert_eq!(Arc::strong_count(owner), 2);
+    assert_eq!(Arc::weak_count(owner), 0);
+    assert_eq!(state.history.shared_bytes, 0);
+    for (offset, n, expected) in [(VIEW_TOTAL, 4096, 0x5b), (16 * VIEW_TOTAL, 257, 0xa3)] {
+        out.fill(0xff);
+        let (count, stats) = h
+            .try_read_into_at_with_stat("/file", offset as u64, &mut out)
+            .unwrap();
+        assert_eq!((count, stats.size, stats.ino), (n, size as u64, ino));
+        assert!(out[..n].iter().all(|&b| b == expected));
+        assert!(out[n..].iter().all(|&b| b == 0xff));
+    }
+    assert!(h.try_read_range_at_with_stat("/file", 0, 4096).is_none());
+    h.try_visit_read_at("/file", 0, 4096, &mut |_, _| panic!("lent a large source"));
+    assert!(
+        h.try_read_into_at_with_stat("/file", 0, &mut [0; 4097])
+            .is_none()
+    );
+    drop(state);
+    run(h.truncate(15)).unwrap();
+    assert!(view.stats().is_none());
+    assert!(view.copies.get().unwrap().load().is_none());
+    let state = fs.state_guard().unwrap();
+    assert_eq!(Arc::strong_count(&state.nodes[&ino].data), 1);
+}
+
+#[test]
+fn interrupted_copy_delays_only_its_own_one_byte_writer_and_preserves_storage() {
+    let fs = MemoryFs::empty();
+    let size = 2 * VIEW_TOTAL;
+    run(fs.write_file_owned("/file", vec![0x6b; size])).unwrap();
+    run(fs.write_file("/other", b"x")).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let other = run(fs.open("/other", "r+", 0)).unwrap();
+    let ino = run(fs.lstat("/file")).unwrap().ino;
+    let view = view_of(&fs, ino).unwrap();
+    let mut out = [0; 4096];
+    assert_eq!(
+        h.try_read_into_at_with_stat("/file", 0, &mut out)
+            .unwrap()
+            .0,
+        4096
+    );
+    assert!(view.copies.get().is_none());
+    h.try_read_into_at_with_stat("/file", 4096, &mut out)
+        .unwrap();
+    let slot = view.copies.get().unwrap();
+    // Retain precisely what the synchronous fill holds. No state guard.
+    let active = slot.load();
+    let source = active.as_ref().unwrap().data.as_ref().unwrap();
+    let pointers = (Arc::as_ptr(source), source.bytes.as_ptr());
+    assert_eq!(run(other.write(b"y", Some(0))).unwrap(), 1);
+    let mut writer = h.write(b"!", Some(0));
+    let wake = Arc::new(CopyWaker::default());
+    let waker = Waker::from(wake.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    assert!(slot.load().is_none());
+    assert!(view.stats().is_none());
+    assert_eq!(
+        active.as_ref().unwrap().data.as_ref().unwrap().bytes[0],
+        0x6b
+    );
+    assert!(fs.inner.0.try_lock().unwrap().is_ok());
+    assert_eq!(run(other.write(b"z", Some(0))).unwrap(), 1);
+    assert!(!wake.0.load(Ordering::Acquire));
+    drop(active);
+    assert!(wake.0.load(Ordering::Acquire));
+    assert_eq!(run(writer).unwrap(), 1);
+    let state = fs.state_guard().unwrap();
+    let now = &state.nodes[&ino].data;
+    assert_eq!(Arc::strong_count(now), 1);
+    assert_eq!(Arc::weak_count(now), 0);
+    assert_eq!(pointers, (Arc::as_ptr(now), now.bytes.as_ptr()));
+    assert_eq!(&now.bytes[..2], b"!k");
+    assert_eq!(out, [0x6b; 4096]);
+}
+
+#[test]
+fn stale_metadata_cannot_hold_retired_large_bytes() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/file", vec![0x22; 2 * VIEW_TOTAL])).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let ino = run(fs.lstat("/file")).unwrap().ino;
+    let view = view_of(&fs, ino).unwrap();
+    let mut out = [0; 4096];
+    h.try_read_into_at_with_stat("/file", 0, &mut out).unwrap();
+    assert!(view.copies.get().is_none());
+    h.try_read_into_at_with_stat("/file", 4096, &mut out)
+        .unwrap();
+    let retired = Arc::downgrade(&fs.state_guard().unwrap().nodes[&ino].data);
+    run(fs.write_file("/file", b"new")).unwrap();
+    assert!(view.copies.get().unwrap().load().is_none());
+    assert!(retired.upgrade().is_none());
+    assert!(h.try_read_into_at_with_stat("/file", 0, &mut out).is_none());
+    assert_eq!(out, [0x22; 4096]);
+}
+
+#[test]
+fn single_read_mutations_never_attach_a_source_or_promote_short_reads() {
+    let fs = MemoryFs::empty();
+    let len = 2 * VIEW_TOTAL + 257;
+    run(fs.write_file_owned("/file", vec![3; len])).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let mut out = [0; 4096];
+    for i in 0..12 {
+        let ino = run(fs.lstat("/file")).unwrap().ino;
+        let view = view_of(&fs, ino).unwrap();
+        assert!(!view.saw_page.load(Ordering::Relaxed));
+        for _ in 0..2 {
+            assert_eq!(
+                h.try_read_into_at_with_stat("/file", (len - 257) as u64, &mut out)
+                    .unwrap()
+                    .0,
+                257
+            );
+        }
+        assert!(!view.saw_page.load(Ordering::Relaxed));
+        assert_eq!(
+            h.try_read_into_at_with_stat("/file", 4096, &mut out)
+                .unwrap()
+                .0,
+            4096
+        );
+        assert!(view.saw_page.load(Ordering::Relaxed));
+        assert!(view.copies.get().is_none());
+        let prior = {
+            let state = fs.state_guard().unwrap();
+            let owner = &state.nodes[&ino].data;
+            assert_eq!(Arc::strong_count(owner), 1);
+            (Arc::as_ptr(owner), owner.bytes.as_ptr())
+        };
+        run(h.write(&[i], Some(0))).unwrap();
+        assert!(view.stats().is_none());
+        let state = fs.state_guard().unwrap();
+        let owner = &state.nodes[&ino].data;
+        assert_eq!(prior, (Arc::as_ptr(owner), owner.bytes.as_ptr()));
+    }
+}
+
+#[test]
+fn guarded_positional_read_keeps_the_fresh_publication_and_obeys_handle_state() {
+    let fs = MemoryFs::empty();
+    let n = VIEW_BYTES + 257;
+    run(fs.write_file_owned("/data", vec![0x11; n])).unwrap();
+    let reader = run(fs.open("/data", "r", 0)).unwrap();
+    let pinned = run(fs.open("/data", "r", 0)).unwrap();
+    let writer = run(fs.open("/data", "a", 0)).unwrap();
+    run(pinned.pin_read_version()).unwrap().unwrap();
+    let ino = run(fs.lstat("/data")).unwrap().ino;
+    let old = view_of(&fs, ino).unwrap();
+    run(fs.write_file_owned("/data", vec![0x22; n])).unwrap();
+    assert!(old.stats().is_none());
+    run(fs.lstat("/data")).unwrap();
+    let fresh = view_of(&fs, ino).unwrap();
+    assert!(fresh.data.is_none());
+    let mut out = [0; 4096];
+    assert_eq!(run(reader.read(&mut out, Some(0))).unwrap(), out.len());
+    assert_eq!(out, [0x22; 4096]);
+    assert!(Arc::ptr_eq(&fresh, &view_of(&fs, ino).unwrap()));
+    assert_eq!(reader.try_live_stat("/data").unwrap().ino, ino);
+    assert_eq!(run(pinned.read(&mut out, Some(0))).unwrap(), out.len());
+    assert_eq!(out, [0x11; 4096]);
+    run(fs.lstat("/data")).unwrap();
+    assert_eq!(
+        run(writer.read(&mut out, Some(0))).unwrap_err().code,
+        ErrorCode::Ebadf
+    );
+    assert_eq!(out, [0x11; 4096]);
+    run(reader.close()).unwrap();
+    run(fs.lstat("/data")).unwrap();
+    assert_eq!(
+        run(reader.read(&mut out, Some(0))).unwrap_err().code,
+        ErrorCode::Ebadf
+    );
+    assert_eq!(out, [0x11; 4096]);
+}
+
+#[test]
+fn empty_copy_owner_can_move_between_inodes_without_retaining_any_bytes() {
+    let fs = MemoryFs::empty();
+    let n = 2 * VIEW_BYTES + 19;
+    for (path, b) in [("/a", 17), ("/b", 91)] {
+        run(fs.write_file_owned(path, vec![b; n])).unwrap();
+    }
+    let handles = [
+        run(fs.open("/a", "r+", 0)).unwrap(),
+        run(fs.open("/b", "r+", 0)).unwrap(),
+    ];
+    let mut expected = [17u8, 91];
+    let mut slot = None;
+    let mut retired = Vec::new();
+    for i in 0..24 {
+        let which = i % 2;
+        let path = ["/a", "/b"][which];
+        let handle = &handles[which];
+        let ino = run(fs.lstat(path)).unwrap().ino;
+        let view = view_of(&fs, ino).unwrap();
+        let mut data = [0; 4096];
+        for _ in 0..2 {
+            let (len, stats) = handle
+                .try_read_into_at_with_stat(path, 0, &mut data)
+                .unwrap();
+            assert_eq!((len, stats.ino), (4096, ino));
+            assert_eq!(data[0], expected[which]);
+            assert_eq!(data[1..], [[17u8, 91][which]; 4095]);
+        }
+        let published = view.copies.get().unwrap();
+        let owner = Arc::as_ptr(published.load().as_ref().unwrap());
+        assert_eq!(*slot.get_or_insert(owner), owner);
+        let allocation = {
+            let state = fs.state_guard().unwrap();
+            assert!(state.history.idle_copy.is_none());
+            state.nodes[&ino].data.bytes.as_ptr()
+        };
+        expected[which] = i as u8;
+        run(handle.write(&[i as u8], Some(0))).unwrap();
+        assert!(published.load().is_none());
+        {
+            let state = fs.state_guard().unwrap();
+            assert_eq!(state.nodes[&ino].data.bytes.as_ptr(), allocation);
+            let idle = state.history.idle_copy.as_ref().unwrap();
+            assert_eq!(Arc::as_ptr(idle), owner);
+            assert_eq!(Arc::strong_count(idle), 1);
+            assert!(idle.data.is_none() && idle.done.get().is_none());
+        }
+        retired.push(view);
+    }
+    assert!(
+        retired
+            .iter()
+            .all(|view| view.copies.get().unwrap().load().is_none())
+    );
+}
+
+#[derive(Default)]
+struct CopyWaker(AtomicBool);
+impl std::task::Wake for CopyWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn publish_copy(fs: &MemoryFs, h: &dyn FileHandle, path: &str) -> Arc<ReadView> {
+    let ino = run(fs.lstat(path)).unwrap().ino;
+    let mut out = [0; 4096];
+    for _ in 0..2 {
+        assert_eq!(
+            h.try_read_into_at_with_stat(path, 0, &mut out).unwrap().0,
+            4096
+        );
+    }
+    let view = view_of(fs, ino).unwrap();
+    assert!(view.copies.get().unwrap().load().is_some());
+    view
+}
+
+#[test]
+fn cancelling_a_delayed_write_does_not_reopen_admission_or_change_bytes() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/a", vec![91; 2 * VIEW_BYTES])).unwrap();
+    let h = run(fs.open("/a", "r+", 0)).unwrap();
+    let view = publish_copy(&fs, h.as_ref(), "/a");
+    let active = view.copies.get().unwrap().load();
+    let ino = view.stats.ino;
+    let ptr = active
+        .as_ref()
+        .unwrap()
+        .data
+        .as_ref()
+        .unwrap()
+        .bytes
+        .as_ptr();
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut writer = h.write(b"!", None);
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    drop(writer);
+    run(fs.lstat("/a")).unwrap();
+    let mut buf = [0; 4096];
+    for _ in 0..3 {
+        h.try_read_into_at_with_stat("/a", 0, &mut buf).unwrap();
+        assert_eq!(buf, [91; 4096]);
+    }
+    assert!(view_of(&fs, ino).unwrap().copies.get().is_none());
+    drop(active);
+    let next = publish_copy(&fs, h.as_ref(), "/a");
+    assert!(next.copies.get().unwrap().load().is_some());
+    assert_eq!(run(h.write(b"?", None)).unwrap(), 1);
+    let state = fs.state_guard().unwrap();
+    let data = &state.nodes[&ino].data;
+    assert_eq!(data.bytes.as_ptr(), ptr);
+    assert_eq!(data.bytes[..2], [b'?', 91]);
+}
+
+#[test]
+fn rename_and_unlink_can_detach_while_an_unlinked_writer_retries() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/a", vec![91; 2 * VIEW_BYTES])).unwrap();
+    let h = run(fs.open("/a", "r+", 0)).unwrap();
+    let view = publish_copy(&fs, h.as_ref(), "/a");
+    let active = view.copies.get().unwrap().load();
+    let ptr = active
+        .as_ref()
+        .unwrap()
+        .data
+        .as_ref()
+        .unwrap()
+        .bytes
+        .as_ptr();
+    let ino = view.stats.ino;
+    run(fs.rename("/a", "/b")).unwrap();
+    assert_eq!(run(fs.lstat("/b")).unwrap().ino, ino);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut writer = h.write(b"!", Some(0));
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    run(fs.unlink("/b")).unwrap();
+    run(fs.write_file("/b", b"unrelated")).unwrap();
+    assert_ne!(run(fs.lstat("/b")).unwrap().ino, ino);
+    assert_eq!(active.as_ref().unwrap().data.as_ref().unwrap().bytes[0], 91);
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    drop(active);
+    assert_eq!(run(writer).unwrap(), 1);
+    {
+        let state = fs.state_guard().unwrap();
+        assert_eq!(state.nodes[&ino].data.bytes.as_ptr(), ptr);
+        assert_eq!(state.nodes[&ino].data.bytes[0], b'!');
+    }
+    run(h.close()).unwrap();
+    assert!(!fs.state_guard().unwrap().nodes.contains_key(&ino));
+}
+
+#[test]
+fn replacing_a_large_file_does_not_wait_for_an_old_copy_or_confuse_two_drains() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/a", vec![1; 2 * VIEW_BYTES])).unwrap();
+    let h = run(fs.open("/a", "r+", 0)).unwrap();
+    let old = publish_copy(&fs, h.as_ref(), "/a");
+    let held_old = old.copies.get().unwrap().load();
+    let mut writer = h.write(b"!", Some(0));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    run(fs.write_file_owned("/a", vec![2; 2 * VIEW_BYTES])).unwrap();
+    assert_eq!(run(h.write(b"?", Some(1))).unwrap(), 1);
+    let current = publish_copy(&fs, h.as_ref(), "/a");
+    let held_new = current.copies.get().unwrap().load();
+    let ptr = held_new
+        .as_ref()
+        .unwrap()
+        .data
+        .as_ref()
+        .unwrap()
+        .bytes
+        .as_ptr();
+    assert_eq!(
+        held_old.as_ref().unwrap().data.as_ref().unwrap().bytes[0],
+        1
+    );
+    assert_eq!(
+        held_new.as_ref().unwrap().data.as_ref().unwrap().bytes[0],
+        2
+    );
+    drop(held_old);
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    assert!(current.stats().is_none());
+    assert_eq!(
+        held_new.as_ref().unwrap().data.as_ref().unwrap().bytes[0],
+        2
+    );
+    drop(held_new);
+    assert_eq!(run(writer).unwrap(), 1);
+    let state = fs.state_guard().unwrap();
+    let data = &state.nodes[&old.stats.ino].data;
+    assert_eq!(data.bytes.as_ptr(), ptr);
+    assert_eq!(&data.bytes[..3], &[b'!', b'?', 2]);
+}
+
+#[test]
+fn a_colliding_inode_only_loses_promotion_during_a_drain() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/a", vec![1; 2 * VIEW_BYTES])).unwrap();
+    let a = run(fs.open("/a", "r+", 0)).unwrap();
+    let ino = run(fs.lstat("/a")).unwrap().ino;
+    fs.lock().unwrap().next_ino = ino + VIEW_COUNT as u64;
+    run(fs.write_file_owned("/b", vec![2; 2 * VIEW_BYTES])).unwrap();
+    let b = run(fs.open("/b", "r+", 0)).unwrap();
+    let other = run(fs.lstat("/b")).unwrap().ino;
+    assert_ne!(other, ino);
+    assert_eq!(view_index(other), view_index(ino));
+    drop(fs.lock().unwrap());
+    let view = publish_copy(&fs, a.as_ref(), "/a");
+    let active = view.copies.get().unwrap().load();
+    let mut writer = a.write(b"a", Some(0));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    run(fs.lstat("/b")).unwrap();
+    let mut out = [0; 4096];
+    for _ in 0..3 {
+        b.try_read_into_at_with_stat("/b", 0, &mut out).unwrap();
+        assert_eq!(out, [2; 4096]);
+    }
+    assert!(view_of(&fs, other).unwrap().copies.get().is_none());
+    assert_eq!(run(b.write(b"b", Some(0))).unwrap(), 1);
+    assert!(writer.as_mut().poll(&mut cx).is_pending());
+    drop(active);
+    assert_eq!(run(writer).unwrap(), 1);
+    let new_view = publish_copy(&fs, b.as_ref(), "/b");
+    assert_eq!(new_view.stats.ino, other);
+    let state = fs.state_guard().unwrap();
+    assert_eq!(state.nodes[&ino].data.bytes[0], b'a');
+    assert_eq!(state.nodes[&other].data.bytes[0], b'b');
+}
+
+#[test]
+fn unpolled_writes_do_nothing_and_use_the_position_at_first_poll() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file("/file", b"abc")).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let later = h.write(b"2", None);
+    drop(h.write(b"!", None));
+    let mut buf = [0; 3];
+    assert_eq!(run(h.read(&mut buf, Some(0))).unwrap(), 3);
+    assert_eq!(&buf, b"abc");
+    assert_eq!(run(h.write(b"1", None)).unwrap(), 1);
+    assert_eq!(run(later).unwrap(), 1);
+    assert_eq!(run(h.read(&mut buf, Some(0))).unwrap(), 3);
+    assert_eq!(&buf, b"12c");
+}
+
+#[test]
+fn delayed_writes_reuse_one_private_gate_and_never_publish_over_active_waiters() {
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/file", vec![3; 2 * VIEW_BYTES])).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let mut seen = None;
+    for b in 0u8..24 {
+        let view = publish_copy(&fs, h.as_ref(), "/file");
+        let active = view.copies.get().unwrap().load();
+        let byte = [b];
+        let mut writer = h.write(&byte, Some(0));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(writer.as_mut().poll(&mut cx).is_pending());
+        {
+            let state = fs.state_guard().unwrap();
+            let history = &state.history;
+            assert_eq!(history.draining.len(), 1);
+            assert_eq!(history.blocked.count_ones(), 1);
+            assert!(history.idle_gate.is_none());
+            let gate = Arc::as_ptr(&history.draining[0].gate);
+            assert_eq!(*seen.get_or_insert(gate), gate);
+        }
+        drop(active);
+        assert_eq!(run(writer).unwrap(), 1);
+    }
+    assert_eq!(run(h.write(b"!", Some(0))).unwrap(), 1);
+    let state = fs.state_guard().unwrap();
+    assert_eq!(state.history.blocked, 0);
+    assert!(state.history.draining.is_empty());
+    let spare = state.history.idle_gate.as_ref().unwrap();
+    assert_eq!(Arc::as_ptr(spare), seen.unwrap());
+    assert_eq!(Arc::strong_count(spare), 1);
+    assert!(spare.try_write_owned().is_some());
+}
+
+#[test]
+fn last_copy_wakes_registered_writers_outside_the_filesystem_guard() {
+    struct Probe(MemoryFs, std::sync::atomic::AtomicUsize);
+    impl std::task::Wake for Probe {
+        fn wake(self: Arc<Self>) {
+            // Synchronous reentry must succeed in this otherwise idle fixture.
+            let guard = self
+                .0
+                .inner
+                .0
+                .try_lock()
+                .expect("filesystem guard held by notifier")
+                .unwrap();
+            drop(guard);
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let fs = MemoryFs::empty();
+    run(fs.write_file_owned("/file", vec![7; 2 * VIEW_BYTES])).unwrap();
+    let h = run(fs.open("/file", "r+", 0)).unwrap();
+    let view = publish_copy(&fs, h.as_ref(), "/file");
+    let held = view.copies.get().unwrap().load();
+    let probe = Arc::new(Probe(fs.clone(), 0.into()));
+    let waker = Waker::from(Arc::clone(&probe));
+    let mut cx = Context::from_waker(&waker);
+    let mut pending = Vec::new();
+    for _ in 0..65 {
+        let mut w = h.write(b"!", Some(0));
+        assert!(w.as_mut().poll(&mut cx).is_pending());
+        pending.push(w);
+    }
+    drop(pending.pop());
+    assert_eq!(probe.1.load(Ordering::SeqCst), 0);
+    drop(held);
+    assert_eq!(probe.1.load(Ordering::SeqCst), 64);
+    for w in pending {
+        assert_eq!(run(w).unwrap(), 1);
+    }
 }

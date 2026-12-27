@@ -5,6 +5,7 @@ mod lifetime_tests;
 mod snapshot_json;
 
 use arc_swap::ArcSwapOption;
+use mount_rs_core::drain_gate::{DrainGate, OwnedDrainExclusive};
 use mount_rs_core::park_cell::{ParkCell, ParkCellGuard};
 use mount_rs_core::turn_cell::TurnCell;
 use std::borrow::Cow;
@@ -225,6 +226,90 @@ const VIEW_PATH: usize = 128;
 const VIEW_BYTES: usize = 64 * 1024;
 const RETIRED: i64 = i64::MIN;
 
+// A reader may only borrow this source for a bounded synchronous copy.
+// Fields drop in declaration order. The last copy releases the underlying
+// file before dropping the exclusive token that wakes pending writers.
+struct CopySource {
+    data: Option<Arc<FileData>>,
+    done: OnceLock<OwnedDrainExclusive>,
+}
+
+#[derive(Clone)]
+struct CopyWait {
+    inode: u64,
+    gate: Arc<DrainGate>,
+}
+
+enum Attempt<T> {
+    Ready(T),
+    Wait(CopyWait),
+}
+
+// The synchronous attempt returns without a state guard on Wait. Its
+// next invocation revalidates the operation under a fresh guard. Keep
+// the gate alive through retry so new readers do not race to promote.
+fn after_copies<T>(
+    mut attempt: impl FnMut(Option<u64>) -> Result<Attempt<T>>,
+) -> impl Future<Output = Result<T>> {
+    // Reserve a pointer on the ready path. Only a real overlap needs
+    // a registration and a stable address for the borrowed gate future.
+    let mut delayed = None;
+    std::future::poll_fn(move |cx| {
+        loop {
+            let prior = match delayed.as_mut() {
+                Some(job) => Some(std::task::ready!(poll_copy(job, cx))),
+                None => None,
+            };
+            match attempt(prior.as_ref().map(|wait| wait.inode)) {
+                Ok(Attempt::Ready(value)) => return std::task::Poll::Ready(Ok(value)),
+                Err(error) => return std::task::Poll::Ready(Err(error)),
+                Ok(Attempt::Wait(wait)) => {
+                    delayed = Some(Box::pin(async move {
+                        drop(wait.gate.read().await);
+                        wait
+                    }));
+                }
+            }
+        }
+    })
+}
+
+fn poll_copy(
+    job: &mut std::pin::Pin<Box<impl Future<Output = CopyWait>>>,
+    cx: &mut std::task::Context<'_>,
+) -> std::task::Poll<CopyWait> {
+    job.as_mut().poll(cx)
+}
+
+impl CopySource {
+    fn publish(data: Arc<FileData>, history: &mut ReadHistory) -> ArcSwapOption<Self> {
+        let source = if let Some(mut owner) = history.idle_copy.take() {
+            let idle = Arc::get_mut(&mut owner).expect("private copy source");
+            debug_assert!(idle.data.is_none() && idle.done.get().is_none());
+            idle.data = Some(data);
+            owner
+        } else {
+            Arc::new(Self {
+                data: Some(data),
+                done: OnceLock::new(),
+            })
+        };
+        ArcSwapOption::new(Some(source))
+    }
+
+    fn revoke(slot: &ArcSwapOption<Self>, history: &mut ReadHistory, inode: u64) {
+        let mut active = slot.swap(None).expect("published copy source");
+        if let Some(owner) = Arc::get_mut(&mut active) {
+            owner.data = None;
+            if history.idle_copy.is_none() {
+                history.idle_copy = Some(active);
+            }
+            return;
+        }
+        history.defer(active, inode);
+    }
+}
+
 struct ReadView {
     path: [u8; VIEW_PATH],
     len: usize,
@@ -232,6 +317,10 @@ struct ReadView {
     hint: Option<u8>,
     stats: Stats,
     data: Option<Arc<FileData>>,
+    // No retained version. Retirement removes this owner and drains
+    // admitted synchronous page copies before the node becomes writable.
+    saw_page: AtomicBool,
+    copies: OnceLock<ArcSwapOption<CopySource>>,
     atime: AtomicI64,
 }
 
@@ -342,6 +431,90 @@ struct ReadHistory {
     active: u128,
     shared_bytes: usize,
     spare: Vec<Arc<ReadView>>,
+    // At most one empty allocation. Never any file data or waiter.
+    idle_copy: Option<Arc<CopySource>>,
+    // Each bit corresponds to one of the existing 128 view slots.
+    // The list has no allocation until a copy actually overlaps retirement.
+    blocked: u128,
+    draining: Vec<CopyWait>,
+    idle_gate: Option<Arc<DrainGate>>,
+}
+
+impl ReadHistory {
+    #[cold]
+    fn defer(&mut self, active: Arc<CopySource>, inode: u64) {
+        let mask = 1u128 << view_index(inode);
+        assert_eq!(self.blocked & mask, 0, "another copy already draining");
+        // The caller owns the detached publication and the state guard.
+        // No writer can register before the token is in the copy source.
+        let gate = self
+            .idle_gate
+            .take()
+            .unwrap_or_else(|| Arc::new(DrainGate::new()));
+        active
+            .done
+            .set(gate.try_write_owned().expect("idle gate"))
+            .expect("source retired twice");
+        self.blocked |= mask;
+        self.draining.push(CopyWait { inode, gate });
+    }
+
+    fn index(&self, inode: u64) -> Option<usize> {
+        let slot = view_index(inode);
+        if self.blocked & (1u128 << slot) == 0 {
+            return None;
+        }
+        self.draining
+            .iter()
+            .position(|wait| view_index(wait.inode) == slot)
+    }
+
+    fn forget(&mut self, index: usize) {
+        let mut old = self.draining.swap_remove(index);
+        self.blocked &= !(1u128 << view_index(old.inode));
+        // A replacement may detach a gate that still has a reader or
+        // writers. Only a uniquely owned gate may go into the spare slot.
+        if self.idle_gate.is_none() && Arc::get_mut(&mut old.gate).is_some() {
+            self.idle_gate = Some(old.gate);
+        }
+    }
+
+    fn may_publish(&mut self, inode: u64) -> bool {
+        let Some(index) = self.index(inode) else {
+            return true;
+        };
+        let wait = &self.draining[index];
+        if Arc::strong_count(&wait.gate) > 1 || wait.gate.try_read().is_none() {
+            return false;
+        }
+        self.forget(index);
+        true
+    }
+
+    fn wait_for_copy(&mut self, inode: u64) -> Option<CopyWait> {
+        let index = self.index(inode)?;
+        let wait = &self.draining[index];
+        if wait.inode != inode {
+            return None;
+        }
+        if wait.gate.try_read().is_none() {
+            return Some(wait.clone());
+        }
+        // Writers that were woken together must each get a chance to
+        // retry before a fresh copy can be published for this slot.
+        if Arc::strong_count(&wait.gate) == 1 {
+            self.forget(index);
+        }
+        None
+    }
+
+    fn replaced(&mut self, inode: u64) {
+        if let Some(index) = self.index(inode)
+            && self.draining[index].inode == inode
+        {
+            self.forget(index);
+        }
+    }
 }
 
 struct MemoryState {
@@ -639,6 +812,9 @@ impl MemoryFs {
         let views = self.inner.1.get().expect("active views");
         let mut previous = views.slots[index].swap(None).expect("published file");
         let access = previous.atime.swap(RETIRED, Ordering::AcqRel);
+        if let Some(slot) = previous.copies.get() {
+            CopySource::revoke(slot, &mut state.history, previous.stats.ino);
+        }
         state
             .nodes
             .get_mut(&previous.stats.ino)
@@ -655,6 +831,7 @@ impl MemoryFs {
         // their prior version without exposing it to later arrivals.
         if let Some(spare) = Arc::get_mut(&mut previous) {
             spare.data = None;
+            let _ = spare.copies.take();
             state.history.spare.push(previous);
         }
     }
@@ -771,6 +948,8 @@ impl MemoryFs {
             stats: stats.clone(),
             data,
             atime: AtomicI64::new(stats.atime_ms),
+            saw_page: AtomicBool::new(false),
+            copies: OnceLock::new(),
         };
         view.path[..path.len()].copy_from_slice(path.as_bytes());
         let published = match state.history.spare.pop() {
@@ -986,6 +1165,7 @@ impl MemoryFs {
             state.node_count = state.node_count.saturating_sub(1);
             state.used_blocks = state.used_blocks.saturating_sub(child.blocks());
             if child.opens == 0 {
+                state.history.replaced(node);
                 state.nodes.remove(&node);
             }
         }
@@ -1141,7 +1321,8 @@ impl MemoryFs {
         parsed: OpenFlags,
         mode: u32,
         create_owner: Option<(u32, u32)>,
-    ) -> Result<u64> {
+        previous: Option<u64>,
+    ) -> Result<Attempt<u64>> {
         if !parsed.has_valid_truncate_access() {
             return Err(FsError::new(ErrorCode::Einval)
                 .with_syscall("open")
@@ -1156,6 +1337,17 @@ impl MemoryFs {
             "open",
             0,
         )?;
+        if let Some(previous) = previous {
+            match entry.node {
+                Some(inode) if inode == previous => {}
+                Some(_) => return Err(Self::stale_guard(normalized, "open")),
+                None => {
+                    return Err(FsError::new(ErrorCode::Enoent)
+                        .with_syscall("open")
+                        .with_path(normalized));
+                }
+            }
+        }
         let node = if let Some(node) = entry.node {
             if parsed.exclusive {
                 return Err(FsError::new(ErrorCode::Eexist)
@@ -1179,6 +1371,9 @@ impl MemoryFs {
             }
             if parsed.truncate && kind != FileType::Directory {
                 self.retire_inode(state, node);
+                if let Some(wait) = state.history.wait_for_copy(node) {
+                    return Ok(Attempt::Wait(wait));
+                }
                 Self::resize(state, node, 0, "truncate")?;
                 if let Some(node) = state.nodes.get_mut(&node) {
                     node.mtime_ms = now_ms();
@@ -1203,7 +1398,7 @@ impl MemoryFs {
             Self::link_entry(state, &entry, node)?;
             node
         };
-        Ok(node)
+        Ok(Attempt::Ready(node))
     }
 
     /// Replace the whole file under one hold of the state lock: no reader or
@@ -1222,10 +1417,17 @@ impl MemoryFs {
             append: false,
             exclusive: false,
         };
-        let inode = self.prepare_open(&mut state, &normalized, flags, 0o666, None)?;
+        let Attempt::Ready(inode) =
+            self.prepare_open(&mut state, &normalized, flags, 0o666, None, None)?
+        else {
+            unreachable!("whole-file replacement never truncates in place");
+        };
         // Creation reconciles the namespace in prepare_open. An existing
         // binding changes only this inode, including all of its aliases.
         self.retire_inode(&mut state, inode);
+        // This operation swaps the allocation. An admitted reader keeps
+        // its old bytes and cannot interfere with the new contents.
+        state.history.replaced(inode);
         let node = state
             .nodes
             .get_mut(&inode)
@@ -1248,7 +1450,8 @@ impl MemoryFs {
         parsed: OpenFlags,
         mode: u32,
         create_owner: Option<(u32, u32)>,
-    ) -> Result<(Arc<dyn FileHandle>, PathIdentity)> {
+        previous: Option<u64>,
+    ) -> Result<Attempt<(Arc<dyn FileHandle>, PathIdentity)>> {
         let normalized = normalize_path(path);
         // Fail before a create or truncate can change the live namespace.
         let fd = state.next_fd;
@@ -1257,7 +1460,11 @@ impl MemoryFs {
                 .with_syscall("open")
                 .with_path(&normalized)
         })?;
-        let node = self.prepare_open(state, &normalized, parsed, mode, create_owner)?;
+        let node =
+            match self.prepare_open(state, &normalized, parsed, mode, create_owner, previous)? {
+                Attempt::Ready(inode) => inode,
+                Attempt::Wait(wait) => return Ok(Attempt::Wait(wait)),
+            };
         state.next_fd = next;
         state.nodes.get_mut(&node).expect("opened inode").opens += 1;
         let handle = Arc::new(MemoryHandle {
@@ -1273,7 +1480,7 @@ impl MemoryFs {
                 version: TurnCell::default(),
             },
         });
-        Ok((handle, PathIdentity { dev: 0, ino: node }))
+        Ok(Attempt::Ready((handle, PathIdentity { dev: 0, ino: node })))
     }
 
     fn apply_guarded_setattr(
@@ -1281,7 +1488,7 @@ impl MemoryFs {
         state: &mut MemoryState,
         target: &PathGuard,
         change: GuardedSetattr,
-    ) -> Result<()> {
+    ) -> Result<Attempt<GuardedMutationResult>> {
         let inode = Self::check_path_guard(state, target, "setattr")?;
         let node = state
             .nodes
@@ -1341,6 +1548,9 @@ impl MemoryFs {
         // Reserve/resize before any metadata change, so an allocation failure
         // cannot leave half of a compound SETATTR applied.
         if let Some(length) = change.size {
+            if let Some(wait) = state.history.wait_for_copy(inode) {
+                return Ok(Attempt::Wait(wait));
+            }
             Self::resize(state, inode, length, "setattr")?;
         }
         let node = state
@@ -1371,7 +1581,7 @@ impl MemoryFs {
         if let Some(next_ctime) = next_ctime {
             node.ctime_ms = next_ctime;
         }
-        Ok(())
+        Ok(Attempt::Ready(GuardedMutationResult::Applied))
     }
 
     fn rename_entries(state: &mut MemoryState, from: Entry<'_>, to: Entry<'_>) -> Result<()> {
@@ -1494,13 +1704,17 @@ impl MemoryHandle {
         }
     }
 
-    fn read_view(&self, buffer: &mut [u8], position: u64) -> Option<(usize, Stats)> {
+    fn read_view(
+        &self,
+        buffer: &mut [u8],
+        position: u64,
+        state: Option<&MemoryState>,
+    ) -> Option<(usize, Stats)> {
         let published = self.fs.inner.1.get()?.slots[view_index(self.node)].load();
         let view = published.as_ref()?;
         if self.flags.read && self.open_view(view) {
             if view.data.is_none() {
-                let state = self.fs.state_guard().ok()?;
-                return self.read_uncached_data(view, buffer, position, &state);
+                return self.read_uncached_data(view, buffer, position, state?);
             }
             view.read(buffer, position)
         } else {
@@ -1550,9 +1764,68 @@ impl MemoryHandle {
     }
 
     fn begin(&self, write: bool, syscall: &str) -> Result<ParkCellGuard<'_, MemoryState>> {
-        let mut fs = self.open_state(syscall)?;
-        self.fs.retire_inode(&mut fs, self.node);
-        if (write && !self.flags.write) || (!write && !self.flags.read) {
+        let fs = self.fs.lock_inode(self.node)?;
+        self.check_access(&fs, write, syscall)?;
+        Ok(fs)
+    }
+
+    fn begin_write(&self, syscall: &str) -> Result<Attempt<ParkCellGuard<'_, MemoryState>>> {
+        let mut state = self.begin(true, syscall)?;
+        if let Some(wait) = state.history.wait_for_copy(self.node) {
+            return Ok(Attempt::Wait(wait));
+        }
+        Ok(Attempt::Ready(state))
+    }
+
+    fn try_write(&self, buffer: &[u8], position: Option<u64>) -> Result<Attempt<usize>> {
+        let mut fs = match self.begin_write("write")? {
+            Attempt::Ready(state) => state,
+            Attempt::Wait(wait) => return Ok(Attempt::Wait(wait)),
+        };
+        let handle_position = self.state.position.load(Ordering::Relaxed);
+        let from = if self.flags.append {
+            fs.nodes
+                .get(&self.node)
+                .ok_or_else(|| FsError::new(ErrorCode::Estale))?
+                .data
+                .len() as u64
+        } else {
+            position.unwrap_or(handle_position)
+        };
+        let end = from.checked_add(buffer.len() as u64).ok_or_else(|| {
+            FsError::new(ErrorCode::Efbig)
+                .with_syscall("write")
+                .with_path(&self.path)
+        })?;
+        let current_length = fs
+            .nodes
+            .get(&self.node)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?
+            .data
+            .len() as u64;
+        if end > current_length {
+            MemoryFs::resize(&mut fs, self.node, end, "write")?;
+        }
+        let node = fs
+            .nodes
+            .get_mut(&self.node)
+            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
+        let start = checked_position(from)?;
+        let data = node.writable_data(node.data.len(), "write")?;
+        data[start..start + buffer.len()].copy_from_slice(buffer);
+        if self.flags.append || position.is_none() {
+            self.state.position.store(end, Ordering::Relaxed);
+        }
+        node.mtime_ms = now_ms();
+        node.ctime_ms = node.mtime_ms;
+        Ok(Attempt::Ready(buffer.len()))
+    }
+
+    fn check_access(&self, fs: &MemoryState, write: bool, syscall: &str) -> Result<()> {
+        if self.state.closed.load(Ordering::Relaxed)
+            || (write && !self.flags.write)
+            || (!write && !self.flags.read)
+        {
             return Err(FsError::new(ErrorCode::Ebadf)
                 .with_syscall(syscall)
                 .with_path(&self.path));
@@ -1572,7 +1845,7 @@ impl MemoryHandle {
                 .with_syscall(syscall)
                 .with_path(&self.path));
         }
-        Ok(fs)
+        Ok(())
     }
 
     fn release(&self) -> Result<()> {
@@ -1599,6 +1872,7 @@ impl MemoryHandle {
         let unlinked = node.nlink == 0;
         self.fs.retire_inode(fs, self.node);
         if unlinked {
+            fs.history.replaced(self.node);
             fs.nodes.remove(&self.node);
         }
         Ok(())
@@ -1645,11 +1919,22 @@ impl FileHandle for MemoryHandle {
 
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
         if let Some(offset) = position
-            && let Some((count, _)) = self.read_view(buffer, offset)
+            && let Some((count, _)) = self.read_view(buffer, offset, None)
         {
             return Ok(count);
         }
-        let mut fs = self.begin(false, "read")?;
+        let mut fs = self.fs.state_guard()?;
+        // A writer may have republished this inode while we were waiting.
+        // Read the current version under the guard. Retiring it on the
+        // earlier miss would also force the other readers to fall back.
+        if let Some(offset) = position
+            && fs.history.active & (1 << view_index(self.node)) != 0
+            && let Some((count, _)) = self.read_view(buffer, offset, Some(&fs))
+        {
+            return Ok(count);
+        }
+        self.fs.retire_inode(&mut fs, self.node);
+        self.check_access(&fs, false, "read")?;
         let handle_position = self.state.position.load(Ordering::Relaxed);
         let node = fs.nodes.get_mut(&self.node).ok_or_else(|| {
             FsError::new(ErrorCode::Estale)
@@ -1676,45 +1961,19 @@ impl FileHandle for MemoryHandle {
         Ok(count)
     }
 
-    async fn write(&self, buffer: &[u8], position: Option<u64>) -> Result<usize> {
-        let mut fs = self.begin(true, "write")?;
-        let handle_position = self.state.position.load(Ordering::Relaxed);
-        let from = if self.flags.append {
-            fs.nodes
-                .get(&self.node)
-                .ok_or_else(|| FsError::new(ErrorCode::Estale))?
-                .data
-                .len() as u64
-        } else {
-            position.unwrap_or(handle_position)
-        };
-        let end = from.checked_add(buffer.len() as u64).ok_or_else(|| {
-            FsError::new(ErrorCode::Efbig)
-                .with_syscall("write")
-                .with_path(&self.path)
-        })?;
-        let current_length = fs
-            .nodes
-            .get(&self.node)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale))?
-            .data
-            .len() as u64;
-        if end > current_length {
-            MemoryFs::resize(&mut fs, self.node, end, "write")?;
-        }
-        let node = fs
-            .nodes
-            .get_mut(&self.node)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("write"))?;
-        let start = checked_position(from)?;
-        let data = node.writable_data(node.data.len(), "write")?;
-        data[start..start + buffer.len()].copy_from_slice(buffer);
-        if self.flags.append || position.is_none() {
-            self.state.position.store(end, Ordering::Relaxed);
-        }
-        node.mtime_ms = now_ms();
-        node.ctime_ms = node.mtime_ms;
-        Ok(buffer.len())
+    // Return the retry future directly in the async_trait method's box.
+    // This keeps just one copy of the arguments and is lazy until polled.
+    fn write<'handle, 'buf, 'job>(
+        &'handle self,
+        buffer: &'buf [u8],
+        position: Option<u64>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<usize>> + Send + 'job>>
+    where
+        'handle: 'job,
+        'buf: 'job,
+        Self: 'job,
+    {
+        Box::pin(after_copies(move |_| self.try_write(buffer, position)))
     }
 
     async fn stat(&self) -> Result<Stats> {
@@ -1816,8 +2075,43 @@ impl FileHandle for MemoryHandle {
             let (_, stats) = view.range_in(&[], 0, 0)?;
             return Some((0, stats));
         }
-        let state = self.fs.inner.0.try_lock()?.ok()?;
-        self.read_uncached_data(view, output, position, &state)
+        if output.len() == BLOCK_SIZE as usize
+            && let Some(slot) = view.copies.get()
+        {
+            // A writer may be waiting outside the state guard for this copy.
+            // Never acquire that guard or invoke a callback inside here.
+            let live = slot.load();
+            let source = live.as_ref()?;
+            if !self.open_view(view) {
+                return None;
+            }
+            let (part, stats) =
+                view.range_in(&source.data.as_ref()?.bytes, position, output.len())?;
+            output[..part.len()].copy_from_slice(part);
+            return Some((part.len(), stats));
+        }
+        let mut state = self.fs.inner.0.try_lock()?.ok()?;
+        let read = self.read_uncached_data(view, output, position, &state)?;
+        if output.len() == BLOCK_SIZE as usize
+            && read.0 == output.len()
+            && view.stats.size > VIEW_BYTES as u64
+        {
+            // Avoid allocating a copy source during isolated reads or
+            // alternating reads and writes. The state guard serializes
+            // these hints, and every version starts with a fresh hint.
+            if !view.saw_page.load(Ordering::Relaxed) {
+                view.saw_page.store(true, Ordering::Relaxed);
+                return Some(read);
+            }
+            if !state.history.may_publish(self.node) {
+                return Some(read);
+            }
+            view.copies.get_or_init(|| {
+                let data = Arc::clone(&state.nodes[&self.node].data);
+                CopySource::publish(data, &mut state.history)
+            });
+        }
+        Some(read)
     }
 
     fn try_live_stat(&self, path: &str) -> Option<Stats> {
@@ -1825,7 +2119,7 @@ impl FileHandle for MemoryHandle {
     }
 
     async fn truncate(&self, length: u64) -> Result<()> {
-        let mut fs = self.begin(true, "ftruncate")?;
+        let mut fs = after_copies(|_| self.begin_write("ftruncate")).await?;
         MemoryFs::resize(&mut fs, self.node, length, "ftruncate")?;
         let node = fs
             .nodes
@@ -1995,14 +2289,13 @@ impl FsDriver for MemoryFs {
     }
 
     async fn guarded_mutation(&self, request: GuardedMutation) -> Result<GuardedMutationResult> {
-        let mut state = match &request {
-            GuardedMutation::Open { .. } | GuardedMutation::Setattr { .. } => self.state_guard()?,
-            _ => self.lock()?,
-        };
-        match request {
+        let mut state = match request {
             GuardedMutation::Setattr { target, change } => {
-                self.apply_guarded_setattr(&mut state, &target, change)?;
-                Ok(GuardedMutationResult::Applied)
+                return after_copies(|_| {
+                    let mut state = self.state_guard()?;
+                    self.apply_guarded_setattr(&mut state, &target, change)
+                })
+                .await;
             }
             GuardedMutation::Open {
                 parent,
@@ -2011,49 +2304,73 @@ impl FsDriver for MemoryFs {
                 flags,
                 mode,
             } => {
-                let entry = Self::guarded_child_entry(&state, &parent, &name, observed, "open")?;
-                if let Some(inode) = entry.node {
-                    let node = state
-                        .nodes
-                        .get(&inode)
-                        .ok_or_else(|| Self::stale_guard(&entry.path, "open"))?;
-                    if node.is_symlink() {
-                        return Err(FsError::new(ErrorCode::Eexist)
-                            .with_syscall("open")
-                            .with_path(entry.path));
+                return after_copies(|previous| {
+                    let mut state = self.state_guard()?;
+                    let entry =
+                        Self::guarded_child_entry(&state, &parent, &name, observed, "open")?;
+                    if let Some(inode) = entry.node {
+                        let node = state
+                            .nodes
+                            .get(&inode)
+                            .ok_or_else(|| Self::stale_guard(&entry.path, "open"))?;
+                        if node.is_symlink() {
+                            return Err(FsError::new(ErrorCode::Eexist)
+                                .with_syscall("open")
+                                .with_path(entry.path));
+                        }
+                        if flags.truncate
+                            && node.file_type() == FileType::File
+                            && !matches!(observed, ObservedEntry::Identity(_))
+                        {
+                            return Err(Self::stale_guard(&entry.path, "open"));
+                        }
                     }
-                    if flags.truncate
-                        && node.file_type() == FileType::File
-                        && !matches!(observed, ObservedEntry::Identity(_))
+                    let parent_touch = if entry.node.is_none() && flags.create {
+                        Some(Self::planned_touch(
+                            &state,
+                            entry.parent,
+                            "open",
+                            &entry.path,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let target_touch = if entry.node.is_some() && flags.truncate && !flags.exclusive
                     {
-                        return Err(Self::stale_guard(&entry.path, "open"));
-                    }
-                }
-                let parent_touch = if entry.node.is_none() && flags.create {
-                    Some(Self::planned_touch(
-                        &state,
-                        entry.parent,
-                        "open",
+                        let inode = Self::resolve(&state, &entry.path, true, "open")?;
+                        Some(Self::planned_touch(&state, inode, "open", &entry.path)?)
+                    } else {
+                        None
+                    };
+                    let (handle, identity) = match self.open_flags_locked(
+                        &mut state,
                         &entry.path,
-                    )?)
-                } else {
-                    None
-                };
-                let target_touch = if entry.node.is_some() && flags.truncate && !flags.exclusive {
-                    let inode = Self::resolve(&state, &entry.path, true, "open")?;
-                    Some(Self::planned_touch(&state, inode, "open", &entry.path)?)
-                } else {
-                    None
-                };
-                let (handle, identity) =
-                    self.open_flags_locked(&mut state, &entry.path, flags, mode, None)?;
-                if let Some(touch) = parent_touch {
-                    Self::apply_touch(&mut state, entry.parent, touch);
-                }
-                if let Some(touch) = target_touch {
-                    Self::apply_touch(&mut state, identity.ino, touch);
-                }
-                Ok(GuardedMutationResult::Opened { handle, identity })
+                        flags,
+                        mode,
+                        None,
+                        previous,
+                    )? {
+                        Attempt::Ready(opened) => opened,
+                        Attempt::Wait(wait) => return Ok(Attempt::Wait(wait)),
+                    };
+                    if let Some(touch) = parent_touch {
+                        Self::apply_touch(&mut state, entry.parent, touch);
+                    }
+                    if let Some(touch) = target_touch {
+                        Self::apply_touch(&mut state, identity.ino, touch);
+                    }
+                    Ok(Attempt::Ready(GuardedMutationResult::Opened {
+                        handle,
+                        identity,
+                    }))
+                })
+                .await;
+            }
+            _ => self.lock()?,
+        };
+        match request {
+            GuardedMutation::Setattr { .. } | GuardedMutation::Open { .. } => {
+                unreachable!("handled above")
             }
             GuardedMutation::Mkdir { parent, name, mode } => {
                 let entry =
@@ -2370,9 +2687,12 @@ impl FsDriver for MemoryFs {
         if !flags.create {
             return Ok(None);
         }
-        let mut state = self.state_guard()?;
-        self.open_flags_locked(&mut state, path, flags, mode, Some((uid, gid)))
-            .map(|(handle, _)| Some(handle))
+        after_copies(|previous| {
+            let mut state = self.state_guard()?;
+            self.open_flags_locked(&mut state, path, flags, mode, Some((uid, gid)), previous)
+        })
+        .await
+        .map(|(handle, _)| Some(handle))
     }
 
     async fn open_flags(
@@ -2381,9 +2701,12 @@ impl FsDriver for MemoryFs {
         parsed: OpenFlags,
         mode: u32,
     ) -> Result<Arc<dyn FileHandle>> {
-        let mut state = self.state_guard()?;
-        self.open_flags_locked(&mut state, path, parsed, mode, None)
-            .map(|(handle, _identity)| handle)
+        after_copies(|previous| {
+            let mut state = self.state_guard()?;
+            self.open_flags_locked(&mut state, path, parsed, mode, None, previous)
+        })
+        .await
+        .map(|(handle, _)| handle)
     }
 
     fn write_file_is_atomic(&self) -> bool {
@@ -2609,32 +2932,41 @@ impl FsDriver for MemoryFs {
     }
 
     async fn truncate(&self, path: &str, length: u64) -> Result<()> {
-        let mut state = self.state_guard()?;
-        let node = Self::resolve(&state, path, true, "truncate")?;
-        let kind = state
-            .nodes
-            .get(&node)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale))?
-            .file_type();
-        if kind == FileType::Directory {
-            return Err(FsError::new(ErrorCode::Eisdir)
-                .with_syscall("open")
-                .with_path(normalize_path(path)));
-        }
-        if kind.is_special() {
-            return Err(FsError::new(ErrorCode::Einval)
-                .with_syscall("open")
-                .with_path(normalize_path(path)));
-        }
-        self.retire_inode(&mut state, node);
-        Self::resize(&mut state, node, length, "truncate")?;
-        let target = state
-            .nodes
-            .get_mut(&node)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-        target.mtime_ms = now_ms();
-        target.ctime_ms = target.mtime_ms;
-        Ok(())
+        after_copies(|previous| {
+            let mut state = self.state_guard()?;
+            let node = Self::resolve(&state, path, true, "truncate")?;
+            if previous.is_some_and(|old| old != node) {
+                return Err(Self::stale_guard(path, "truncate"));
+            }
+            let kind = state
+                .nodes
+                .get(&node)
+                .ok_or_else(|| FsError::new(ErrorCode::Estale))?
+                .file_type();
+            if kind == FileType::Directory {
+                return Err(FsError::new(ErrorCode::Eisdir)
+                    .with_syscall("open")
+                    .with_path(normalize_path(path)));
+            }
+            if kind.is_special() {
+                return Err(FsError::new(ErrorCode::Einval)
+                    .with_syscall("open")
+                    .with_path(normalize_path(path)));
+            }
+            self.retire_inode(&mut state, node);
+            if let Some(wait) = state.history.wait_for_copy(node) {
+                return Ok(Attempt::Wait(wait));
+            }
+            Self::resize(&mut state, node, length, "truncate")?;
+            let target = state
+                .nodes
+                .get_mut(&node)
+                .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+            target.mtime_ms = now_ms();
+            target.ctime_ms = target.mtime_ms;
+            Ok(Attempt::Ready(()))
+        })
+        .await
     }
 
     async fn utimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> Result<()> {
