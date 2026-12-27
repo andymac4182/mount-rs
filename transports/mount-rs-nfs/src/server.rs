@@ -823,6 +823,7 @@ where
                     completed.push(reply);
                 }
             } else {
+                let record = record.into_worker();
                 let session = session.clone();
                 let v4_session = v4_session.clone();
                 let peer = peer_name.clone();

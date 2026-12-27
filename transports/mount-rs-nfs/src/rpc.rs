@@ -395,7 +395,7 @@ fn record_pending_fits(buffered: usize, assembled: usize, fragments: usize, limi
     assembled as u128 <= budget - buffered as u128
 }
 
-/// Reassembles TCP record-marking fragments. Returned records own their bytes.
+/// Reassembles TCP record-marking fragments. Records returned by `push` own their bytes.
 #[derive(Debug, Clone)]
 pub struct RecordAssembler {
     buffer: Vec<u8>,
@@ -410,7 +410,9 @@ pub struct RecordAssembler {
 // metadata and READ requests in its future without pinning a socket buffer.
 const INLINE_CALL_BYTES: usize = 96;
 
-pub(crate) enum CallRecord {
+pub(crate) enum CallRecord<'a> {
+    // A complete, validated frame in the current socket read.
+    Borrowed(&'a [u8]),
     Inline {
         bytes: [u8; INLINE_CALL_BYTES],
         len: u8,
@@ -418,11 +420,32 @@ pub(crate) enum CallRecord {
     Owned(Vec<u8>),
 }
 
-impl std::ops::Deref for CallRecord {
+impl CallRecord<'_> {
+    // A cache hit can use the input buffer in place. A spawned worker may
+    // outlive the next read, so detach its call before handing it off.
+    pub(crate) fn into_worker(self) -> CallRecord<'static> {
+        match self {
+            Self::Borrowed(call) if call.len() <= INLINE_CALL_BYTES => {
+                let mut bytes = [0; INLINE_CALL_BYTES];
+                bytes[..call.len()].copy_from_slice(call);
+                CallRecord::Inline {
+                    bytes,
+                    len: call.len() as u8,
+                }
+            }
+            Self::Borrowed(call) => CallRecord::Owned(call.to_vec()),
+            Self::Inline { bytes, len } => CallRecord::Inline { bytes, len },
+            Self::Owned(bytes) => CallRecord::Owned(bytes),
+        }
+    }
+}
+
+impl std::ops::Deref for CallRecord<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
         match self {
+            Self::Borrowed(call) => call,
             Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
             Self::Owned(bytes) => bytes,
         }
@@ -431,7 +454,7 @@ impl std::ops::Deref for CallRecord {
 
 pub(crate) enum IncomingCalls<'a> {
     Complete {
-        first: Option<CallRecord>,
+        first: Option<CallRecord<'a>>,
         remaining: &'a [u8],
     },
     Reassembled(std::vec::IntoIter<Vec<u8>>),
@@ -446,10 +469,10 @@ impl IncomingCalls<'_> {
     }
 }
 
-impl Iterator for IncomingCalls<'_> {
-    type Item = CallRecord;
+impl<'a> Iterator for IncomingCalls<'a> {
+    type Item = CallRecord<'a>;
 
-    fn next(&mut self) -> Option<CallRecord> {
+    fn next(&mut self) -> Option<Self::Item> {
         let remaining = match self {
             Self::Reassembled(calls) => return calls.next().map(CallRecord::Owned),
             Self::Complete { first, remaining } => {
@@ -460,19 +483,12 @@ impl Iterator for IncomingCalls<'_> {
             }
         };
         // Every mark and length was checked before exposing the first call.
-        let (mark, payload) = remaining.split_first_chunk::<4>()?;
+        let input = *remaining;
+        let (mark, payload) = input.split_first_chunk::<4>()?;
         let length = (u32::from_be_bytes(*mark) & RM_LENGTH_MASK) as usize;
         let (call, tail) = payload.split_at(length);
         *remaining = tail;
-        if length > INLINE_CALL_BYTES {
-            return Some(CallRecord::Owned(call.to_vec()));
-        }
-        let mut bytes = [0; INLINE_CALL_BYTES];
-        bytes[..length].copy_from_slice(call);
-        Some(CallRecord::Inline {
-            bytes,
-            len: length as u8,
-        })
+        Some(CallRecord::Borrowed(call))
     }
 }
 
@@ -755,7 +771,7 @@ mod tests {
                 let mut calls = assembler.incoming(chunk).unwrap();
                 assert_eq!(calls.is_empty(), expected.is_empty());
                 for v in expected {
-                    let call = calls.next().unwrap();
+                    let call = calls.next().unwrap().into_worker();
                     assert!(matches!(call, CallRecord::Inline { .. }), "width {width}");
                     assert_eq!(&*call, v, "width {width}");
                 }
@@ -802,7 +818,7 @@ mod tests {
             stream.extend_from_slice(&frame_record(value).unwrap());
         }
         let mut fast = RecordAssembler::new(INLINE_CALL_BYTES + 1);
-        let mut records = fast.incoming(&stream).unwrap();
+        let mut records = fast.incoming(&stream).unwrap().map(CallRecord::into_worker);
         assert!(matches!(
             records.next(),
             Some(CallRecord::Inline { len: 0, .. })
@@ -833,6 +849,88 @@ mod tests {
             }
             assert_eq!(actual.pending(), 0);
         }
+    }
+
+    #[test]
+    fn complete_calls_borrow_until_worker_handoff() {
+        let values = [
+            vec![],
+            vec![1; 64],
+            vec![2; 76],
+            vec![3; INLINE_CALL_BYTES],
+            vec![4; INLINE_CALL_BYTES + 1],
+            vec![5; 512],
+        ];
+        let mut input = values
+            .iter()
+            .flat_map(|value| frame_record(value).unwrap())
+            .collect::<Vec<_>>();
+        let mut assembler = RecordAssembler::new(512);
+        let workers: Vec<CallRecord<'static>> = {
+            let mut calls = assembler.incoming(&input).unwrap();
+            let mut offset = 0;
+            let mut workers = Vec::new();
+            for value in &values {
+                offset += 4;
+                let call = calls.next().unwrap();
+                assert!(matches!(call, CallRecord::Borrowed(_)));
+                assert!(std::ptr::eq(&*call, &input[offset..offset + value.len()]));
+                offset += value.len();
+                let worker = call.into_worker();
+                if value.len() <= INLINE_CALL_BYTES {
+                    assert!(matches!(worker, CallRecord::Inline { .. }));
+                } else {
+                    assert!(matches!(worker, CallRecord::Owned(_)));
+                }
+                workers.push(worker);
+            }
+            assert!(calls.is_empty());
+            assert_eq!(offset, input.len());
+            workers
+        };
+        input.fill(0xff);
+        for (worker, value) in workers.iter().zip(values) {
+            assert_eq!(&**worker, value);
+        }
+    }
+
+    #[test]
+    fn split_call_keeps_its_storage_and_next_call_borrows() {
+        let first = [7; INLINE_CALL_BYTES];
+        let second = [8; INLINE_CALL_BYTES + 1];
+        let mut input = frame_record(&first).unwrap();
+        let end = input.len();
+        input.extend_from_slice(&frame_record(&second).unwrap());
+        for cut in 1..end {
+            let mut assembler = RecordAssembler::new(second.len());
+            assert!(assembler.incoming(&input[..cut]).unwrap().is_empty());
+            let mut calls = assembler.incoming(&input[cut..]).unwrap();
+            let partial = calls.next().unwrap();
+            assert!(matches!(partial, CallRecord::Inline { .. }));
+            assert_eq!(&*partial.into_worker(), &first);
+            let complete = calls.next().unwrap();
+            assert!(matches!(complete, CallRecord::Borrowed(_)));
+            assert!(std::ptr::eq(&*complete, &input[end + 4..]));
+            assert_eq!(&*complete, &second);
+            assert!(calls.is_empty());
+            assert_eq!(assembler.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn fragmented_call_reuses_assembled_bytes_on_worker_handoff() {
+        let mut input = 2_u32.to_be_bytes().to_vec();
+        input.extend_from_slice(b"ab");
+        input.extend_from_slice(&frame_record(b"cd").unwrap());
+        let mut assembler = RecordAssembler::new(4);
+        let call = assembler.incoming(&input).unwrap().next().unwrap();
+        assert!(matches!(call, CallRecord::Owned(_)));
+        let original = call.as_ptr();
+        let worker = call.into_worker();
+        input.fill(0xff);
+        assert!(matches!(worker, CallRecord::Owned(_)));
+        assert_eq!(worker.as_ptr(), original);
+        assert_eq!(&*worker, b"abcd");
     }
 
     #[test]
