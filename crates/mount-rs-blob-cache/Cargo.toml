@@ -5,11 +5,11 @@ edition = "2024"
 rust-version = "1.95"
 license = "Apache-2.0"
 [dependencies]
-mesh-cache-distributed = { git = "https://github.com/andymac4182/agentuplink.git", rev = "7cfcaf317f3480e25a462e5e4f24025333427002", default-features = false }
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", rev = "7cfcaf317f3480e25a462e5e4f24025333427002", default-features = false, features = ["tables", "turn"] }
+mesh-cache-distributed = { git = "https://github.com/andymac4182/agentuplink.git", rev = "befa5855679f4a466b5b73989b91dfb96e38038f", default-features = false }
+mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", rev = "befa5855679f4a466b5b73989b91dfb96e38038f", default-features = false, features = ["tables", "turn"] }
 arc-swap = "1.9"
 im = "15.1"
-mesh-redis = { git = "https://github.com/andymac4182/agentuplink.git", rev = "7cfcaf317f3480e25a462e5e4f24025333427002", features = ["io"] }
+mesh-redis = { git = "https://github.com/andymac4182/agentuplink.git", rev = "befa5855679f4a466b5b73989b91dfb96e38038f", features = ["io"] }
 mount-rs-core = { path = "../.." }
 async-trait = "0.1"
 bytes = "1"

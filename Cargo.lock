@@ -1108,7 +1108,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.9"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1121,7 +1121,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.12"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=90509b93c8f404c714320befd419ec9f538cb4db#90509b93c8f404c714320befd419ec9f538cb4db"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1602,9 +1602,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libloading"
@@ -1723,7 +1723,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-cache"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1734,7 +1734,7 @@ dependencies = [
 [[package]]
 name = "mesh-cache-distributed"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "mesh-cache",
  "tokio",
@@ -1743,7 +1743,7 @@ dependencies = [
 [[package]]
 name = "mesh-http"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "bytes",
  "http",
@@ -1753,7 +1753,7 @@ dependencies = [
 [[package]]
 name = "mesh-redis"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "tokio",
 ]
@@ -1761,16 +1761,17 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "quinn",
+ "socket2",
  "tokio",
 ]
 
 [[package]]
 name = "mesh-transport"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=7cfcaf317f3480e25a462e5e4f24025333427002#7cfcaf317f3480e25a462e5e4f24025333427002"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 dependencies = [
  "bytes",
  "h3",
@@ -2681,7 +2682,7 @@ dependencies = [
 [[package]]
 name = "ninep-wire"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=5ed7cb5c6b9993ac406b43e916e22bb02f83ef12#5ed7cb5c6b9993ac406b43e916e22bb02f83ef12"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
 
 [[package]]
 name = "nix"
@@ -4087,9 +4088,9 @@ checksum = "ba467056f1b547ed52077911161fc86985becbc60e8e1857c8a144dab0def891"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",

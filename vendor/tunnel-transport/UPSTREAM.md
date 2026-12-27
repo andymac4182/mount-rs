@@ -7,8 +7,14 @@ mount-specific pool lifecycle and its cold checkout and close/reopen tests.
 
 The crate now imports shared listener policy, peer pins, initial QUIC
 credit and body accounting from `mesh-transport` and `mesh-http`. The
-`mesh-test-support` dependency is for tests only. These packages are
-pinned independently by full Git revision in the manifests. Advance the
-pins together, check the lockfiles and run the transport, cluster and remote
-client tests before updating. The agent relay identity and catalog rules
-are outside the shared crates.
+`mesh-test-support` dependency is for tests only. The agent relay identity
+and catalog rules are outside the shared crates.
+
+Keep the mesh crates, `h3`, `h3-quinn` and `ninep-wire` on the same full
+Agent Uplink Git revision. Advance the pins together, check every lockfile
+and run the transport, cluster, remote client, cache and 9P tests. Keep the
+fork base above unchanged when only the shared dependencies move.
+
+At `befa5855`, `mesh-test-support` requires `socket2` 0.6.7, which requires
+`libc` 0.2.190 or later on Unix. The root lockfile follows Agent Uplink's
+locked versions of `socket2` 0.6.7 and `libc` 0.2.191.
