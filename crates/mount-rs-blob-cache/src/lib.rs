@@ -40,6 +40,7 @@ impl CacheScope {
         ])
     }
 }
+#[cfg(test)]
 pub(crate) fn digest(parts: &[&[u8]]) -> String {
     format!("{:x}", raw_digest(parts))
 }

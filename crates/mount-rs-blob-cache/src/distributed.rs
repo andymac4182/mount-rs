@@ -244,6 +244,7 @@ pub struct RedisDiscovery {
     /// command, which starts the task on the runtime it is called from; the
     /// task ends, and closes the connection, when this sender is dropped.
     owner: ArcSwapOption<mpsc::Sender<Exchange>>,
+    direct_peer: ArcSwapOption<DirectPeer>,
 }
 trait RedisStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> RedisStream for T {}
@@ -273,7 +274,11 @@ fn hint_key(scope: &CacheScope, id: &BlockId) -> HintKey {
 type LookupPair = ([u8; 64], [u8; 64]);
 
 enum Request {
+    #[cfg(test)]
     Command(Vec<String>),
+    // Direct writes are pre-encoded FIFO barriers. The owner borrows
+    // their complete frames and keeps one response per caller.
+    Direct(Prepared),
     Lookup(Box<LookupPair>),
     Placement {
         key: Box<HintKey>,
@@ -734,6 +739,15 @@ async fn exchange(
         None => connect(config).await?,
     };
     let response = match request {
+        Request::Direct(bytes) => {
+            if Instant::now() >= deadline {
+                return Err(error());
+            }
+            stream.write_all(bytes.bytes()).await.map_err(|_| error())?;
+            stream.flush().await.map_err(|_| error())?;
+            direct_reply(&mut stream, config.max_reply_bytes, directory).await?
+        }
+        #[cfg(test)]
         Request::Command(args) => {
             // Commands and hint batches are FIFO barriers and can share
             // storage. The connection handshake uses its own temporary.
@@ -819,7 +833,7 @@ impl RedisDiscovery {
             || config.ttl < Duration::from_millis(30)
             || config.max_reply_bytes == 0
             || config.max_reply_bytes > 16 * 1024 * 1024
-            || config.namespace.len() > 1024
+            || config.namespace.len() > MAX_NAMESPACE
             || config.address.len() > 1024
             || config.username.as_ref().is_some_and(|v| v.len() > 1024)
             || config.password.as_ref().is_some_and(|v| v.len() > 16384)
@@ -831,8 +845,10 @@ impl RedisDiscovery {
             fallback: FixedDiscovery::new_with_mode(peers, max_queries, DiscoveryMode::PeerQuery)?,
             mode,
             owner: ArcSwapOption::empty(),
+            direct_peer: ArcSwapOption::empty(),
         }))
     }
+    #[cfg(test)]
     fn key(&self, scope: &CacheScope, id: &BlockId, peer: &PeerId) -> String {
         let (scope_hash, block_hash) = hint_key(scope, id);
         format!(
@@ -856,6 +872,7 @@ impl RedisDiscovery {
             .collect();
         Ok(Request::Hints { keys, peer_index })
     }
+    #[cfg(test)]
     fn lease(&self, p: &PeerId) -> String {
         format!(
             "{}:node:{}",
@@ -863,6 +880,7 @@ impl RedisDiscovery {
             digest(&[p.0.as_bytes()])
         )
     }
+    #[cfg(test)]
     async fn command(&self, args: Vec<String>) -> Result<Reply> {
         self.request(
             Request::Command(args),
@@ -915,8 +933,20 @@ impl RedisDiscovery {
             let _ = owner.try_send(job);
         }
     }
-    fn trusted(&self, p: &PeerId) -> bool {
-        self.fallback.peers.contains(p)
+    async fn direct(&self, peer: &PeerId, op: Mutation<'_>) -> Result<()> {
+        // Validate before hashing the scope or allocating a frame.
+        let index = self
+            .fallback
+            .peers
+            .binary_search(peer)
+            .map_err(|_| error())?;
+        let bytes = prepare_direct(&self.direct_peer, index, &self.config, peer, op)?;
+        self.request(
+            Request::Direct(bytes),
+            Instant::now() + self.config.deadline,
+        )
+        .await?;
+        Ok(())
     }
 }
 #[async_trait]
@@ -959,18 +989,7 @@ impl Discovery for RedisDiscovery {
         self.fallback.placement(s, i)
     }
     async fn advertise(&self, s: &CacheScope, i: &BlockId, p: &PeerId) -> Result<()> {
-        if !self.trusted(p) {
-            return Err(error());
-        }
-        self.command(vec![
-            "SET".into(),
-            self.key(s, i, p),
-            p.0.clone(),
-            "PX".into(),
-            self.config.ttl.as_millis().to_string(),
-        ])
-        .await?;
-        Ok(())
+        self.direct(p, Mutation::Advertise(s, i)).await
     }
     fn advertise_placement<'a>(
         &'a self,
@@ -1011,25 +1030,139 @@ impl Discovery for RedisDiscovery {
         Ok(())
     }
     async fn withdraw(&self, s: &CacheScope, i: &BlockId, p: &PeerId) -> Result<()> {
-        if !self.trusted(p) {
-            return Err(error());
-        }
-        self.command(vec!["DEL".into(), self.key(s, i, p)]).await?;
-        Ok(())
+        self.direct(p, Mutation::Withdraw(s, i)).await
     }
     async fn heartbeat(&self, p: &PeerId) -> Result<()> {
-        if !self.trusted(p) {
-            return Err(error());
+        self.direct(p, Mutation::Heartbeat).await
+    }
+}
+
+const MAX_NAMESPACE: usize = 1024;
+// ":blob:" and three 64-byte hex digests separated by colons.
+const KEY_SUFFIX: usize = 6 + 3 * 64 + 2;
+
+#[derive(Clone, Copy)]
+enum Mutation<'a> {
+    Advertise(&'a CacheScope, &'a BlockId),
+    Withdraw(&'a CacheScope, &'a BlockId),
+    Heartbeat,
+}
+
+fn peer_hex(peer: &PeerId) -> [u8; 64] {
+    crate::local::hex_key_bytes(&raw_digest(&[peer.0.as_bytes()]).into())
+}
+
+impl Mutation<'_> {
+    // This scratch lives only in the synchronous producer. The queue and
+    // the asynchronous writer hold just the exact-sized RESP frame.
+    fn prepare(self, config: &RedisConfig, peer: &PeerId, hash: &[u8; 64]) -> Result<Box<[u8]>> {
+        use crate::local::hex_key_bytes;
+        use mesh_redis::Command;
+        let mut full = [0; MAX_NAMESPACE + KEY_SUFFIX];
+        let (namespace, tail) = full.split_at_mut(config.namespace.len());
+        namespace.copy_from_slice(config.namespace.as_bytes());
+        let end = match self {
+            Self::Heartbeat => {
+                tail[..6].copy_from_slice(b":node:");
+                6
+            }
+            Self::Advertise(scope, id) | Self::Withdraw(scope, id) => {
+                let (scope, block) = hint_key(scope, id);
+                tail[..6].copy_from_slice(b":blob:");
+                tail[6..70].copy_from_slice(&hex_key_bytes(&scope.into()));
+                tail[70] = b':';
+                tail[71..135].copy_from_slice(&hex_key_bytes(&block.into()));
+                tail[135] = b':';
+                KEY_SUFFIX - 64
+            }
+        };
+        tail[end..end + 64].copy_from_slice(hash);
+        let key = &full[..config.namespace.len() + end + 64];
+        let mut digits = [0; 20];
+        let del: [&[u8]; 2];
+        let set: [&[u8]; 5];
+        let args: &[&[u8]] = match self {
+            Self::Withdraw(..) => {
+                del = [b"DEL", key];
+                &del
+            }
+            _ => {
+                set = [
+                    b"SET",
+                    key,
+                    peer.0.as_bytes(),
+                    b"PX",
+                    // RedisConfig caps this at 86,400,000 milliseconds.
+                    mesh_redis::decimal_bytes(config.ttl.as_millis() as usize, &mut digits),
+                ];
+                &set
+            }
+        };
+        let size = args
+            .packed_len(hint_bound(config, peer))
+            .ok_or_else(error)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| error())?;
+        args.encode(&mut bytes);
+        debug_assert_eq!(size, bytes.len());
+        Ok(bytes.into_boxed_slice())
+    }
+}
+
+// A discovery normally advertises its local peer. Cache just that first
+// peer's immutable hash and lease bytes, at most one frame per discovery.
+// A different peer still sends its own independently prepared command.
+struct DirectPeer {
+    index: usize,
+    hash: [u8; 64],
+    heartbeat: Box<[u8]>,
+}
+
+enum Prepared {
+    Ready(Box<[u8]>),
+    Lease(Arc<DirectPeer>),
+}
+
+impl Prepared {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Ready(bytes) => bytes,
+            Self::Lease(peer) => &peer.heartbeat,
         }
-        self.command(vec![
-            "SET".into(),
-            self.lease(p),
-            p.0.clone(),
-            "PX".into(),
-            self.config.ttl.as_millis().to_string(),
-        ])
-        .await?;
-        Ok(())
+    }
+}
+
+fn prepare_direct(
+    slot: &ArcSwapOption<DirectPeer>,
+    index: usize,
+    config: &RedisConfig,
+    peer: &PeerId,
+    op: Mutation<'_>,
+) -> Result<Prepared> {
+    let current = slot.load();
+    if let Some(active) = current.as_ref() {
+        if active.index != index {
+            return op
+                .prepare(config, peer, &peer_hex(peer))
+                .map(Prepared::Ready);
+        }
+        return match op {
+            Mutation::Heartbeat => Ok(Prepared::Lease(active.clone())),
+            _ => op.prepare(config, peer, &active.hash).map(Prepared::Ready),
+        };
+    }
+    let hash = peer_hex(peer);
+    let active = Arc::new(DirectPeer {
+        index,
+        hash,
+        heartbeat: Mutation::Heartbeat.prepare(config, peer, &hash)?,
+    });
+    // Losing the initial race is harmless. This request owns its bytes
+    // even if another caller installed a different peer in the slot.
+    let _ = slot.compare_and_swap(&*current, Some(active.clone()));
+    match op {
+        Mutation::Heartbeat => Ok(Prepared::Lease(active)),
+        _ => op.prepare(config, peer, &hash).map(Prepared::Ready),
     }
 }
 
@@ -1041,12 +1174,10 @@ struct HintTemplate {
 }
 
 impl HintTemplate {
-    fn append(&self, bytes: &mut Vec<u8>, (scope, block): &HintKey) -> Result<()> {
-        use std::io::Write;
+    fn append(&self, bytes: &mut Vec<u8>, (scope, block): &HintKey) {
         bytes.extend_from_within(self.prefix.clone());
-        write!(bytes, "{scope:x}:{block:x}").map_err(|_| error())?;
+        append_pair(bytes, scope, block);
         bytes.extend_from_within(self.suffix.clone());
-        Ok(())
     }
 }
 
@@ -1060,34 +1191,71 @@ fn hint_bound(config: &RedisConfig, peer: &PeerId) -> usize {
     hint_key_len(config) + peer.0.len() + 53
 }
 
-fn append_hint(
+const SET_KEY: &[u8] = b"*5\r\n$3\r\nSET\r\n$";
+
+fn append_number(bytes: &mut Vec<u8>, number: usize) {
+    bytes.extend_from_slice(mesh_redis::decimal_bytes(number, &mut [0; 20]));
+}
+
+fn append_digest(bytes: &mut Vec<u8>, digest: &KeyDigest) {
+    bytes.extend_from_slice(&crate::local::hex_key_bytes(&(*digest).into()));
+}
+
+fn append_pair(bytes: &mut Vec<u8>, scope: &KeyDigest, block: &KeyDigest) {
+    append_digest(bytes, scope);
+    bytes.push(b':');
+    append_digest(bytes, block);
+}
+
+// The varying part can be replaced as a unit when reusing a SET frame
+// in a batch. Neither the namespace nor the completed key is copied out.
+fn append_blob_key(
     bytes: &mut Vec<u8>,
     config: &RedisConfig,
     (scope, block): &HintKey,
     peer: &PeerId,
-) -> Result<HintTemplate> {
-    use std::io::Write;
-    let namespace = &config.namespace;
-    let peer = &peer.0;
-    let key_len = hint_key_len(config);
-    let ttl = config.ttl.as_millis();
+) -> std::ops::Range<usize> {
+    append_number(bytes, hint_key_len(config));
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(config.namespace.as_bytes());
+    bytes.extend_from_slice(b":blob:");
     let start = bytes.len();
-    write!(bytes, "*5\r\n$3\r\nSET\r\n${key_len}\r\n{namespace}:blob:").map_err(|_| error())?;
-    let prefix_end = bytes.len();
-    write!(bytes, "{scope:x}:{block:x}").map_err(|_| error())?;
-    let suffix_start = bytes.len();
-    write!(
-        bytes,
-        ":{:x}\r\n${}\r\n{peer}\r\n$2\r\nPX\r\n${}\r\n{ttl}\r\n",
-        raw_digest(&[peer.as_bytes()]),
-        peer.len(),
-        ttl.ilog10() + 1
-    )
-    .map_err(|_| error())?;
-    Ok(HintTemplate {
-        prefix: start..prefix_end,
-        suffix: suffix_start..bytes.len(),
-    })
+    append_pair(bytes, scope, block);
+    let end = bytes.len();
+    bytes.push(b':');
+    append_digest(bytes, &raw_digest(&[peer.0.as_bytes()]));
+    start..end
+}
+
+fn append_value(bytes: &mut Vec<u8>, config: &RedisConfig, peer: &PeerId) {
+    // RedisConfig limits this value to 86,400,000 milliseconds.
+    let mut digits = [0; 20];
+    let ttl = mesh_redis::decimal_bytes(config.ttl.as_millis() as usize, &mut digits);
+    bytes.extend_from_slice(b"\r\n$");
+    append_number(bytes, peer.0.len());
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(peer.0.as_bytes());
+    bytes.extend_from_slice(b"\r\n$2\r\nPX\r\n$");
+    append_number(bytes, ttl.len());
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(ttl);
+    bytes.extend_from_slice(b"\r\n");
+}
+
+fn append_hint(
+    bytes: &mut Vec<u8>,
+    config: &RedisConfig,
+    key: &HintKey,
+    peer: &PeerId,
+) -> HintTemplate {
+    let start = bytes.len();
+    bytes.extend_from_slice(SET_KEY);
+    let pair = append_blob_key(bytes, config, key, peer);
+    append_value(bytes, config, peer);
+    HintTemplate {
+        prefix: start..pair.start,
+        suffix: pair.end..bytes.len(),
+    }
 }
 
 fn encode_placements(
@@ -1096,7 +1264,9 @@ fn encode_placements(
     writes: &VecDeque<Exchange>,
     peers: &[PeerId],
 ) -> Result<()> {
-    debug_assert!((1..=REDIS_HINT_BATCH).contains(&writes.len()));
+    if !(1..=REDIS_HINT_BATCH).contains(&writes.len()) {
+        return Err(error());
+    }
     let hints = writes.iter().map(|job| match &job.request {
         Request::Placement { key, peer_index } => (key.as_ref(), *peer_index),
         _ => unreachable!("only ready placements share this exchange"),
@@ -1120,9 +1290,9 @@ fn encode_placements(
             .flatten()
             .find(|(i, _)| *i == index)
         {
-            template.append(bytes, key)?;
+            template.append(bytes, key);
         } else {
-            let template = append_hint(bytes, config, key, &peers[index])?;
+            let template = append_hint(bytes, config, key, &peers[index]);
             templates[used] = Some((index, template));
             used += 1;
         }
@@ -1136,12 +1306,15 @@ fn encode_hints(
     keys: &[HintKey],
     peer: &PeerId,
 ) -> Result<()> {
+    if keys.len() > REDIS_HINT_BATCH {
+        return Err(error());
+    }
     let (first, rest) = keys.split_first().ok_or_else(error)?;
     bytes.clear();
     bytes.reserve_exact(keys.len() * hint_bound(config, peer));
-    let template = append_hint(bytes, config, first, peer)?;
+    let template = append_hint(bytes, config, first, peer);
     for key in rest {
-        template.append(bytes, key)?;
+        template.append(bytes, key);
     }
     Ok(())
 }
@@ -1244,6 +1417,28 @@ async fn reply<S: AsyncBufRead + Unpin + ?Sized>(s: &mut S, mut remaining: usize
     })
 }
 
+fn recycle_reply_bytes(directory: &mut Directory, mut bytes: Vec<u8>) {
+    // Peer IDs are at most 1,024 bytes. Don't retain a large bulk value.
+    if bytes.capacity() <= 2 * (1024 + 2) {
+        bytes.clear();
+        directory.reply_bytes = bytes;
+    }
+}
+
+async fn direct_reply<S: AsyncBufRead + Unpin + ?Sized>(
+    stream: &mut S,
+    mut remaining: usize,
+    directory: &mut Directory,
+) -> Result<Reply> {
+    // All three direct operations discard the scalar. Keep the same
+    // parser, budget and accepted replies without allocating a String.
+    // Error or cancellation drops the scratch with this future.
+    let mut bytes = std::mem::take(&mut directory.reply_bytes);
+    let _ = scalar(stream, &mut remaining, &mut bytes, false).await?;
+    recycle_reply_bytes(directory, bytes);
+    Ok(Reply::Acknowledged)
+}
+
 // Inspect one already-buffered short bulk. On a miss the streaming
 // parser handles partial input, other length spellings and errors.
 #[inline]
@@ -1326,11 +1521,7 @@ async fn directory_reply<S: AsyncBufRead + Unpin + ?Sized>(
             found.push(peer.clone());
         }
     }
-    // Peer IDs are at most 1,024 bytes. Don't retain a large bulk value.
-    if bytes.capacity() <= 2 * (1024 + 2) {
-        bytes.clear();
-        directory.reply_bytes = bytes;
-    }
+    recycle_reply_bytes(directory, bytes);
     Ok(Reply::Holders(found))
 }
 
@@ -2033,6 +2224,279 @@ mod tests {
         let (pong, stream) = tokio::join!(d.command(vec!["PING".into()]), server);
         assert!(matches!(pong.unwrap(), Reply::Text(s) if s == "PONG"));
         (d, listener, stream)
+    }
+
+    #[tokio::test]
+    async fn direct_mutations_consume_exactly_one_scalar_and_recycle_only_on_success() {
+        let fallback = FixedDiscovery::new(vec![PeerId("a".into())], 1).unwrap();
+        let mut directory = Directory::new(fallback);
+        for value in ["+OK\r\n", ":0\r\n", ":1\r\n", "$-1\r\n", "$2\r\nβ\r\n"] {
+            let wire = format!("{value}+NEXT\r\n");
+            for width in [1, wire.len()] {
+                directory.reply_bytes = Vec::with_capacity(128);
+                let original = directory.reply_bytes.as_ptr();
+                let mut stream = BufReader::with_capacity(width, wire.as_bytes());
+                assert!(matches!(
+                    direct_reply(&mut stream, value.len(), &mut directory)
+                        .await
+                        .unwrap(),
+                    Reply::Acknowledged
+                ));
+                assert!(directory.reply_bytes.is_empty());
+                assert_eq!(directory.reply_bytes.as_ptr(), original);
+                assert!(matches!(reply(&mut stream,7).await.unwrap(),Reply::Text(s) if s=="NEXT"));
+                assert!(
+                    direct_reply(&mut wire.as_bytes(), value.len() - 1, &mut directory)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(directory.reply_bytes.capacity(), 0);
+            }
+        }
+
+        for mut wire in [&b"-ERR failure\r\n"[..], b"$2\r\nXX!!", b"+\xff\r\n"] {
+            directory.reply_bytes = Vec::with_capacity(128);
+            let budget = wire.len();
+            assert!(
+                direct_reply(&mut wire, budget, &mut directory)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(directory.reply_bytes.capacity(), 0);
+        }
+        let large = format!("$4096\r\n{}\r\n", "x".repeat(4096));
+        direct_reply(&mut large.as_bytes(), large.len(), &mut directory)
+            .await
+            .unwrap();
+        assert_eq!(directory.reply_bytes.capacity(), 0);
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        writer.write_all(b"$4096\r\nx").await.unwrap();
+        let mut reader = BufReader::new(reader);
+        directory.reply_bytes = Vec::with_capacity(128);
+        tokio::select! {
+            biased;
+            _=direct_reply(&mut reader,8192,&mut directory)=>panic!("incomplete reply"),
+            _=std::future::ready(())=>{}
+        }
+        assert_eq!(directory.reply_bytes.capacity(), 0);
+    }
+
+    #[test]
+    fn direct_mutations_prepare_exact_frames_for_each_bulk_length() {
+        let scope = scope();
+        let id = BlockId("a:\r\n\0β".into());
+        for (ns, peer, ttl) in [
+            ("n:\r\nβ".to_string(), "name:\r\n\0β".to_string(), 30),
+            ("n".repeat(29), "a".repeat(9), 99),
+            ("n".repeat(30), "b".repeat(10), 100),
+            ("n".repeat(799), "c".repeat(99), 999),
+            ("n".repeat(800), "d".repeat(100), 1000),
+            ("n".repeat(929), "e".repeat(999), 9999),
+            ("n".repeat(930), "f".repeat(1000), 10000),
+            ("n".repeat(1024), "g".repeat(1024), 86_400_000),
+        ] {
+            let mut config = loopback("127.0.0.1:1".into(), Duration::from_secs(1));
+            config.namespace = ns;
+            config.ttl = Duration::from_millis(ttl);
+            let peer = PeerId(peer);
+            let d = RedisDiscovery::new(config, vec![peer.clone()], 1, DiscoveryMode::Directory)
+                .unwrap();
+            let holder = d.key(&scope, &id, &peer);
+            let lease = d.lease(&peer);
+            let ms = ttl.to_string();
+            for (op, args) in [
+                (
+                    Mutation::Heartbeat,
+                    vec!["SET", lease.as_str(), &peer.0, "PX", &ms],
+                ),
+                (
+                    Mutation::Advertise(&scope, &id),
+                    vec!["SET", holder.as_str(), &peer.0, "PX", &ms],
+                ),
+                (
+                    Mutation::Withdraw(&scope, &id),
+                    vec!["DEL", holder.as_str()],
+                ),
+            ] {
+                let mut expected = Vec::new();
+                encode(&mut expected, &args).unwrap();
+                let bytes = op.prepare(&d.config, &peer, &peer_hex(&peer)).unwrap();
+                assert_eq!(&*bytes, expected.as_slice());
+                assert!(bytes.len() <= hint_bound(&d.config, &peer));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_mutations_queue_exact_bytes_and_keep_independent_results() {
+        let mut config = loopback("127.0.0.1:1".into(), Duration::from_secs(5));
+        config.namespace = "n".repeat(1024);
+        let peer = PeerId("z".repeat(1024));
+        let other = PeerId("a".into());
+        let d = RedisDiscovery::new(
+            config,
+            vec![peer.clone(), other.clone(), peer.clone()],
+            1,
+            DiscoveryMode::Directory,
+        )
+        .unwrap();
+        let scope = scope();
+        let id = BlockId("id".into());
+        let unknown = PeerId("none".into());
+        assert!(d.heartbeat(&unknown).await.is_err());
+        assert!(d.advertise(&scope, &id, &unknown).await.is_err());
+        assert!(d.withdraw(&scope, &id, &unknown).await.is_err());
+        assert!(d.owner.load().is_none());
+        let mut heartbeat = Vec::new();
+        encode(
+            &mut heartbeat,
+            &["SET", &d.lease(&other), &other.0, "PX", "1000"],
+        )
+        .unwrap();
+        let mut del = Vec::new();
+        encode(&mut del, &["DEL", &d.key(&scope, &id, &peer)]).unwrap();
+        let expected = [placement_wire(&d, &scope, &id, &peer), heartbeat, del];
+        let (tx, mut rx) = mpsc::channel(3);
+        d.owner.store(Some(Arc::new(tx)));
+        let (first, second, last, ()) = tokio::join!(biased;
+            d.advertise(&scope, &id, &peer),
+            d.heartbeat(&other),
+            d.withdraw(&scope, &id, &peer),
+            async {
+                for (i, expected) in expected.iter().enumerate() {
+                    let job = rx.try_recv().expect("barrier request");
+                    let Request::Direct(bytes) = job.request else {
+                        panic!("direct command entered a batch");
+                    };
+                    assert_eq!(bytes.bytes(),expected.as_slice());
+                    job.reply.send(if i == 1 { Err(error()) } else { Ok(Reply::Acknowledged) }).unwrap();
+                }
+                assert!(rx.is_empty());
+            }
+        );
+        first.unwrap();
+        assert!(second.is_err());
+        last.unwrap();
+    }
+
+    #[test]
+    fn concurrent_lease_template_initialization_keeps_each_callers_peer() {
+        let config = loopback("127.0.0.1:1".into(), Duration::from_secs(1));
+        let peers = [PeerId("a".into()), PeerId("b".repeat(1024))];
+        let slot = ArcSwapOption::empty();
+        let gate = std::sync::Barrier::new(peers.len());
+        // Both callers have an opportunity to publish a template. They must
+        // still produce the exact lease and later holder for their own peer.
+        std::thread::scope(|threads| {
+            for (index, peer) in peers.iter().enumerate() {
+                let (config, slot, gate) = (&config, &slot, &gate);
+                threads.spawn(move || {
+                    let s = scope();
+                    let id = BlockId("mixed".into());
+                    gate.wait();
+                    for op in [
+                        Mutation::Heartbeat,
+                        Mutation::Advertise(&s, &id),
+                        Mutation::Heartbeat,
+                    ] {
+                        let wire = prepare_direct(slot, index, config, peer, op).unwrap();
+                        let expected = op.prepare(config, peer, &peer_hex(peer)).unwrap();
+                        assert_eq!(wire.bytes(), expected.as_ref());
+                    }
+                });
+            }
+        });
+        let active = slot.load_full().unwrap();
+        assert_eq!(active.hash, peer_hex(&peers[active.index]));
+    }
+
+    #[tokio::test]
+    async fn cached_lease_is_sent_every_time_and_keeps_independent_outcomes() {
+        let config = loopback("127.0.0.1:1".into(), Duration::from_secs(3));
+        let peer = PeerId("local".into());
+        let d =
+            RedisDiscovery::new(config, vec![peer.clone()], 1, DiscoveryMode::Directory).unwrap();
+        let (tx, mut rx) = mpsc::channel(2);
+        d.owner.store(Some(Arc::new(tx)));
+        let (one, two, ()) = tokio::join!(biased;
+            d.heartbeat(&peer),
+            d.heartbeat(&peer),
+            async {
+                let a=rx.try_recv().unwrap();
+                let b=rx.try_recv().unwrap();
+                let (Request::Direct(Prepared::Lease(first)), Request::Direct(Prepared::Lease(second)))=(a.request,b.request) else {
+                    panic!("missing lease requests");
+                };
+                assert!(Arc::ptr_eq(&first,&second));
+                a.reply.send(Err(error())).unwrap();
+                b.reply.send(Ok(Reply::Acknowledged)).unwrap();
+            }
+        );
+        assert!(one.is_err());
+        two.unwrap();
+    }
+
+    #[test]
+    fn direct_mutations_reuse_only_the_first_peers_lease() {
+        let mut config = loopback("127.0.0.1:1".into(), Duration::from_secs(1));
+        config.namespace = "n:\r\n\0β".into();
+        let a = PeerId("a".into());
+        let b = PeerId("b".repeat(1024));
+        let slot = ArcSwapOption::empty();
+        let scope = scope();
+        let id = BlockId("a".into());
+        let first = prepare_direct(&slot, 0, &config, &a, Mutation::Heartbeat).unwrap();
+        for (index, peer) in [(0, &a), (1, &b), (0, &a)] {
+            for op in [
+                Mutation::Advertise(&scope, &id),
+                Mutation::Withdraw(&scope, &id),
+                Mutation::Heartbeat,
+            ] {
+                let frame = prepare_direct(&slot, index, &config, peer, op).unwrap();
+                let expected = op.prepare(&config, peer, &peer_hex(peer)).unwrap();
+                assert_eq!(frame.bytes(), &*expected);
+                if matches!(op, Mutation::Heartbeat) && index == 0 {
+                    assert_eq!(frame.bytes().as_ptr(), first.bytes().as_ptr());
+                } else {
+                    assert!(matches!(frame, Prepared::Ready(_)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_mutations_accept_fragmented_scalars_without_consuming_the_next_reply() {
+        timeout(Duration::from_secs(5), async {
+            let (d, _listener, mut stream) = warm_directory().await;
+            let s = scope();
+            let id = BlockId("direct".into());
+            let a = &d.fallback.peers[0];
+            let b = &d.fallback.peers[1];
+            let (sent, removed, heartbeat, ()) = tokio::join!(biased;
+                d.advertise(&s, &id, b),
+                d.withdraw(&s, &id, b),
+                d.heartbeat(a),
+                async {
+                    expect_frame(&mut stream, &placement_wire(&d,&s,&id,b)).await;
+                    stream.write_all(b"+OK\r\n").await.unwrap();
+                    let mut del=Vec::new();
+                    encode(&mut del,&["DEL",&d.key(&s,&id,b)]).unwrap();
+                    expect_frame(&mut stream,&del).await;
+                    stream.write_all(b":0\r").await.unwrap();
+                    stream.write_all(b"\n").await.unwrap();
+                    let mut lease=Vec::new();
+                    encode(&mut lease,&["SET",&d.lease(a),&a.0,"PX","1000"]).unwrap();
+                    expect_frame(&mut stream,&lease).await;
+                    stream.write_all(b"+OK\r\n").await.unwrap();
+                }
+            );
+            sent.unwrap();
+            removed.unwrap();
+            heartbeat.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     fn placement_wire(d: &RedisDiscovery, scope: &CacheScope, id: &BlockId, p: &PeerId) -> Vec<u8> {
