@@ -369,11 +369,13 @@ wait_for_foundationdb() {
     if docker exec "$server" fdbcli --exec 'status json' >"$run_dir/status.json" 2>"$run_dir/status.err"; then
       probe_log="$run_dir/transaction-probe.log"
       probe_get="$run_dir/transaction-probe-get.log"
+      # Do not report the initial read if the restart SET fails before GET.
+      : >"$probe_get"
       if docker exec "$server" fdbcli --exec "writemode on; set $probe_key $probe_value" >"$probe_log" 2>&1 \
         && grep -Fq 'Committed' "$probe_log" \
         && docker exec "$server" fdbcli --exec "get $probe_key" >"$probe_get" 2>&1 \
         && grep -Fq "$probe_value" "$probe_get" \
-        && docker exec "$server" fdbcli --exec "writemode on; clear $probe_key" >>"$probe_log" 2>&1 \
+        && docker exec "$server" fdbcli --exec "writemode on; clear $probe_key" >"$probe_log" 2>&1 \
         && grep -Fq 'Committed' "$probe_log"; then
         probe_key_written=0
         echo "FOUNDATIONDB_TRANSACTION_READY server=$server"
@@ -460,7 +462,17 @@ if [ -n "${RUSTFS_ENDPOINT:-}" ]; then
   # The first composed client proves the split ChunkedFs path and the provider
   # contract against the same real cluster. A second client runs after the
   # owned FoundationDB container is restarted below.
-  test_command="set -e; cargo check --locked -p mount-rs-sdk -p mount-rs-cli -p mount-rs-napi --features mount-rs-sdk/foundationdb,mount-rs-cli/foundationdb,mount-rs-napi/foundationdb && cargo test --manifest-path tests/foundationdb/Cargo.toml --locked --lib foundationdb_rustfs_chunked_composition -- --exact --nocapture && cargo test --manifest-path providers/mount-rs-foundationdb/Cargo.toml --locked --features foundationdb --test foundationdb -- --nocapture && cargo test --manifest-path providers/mount-rs-foundationdb/Cargo.toml --locked --features foundationdb --test inode -- --ignored --nocapture"
+  # Save the exact two locked test executables while Cargo runs them.
+  # A clean restart container needs neither a second dependency resolution
+  # nor another compiler and bindgen installation. Keep this a single &&
+  # chain so an optional N-API build failure cannot fall through to tests.
+  mkdir "$run_dir/restart-tests"
+  reopen_runner='target."cfg(unix)".runner = ["sh", "/workspace/scripts/foundationdb-restart-tests.sh", "reopen"]'
+  publish_runner='target."cfg(unix)".runner = ["sh", "/workspace/scripts/foundationdb-restart-tests.sh", "publish"]'
+  test_command="cargo check --locked -p mount-rs-sdk -p mount-rs-cli -p mount-rs-napi --features mount-rs-sdk/foundationdb,mount-rs-cli/foundationdb,mount-rs-napi/foundationdb"
+  test_command="${test_command} && cargo test --config '$reopen_runner' --manifest-path tests/foundationdb/Cargo.toml --locked --lib foundationdb_rustfs_chunked_composition -- --exact --nocapture"
+  test_command="${test_command} && cargo test --config '$publish_runner' --manifest-path providers/mount-rs-foundationdb/Cargo.toml --locked --features foundationdb --test foundationdb -- --nocapture"
+  test_command="${test_command} && cargo test --manifest-path providers/mount-rs-foundationdb/Cargo.toml --locked --features foundationdb --test inode -- --ignored --nocapture"
   test_prefix=${RUSTFS_COMBO_PREFIX:?RUSTFS_COMBO_PREFIX must be set for the composed gate}
   : "${RUSTFS_BUCKET:?RUSTFS_BUCKET must be set for the composed gate}"
   : "${RUSTFS_ACCESS_KEY_ID:?RUSTFS_ACCESS_KEY_ID must be set for the composed gate}"
@@ -558,6 +570,10 @@ start_authority_heartbeat() {
     --env LD_LIBRARY_PATH=/fdb \
     --env RUSTFLAGS=-Lnative=/fdb \
     --env CARGO_TARGET_DIR=/tmp/mount-rs-foundationdb-authority-target \
+    --env CARGO_PROFILE_DEV_DEBUG=0 \
+    --env CARGO_PROFILE_TEST_DEBUG=0 \
+    --env CARGO_PROFILE_DEV_INCREMENTAL=false \
+    --env CARGO_PROFILE_TEST_INCREMENTAL=false \
     --env "MOUNT_RS_FOUNDATIONDB_AUTHORITY_PREFIX=$authority_prefix" \
     --env "MOUNT_RS_FOUNDATIONDB_AUTHORITY_HEARTBEAT_SECONDS=$authority_heartbeat_seconds" \
     "$rust_image" sh -c \
@@ -701,8 +717,15 @@ if [ "$run_service_benchmark" -eq 1 ]; then
      exec sh -c "$1"' \
     mount-rs-foundationdb-service-benchmark "$test_command"
 elif [ -n "$rustfs_endpoint" ]; then
+  # Both throwaway test builds keep debug assertions but have no later
+  # incremental work or debugger. Leave the release N-API profile unchanged.
   docker run --rm \
     $native_mount_args \
+    --volume "$run_dir/restart-tests:/restart-tests" \
+    --env CARGO_PROFILE_DEV_DEBUG=0 \
+    --env CARGO_PROFILE_TEST_DEBUG=0 \
+    --env CARGO_PROFILE_DEV_INCREMENTAL=false \
+    --env CARGO_PROFILE_TEST_INCREMENTAL=false \
     --platform "$docker_platform" \
     --network "$network" \
     --add-host host.docker.internal:host-gateway \
@@ -961,19 +984,16 @@ if [ -n "$rustfs_endpoint" ]; then
   probe_key_written=0
   echo "FOUNDATIONDB_RESTART_CLIENT_TRANSACTION_READY topology=$topology"
 
-  restart_test_command="cargo test --manifest-path providers/mount-rs-foundationdb/Cargo.toml --locked --features foundationdb --test foundationdb publish_foundationdb_authority_for_consumers -- --exact --nocapture && cargo test --manifest-path tests/foundationdb/Cargo.toml --locked --lib foundationdb_rustfs_chunked_restart_reopen -- --exact --nocapture"
   docker run --rm \
     --platform "$docker_platform" \
     --network "$network" \
     --add-host host.docker.internal:host-gateway \
     --volume "$repo_dir:/workspace:ro" \
     --volume "$run_dir:/fdb:ro" \
+    --volume "$run_dir/restart-tests:/restart-tests:ro" \
     --workdir /workspace \
     --env "MOUNT_RS_FOUNDATIONDB_CLUSTER_FILE=/fdb/fdb.cluster" \
-    --env LIBRARY_PATH=/fdb \
     --env LD_LIBRARY_PATH=/fdb \
-    --env RUSTFLAGS=-Lnative=/fdb \
-    --env CARGO_TARGET_DIR=/tmp/mount-rs-foundationdb-target \
     --env "R2_ENDPOINT=$rustfs_endpoint" \
     --env R2_BUCKET \
     --env R2_ACCESS_KEY_ID \
@@ -986,12 +1006,7 @@ if [ -n "$rustfs_endpoint" ]; then
     --env "RUSTFS_COMBO_PREFIX=$test_prefix" \
     --env "MOUNT_RS_FOUNDATIONDB_TEST_PREFIX=$test_prefix" \
     --env "MOUNT_RS_FOUNDATIONDB_AUTHORITY_PREFIX=$authority_prefix" \
-    "$rust_image" sh -c \
-    'export PATH=/usr/local/cargo/bin:$PATH
-     apt-get update -qq
-     apt-get install -y -qq --no-install-recommends clang libclang-dev >/dev/null
-     exec sh -c "$1"' \
-    mount-rs-foundationdb-restart-client "$restart_test_command"
+    "$rust_image" sh /workspace/scripts/foundationdb-restart-tests.sh run
 fi
 
 if [ -n "$rustfs_endpoint" ]; then
