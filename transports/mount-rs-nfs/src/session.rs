@@ -24,8 +24,8 @@ use mount_rs_core::{
 use crate::constants::*;
 use crate::handles::{
     BindSource, DirectorySnapshot, DirectorySnapshots, FH_SIZE, FileHandleTable,
-    FileHandleTableOptions, HandleEntry, ReadEntry, cookie_verifier, guarded_cookie_verifier,
-    is_path_or_below, same_backend_inode, same_verifier,
+    FileHandleTableOptions, HandleEntry, ReadBinding, ReadEntry, cookie_verifier,
+    guarded_cookie_verifier, is_path_or_below, same_backend_inode, same_verifier,
 };
 use crate::protocol::*;
 use crate::rpc::{
@@ -426,14 +426,30 @@ pub struct NfsSessionStats {
 #[derive(Clone, Default)]
 pub(crate) struct SharedStats(Arc<StatCounters>);
 
+// Consecutive workers use separate cache lines for completed local
+// replies. A collision only makes them share one atomic again.
+const REPLY_STRIPES: usize = 8;
+thread_local! {
+    static REPLY_STRIPE: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed) % REPLY_STRIPES
+    };
+}
+
+#[repr(align(128))]
+#[derive(Default)]
+struct LocalReplies {
+    getattr: AtomicU64,
+    read: AtomicU64,
+}
+
 struct StatCounters {
     requests: AtomicU64,
     replies: AtomicU64,
     errors: AtomicU64,
     dropped: AtomicU64,
     procedures: [AtomicU64; PROCEDURE_SLOTS],
-    local_getattr: AtomicU64,
-    local_read: AtomicU64,
+    local: [LocalReplies; REPLY_STRIPES],
 }
 
 impl Default for StatCounters {
@@ -444,8 +460,7 @@ impl Default for StatCounters {
             errors: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             procedures: std::array::from_fn(|_| AtomicU64::new(0)),
-            local_getattr: AtomicU64::new(0),
-            local_read: AtomicU64::new(0),
+            local: Default::default(),
         }
     }
 }
@@ -534,9 +549,10 @@ impl SharedStats {
     }
 
     fn record_local_reply(&self, procedure: u32) {
+        let local = &self.0.local[REPLY_STRIPE.try_with(|stripe| *stripe).unwrap_or(0)];
         let counter = match procedure {
-            NFSPROC3_GETATTR => &self.0.local_getattr,
-            NFSPROC3_READ => &self.0.local_read,
+            NFSPROC3_GETATTR => &local.getattr,
+            NFSPROC3_READ => &local.read,
             _ => unreachable!("only local GETATTR and READ replies"),
         };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -547,8 +563,12 @@ impl SharedStats {
     pub(crate) fn snapshot(&self) -> NfsSessionStats {
         // Use the same observation in all three fields. Local replies include
         // protocol errors, as on the worker path. Misses are counted there.
-        let getattr = self.0.local_getattr.load(Ordering::Relaxed);
-        let read = self.0.local_read.load(Ordering::Relaxed);
+        let mut getattr = 0_u64;
+        let mut read = 0_u64;
+        for stripe in &self.0.local {
+            getattr = getattr.wrapping_add(stripe.getattr.load(Ordering::Relaxed));
+            read = read.wrapping_add(stripe.read.load(Ordering::Relaxed));
+        }
         let local = getattr.wrapping_add(read);
         NfsSessionStats {
             requests: self.0.requests.load(Ordering::Relaxed).wrapping_add(local),
@@ -591,7 +611,7 @@ pub(crate) struct SharedNfsState {
     pub(crate) retire_v3: RetireV3,
     pub(crate) handles: FileHandleTable,
     pub(crate) stats: SharedStats,
-    pub(crate) path_lock: Arc<mount_rs_core::drain_gate::DrainGate>,
+    pub(crate) path_lock: Arc<mount_rs_core::drain_gate::DrainGate<8>>,
 }
 
 impl SharedNfsState {
@@ -604,7 +624,9 @@ impl SharedNfsState {
                 max_handles: options.max_handles,
             }),
             stats: SharedStats::default(),
-            path_lock: Arc::new(mount_rs_core::drain_gate::DrainGate::new()),
+            // Spread reader admission across workers. Namespace writers
+            // and session teardown still drain every active reader.
+            path_lock: Arc::new(mount_rs_core::drain_gate::DrainGate::striped()),
         }
     }
 }
@@ -828,7 +850,7 @@ pub struct Nfs3Session {
     retained_handles: Arc<RetainedHandles>,
     stats: SharedStats,
     destroyed: Arc<AtomicBool>,
-    path_lock: Arc<mount_rs_core::drain_gate::DrainGate>,
+    path_lock: Arc<mount_rs_core::drain_gate::DrainGate<8>>,
     hooks: NfsSessionHooks,
 }
 
@@ -2952,10 +2974,15 @@ impl Nfs3Session {
             .await
         } else {
             match self.read_path(&entry).await {
-                Ok(path) => match self.live_attributes(&entry, &path) {
-                    Some(attr) => Ok(attr),
-                    None => self.read_attributes(&entry, &path).await,
-                },
+                Ok(path) => {
+                    if let ReadEntry::Bound(view) = &entry
+                        && let Some(attr) = self.live_attributes(view)
+                    {
+                        Ok(attr)
+                    } else {
+                        self.read_attributes(&entry, &path).await
+                    }
+                }
                 Err(error) => Err(error),
             }
         };
@@ -3341,11 +3368,8 @@ impl Nfs3Session {
 
     fn live_snapshot(
         &self,
-        entry: &ReadEntry,
+        view: &ReadBinding,
     ) -> Option<(PathIdentity, arc_swap::Guard<Arc<RetainedRegistry>>)> {
-        let ReadEntry::Bound(view) = entry else {
-            return None;
-        };
         // Only uncapped, nonshared inode bindings can be Bound.
         if !self.driver.driver.supports_live_handle_attributes() {
             return None;
@@ -3361,9 +3385,10 @@ impl Nfs3Session {
 
     // The descriptor must still name the same inode at this exact path.
     // Neither an fstat alone nor an earlier LOOKUP can establish that.
-    fn live_attributes(&self, entry: &ReadEntry, path: &str) -> Option<Fattr3> {
-        let (identity, handles) = self.live_snapshot(entry)?;
-        let stats = handles.get(&entry.id)?.handle.try_live_stat(path)?;
+    fn live_attributes(&self, view: &ReadBinding) -> Option<Fattr3> {
+        let (identity, handles) = self.live_snapshot(view)?;
+        let entry = &view.entry;
+        let stats = handles.get(&entry.id)?.handle.try_live_stat(&entry.path)?;
         (stats.is_file() && PathIdentity::from_stats(&stats) == Some(identity))
             .then(|| fattr_of(&stats, entry.fileid))
     }
@@ -3439,12 +3464,15 @@ impl Nfs3Session {
         limit: usize,
         xid: u32,
     ) -> Option<Vec<u8>> {
-        self.visit_live_read(entry, offset, limit, xid, ReadReply::from_slice)
+        let ReadEntry::Bound(view) = entry else {
+            return None;
+        };
+        self.visit_live_read(view, offset, limit, xid, ReadReply::from_slice)
     }
 
     fn visit_live_read<R: From<Vec<u8>>>(
         &self,
-        entry: &ReadEntry,
+        view: &ReadBinding,
         offset: u64,
         limit: usize,
         xid: u32,
@@ -3453,7 +3481,8 @@ impl Nfs3Session {
         if offset > MAX_OFFSET {
             return None;
         }
-        let (identity, handles) = self.live_snapshot(entry)?;
+        let (identity, handles) = self.live_snapshot(view)?;
+        let entry = &view.entry;
         let retained = handles.get(&entry.id)?;
         let mut result = None;
         retained
@@ -3483,7 +3512,7 @@ impl Nfs3Session {
     // provider result or when we must copy for alignment or retention.
     fn local_range_reply(
         &self,
-        entry: &ReadEntry,
+        view: &ReadBinding,
         offset: u64,
         count: usize,
         xid: u32,
@@ -3496,7 +3525,8 @@ impl Nfs3Session {
             Filled(ReadFrame),
             Partial(PartialFrame),
         }
-        let (identity, handles) = self.live_snapshot(entry)?;
+        let (identity, handles) = self.live_snapshot(view)?;
+        let entry = &view.entry;
         let (data, len, stats) = {
             let handle = handles.get(&entry.id)?.handle.as_ref();
             if let Some((data, stats)) =
@@ -3563,8 +3593,9 @@ impl Nfs3Session {
                 let _guard = self.path_lock.try_read()?;
                 let handle = args.var_opaque_ref(NFS3_FHSIZE, "nfs_fh3").ok()?;
                 args.end("GETATTR arguments").ok()?;
-                let entry = self.handles.try_bound_read(handle)?;
-                let attr = self.live_attributes(&entry, &entry.path)?;
+                let attr = self
+                    .handles
+                    .with_bound_read(handle, |view| self.live_attributes(view))?;
                 ReplyBytes::getattr(call.xid, &attr)
             }
             NFSPROC3_READ => {
@@ -3577,12 +3608,18 @@ impl Nfs3Session {
                 // READ never waits on the namespace lock in dispatch.
                 // A hit must certify the live descriptor and its exact
                 // path in one observation. Otherwise fall back unchanged.
-                let entry = self.handles.try_bound_read(file)?;
-                if let Some(reply) = self.local_range_reply(&entry, offset, count, call.xid) {
-                    reply
-                } else {
-                    self.visit_live_read(&entry, offset, count, call.xid, ReplyBytes::read_slice)?
-                }
+                self.handles.with_bound_read(file, |view| {
+                    self.local_range_reply(view, offset, count, call.xid)
+                        .or_else(|| {
+                            self.visit_live_read(
+                                view,
+                                offset,
+                                count,
+                                call.xid,
+                                ReplyBytes::read_slice,
+                            )
+                        })
+                })?
             }
             _ => return None,
         };

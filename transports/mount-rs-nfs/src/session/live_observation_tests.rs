@@ -632,6 +632,28 @@ async fn local_read_does_not_join_the_namespace_wait_queue() {
 }
 
 #[test]
+fn local_reply_stripes_include_each_increment_and_wrap_consistently() {
+    let stats = SharedStats::default();
+    stats.0.local[0].getattr.store(u64::MAX, Ordering::Relaxed);
+    std::thread::scope(|scope| {
+        for _ in 0..REPLY_STRIPES * 2 {
+            scope.spawn(|| {
+                stats.record_local_reply(NFSPROC3_GETATTR);
+                stats.record_local_reply(NFSPROC3_READ);
+            });
+        }
+    });
+    let count = (REPLY_STRIPES * 2) as u64;
+    let view = stats.snapshot();
+    assert_eq!(view.procedures["NFS:GETATTR"], count - 1);
+    assert_eq!(view.procedures["NFS:READ"], count);
+    assert_eq!(
+        (view.requests, view.replies),
+        (count * 2 - 1, count * 2 - 1)
+    );
+}
+
+#[test]
 fn local_reply_counts_are_consistent_during_concurrent_snapshots() {
     let stats = SharedStats::default();
     // An ordinary dropped request and a completed v4 request stay separate.
@@ -797,4 +819,130 @@ async fn retained_hit_never_reopens_a_destroyed_session() {
     let result = session.ensure_retained_handle(&entry, "/file").await;
     assert!(matches!(result, Err(error) if error.code == ErrorCode::Estale));
     assert!(session.destroy().await);
+}
+
+#[tokio::test]
+async fn namespace_drains_every_reader_before_remove_and_cleanup() {
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    let fs = MemoryFs::empty();
+    fs.write_file("/item", b"old").await.unwrap();
+    let session = Nfs3Session::new(fs.clone(), NfsSessionOptions::default());
+    let (entry, _, _) = session.attr_of("/item").await.unwrap();
+    let file = session.handles.encode(&entry);
+    fs.lstat("/item").await.unwrap();
+    fs.lstat("/item").await.unwrap();
+    let _ = session.read_entry(&file).unwrap();
+    let args = crate::xdr::encode_xdr(|writer| writer.var_opaque(&file));
+    let call =
+        crate::rpc::encode_call(31, NFS_PROGRAM, NFS_V3, NFSPROC3_GETATTR, None, None, &args);
+    assert!(session.try_local_read(&call).is_some());
+
+    // Admit on other threads and release here, as when a task migrates.
+    let admit = || {
+        let gate = Arc::clone(&session.path_lock);
+        std::thread::spawn(move || {
+            let mut future = std::pin::pin!(gate.read_owned());
+            let Poll::Ready(reader) = future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                panic!("unexpected namespace writer");
+            };
+            reader
+        })
+        .join()
+        .unwrap()
+    };
+    let first = admit();
+    let last = admit();
+    {
+        let mut closing = std::pin::pin!(session.destroy());
+        assert!(
+            closing
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(!session.destroyed());
+        assert!(session.try_local_read(&call).is_none());
+    }
+    // Cancellation before exclusive admission must restore new readers.
+    assert!(session.try_local_read(&call).is_some());
+
+    let mut remove = std::pin::pin!(remove_name(&session, "item"));
+    assert!(
+        remove
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(session.try_local_read(&call).is_none());
+    let mut following = std::pin::pin!(session.path_lock.read());
+    assert!(
+        following
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(first);
+    assert!(
+        remove
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(fs.lstat("/item").await.unwrap().size, 3);
+    drop(last);
+    let limit = Duration::from_secs(5);
+    let removed = tokio::time::timeout(limit, remove).await.unwrap();
+    assert_eq!(removed.status, NFS3_OK);
+    drop(tokio::time::timeout(limit, following).await.unwrap());
+    assert_eq!(fs.lstat("/item").await.unwrap_err().code, ErrorCode::Enoent);
+    fs.write_file("/item", b"replacement").await.unwrap();
+    let (replacement, _, _) = session.attr_of("/item").await.unwrap();
+    assert_ne!(replacement.id, entry.id);
+    assert!(session.try_local_read(&call).is_none());
+
+    // Only the final reader may wake the executor. The first departure
+    // can wake a writer too, so let that wake go to a no-op waker. Then
+    // register the real task while one reader is still outstanding.
+    let first = admit();
+    let last = admit();
+    let (parked, waiting) = tokio::sync::oneshot::channel();
+    let closing = tokio::spawn({
+        let session = session.clone();
+        async move {
+            let mut close = std::pin::pin!(session.destroy());
+            assert!(
+                close
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            drop(last);
+            let mut parked = Some(parked);
+            std::future::poll_fn(|cx| {
+                let state = close.as_mut().poll(cx);
+                if let Some(signal) = parked.take() {
+                    assert!(state.is_pending());
+                    signal.send(()).unwrap();
+                }
+                state
+            })
+            .await
+        }
+    });
+    tokio::time::timeout(limit, async {
+        waiting.await.expect("destroy did not re-park");
+        assert!(!session.destroyed());
+        // No try_read here. Even rejected admission can wake the writer.
+        drop(first);
+        assert!(closing.await.expect("teardown task"));
+    })
+    .await
+    .expect("destroy must wake after the last reader leaves");
+    assert!(session.destroyed());
+    assert!(session.try_local_read(&call).is_none());
 }

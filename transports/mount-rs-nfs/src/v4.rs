@@ -1805,7 +1805,7 @@ pub struct Nfs4Session {
     snapshots: DirectorySnapshots,
     state: Arc<ParkCell<V4State>>,
     destroyed: Arc<AtomicBool>,
-    path_lock: Arc<mount_rs_core::drain_gate::DrainGate>,
+    path_lock: Arc<mount_rs_core::drain_gate::DrainGate<8>>,
     hooks: NfsSessionHooks,
 }
 
@@ -6673,6 +6673,20 @@ mod tests {
             }
         });
         driver.entered.notified().await;
+        // Keep a second real v3 LOOKUP parked while the first completes.
+        // Only the last reader can let the v4 writer through. The writer
+        // runs in its own task so joining it cannot poll a stuck future.
+        let second = if !lookup_v4 && remove_v4 {
+            driver.armed.store(true, Ordering::SeqCst);
+            let other = v3.clone();
+            let reader = tokio::spawn(async move {
+                v3_root_name_call(&other, crate::NFSPROC3_LOOKUP, "victim").await
+            });
+            driver.entered.notified().await;
+            Some(reader)
+        } else {
+            None
+        };
         let remove = tokio::spawn({
             let (v3, v4) = (v3.clone(), v4.clone());
             async move {
@@ -6696,6 +6710,15 @@ mod tests {
         let overtook = remove.is_finished();
         driver.release.notify_one();
         let lookup = lookup.await.expect("LOOKUP task");
+        if let Some(second) = second {
+            assert!(!remove.is_finished());
+            assert!(
+                gate.try_read().is_none(),
+                "writer no longer excludes readers"
+            );
+            driver.release.notify_one();
+            assert_eq!(second.await.expect("second LOOKUP task"), 0);
+        }
         let remove = remove.await.expect("REMOVE task");
         assert_eq!((lookup, remove), (0, 0), "both requests succeed, in order");
         assert!(
@@ -6857,7 +6880,12 @@ mod tests {
 
     #[tokio::test]
     async fn v4_remove_waits_for_a_v3_lookup_between_stat_and_bind() {
-        remove_waits_for_a_lookup_between_stat_and_bind(false, true).await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            remove_waits_for_a_lookup_between_stat_and_bind(false, true),
+        )
+        .await
+        .expect("v4 REMOVE must wake after the final v3 LOOKUP");
     }
 
     #[tokio::test]

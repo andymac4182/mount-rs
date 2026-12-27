@@ -59,7 +59,7 @@ type ReadSlots = Arc<[ArcSwapOption<ReadBinding>]>;
 
 #[derive(Debug)]
 pub(crate) struct ReadBinding {
-    entry: HandleEntry,
+    pub(crate) entry: HandleEntry,
     pub(crate) identity: PathIdentity,
 }
 
@@ -273,12 +273,20 @@ impl FileHandleTable {
         Ok(u64::from_be_bytes(handle[12..20].try_into().unwrap()))
     }
 
-    // Never enter the table's wait queue on the connection reader.
-    pub(crate) fn try_bound_read(&self, handle: &[u8]) -> Option<ReadEntry> {
+    // Synchronous observers can borrow the current binding without
+    // contending on its Arc count. Keep the slot guard inside this call.
+    pub(crate) fn with_bound_read<T>(
+        &self,
+        handle: &[u8],
+        observe: impl FnOnce(&ReadBinding) -> Option<T>,
+    ) -> Option<T> {
         let id = self.handle_id(handle).ok()?;
-        let slot = read_slot(self.reads.as_ref()?, id);
-        let view = slot.load_full()?;
-        (view.entry.id == id).then_some(ReadEntry::Bound(view))
+        let slot = read_slot(self.reads.as_ref()?, id).load();
+        let view = slot.as_deref()?;
+        if view.entry.id != id {
+            return None;
+        }
+        observe(view)
     }
 
     /// Use a single immutable alias across a backend await. Keep capped
@@ -1457,6 +1465,27 @@ mod tests {
     }
 
     #[test]
+    fn local_binding_lives_only_until_the_last_observer_leaves() {
+        let table = FileHandleTable::default();
+        let file = table.bind("/old", &stats(10));
+        let wire = table.encode(&file);
+        let held = read_view(&table, &wire);
+        let old = Arc::downgrade(&held);
+        drop(held);
+
+        let seen = table.with_bound_read(&wire, |view| {
+            table.remap("/old", "/new");
+            assert_eq!(view.entry.path, "/old");
+            assert!(old.upgrade().is_some());
+            assert!(table.with_bound_read(&wire, |_| Some(())).is_none());
+            Some(view.entry.id)
+        });
+        assert_eq!(seen, Some(file.id));
+        assert!(old.upgrade().is_none());
+        assert_eq!(read_view(&table, &wire).entry.path, "/new");
+    }
+
+    #[test]
     fn long_names_stay_readable_without_residing_in_the_front() {
         let table = FileHandleTable::default();
         let at_limit = format!("/{}", "a".repeat(MAX_CACHED_NAME_BYTES - 1));
@@ -1466,12 +1495,12 @@ mod tests {
         let first = table.encode(&first);
         let second = table.encode(&second);
         let _view = read_view(&table, &first);
-        assert!(table.try_bound_read(&first).is_some());
+        assert!(table.with_bound_read(&first, |_| Some(())).is_some());
         for _ in 0..2 {
             let entry = table.read_entry(&second).unwrap();
             assert!(matches!(&entry, ReadEntry::Ordinary(_)));
             assert_eq!(table.path_of(&entry).unwrap(), longer);
-            assert!(table.try_bound_read(&second).is_none());
+            assert!(table.with_bound_read(&second, |_| Some(())).is_none());
         }
     }
 

@@ -1175,8 +1175,11 @@ async fn reader_epoch_protects_a_live_visit_and_rejects_post_seal_reads() {
     let entry = session.read_entry(&session.handles.encode(&file)).unwrap();
     fs.lstat("/file").await.unwrap();
     fs.lstat("/file").await.unwrap();
+    let ReadEntry::Bound(view) = &entry else {
+        panic!("expected a live binding")
+    };
     let reply = session
-        .visit_live_read(&entry, 0, 8, 91, |_, bytes, attr, eof| {
+        .visit_live_read(view, 0, 8, 91, |_, bytes, attr, eof| {
             // Publish a different root while the real synchronous callback
             // still holds the map it used to reach the backend.
             {
@@ -1199,8 +1202,8 @@ async fn reader_epoch_protects_a_live_visit_and_rejects_post_seal_reads() {
         })
         .expect("resident read");
     assert_eq!(reply, b"original");
-    assert!(session.live_attributes(&entry, "/file").is_none());
-    assert!(session.local_range_reply(&entry, 0, 8, 92).is_none());
+    assert!(session.live_attributes(view).is_none());
+    assert!(session.local_range_reply(view, 0, 8, 92).is_none());
     assert!(session.live_reply(&entry, 0, 8, 93).is_none());
     assert!(session.destroy().await);
 }
