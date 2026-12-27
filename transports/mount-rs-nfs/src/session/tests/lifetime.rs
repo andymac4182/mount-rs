@@ -589,7 +589,7 @@ async fn close_window_releases_finished_descriptors_before_cursor_exhaustion() {
         .load()
         .iter()
         .take(4)
-        .map(|(&id, _)| id)
+        .map(|(id, _)| id)
         .collect::<Vec<_>>();
     for id in &first {
         probes[id].release.add_permits(1);
@@ -797,7 +797,7 @@ async fn provisional_close_burst_survives_cancelled_writes_and_repeated_failures
     assert_eq!(old.len(), TOTAL);
     assert_eq!(failed.len(), TOTAL / 4);
     for (id, entry) in failed.iter() {
-        assert!(Arc::ptr_eq(entry, old.get(id).unwrap()));
+        assert!(Arc::ptr_eq(entry, old.get(&id).unwrap()));
         assert!(*entry.closing.load_full().unwrap().borrow() == CloseOutcome::Failed);
     }
     for (i, h) in &probes {
@@ -841,6 +841,118 @@ async fn provisional_close_burst_survives_cancelled_writes_and_repeated_failures
     }
     assert!(retained.all_closed());
     assert_eq!(failed.len(), TOTAL / 4);
+}
+
+#[test]
+fn provisional_pages_preserve_sparse_out_of_order_ids_and_release_empty_pages() {
+    fn add(table: &mut ProvisionalEntries, id: u64) -> std::sync::Weak<CloseEntry> {
+        let entry = Arc::new(CloseEntry::new(Arc::new(CountingCloseHandle {
+            started: AtomicU64::new(0),
+            fail_next: AtomicBool::new(false),
+            release: tokio::sync::Semaphore::new(0),
+        })));
+        *table = table.with(id, &entry);
+        Arc::downgrade(&entry)
+    }
+    fn check(table: &ProvisionalEntries, ids: &std::collections::BTreeSet<u64>) {
+        assert_eq!(table.len(), ids.len());
+        assert_eq!(table.iter().count(), ids.len());
+        for (id, entry) in table.iter() {
+            assert!(ids.contains(&id));
+            assert!(Arc::ptr_eq(entry, table.get(&id).unwrap()));
+        }
+        if let ProvisionalEntries::Shared(pages) = table {
+            let groups = ids
+                .iter()
+                .map(|id| id / PROVISIONAL_PAGE as u64)
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                pages.others.len()
+                    + usize::from(pages.current.is_some())
+                    + usize::from(pages.previous.is_some()),
+                groups.len()
+            );
+            for page in pages
+                .current
+                .iter()
+                .chain(pages.previous.iter())
+                .chain(pages.others.values())
+            {
+                assert!(groups.contains(&page.index));
+                assert_ne!(page.live, 0);
+                assert_eq!(page.live, page.slots.iter().flatten().count());
+            }
+        }
+    }
+
+    let mut table = ProvisionalEntries::Flat(Vec::new());
+    let mut ids = std::collections::BTreeSet::new();
+    // Delay the boundary ID while the next two pages fill, then publish
+    // high and low IDs which share the same offset in different pages.
+    let boundary = PROVISIONAL_PAGE as u64;
+    for id in (1..=(boundary * 3).max(3 * CLOSE_WINDOW as u64)).filter(|&id| id != boundary) {
+        ids.insert(id);
+        add(&mut table, id);
+    }
+    let upper = u64::MAX - 1;
+    let old = add(&mut table, upper);
+    ids.insert(upper);
+    let delayed = add(&mut table, boundary);
+    ids.insert(boundary);
+    check(&table, &ids);
+    let before = table;
+    let mut table = before.without(boundary);
+    ids.remove(&boundary);
+    assert!(table.get(&boundary).is_none());
+    assert!(delayed.upgrade().is_some());
+    assert!(Arc::ptr_eq(
+        before.get(&upper).unwrap(),
+        table.get(&upper).unwrap()
+    ));
+    drop(before);
+    assert!(delayed.upgrade().is_none());
+    table = table.without(upper);
+    ids.remove(&upper);
+    assert!(old.upgrade().is_none());
+    check(&table, &ids);
+    // Leave an old failed set in place through repeated, very sparse churn.
+    for i in 1..=128u64 {
+        let id = (i << 52) + 1;
+        let row = add(&mut table, id);
+        table = table.without(id);
+        table = table.without(id);
+        assert!(row.upgrade().is_none());
+        check(&table, &ids);
+    }
+    // Keep the directory untouched while new registrations alternate
+    // with completions in a different page.
+    let newest = boundary * 20;
+    table = table.without(1);
+    ids.remove(&1);
+    add(&mut table, newest);
+    ids.insert(newest);
+    let ProvisionalEntries::Shared(ref pages) = table else {
+        panic!("expected pages");
+    };
+    let sealed = pages.others.clone();
+    for id in 2..boundary {
+        table = table.without(id);
+        ids.remove(&id);
+        add(&mut table, newest + id - 1);
+        ids.insert(newest + id - 1);
+        let ProvisionalEntries::Shared(ref pages) = table else {
+            panic!("expected pages");
+        };
+        assert!(sealed.ptr_eq(&pages.others));
+        check(&table, &ids);
+    }
+    drop(sealed);
+    for id in ids.clone().into_iter().rev() {
+        table = table.without(id);
+        ids.remove(&id);
+        check(&table, &ids);
+    }
+    assert!(matches!(table,ProvisionalEntries::Flat(v) if v.capacity()==0));
 }
 
 #[tokio::test]

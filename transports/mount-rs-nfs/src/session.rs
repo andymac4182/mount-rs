@@ -973,20 +973,133 @@ impl Drop for CloseSlot {
     }
 }
 
+// IDs are assigned before publication, so a delayed producer may fill an
+// older page. Index only nonempty pages. Consecutive changes copy the
+// same page without copying the directory. Keep two pages available for
+// alternating new WRITEs and completions of older WRITEs.
+const PROVISIONAL_PAGE: usize = 16;
+type ProvisionalRow = (u64, Arc<CloseEntry>);
+
+#[derive(Clone)]
+struct ProvisionalPage {
+    index: u64,
+    live: usize,
+    slots: [Option<Arc<CloseEntry>>; PROVISIONAL_PAGE],
+}
+
+#[derive(Clone, Default)]
+struct ProvisionalPages {
+    len: usize,
+    current: Option<Arc<ProvisionalPage>>,
+    previous: Option<Arc<ProvisionalPage>>,
+    others: im::HashMap<u64, Arc<ProvisionalPage>>,
+}
+
+impl ProvisionalPages {
+    fn position(id: u64) -> (u64, usize) {
+        (
+            id / PROVISIONAL_PAGE as u64,
+            (id % PROVISIONAL_PAGE as u64) as usize,
+        )
+    }
+
+    fn get(&self, id: &u64) -> Option<&Arc<CloseEntry>> {
+        let (index, slot) = Self::position(*id);
+        let page = self
+            .current
+            .as_ref()
+            .filter(|p| p.index == index)
+            .or_else(|| self.previous.as_ref().filter(|p| p.index == index))
+            .or_else(|| self.others.get(&index))?;
+        page.slots[slot].as_ref()
+    }
+
+    // IDs are exactly (page, offset). Only a drain or demotion needs
+    // to reconstruct them. Keep one pointer per slot on the write path.
+    fn rows(&self) -> impl Iterator<Item = (u64, &Arc<CloseEntry>)> {
+        self.current
+            .iter()
+            .chain(self.previous.iter())
+            .chain(self.others.values())
+            .flat_map(|page| {
+                let base = page.index * PROVISIONAL_PAGE as u64;
+                page.slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(offset, row)| {
+                        row.as_ref().map(|entry| (base + offset as u64, entry))
+                    })
+            })
+    }
+
+    fn select(&mut self, index: u64) {
+        if self.current.as_ref().is_some_and(|p| p.index == index) {
+            return;
+        }
+        if self.previous.as_ref().is_some_and(|p| p.index == index) {
+            std::mem::swap(&mut self.current, &mut self.previous);
+            return;
+        }
+        if let Some(page) = self.current.take()
+            && let Some(evicted) = self.previous.replace(page)
+        {
+            self.others.insert(evicted.index, evicted);
+        }
+        if self.others.contains_key(&index) {
+            self.current = self.others.remove(&index);
+        }
+    }
+
+    fn insert(&mut self, id: u64, entry: &Arc<CloseEntry>) {
+        let (index, slot) = Self::position(id);
+        self.select(index);
+        let page = Arc::make_mut(self.current.get_or_insert_with(|| {
+            Arc::new(ProvisionalPage {
+                index,
+                live: 0,
+                slots: [const { None }; PROVISIONAL_PAGE],
+            })
+        }));
+        if page.slots[slot].replace(Arc::clone(entry)).is_none() {
+            self.len += 1;
+            page.live += 1;
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        let (index, slot) = Self::position(id);
+        self.select(index);
+        let Some(page) = self.current.as_mut() else {
+            return;
+        };
+        if page.slots[slot].is_none() {
+            return;
+        }
+        self.len -= 1;
+        if page.live == 1 {
+            self.current = None;
+        } else {
+            let page = Arc::make_mut(page);
+            page.slots[slot] = None;
+            page.live -= 1;
+        }
+    }
+}
+
 // A typical WRITE closes inline. A short burst of suspended descriptors
 // fits in a compact list, with the most recently published ID at the end.
 // Larger bursts and repeated failures must not copy the whole backlog on
 // each registration or completion. Share unchanged map branches instead.
 enum ProvisionalEntries {
-    Flat(Vec<(u64, Arc<CloseEntry>)>),
-    Shared(RetainedEntries),
+    Flat(Vec<ProvisionalRow>),
+    Shared(ProvisionalPages),
 }
 
 impl ProvisionalEntries {
     fn len(&self) -> usize {
         match self {
             Self::Flat(entries) => entries.len(),
-            Self::Shared(entries) => entries.len(),
+            Self::Shared(entries) => entries.len,
         }
     }
 
@@ -1001,15 +1114,15 @@ impl ProvisionalEntries {
         }
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&u64, &Arc<CloseEntry>)> {
+    fn iter(&self) -> impl Iterator<Item = (u64, &Arc<CloseEntry>)> {
         let (flat, shared) = match self {
             Self::Flat(entries) => (Some(entries.as_slice()), None),
             Self::Shared(entries) => (None, Some(entries)),
         };
         flat.into_iter()
             .flatten()
-            .map(|(k, v)| (k, v))
-            .chain(shared.into_iter().flatten())
+            .map(|(k, v)| (*k, v))
+            .chain(shared.into_iter().flat_map(ProvisionalPages::rows))
     }
 
     fn with(&self, id: u64, entry: &Arc<CloseEntry>) -> Self {
@@ -1021,11 +1134,18 @@ impl ProvisionalEntries {
                 Self::Flat(next)
             }
             Self::Flat(entries) => {
-                let mut next: RetainedEntries = entries.iter().cloned().collect();
-                next.insert(id, Arc::clone(entry));
+                let mut next = ProvisionalPages::default();
+                for (key, value) in entries {
+                    next.insert(*key, value);
+                }
+                next.insert(id, entry);
                 Self::Shared(next)
             }
-            Self::Shared(entries) => Self::Shared(entries.update(id, Arc::clone(entry))),
+            Self::Shared(entries) => {
+                let mut next = entries.clone();
+                next.insert(id, entry);
+                Self::Shared(next)
+            }
         }
     }
 
@@ -1038,17 +1158,21 @@ impl ProvisionalEntries {
             }
             // Leave a gap between promotion and demotion to avoid repeated
             // conversions when one slot keeps opening and filling.
-            Self::Shared(entries) if entries.len() <= CLOSE_WINDOW / 2 + 1 => {
-                let mut next = Vec::with_capacity(entries.len() - 1);
+            Self::Shared(entries) if entries.len <= CLOSE_WINDOW / 2 + 1 => {
+                let mut next = Vec::with_capacity(entries.len - 1);
                 next.extend(
                     entries
-                        .iter()
-                        .filter(|(k, _)| **k != id)
-                        .map(|(&k, v)| (k, Arc::clone(v))),
+                        .rows()
+                        .filter(|(k, _)| *k != id)
+                        .map(|(k, v)| (k, Arc::clone(v))),
                 );
                 Self::Flat(next)
             }
-            Self::Shared(entries) => Self::Shared(entries.without(&id)),
+            Self::Shared(entries) => {
+                let mut next = entries.clone();
+                next.remove(id);
+                Self::Shared(next)
+            }
         }
     }
 }
@@ -1394,7 +1518,7 @@ impl RetainedHandles {
             waits.extend(
                 provisional
                     .iter()
-                    .filter_map(|(&id, _)| self.schedule_provisional(id, runtime, None)),
+                    .filter_map(|(id, _)| self.schedule_provisional(id, runtime, None)),
             );
             drop((retained, retired, provisional));
             Self::await_attempts(waits).await;
@@ -1407,7 +1531,7 @@ impl RetainedHandles {
         let mut ids = Vec::with_capacity(total);
         ids.extend(retained.keys().copied());
         ids.extend(retired.keys().copied());
-        ids.extend(provisional.iter().map(|(&id, _)| id));
+        ids.extend(provisional.iter().map(|(id, _)| id));
         drop((retained, retired, provisional));
         let mut cursor = Some(ids.into_iter().enumerate());
         let mut requests = std::iter::from_fn(|| {
@@ -1477,7 +1601,7 @@ impl RetainedHandles {
             .by_id
             .load()
             .iter()
-            .map(|(&id, _)| id)
+            .map(|(id, _)| id)
             .collect::<Vec<_>>();
         ids.into_iter()
             .filter_map(|id| self.schedule_provisional(id, runtime, None))
