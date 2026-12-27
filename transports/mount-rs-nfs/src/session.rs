@@ -1368,35 +1368,65 @@ impl RetainedHandles {
         }
     }
 
-    // Snapshot cursors stay valid across successful removals. Each free
-    // slot starts the next close, even while an earlier backend is stalled.
+    // Destroy holds the namespace, opener and reader gates. Rows can only
+    // disappear as earlier attempts finish. Never hold their snapshots
+    // across an await: one blocked close would keep every descriptor alive.
     async fn drain_closes(self: &Arc<Self>, runtime: &tokio::runtime::Handle) {
         use std::task::Poll;
         const WINDOW: usize = CLOSE_WINDOW;
         let retained = self.by_id.load_full();
         let retired = self.retired.load_full();
         let provisional = self.provisional.by_id.load_full();
-        let mut requests = retained
-            .iter()
-            .map(|(&id, entry)| {
+        let live_end = retained.len();
+        let retired_end = live_end + retired.len();
+        let total = retired_end + provisional.len();
+
+        if total <= WINDOW {
+            let mut waits = Vec::with_capacity(total);
+            waits.extend(retained.iter().map(|(&id, entry)| {
                 self.schedule_close(entry, runtime, None, CloseTarget::Retained(id))
-            })
-            .chain(
+            }));
+            waits.extend(
                 retired
                     .keys()
                     .filter_map(|&id| self.schedule_retired(id, runtime)),
-            )
-            .chain(
+            );
+            waits.extend(
                 provisional
                     .iter()
                     .filter_map(|(&id, _)| self.schedule_provisional(id, runtime, None)),
             );
-
-        if retained.len() + retired.len() + provisional.len() <= WINDOW {
-            // Small teardowns can start every close before the first await.
-            Self::await_attempts(requests.collect::<Vec<_>>()).await;
+            drop((retained, retired, provisional));
+            Self::await_attempts(waits).await;
             return;
         }
+
+        // One u64 per row. IDs are unique within their original registry.
+        // Look up the live entry again so retries join its exact close watch
+        // and already completed removals can be skipped.
+        let mut ids = Vec::with_capacity(total);
+        ids.extend(retained.keys().copied());
+        ids.extend(retired.keys().copied());
+        ids.extend(provisional.iter().map(|(&id, _)| id));
+        drop((retained, retired, provisional));
+        let mut cursor = Some(ids.into_iter().enumerate());
+        let mut requests = std::iter::from_fn(|| {
+            let (index, id) = cursor.as_mut()?.next()?;
+            if index + 1 == total {
+                cursor = None; // Release the ID list before waiting for the last slots.
+            }
+            Some((index, id))
+        })
+        .filter_map(|(index, id)| {
+            if index < live_end {
+                let entry = self.by_id.load().get(&id).cloned()?;
+                Some(self.schedule_close(&entry, runtime, None, CloseTarget::Retained(id)))
+            } else if index < retired_end {
+                self.schedule_retired(id, runtime)
+            } else {
+                self.schedule_provisional(id, runtime, None)
+            }
+        });
 
         // Keep one pinned waiter per slot. Reuse its allocation for the
         // next attempt, without a second task per close.

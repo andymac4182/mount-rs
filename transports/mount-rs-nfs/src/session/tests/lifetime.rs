@@ -509,6 +509,138 @@ async fn close_window_many_publishers_drain_through_one_permit() {
     .expect("a published job did not get the next free permit");
 }
 
+#[tokio::test]
+async fn close_window_releases_finished_descriptors_before_last_waiter() {
+    for count in [4, 3 * CLOSE_WINDOW + 1] {
+        let s = session().await;
+        let owner = &s.retained_handles;
+        let (opened, stalled) = close_probe(&s, 0, false);
+        owner.register_provisional(opened.transfer());
+        let mut probes = Vec::new();
+        for i in 1..count {
+            let (opened, h) = close_probe(&s, 1, false);
+            let raw = opened.transfer();
+            if i % 3 == 0 {
+                owner.register_provisional(raw);
+            } else {
+                let _active = s.begin_retention().unwrap();
+                let id = i as u64 + 100;
+                assert!(matches!(
+                    owner.retain(id, &raw, &s.destroyed),
+                    RetainOutcome::Inserted(_)
+                ));
+                if i % 3 == 2 {
+                    owner.retire(id);
+                }
+            }
+            probes.push(h);
+        }
+        // Poll on the current thread before the pre-scheduled retired
+        // attempts can finish. All three snapshots contain live descriptors.
+        let mut drain = Box::pin(s.destroy());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut drain => panic!("destroy returned with a blocked descriptor"),
+                    _ = tokio::task::yield_now() => {}
+                }
+                if owner.by_id.load().is_empty()
+                    && owner.retired.load().is_empty()
+                    && owner.provisional.by_id.load().len() == 1
+                    && stalled.started.load(Ordering::SeqCst) == 1
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        for h in &probes {
+            assert_eq!(h.started.load(Ordering::SeqCst), 1);
+            assert_eq!(Arc::strong_count(h), 1, "completed object pinned by drain");
+        }
+        drop(drain);
+        stalled.release.add_permits(1);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), s.destroy())
+                .await
+                .unwrap()
+        );
+        assert_eq!(stalled.started.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn close_window_releases_finished_descriptors_before_cursor_exhaustion() {
+    let s = session().await;
+    let owner = &s.retained_handles;
+    let mut probes = std::collections::HashMap::new();
+    for _ in 0..2 * CLOSE_WINDOW {
+        let (opened, h) = close_probe(&s, 0, false);
+        let id = owner.register_provisional(opened.transfer());
+        probes.insert(id, h);
+    }
+    // Select the first four using the same unmodified registry order as
+    // destroy. Leave a full window waiting and more rows still unscheduled.
+    let first = owner
+        .provisional
+        .by_id
+        .load()
+        .iter()
+        .take(4)
+        .map(|(&id, _)| id)
+        .collect::<Vec<_>>();
+    for id in &first {
+        probes[id].release.add_permits(1);
+    }
+    let mut drain = Box::pin(s.destroy());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut drain => panic!("early drain"),
+                _ = tokio::task::yield_now() => {}
+            }
+            let started: u64 = probes
+                .values()
+                .map(|h| h.started.load(Ordering::SeqCst))
+                .sum();
+            if started == (CLOSE_WINDOW + first.len()) as u64 {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    for id in &first {
+        assert_eq!(
+            Arc::strong_count(&probes[id]),
+            1,
+            "cursor retained a closed descriptor"
+        );
+    }
+    drop(drain);
+    // An overlapping retry must join all previously admitted attempts.
+    let mut retry = Box::pin(s.destroy());
+    std::future::poll_fn(|cx| {
+        assert!(retry.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    for h in probes.values() {
+        h.release.add_permits(1);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), retry)
+            .await
+            .unwrap()
+    );
+    for h in probes.values() {
+        assert_eq!(h.started.load(Ordering::SeqCst), 1);
+    }
+}
+
 #[test]
 fn close_window_releases_unpolled_slots_and_queued_waiters_on_runtime_stop() {
     let runtime = || {
