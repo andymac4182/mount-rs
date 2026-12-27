@@ -9,6 +9,7 @@
 //! waiting, so waiters are served in arrival order. A caller that finds the
 //! gate free takes it without queueing. The future is cancellation-safe: a
 //! waiter dropped after it was handed the gate passes it on.
+use crate::drain_gate::{Interest, Readers};
 use atomic_waker::AtomicWaker;
 use crossbeam_queue::SegQueue;
 use std::{
@@ -16,7 +17,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
 };
@@ -189,10 +190,15 @@ impl<'a> Future for TurnWait<'a> {
     type Output = Turn<'a>;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        assert!(!self.done, "polled a completed turn");
         let gate = self.gate;
         let waiter = match &self.waiter {
             Some(waiter) => {
-                waiter.waker.register(context.waker());
+                // A transfer can have completed before this poll. Only
+                // replace the scheduled task if we may still suspend.
+                if waiter.state.load(Ordering::SeqCst) != GRANTED {
+                    waiter.waker.register(context.waker());
+                }
                 waiter
             }
             None => {
@@ -234,7 +240,12 @@ impl<'a> Future for TurnWait<'a> {
         // one made before it is seen now.
         if waiter.state.load(Ordering::SeqCst) == GRANTED {
             self.done = true;
-            return Poll::Ready(Turn(gate));
+            let turn = Turn(gate);
+            // If the grant raced re-registration, the notifier may already
+            // have detached the old waker. Release our reference now, even
+            // when a caller retains this completed future.
+            drop(self.waiter.take());
+            return Poll::Ready(turn);
         }
         Poll::Pending
     }
@@ -403,12 +414,20 @@ impl<T> std::ops::DerefMut for TurnLockGuard<'_, T> {
     }
 }
 
-/// Set once by whoever did a waiter's work for it, so the waiter can stop
-/// waiting for its own turn. See `TurnGate::lock_unless`.
-#[derive(Default)]
+/// Set once by whoever did a waiter's work for it. A single mark can
+/// finish several concurrent waits. See [`TurnGate::lock_unless`].
 pub struct Served {
-    done: AtomicBool,
-    waker: AtomicWaker,
+    unmarked: AtomicUsize,
+    listeners: Readers,
+}
+
+impl Default for Served {
+    fn default() -> Self {
+        Self {
+            unmarked: AtomicUsize::new(1),
+            listeners: Readers::default(),
+        }
+    }
 }
 
 impl Served {
@@ -417,50 +436,70 @@ impl Served {
     }
 
     pub fn mark(&self) {
-        self.done.store(true, Ordering::SeqCst);
-        self.waker.wake();
+        if self.unmarked.swap(0, Ordering::SeqCst) != 0 {
+            self.listeners.wake(&self.unmarked);
+        }
     }
 
     pub fn is_marked(&self) -> bool {
-        self.done.load(Ordering::SeqCst)
+        self.unmarked.load(Ordering::SeqCst) == 0
     }
 }
 
 impl TurnGate {
-    /// Take the gate, or stop waiting as soon as `served` is marked: `None`
-    /// means it was marked and the gate was not taken.
+    /// Take the gate, or stop waiting as soon as `served` is marked. A
+    /// result of `None` means it was marked and the gate was not taken.
     pub fn lock_unless<'a>(&'a self, served: &'a Served) -> TurnUnless<'a> {
         TurnUnless {
-            wait: self.lock(),
+            wait: Some(self.lock()),
             served,
+            interest: Interest::default(),
         }
     }
 }
 
 pub struct TurnUnless<'a> {
-    wait: TurnWait<'a>,
+    wait: Option<TurnWait<'a>>,
     served: &'a Served,
+    interest: Interest,
 }
 
 impl<'a> Future for TurnUnless<'a> {
     type Output = Option<Turn<'a>>;
 
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        // Register before checking, so a mark made now wakes this task.
-        self.served.waker.register(context.waker());
-        if self.served.is_marked() {
-            // Dropping `wait` gives up its place, or passes the gate on if
-            // it had just been handed over.
-            return Poll::Ready(None);
-        }
-        Pin::new(&mut self.wait).poll(context).map(Some)
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let wait = this.wait.as_mut().expect("polled a completed turn");
+        let result = if this.served.is_marked() {
+            None
+        } else if let Poll::Ready(turn) = Pin::new(wait).poll(context) {
+            Some(turn)
+        } else {
+            // Register only when the gate is busy. A simultaneous mark
+            // either observes this registration or is visible here.
+            this.served.listeners.register(&mut this.interest, context);
+            if !this.served.is_marked() {
+                return Poll::Pending;
+            }
+            None
+        };
+        // A completed future may be kept indefinitely. Return the queue
+        // position or an unused grant and detach the task right now.
+        this.served.listeners.withdraw(&mut this.interest);
+        drop(this.wait.take());
+        Poll::Ready(result)
+    }
+}
+
+impl Drop for TurnUnless<'_> {
+    fn drop(&mut self) {
+        self.served.listeners.withdraw(&mut self.interest);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
     use std::task::{Wake, Waker};
 
     struct Count(AtomicUsize);
@@ -589,6 +628,90 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_unless_releases_its_turn_while_the_future_is_retained() {
+        for mark_late in [false, true] {
+            let gate = TurnGate::new();
+            let holder = gate.try_lock().unwrap();
+            let served = Served::new();
+            let mut cancelled = gate.lock_unless(&served);
+            let mut successor = gate.lock();
+            let signal = wakes();
+            assert!(poll(&mut cancelled, &wakes()).is_pending());
+            assert!(poll(&mut successor, &signal).is_pending());
+            let mut holder = Some(holder);
+            if mark_late {
+                drop(holder.take());
+            }
+            served.mark();
+            assert!(matches!(poll(&mut cancelled, &wakes()), Poll::Ready(None)));
+            drop(holder);
+            assert_eq!(
+                signal.0.load(Ordering::SeqCst),
+                1,
+                "retained completed future blocked its successor"
+            );
+            let Poll::Ready(turn) = poll(&mut successor, &signal) else {
+                panic!("missing grant")
+            };
+            drop(turn);
+            assert!(gate.try_lock().is_some());
+            drop(cancelled);
+        }
+    }
+    #[test]
+    fn a_shared_mark_wakes_every_waiter_and_forgets_cancelled_tasks() {
+        let gate = TurnGate::new();
+        let holder = gate.try_lock().unwrap();
+        let served = Served::new();
+        let mut waiting = (0..96)
+            .map(|_| {
+                let signal = wakes();
+                let mut wait = gate.lock_unless(&served);
+                assert!(poll(&mut wait, &signal).is_pending());
+                (Some(wait), signal)
+            })
+            .collect::<Vec<_>>();
+        for (wait, _) in waiting.iter_mut().step_by(3) {
+            drop(wait.take());
+        }
+        served.mark();
+        served.mark();
+        for (wait, signal) in &mut waiting {
+            if let Some(wait) = wait {
+                assert_eq!(signal.0.load(Ordering::SeqCst), 1);
+                assert!(matches!(poll(wait, signal), Poll::Ready(None)));
+            } else {
+                assert_eq!(signal.0.load(Ordering::SeqCst), 0);
+            }
+            assert_eq!(Arc::strong_count(signal), 1);
+        }
+        drop(holder);
+        assert!(gate.try_lock().is_some());
+    }
+
+    #[test]
+    fn a_completed_or_abandoned_watch_does_not_retain_its_task() {
+        let gate = TurnGate::new();
+        let served = Served::new();
+        let caller = wakes();
+        let mut first = gate.lock_unless(&served);
+        let Poll::Ready(Some(held)) = poll(&mut first, &caller) else {
+            panic!("free turn");
+        };
+        assert_eq!(Arc::strong_count(&caller), 1);
+        let mut queued = gate.lock_unless(&served);
+        assert!(poll(&mut queued, &caller).is_pending());
+        drop(queued);
+        assert_eq!(Arc::strong_count(&caller), 1);
+        served.mark();
+        let mut late = gate.lock_unless(&served);
+        assert!(matches!(poll(&mut late, &caller), Poll::Ready(None)));
+        assert_eq!(Arc::strong_count(&caller), 1);
+        assert_eq!(caller.0.load(Ordering::SeqCst), 0);
+        drop(held);
+    }
+
+    #[test]
     fn a_queue_is_allocated_only_on_contention() {
         let gate = TurnGate::new();
         let w = wakes();
@@ -705,6 +828,30 @@ mod tests {
         assert!(gate.try_lock().is_some());
     }
 
+    #[test]
+    fn a_ready_turn_does_not_register_or_retain_a_new_task() {
+        let gate = TurnGate::new();
+        let held = gate.try_lock().unwrap();
+        let mut wait = gate.lock();
+        let earlier = wakes();
+        assert!(poll(&mut wait, &earlier).is_pending());
+        drop(held);
+        assert_eq!(earlier.0.load(Ordering::SeqCst), 1);
+        let complete = wakes();
+        let Poll::Ready(turn) = poll(&mut wait, &complete) else {
+            panic!("grant missing")
+        };
+        assert_eq!(
+            Arc::strong_count(&complete),
+            1,
+            "completed wait retained its caller"
+        );
+        assert_eq!(Arc::strong_count(&earlier), 1);
+        drop(turn);
+        assert!(gate.try_lock().is_some());
+        drop(wait);
+        assert_eq!(complete.0.load(Ordering::SeqCst), 0);
+    }
     #[test]
     fn cancelled_waiters_are_skipped_or_pass_the_gate_on() {
         let gate = TurnGate::new();

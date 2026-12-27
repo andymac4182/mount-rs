@@ -118,7 +118,7 @@ impl<const N: usize> DrainGate<N> {
     pub fn read(&self) -> DrainRead<'_, N> {
         DrainRead {
             gate: self,
-            waiter: None,
+            waiter: Interest::default(),
         }
     }
 
@@ -231,7 +231,7 @@ impl<const N: usize> DrainGate<N> {
 // readers actually wait, and queue any overflow separately so a burst
 // never leaves a permanently enlarged table to scan on every release.
 #[derive(Default)]
-struct Readers {
+pub(crate) struct Readers {
     claimed: AtomicU32,
     pending: AtomicU32,
     first: AtomicWaker,
@@ -269,6 +269,11 @@ impl Reuse {
         self.ring.pop().or_else(|| self.extra.pop())
     }
 }
+
+// A registration stays with its future, including between polls. The
+// gate and the one-shot Served notification share the same slot pool.
+#[derive(Default)]
+pub(crate) struct Interest(Option<Registration>);
 
 enum Registration {
     Slot(u32),
@@ -312,8 +317,20 @@ impl Readers {
         }
     }
 
-    fn register(&self, registration: &Registration, context: &Context<'_>) {
-        match registration {
+    pub(crate) fn register(&self, interest: &mut Interest, context: &Context<'_>) {
+        // User-supplied wakers can run arbitrary code on clone and drop.
+        // Take a previous waker out before replacing it, and restore slot
+        // ownership before dropping it. If registration itself unwinds,
+        // never reuse that potentially incomplete AtomicWaker.
+        let previous = interest
+            .0
+            .as_ref()
+            .and_then(|registration| match registration {
+                Registration::Slot(bit) => self.waker(*bit).take(),
+                Registration::Overflow(waiter) => waiter.waker.take(),
+            });
+        let registration = interest.0.take().unwrap_or_else(|| self.claim());
+        match &registration {
             Registration::Slot(bit) => {
                 self.waker(*bit).register(context.waker());
                 self.pending.fetch_or(*bit, Ordering::SeqCst);
@@ -324,6 +341,16 @@ impl Readers {
                     self.overflow.push(Arc::downgrade(waiter));
                 }
             }
+        }
+        interest.0 = Some(registration);
+        drop(previous);
+    }
+
+    pub(crate) fn withdraw(&self, interest: &mut Interest) {
+        match interest.0.take() {
+            Some(Registration::Slot(bit)) => self.release(bit),
+            Some(Registration::Overflow(waiter)) => self.recycle(waiter),
+            None => {}
         }
     }
 
@@ -346,7 +373,7 @@ impl Readers {
         }
     }
 
-    fn wake(&self, draining: &AtomicUsize) {
+    pub(crate) fn wake(&self, draining: &AtomicUsize) {
         // Finish this snapshot even if another transition starts. Every
         // re-registration sets a new bit for the next reopening.
         let mut bits = if self.pending.load(Ordering::SeqCst) == 0 {
@@ -386,24 +413,12 @@ impl Readers {
 
 pub struct DrainRead<'a, const N: usize = 1> {
     gate: &'a DrainGate<N>,
-    waiter: Option<Registration>,
-}
-
-impl<const N: usize> DrainRead<'_, N> {
-    fn withdraw(&mut self) {
-        match self.waiter.take() {
-            Some(Registration::Slot(bit)) => self.gate.shared.release(bit),
-            Some(Registration::Overflow(waiter)) => {
-                self.gate.shared.recycle(waiter);
-            }
-            None => {}
-        }
-    }
+    waiter: Interest,
 }
 
 impl<const N: usize> Drop for DrainRead<'_, N> {
     fn drop(&mut self) {
-        self.withdraw();
+        self.gate.shared.withdraw(&mut self.waiter);
     }
 }
 
@@ -420,7 +435,7 @@ impl<'a, const N: usize> Future for DrainRead<'a, N> {
             gate.poll_shared_slow(context, &mut this.waiter)
         };
         if result.is_ready() {
-            this.withdraw();
+            gate.shared.withdraw(&mut this.waiter);
         }
         result
     }
@@ -431,11 +446,10 @@ impl<const N: usize> DrainGate<N> {
     fn poll_shared_slow<'a>(
         &'a self,
         context: &mut Context<'_>,
-        slot: &mut Option<Registration>,
+        slot: &mut Interest,
     ) -> Poll<DrainShared<'a, N>> {
-        let registration = slot.get_or_insert_with(|| self.shared.claim());
         loop {
-            self.shared.register(registration, context);
+            self.shared.register(slot, context);
             if self.draining.load(Ordering::SeqCst) != 0 {
                 return Poll::Pending;
             }
@@ -564,6 +578,47 @@ mod tests {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("future must be ready"),
         }
+    }
+
+    #[test]
+    fn a_replaced_task_panicking_on_drop_cannot_disable_the_next_reader() {
+        struct Old;
+        impl Wake for Old {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for Old {
+            fn drop(&mut self) {
+                panic!("old task dropped");
+            }
+        }
+
+        let gate = DrainGate::new();
+        let writer = gate.try_write().unwrap();
+        let mut old = gate.read();
+        let old_waker = Waker::from(Arc::new(Old));
+        assert!(
+            Pin::new(&mut old)
+                .poll(&mut Context::from_waker(&old_waker))
+                .is_pending()
+        );
+        drop(old_waker);
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(poll(&mut old));
+        }));
+        assert!(failure.is_err());
+        drop(old);
+
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(flag.clone());
+        let mut next = gate.read();
+        assert!(
+            Pin::new(&mut next)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(writer);
+        assert!(flag.0.load(Ordering::SeqCst));
+        assert!(poll(&mut next).is_ready());
     }
 
     #[test]
