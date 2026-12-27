@@ -14,7 +14,6 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use mount_rs_core::FsDriver;
-#[cfg(target_os = "linux")]
 use mount_rs_core::turn_gate::TurnLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -313,12 +312,18 @@ pub struct P9Server {
     locks: P9LockTable,
     shutdown: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
+    // Stopping admission and finishing cleanup are different transitions.
+    // Keep only the outstanding controls across cancelled close calls.
+    draining: TurnLock<Vec<Arc<ConnectionControl>>>,
     closed: AtomicBool,
     serving: AtomicBool,
     next_id: AtomicU64,
     connections: Arc<ConnectionRegistry>,
     /// Set once, by the constructor that binds the TCP listener.
     tcp_addr: OnceLock<SocketAddr>,
+    /// Filesystem identity of the socket this server actually bound.
+    #[cfg(unix)]
+    unix_socket: OnceLock<(u64, u64)>,
     #[cfg(target_os = "linux")]
     adoption: TurnLock<()>,
 }
@@ -378,11 +383,14 @@ impl P9Server {
             locks,
             shutdown: Arc::new(Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            draining: TurnLock::new(Vec::new()),
             closed: AtomicBool::new(false),
             serving: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             connections: Arc::new(ConnectionRegistry::new()),
             tcp_addr: OnceLock::new(),
+            #[cfg(unix)]
+            unix_socket: OnceLock::new(),
             #[cfg(target_os = "linux")]
             adoption: TurnLock::new(()),
         }
@@ -560,29 +568,32 @@ impl P9Server {
 
     /// Close every client and unlink a Unix listener path. The serve task, if
     /// one is running, observes the same shutdown notification and returns.
+    /// Concurrent callers wait for the same drain. If one is cancelled,
+    /// the next caller resumes at the first unfinished connection.
     pub async fn close(&self) -> io::Result<()> {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.shutdown();
-            // Taking the registry closes it in the same step: an attach
-            // either got its connection in before this, and is closed here,
-            // or finds the registry closed and is refused.
-            let mut clients = self.connections.close();
-            clients.sort_by_key(P9Connection::id);
-            for client in clients {
-                let _ = client.close().await;
-            }
-            // If serve() has not taken the listener yet, drop it here. If it
-            // has, its select loop drops it when the notification is seen.
-            drop(self.listener.swap(None));
-            #[cfg(unix)]
-            if let Some(path) = &self.options.path {
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
+        let mut draining = self.draining.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
         }
+        self.shutdown();
+        // Taking the registry also fences a concurrent attach. On a retry
+        // the registry is empty and the previous drain remains in place.
+        let mut clients = self.connections.close();
+        clients.sort_by_key(P9Connection::id);
+        draining.extend(clients.into_iter().rev().map(|client| client.control));
+        while let Some(control) = draining.last() {
+            control.stop();
+            control.wait().await;
+            draining.pop();
+        }
+        *draining = Vec::new();
+
+        // If serve() has not taken the listener yet, drop it here. If it
+        // has, its select loop drops it when the notification is seen.
+        drop(self.listener.swap(None));
+        #[cfg(unix)]
+        self.unlink_unix_socket()?;
+        self.closed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -672,11 +683,36 @@ impl P9Server {
     }
 
     #[cfg(unix)]
+    fn unlink_unix_socket(&self) -> io::Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let (Some(path), Some(&bound)) = (&self.options.path, self.unix_socket.get()) else {
+            return Ok(());
+        };
+        // A cancelled drain can be resumed after the name was rebound.
+        // Only unlink the socket we observed at bind time.
+        let result = std::fs::symlink_metadata(path).and_then(|metadata| {
+            if metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == bound {
+                std::fs::remove_file(path)?;
+            }
+            Ok(())
+        });
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    #[cfg(unix)]
     async fn bind_unix_listener(&self, path: PathBuf) -> io::Result<()> {
         if !self.options.allow_shared_directory {
             check_socket_directory(&path)?;
         }
+        use std::os::unix::fs::MetadataExt;
+
         let listener = UnixListener::bind(&path)?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let _ = self.unix_socket.set((metadata.dev(), metadata.ino()));
         let mode = std::os::unix::fs::PermissionsExt::from_mode(self.options.socket_mode);
         std::fs::set_permissions(&path, mode)?;
         self.listener
@@ -1569,6 +1605,111 @@ mod tests {
         assert_eq!(queue.len(), 12_000 - 4_096);
         assert_eq!(assembler.pending(), 0);
         assert_eq!(queued_bytes, queue.len() * frame.len());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_close_resumes_client_drain_and_unlinks_socket_once() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::task::Poll;
+
+        let directory = std::env::temp_dir().join(format!("m9-close-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let socket = directory.join("9p.sock");
+        let server = P9Server::bind_unix(
+            mount_rs_memfs::MemoryFs::empty(),
+            &socket,
+            P9ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (_peer, stream) = tokio::io::duplex(64);
+        let connection = server.attach(stream, Default::default()).unwrap();
+
+        // The current-thread runtime cannot run the connection task during
+        // these single polls. Cancel after close takes the registry.
+        {
+            let mut first = std::pin::pin!(server.close());
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert_eq!(server.connection_count().unwrap(), 0);
+            assert!(!connection.is_closed());
+            assert!(socket.exists());
+        }
+        assert!(
+            server
+                .attach(tokio::io::duplex(64).0, Default::default())
+                .is_err()
+        );
+        let mut retry = std::pin::pin!(server.close());
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(retry.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        let (first, second) = tokio::join!(retry, server.close());
+        first.unwrap();
+        second.unwrap();
+        assert!(connection.is_closed());
+        assert!(connection.session.destroyed());
+        assert!(!socket.exists());
+
+        // A completed close must not unlink a later owner of this name.
+        std::fs::write(&socket, b"replacement").unwrap();
+        server.close().await.unwrap();
+        assert_eq!(std::fs::read(&socket).unwrap(), b"replacement");
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_close_does_not_unlink_a_rebound_socket() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::task::Poll;
+
+        let directory = std::env::temp_dir().join(format!("m9-rebind-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let socket = directory.join("9p.sock");
+        let server = P9Server::bind_unix(
+            mount_rs_memfs::MemoryFs::empty(),
+            &socket,
+            P9ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (_peer, stream) = tokio::io::duplex(64);
+        let connection = server.attach(stream, Default::default()).unwrap();
+        {
+            let mut first = std::pin::pin!(server.close());
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+        }
+        let previous = directory.join("old.sock");
+        std::fs::rename(&socket, &previous).unwrap();
+        let replacement = UnixListener::bind(&socket).unwrap();
+        server.close().await.unwrap();
+        assert!(connection.is_closed());
+        assert!(
+            socket.exists(),
+            "a retry cannot remove a replacement listener"
+        );
+        drop(replacement);
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_file(previous).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     /// Streams attached while the server closes: each is either refused or
