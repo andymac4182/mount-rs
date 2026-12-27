@@ -48,8 +48,9 @@ later completion or abort can retry. Cancelling multipart creation before
 the response also schedules cleanup of the new upload directory.
 
 On a live Tokio runtime, cleanup gives an abandoned staging handle up to
-five seconds to finish its original close. If close stalls, cleanup drops
-that future and handle before attempting removal. A shared timer worker
+five seconds to finish its original close. The deadline stays fixed if
+the caller cancels during cleanup. If close stalls, cleanup drops the
+future and handle before attempting removal. A shared timer worker
 starts on the first pending cleanup close, so an embedded runtime can
 leave its time driver disabled. This grace period also bounds background
 close attempts for cancelled reads. Successful uploads still require a
@@ -80,9 +81,12 @@ that instance. Writes reserve space before sending bytes to storage.
 Cancellation during setup refunds a reservation before any payload can
 be written. Once a staging file can hold data, successful publication to
 a public key or confirmed removal releases its reservation. A close
-timeout alone does not free quota. Replaced parts, removed manifests
-and failed cleanup may count until all overlapping uploads finish and the
-next upload scans staging again. Leave room to assemble the new object
+timeout alone does not free quota. Once a part rename starts, a missing
+temporary name can mean the bytes now belong to the numbered part. Cleanup
+keeps that reservation unless it actually removes the temporary file.
+Ambiguous renames, replaced parts, removed manifests and failed cleanup may
+count until all overlapping uploads finish and the next upload scans staging
+again. Leave room to assemble the new object
 alongside its parts. Separate sessions do not share this counter.
 Capacity failures return `SlowDown`; `DeleteObjects` removes the corresponding
 backing staging tree or returns an error instead of reporting an unperformed

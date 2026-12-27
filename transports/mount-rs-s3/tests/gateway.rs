@@ -2773,8 +2773,15 @@ async fn credentialed_server_refuses_non_loopback_without_tls() {
     ));
 }
 
+#[derive(Clone, Copy)]
+enum PausePartRename {
+    BeforeCommit,
+    AfterCommit,
+}
+
 #[derive(Default)]
 struct StagingProbe {
+    pause_part_rename: Option<PausePartRename>,
     stall_mkdir: bool,
     stall_read_close: bool,
     stall_write: bool,
@@ -2782,7 +2789,7 @@ struct StagingProbe {
     events: StdMutex<Vec<&'static str>>,
     release_close: Notify,
     unlink_attempted: Notify,
-    close_started: Notify,
+    close_polled: Notify,
     handle_dropped: Notify,
 }
 
@@ -2891,8 +2898,12 @@ impl FileHandle for ProbeHandle {
             && let Some(probe) = &self.signals.staging
         {
             probe.events.lock().unwrap().push("closing");
-            probe.close_started.notify_one();
-            probe.release_close.notified().await;
+            let mut released = std::pin::pin!(probe.release_close.notified());
+            std::future::poll_fn(|cx| {
+                probe.close_polled.notify_one();
+                released.as_mut().poll(cx)
+            })
+            .await;
             self.inner.close().await?;
             probe.events.lock().unwrap().push("closed");
             return Ok(());
@@ -2937,6 +2948,16 @@ impl FsDriver for ProbeFs {
     }
 
     async fn rename(&self, old_path: &str, new_path: &str) -> FsResult<()> {
+        if old_path.contains("/.part-")
+            && let Some(probe) = &self.signals.staging
+            && let Some(pause) = probe.pause_part_rename
+        {
+            if matches!(pause, PausePartRename::AfterCommit) {
+                self.inner.rename(old_path, new_path).await?;
+            }
+            probe.events.lock().unwrap().push("rename");
+            return std::future::pending().await;
+        }
         self.inner.rename(old_path, new_path).await
     }
 
@@ -3315,6 +3336,85 @@ fn stalled_staging_session(inner: &MemoryFs, probe: &Arc<StagingProbe>) -> S3Ses
 }
 
 #[tokio::test]
+async fn cancelled_multipart_rename_keeps_committed_part_charged() {
+    for streamed in [false, true] {
+        for pause in [PausePartRename::BeforeCommit, PausePartRename::AfterCommit] {
+            let inner = MemoryFs::empty();
+            let seed = S3Session::new(inner.clone());
+            let initiated = seed
+                .handle(request("POST", "/mountx/object?uploads", [], &[]))
+                .await;
+            let id = xml_field(&initiated.body, "UploadId");
+            let directory = format!("/.mountx-multipart/{id}");
+            let manifest = inner
+                .stat(&format!("{directory}/upload.json"))
+                .await
+                .unwrap();
+            let available = 64 - manifest.size as usize;
+            let probe = Arc::new(StagingProbe {
+                pause_part_rename: Some(pause),
+                ..Default::default()
+            });
+            let session = stalled_staging_session(&inner, &probe);
+            // Pin the original counter through cancellation and cleanup. A
+            // rescan would include the committed part and hide a false refund.
+            let (sender, body) = controlled_body();
+            let mut waiting = Box::pin(
+                session.handle_request_stream(
+                    S3RequestHead::new("PUT", "/mountx/other")
+                        .with_header("content-length", available.to_string()),
+                    body,
+                ),
+            );
+            expect_waiting(waiting.as_mut()).await;
+            let url = format!("/mountx/object?uploadId={id}&partNumber=1");
+            let part = b"payload";
+            probe.release_close.notify_one();
+            let mut upload = Box::pin(async {
+                if streamed {
+                    session
+                        .handle_request_stream(
+                            S3RequestHead::new("PUT", &url)
+                                .with_header("content-length", part.len().to_string()),
+                            Box::pin(ReadyBody {
+                                body: Some(part.to_vec()),
+                            }),
+                        )
+                        .await
+                        .status
+                } else {
+                    session.handle(request("PUT", &url, part, &[])).await.status
+                }
+            });
+            expect_waiting(upload.as_mut()).await;
+            assert_eq!(probe.events.lock().unwrap().last(), Some(&"rename"));
+            drop(upload);
+            timeout(Duration::from_secs(2), probe.unlink_attempted.notified())
+                .await
+                .expect("private part cleanup");
+            let committed = matches!(pause, PausePartRename::AfterCommit);
+            let path = format!("{directory}/part-1");
+            if committed {
+                assert_eq!(inner.read_file(&path).await.unwrap(), part);
+            } else {
+                assert!(inner.stat(&path).await.is_err());
+            }
+            wait_for_no_part_staging(&inner, &id).await;
+            probe.release_close.notify_one();
+            sender.try_send(vec![1; available]).unwrap();
+            drop(sender);
+            let response = waiting.await;
+            assert_eq!(
+                response.status,
+                if committed { 503 } else { 200 },
+                "streamed={streamed}"
+            );
+            assert_eq!(inner.stat("/other").await.is_ok(), !committed);
+        }
+    }
+}
+
+#[tokio::test]
 async fn repeated_stalled_closes_release_quota_without_a_rescan() {
     let inner = MemoryFs::empty();
     inner.write_file("/object", b"old").await.unwrap();
@@ -3424,7 +3524,7 @@ async fn cancelled_manifest_and_download_reads_do_not_restart_stalled_close() {
                 )
                 .await;
             assert_eq!(response.status, 200);
-            timeout(Duration::from_secs(2), probe.close_started.notified())
+            timeout(Duration::from_secs(2), probe.close_polled.notified())
                 .await
                 .expect("download close");
             drop(response);
@@ -3499,6 +3599,78 @@ fn incomplete_upload_cleanup_works_without_tokio_timers() {
             );
             assert!(inner.readdir("/").await.unwrap().is_empty());
         });
+}
+
+#[test]
+fn incomplete_upload_close_expires_without_tokio_timers() {
+    check_timerless_close_expiry(false);
+}
+
+#[test]
+fn cancelled_cleanup_keeps_original_close_deadline_without_tokio_timers() {
+    check_timerless_close_expiry(true);
+}
+
+fn check_timerless_close_expiry(cancel_on_wake: bool) {
+    struct DeadlineWake(std::sync::mpsc::Sender<()>);
+    impl std::task::Wake for DeadlineWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let inner = MemoryFs::empty();
+    let probe = Arc::new(StagingProbe::default());
+    let session = stalled_staging_session(&inner, &probe);
+    let mut incomplete = Box::pin(session.handle_request_stream(
+        S3RequestHead::new("PUT", "/mountx/partial").with_header("content-length", "4"),
+        Box::pin(ReadyBody {
+            body: Some(vec![1; 3]),
+        }),
+    ));
+    // Poll once, then hold the request at the timer wake. The provider
+    // never completes and the caller has no time driver of its own.
+    let (wake, notified) = std::sync::mpsc::channel();
+    let waker = std::task::Waker::from(Arc::new(DeadlineWake(wake)));
+    let mut cx = Context::from_waker(&waker);
+    let started = Instant::now();
+    {
+        let _entered = runtime.enter();
+        assert!(incomplete.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(*probe.events.lock().unwrap(), ["write", "closing"]);
+    notified
+        .recv_timeout(Duration::from_secs(15))
+        .expect("missing cleanup deadline wake");
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    if cancel_on_wake {
+        runtime.block_on(async {
+            // Consume the first poll's notification, then cancel before
+            // the caller can observe expiry. On this single-thread runtime
+            // the cleanup task must unlink on its first turn. Starting a
+            // new grace period instead would park after polling close.
+            probe.close_polled.notified().await;
+            drop(incomplete);
+            tokio::select! {
+                _ = probe.close_polled.notified() => {},
+                _ = probe.handle_dropped.notified() => {},
+            }
+        });
+    } else {
+        let _entered = runtime.enter();
+        let Poll::Ready(response) = incomplete.as_mut().poll(&mut cx) else {
+            panic!("expired close remained pending");
+        };
+        assert_eq!(response.status, 400);
+    }
+    assert_eq!(
+        *probe.events.lock().unwrap(),
+        ["write", "closing", "dropped", "unlink"]
+    );
+    assert!(runtime.block_on(inner.readdir("/")).unwrap().is_empty());
 }
 
 #[tokio::test]

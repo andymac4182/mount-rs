@@ -243,15 +243,21 @@ fn owned_close(handle: Arc<dyn mount_rs_core::FileHandle>) -> FileClose {
 
 // An embedded session need not have a Tokio timer. Only acquire a clock
 // when the provider actually blocks, and poll the close on its own executor.
-async fn finish_abandoned_close(close: impl Future<Output = mount_rs_core::Result<()>>) {
+async fn finish_abandoned_close(
+    close: impl Future<Output = mount_rs_core::Result<()>>,
+    deadline: Instant,
+) {
     tokio::select! {
         biased;
         _ = close => {},
-        () = abandoned_close_deadline() => {},
+        () = abandoned_close_deadline(deadline) => {},
     }
 }
 
-async fn abandoned_close_deadline() {
+async fn abandoned_close_deadline(deadline: Instant) {
+    if Instant::now() >= deadline {
+        return;
+    }
     // Share a single timer driver across all stalled operations. Enter it
     // only to construct the timer, never to run a provider or its cleanup.
     static TIMER: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
@@ -268,14 +274,17 @@ async fn abandoned_close_deadline() {
     };
     let deadline = {
         let _entered = timer.enter();
-        tokio::time::sleep(ABANDONED_CLOSE_GRACE)
+        tokio::time::sleep_until(deadline.into())
     };
     deadline.await;
 }
 
 #[derive(Clone)]
 enum StagingTarget {
-    File(String),
+    File {
+        path: String,
+        part_rename_started: bool,
+    },
     // The caller has not received an upload ID yet. The entire newly
     // created directory, including its manifest, belongs to this request.
     NewUpload(String),
@@ -291,12 +300,19 @@ struct StagedPathCleanup {
     armed: bool,
     handle: Option<Arc<dyn mount_rs_core::FileHandle>>,
     closing: Option<FileClose>,
+    close_deadline: Option<Instant>,
     quota: Option<StagingQuota>,
 }
 
 impl StagedPathCleanup {
     fn new(driver: Arc<dyn FsDriver>, path: impl Into<String>) -> Self {
-        Self::for_target(driver, StagingTarget::File(path.into()))
+        Self::for_target(
+            driver,
+            StagingTarget::File {
+                path: path.into(),
+                part_rename_started: false,
+            },
+        )
     }
 
     fn for_target(driver: Arc<dyn FsDriver>, target: StagingTarget) -> Self {
@@ -306,6 +322,7 @@ impl StagedPathCleanup {
             armed: true,
             handle: None,
             closing: None,
+            close_deadline: None,
             quota: None,
         }
     }
@@ -345,9 +362,38 @@ impl StagedPathCleanup {
         self.close_handle().await.map_err(S3Failure::Fs)
     }
 
+    async fn publish_part(&mut self, destination: &str) -> S3Result<()> {
+        let StagingTarget::File {
+            path,
+            part_rename_started,
+        } = &mut self.target
+        else {
+            unreachable!("only a staged file can become a part");
+        };
+        // A provider can commit the rename before returning to this task.
+        // From this point a missing source may still occupy quota at part-N.
+        *part_rename_started = true;
+        self.driver
+            .rename(path, destination)
+            .await
+            .map_err(S3Failure::Fs)?;
+        self.disarm();
+        Ok(())
+    }
+
+    fn begin_cleanup(&mut self) -> Instant {
+        self.start_close();
+        // Cancellation of cleanup_now transfers both the pending close and
+        // the original deadline to Drop, even if the timer has already fired.
+        *self
+            .close_deadline
+            .get_or_insert_with(|| Instant::now() + ABANDONED_CLOSE_GRACE)
+    }
+
     async fn remove(
         driver: &Arc<dyn FsDriver>,
         target: &StagingTarget,
+        deadline: Instant,
         closing: &mut Option<FileClose>,
         quota: &mut Option<StagingQuota>,
     ) {
@@ -355,13 +401,18 @@ impl StagedPathCleanup {
             // The cancelled request may own the only finalization marker
             // or the whole byte budget. Don't let a stuck provider keep
             // either forever. Drop the close (and its handle) before unlink.
-            finish_abandoned_close(close).await;
+            finish_abandoned_close(close, deadline).await;
             *closing = None;
         }
         let removed = match target {
-            StagingTarget::File(path) => match driver.unlink(path).await {
+            StagingTarget::File {
+                path,
+                part_rename_started,
+            } => match driver.unlink(path).await {
                 Ok(()) => true,
-                Err(error) => error.code == mount_rs_core::ErrorCode::Enoent,
+                Err(error) => {
+                    !*part_rename_started && error.code == mount_rs_core::ErrorCode::Enoent
+                }
             },
             StagingTarget::NewUpload(directory) => remove_tree(driver, directory).await.is_ok(),
         };
@@ -372,10 +423,11 @@ impl StagedPathCleanup {
 
     async fn cleanup_now(&mut self) {
         if self.armed {
-            self.start_close();
+            let deadline = self.begin_cleanup();
             Self::remove(
                 &self.driver,
                 &self.target,
+                deadline,
                 &mut self.closing,
                 &mut self.quota,
             )
@@ -404,13 +456,13 @@ impl Drop for StagedPathCleanup {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        self.start_close();
+        let deadline = self.begin_cleanup();
         let driver = Arc::clone(&self.driver);
         let target = self.target.clone();
         let mut quota = self.quota.take();
         let mut closing = self.closing.take();
         runtime.spawn(async move {
-            Self::remove(&driver, &target, &mut closing, &mut quota).await;
+            Self::remove(&driver, &target, deadline, &mut closing, &mut quota).await;
         });
     }
 }
@@ -1989,10 +2041,7 @@ impl S3Session {
         let result: S3Result<()> = async {
             cleanup.write_bytes(&staging_path, "wx", &body).await?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
-            driver
-                .rename(&staging_path, &path)
-                .await
-                .map_err(S3Failure::Fs)
+            cleanup.publish_part(&path).await
         }
         .await;
         if let Err(error) = result {
@@ -2009,7 +2058,6 @@ impl S3Session {
                 other => other,
             });
         }
-        cleanup.disarm();
         durability_barrier(&driver).await?;
         let stats = driver.stat(&path).await.map_err(S3Failure::Fs)?;
         Ok(S3Response::empty(200)
@@ -2058,10 +2106,7 @@ impl S3Session {
             })
             .await?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
-            driver
-                .rename(&staging_path, &path)
-                .await
-                .map_err(S3Failure::Fs)
+            cleanup.publish_part(&path).await
         }
         .await;
         if let Err(error) = result {
@@ -2078,7 +2123,6 @@ impl S3Session {
                 other => other,
             });
         }
-        cleanup.disarm();
         durability_barrier(&driver).await?;
         let stats = driver.stat(&path).await.map_err(S3Failure::Fs)?;
         Ok(S3StreamResponse::from(
@@ -3230,7 +3274,10 @@ impl Drop for ReadFile {
             .or_else(|| self.handle.take().map(owned_close))
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(finish_abandoned_close(close));
+            runtime.spawn(finish_abandoned_close(
+                close,
+                Instant::now() + ABANDONED_CLOSE_GRACE,
+            ));
         }
     }
 }
