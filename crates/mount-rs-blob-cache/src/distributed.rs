@@ -270,9 +270,11 @@ fn hint_key(scope: &CacheScope, id: &BlockId) -> HintKey {
     (scope.raw_digest(), raw_digest(&[id.0.as_bytes()]))
 }
 
+type LookupPair = ([u8; 64], [u8; 64]);
+
 enum Request {
     Command(Vec<String>),
-    Lookup(String),
+    Lookup(Box<LookupPair>),
     Placement {
         key: Box<HintKey>,
         peer_index: usize,
@@ -295,7 +297,8 @@ struct Exchange {
 struct Directory {
     fallback: Arc<FixedDiscovery>,
     bytes: Vec<u8>,
-    slots: Vec<std::ops::Range<usize>>,
+    first_pair: usize,
+    peer_len: usize,
     reply_bytes: Vec<u8>,
 }
 impl Directory {
@@ -303,21 +306,21 @@ impl Directory {
         Self {
             fallback,
             bytes: Vec::new(),
-            slots: Vec::new(),
+            first_pair: 0,
+            peer_len: 0,
             reply_bytes: Vec::new(),
         }
     }
 
-    fn lookup_pair(scope: &CacheScope, id: &BlockId) -> (String, [u8; 64]) {
-        use std::fmt::Write as _;
-        // Render both digests straight into the queued key. Ranking after a
-        // miss needs just the hex scope prefix, kept inline by the caller.
-        let mut pair = String::with_capacity(129);
-        let (scope_hash, block_hash) = hint_key(scope, id);
-        write!(pair, "{scope_hash:x}:{block_hash:x}").expect("writing to String cannot fail");
-        let mut hash = [0; 64];
-        hash.copy_from_slice(&pair.as_bytes()[..64]);
-        (pair, hash)
+    fn lookup_pair(scope: &CacheScope, id: &BlockId) -> (Box<LookupPair>, [u8; 64]) {
+        // Render outside the connection owner, in parallel across callers.
+        // Ranking after a miss uses the same scope prefix.
+        let (scope, block) = hint_key(scope, id);
+        let hash = crate::local::hex_key_bytes(&scope.into());
+        (
+            Box::new((hash, crate::local::hex_key_bytes(&block.into()))),
+            hash,
+        )
     }
 
     fn frame_bound(&self, namespace: &str) -> usize {
@@ -332,33 +335,69 @@ impl Directory {
             .clamp(1, LOOKUP_WINDOW)
     }
 
-    fn frame(&mut self, namespace: &str, pair: &str) -> Result<&[u8]> {
+    fn frame(&mut self, namespace: &str, (scope, block): &LookupPair) -> Result<&[u8]> {
+        use crate::local::hex_key_bytes;
         use std::io::Write;
+
         if self.bytes.is_empty() {
             let peers = &self.fallback.peers;
             self.bytes.reserve_exact(self.frame_bound(namespace));
-            self.slots.reserve_exact(peers.len());
-            let holder = format!("{namespace}:blob:");
-            let lease = format!("{namespace}:node:");
             write!(self.bytes, "*{}\r\n$4\r\nMGET\r\n", 1 + 2 * peers.len())
                 .map_err(|_| error())?;
+
+            let mut holder_digits = [0; 20];
+            let mut lease_digits = [0; 20];
+            let holder = mesh_redis::decimal_bytes(
+                namespace.len() + b":blob:".len() + 3 * 64 + 2,
+                &mut holder_digits,
+            );
+            let lease = mesh_redis::decimal_bytes(
+                namespace.len() + b":node:".len() + 64,
+                &mut lease_digits,
+            );
             for peer in peers {
-                let hash = digest(&[peer.0.as_bytes()]);
-                let length = holder.len() + pair.len() + 1 + hash.len();
-                write!(self.bytes, "${length}\r\n{holder}").map_err(|_| error())?;
                 let start = self.bytes.len();
-                self.bytes.extend_from_slice(pair.as_bytes());
-                self.slots.push(start..self.bytes.len());
-                write!(
-                    self.bytes,
-                    ":{hash}\r\n${}\r\n{lease}{hash}\r\n",
-                    lease.len() + hash.len()
-                )
-                .map_err(|_| error())?;
+                let hash = hex_key_bytes(&raw_digest(&[peer.0.as_bytes()]).into());
+                self.bytes.push(b'$');
+                self.bytes.extend_from_slice(holder);
+                self.bytes.extend_from_slice(b"\r\n");
+                self.bytes.extend_from_slice(namespace.as_bytes());
+                self.bytes.extend_from_slice(b":blob:");
+                let pair_at = self.bytes.len();
+                self.bytes.extend_from_slice(scope);
+                self.bytes.push(b':');
+                self.bytes.extend_from_slice(block);
+                self.bytes.push(b':');
+                self.bytes.extend_from_slice(&hash);
+                self.bytes.extend_from_slice(b"\r\n$");
+                self.bytes.extend_from_slice(lease);
+                self.bytes.extend_from_slice(b"\r\n");
+                self.bytes.extend_from_slice(namespace.as_bytes());
+                self.bytes.extend_from_slice(b":node:");
+                self.bytes.extend_from_slice(&hash);
+                self.bytes.extend_from_slice(b"\r\n");
+                if self.peer_len == 0 {
+                    self.first_pair = pair_at;
+                    self.peer_len = self.bytes.len() - start;
+                }
+                debug_assert_eq!(self.bytes.len() - start, self.peer_len);
             }
-        } else {
-            for slot in &self.slots {
-                self.bytes[slot.clone()].copy_from_slice(pair.as_bytes());
+        } else if self.peer_len != 0 {
+            // Peer IDs always occupy 64 hex bytes. Both keys have the
+            // same widths for every peer, regardless of the original IDs.
+            // Only the request template is reused. Redis is still queried.
+            let slots = &mut self.bytes[self.first_pair..];
+            let new_scope = slots[..64] != *scope;
+            let new_block = slots[65..129] != *block;
+            if new_scope || new_block {
+                for slot in slots.chunks_mut(self.peer_len) {
+                    if new_scope {
+                        slot[..64].copy_from_slice(scope);
+                    }
+                    if new_block {
+                        slot[65..129].copy_from_slice(block);
+                    }
+                }
             }
         }
         Ok(&self.bytes)
@@ -2460,6 +2499,49 @@ mod tests {
             fresh.write_all(HIT_B).await.unwrap();
             assert!(matches!(answer.await.unwrap().unwrap(),Reply::Holders(p) if p == [PeerId("b".into())]));
         }).await.unwrap();
+    }
+
+    #[test]
+    fn directory_reuses_one_frame_across_digest_and_decimal_boundaries() {
+        // The holder and lease respectively cross 999 bytes at lengths
+        // 800 and 930. The peer count also changes the RESP array width.
+        for (count, width) in [
+            (1, 5),
+            (4, 799),
+            (5, 800),
+            (49, 929),
+            (50, 930),
+            (1024, 1024),
+        ] {
+            let mut config = loopback("127.0.0.1:1".into(), Duration::from_secs(1));
+            config.namespace = format!("β\0\r\n{}", "x".repeat(width - 5));
+            let peers = (0..count)
+                .map(|i| {
+                    let name = if i == 0 {
+                        "δ".repeat(512)
+                    } else {
+                        format!("p{i}\r\n")
+                    };
+                    PeerId(name)
+                })
+                .collect();
+            let d = RedisDiscovery::new(config, peers, 1, DiscoveryMode::Directory).unwrap();
+            let mut directory = Directory::new(d.fallback.clone());
+            let namespace = &d.config.namespace;
+            let mut s = scope();
+            let mut original = None;
+            for (backing, name) in [(3, "a"), (3, "a"), (3, "b"), (4, "b"), (5, "c"), (3, "a")] {
+                s.backing = ConcurrentBackingId::from_bytes([backing; 16]).unwrap();
+                let id = BlockId(name.into());
+                let (pair, hash) = Directory::lookup_pair(&s, &id);
+                assert_eq!(hash.as_slice(), s.digest().as_bytes());
+                let frame = directory.frame(namespace, &pair).unwrap();
+                assert_eq!(frame, expected_lookup(&d, &s, &id));
+                let location = (frame.as_ptr(), frame.len());
+                assert_eq!(*original.get_or_insert(location), location);
+                assert!(directory.bytes.len() <= directory.frame_bound(namespace));
+            }
+        }
     }
 
     #[test]
