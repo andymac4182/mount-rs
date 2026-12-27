@@ -1441,6 +1441,51 @@ impl PeerClientRecv {
     }
 }
 
+/// GOAWAY is a one-way signal. Reusing a connection and opening a stream
+/// each check it, while only the driver and queued requests need a wake.
+#[derive(Default)]
+struct PeerGoAway {
+    seen: AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
+impl PeerGoAway {
+    fn observed(&self) -> bool {
+        self.seen.load(Ordering::Acquire)
+    }
+
+    fn observe(&self) {
+        if !self.seen.swap(true, Ordering::AcqRel) {
+            self.wake.notify_waiters();
+        }
+    }
+
+    async fn announced(&self) {
+        // notify_waiters covers futures created before the announcement,
+        // even before their first poll. Later arrivals see the flag.
+        let event = self.wake.notified();
+        if !self.observed() {
+            event.await;
+        }
+    }
+
+    fn after_wait(
+        &self,
+        local: &CancellationToken,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+        // A GOAWAY can arrive between the stop and grant branch polls.
+        if !self.observed() {
+            return permit.ok_or(PeerTransportError::Capacity);
+        }
+        if local.is_cancelled() {
+            Err(PeerTransportError::Cancelled)
+        } else {
+            Err(PeerTransportError::GoAway)
+        }
+    }
+}
+
 struct ClientConnection {
     diagnostic_id: u64,
     destination: Arc<PeerDestination>,
@@ -1455,7 +1500,7 @@ struct ClientConnection {
     /// A peer-observed H3 GOAWAY asks the client driver to acknowledge it
     /// after every existing stream lease has been returned.  This is kept
     /// separate from `cancel`, which is reserved for emergency/local close.
-    planned_remote_closing: CancellationToken,
+    planned_remote_closing: Arc<PeerGoAway>,
     // Each is taken once, by shutdown or `Drop`.
     driver: TakeCell<JoinHandle<Result<(), PeerTransportError>>>,
     pin_watcher: TakeCell<JoinHandle<()>>,
@@ -1497,7 +1542,7 @@ impl ClientConnection {
         result: Result<T, PeerTransportError>,
     ) -> Result<T, PeerTransportError> {
         if matches!(result, Err(PeerTransportError::GoAway)) {
-            self.planned_remote_closing.cancel();
+            self.planned_remote_closing.observe();
         }
         match result {
             // The typed cause wins over whatever the torn-down stream reported.
@@ -1543,21 +1588,20 @@ impl ClientConnection {
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => Err(PeerTransportError::Cancelled),
-            () = self.planned_remote_closing.cancelled() => Err(PeerTransportError::GoAway),
+            () = self.planned_remote_closing.announced() => Err(PeerTransportError::GoAway),
             _ = self.connection.closed() => {
                 // Local close can race this poll after the first branch ran.
                 if self.cancel.is_cancelled() {
                     Err(PeerTransportError::Cancelled)
-                } else if self.planned_remote_closing.is_cancelled() {
+                } else if self.planned_remote_closing.observed() {
                     Err(PeerTransportError::GoAway)
                 } else {
                     Err(PeerTransportError::Quic("peer connection is closed".to_owned()))
                 }
             }
-            result = timeout_at(deadline, permit) => match result {
-                Ok(Ok(permit)) => Ok(permit),
-                Ok(Err(_)) | Err(_) => Err(PeerTransportError::Capacity),
-            },
+            result = timeout_at(deadline, permit) => {
+                self.planned_remote_closing.after_wait(&self.cancel, result.ok().and_then(Result::ok))
+            }
         }
     }
 
@@ -1599,7 +1643,7 @@ impl ClientConnection {
                 "peer connection is closed".to_owned(),
             ));
         }
-        if self.planned_remote_closing.is_cancelled() {
+        if self.planned_remote_closing.observed() {
             // Once a peer GOAWAY has been observed, do not acquire a permit
             // or touch the sender again.  The existing driver owns the
             // bounded acknowledgement and stream-lease drain.
@@ -1634,7 +1678,7 @@ impl ClientConnection {
                     // `H3_REQUEST_REJECTED` reset of a raced stream), while
                     // existing streams must remain alive until their leases are
                     // returned.
-                    self.planned_remote_closing.cancel();
+                    self.planned_remote_closing.observe();
                 }
                 classified
             })?;
@@ -2152,7 +2196,7 @@ impl PeerClient {
         if let Some(connection) = self.state.connections.get(destination)
             && connection.connection.close_reason().is_none()
             && !connection.cancel.is_cancelled()
-            && !connection.planned_remote_closing.is_cancelled()
+            && !connection.planned_remote_closing.observed()
             && !connection.retired.load(Ordering::Acquire)
             && connection.local_generation == self.local_generation()
             && current_pins.verify(&connection.identity).is_ok()
@@ -2254,7 +2298,7 @@ impl PeerClient {
                 .map_err(|error| PeerTransportError::H3(error.to_string()))?;
         let connection_cancel = self.cancel.child_token();
         let driver_cancel = connection_cancel.clone();
-        let planned_remote_closing = CancellationToken::new();
+        let planned_remote_closing = Arc::new(PeerGoAway::default());
         let driver_planned_remote_closing = planned_remote_closing.clone();
         let driver_stream_permits =
             Arc::new(Semaphore::new(self.limits.max_streams_per_connection));
@@ -2271,7 +2315,7 @@ impl PeerClient {
                         let _ = driver.shutdown(0).await;
                         break Ok(());
                     }
-                    _ = driver_planned_remote_closing.cancelled() => {
+                    _ = driver_planned_remote_closing.announced() => {
                     let permit_count = match u32::try_from(driver_max_streams) {
                         Ok(count) => count,
                         Err(_) => {
@@ -2418,7 +2462,7 @@ impl PeerClient {
                             // gate remains in `open_until`; this passive
                             // event only removes the need for a failed
                             // probe to wake the driver.
-                            driver_planned_remote_closing.cancel();
+                            driver_planned_remote_closing.observe();
                         } else {
                             // A normal close or protocol error before
                             // GOAWAY preserves the existing terminal
@@ -3707,6 +3751,43 @@ mod resolver_lifecycle_tests;
 mod tests {
     use super::peer_pool::acquire_dial_entry;
     use super::*;
+
+    #[tokio::test]
+    async fn goaway_between_select_branches_returns_the_raced_grant() {
+        let local = CancellationToken::new();
+        let goaway = PeerGoAway::default();
+        let permits = Arc::new(Semaphore::new(2));
+        let held = permits.clone().try_acquire_owned().unwrap();
+        let returning = permits.clone().try_acquire_owned().unwrap();
+        let queued = permits.clone().acquire_owned();
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+
+        // Publish after the stop branch has already returned Pending.
+        let grant = tokio::select! {
+            biased;
+            () = goaway.announced() => panic!("admission was still open"),
+            permit = async {
+                drop(returning);
+                let grant = queued.await.unwrap();
+                goaway.observe();
+                grant
+            } => permit,
+        };
+        assert_eq!(permits.available_permits(), 0);
+        assert!(matches!(
+            goaway.after_wait(&local, Some(grant)),
+            Err(PeerTransportError::GoAway)
+        ));
+        assert_eq!(permits.available_permits(), 1);
+        drop(held);
+        assert_eq!(permits.available_permits(), 2);
+        local.cancel();
+        assert!(matches!(
+            goaway.after_wait(&local, None),
+            Err(PeerTransportError::Cancelled)
+        ));
+    }
 
     #[tokio::test]
     async fn dialling_with_no_published_pins_is_its_own_typed_refusal() {

@@ -99,10 +99,67 @@ fn post(path: &str) -> Request<()> {
         .unwrap()
 }
 
+#[derive(Clone, Copy)]
+enum Stop {
+    Local,
+    Terminal,
+    GoAway,
+}
+
+/// Poll both operations in one turn on the current-thread test runtime.
+/// No connection task can run between starting shutdown and checking the wake.
+async fn local_stop_in_one_turn(link: &PeerConnectionHandle) -> TestResult {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct Mark(AtomicBool);
+    impl Wake for Mark {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    tokio::task::yield_now().await;
+    let mark = Arc::new(Mark::default());
+    let waker = Waker::from(mark.clone());
+    let mut waiting = std::pin::pin!(link.open(post("local")));
+    assert!(
+        waiting
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(!mark.0.load(Ordering::Acquire));
+
+    let mut closing = std::pin::pin!(link.shutdown());
+    let first = futures_util::poll!(&mut closing);
+    assert!(
+        mark.0.load(Ordering::Acquire),
+        "local shutdown needed a driver poll"
+    );
+    assert!(matches!(
+        futures_util::poll!(&mut waiting),
+        Poll::Ready(Err(PeerTransportError::Cancelled))
+    ));
+    match first {
+        Poll::Ready(done) => done?,
+        Poll::Pending => closing.await?,
+    }
+    Ok(())
+}
+
 /// Closing admission and closing the connection both wake the queued
 /// task without releasing held stream credit or a retained body charge.
-async fn queued_checkout_on_stop(graceful: bool) -> TestResult {
+async fn queued_checkout_on_stop(stop: Stop, attempts: usize) -> TestResult {
     use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
+
+    let graceful = matches!(stop, Stop::GoAway);
 
     timeout(Duration::from_secs(15), async {
         let limits = PeerTransportLimits {
@@ -153,32 +210,49 @@ async fn queued_checkout_on_stop(graceful: bool) -> TestResult {
             Err(PeerTransportError::Capacity)
         ));
 
-        let waiting = link.clone();
-        let (ready, parked) = tokio::sync::oneshot::channel();
-        let waiter = tokio::spawn(async move {
-            let progress = PeerOpenProgress::new();
-            let open = waiting.open_with_progress(post("pending"), &progress);
-            tokio::pin!(open);
-            assert!(futures_util::poll!(&mut open).is_pending());
-            ready.send(()).expect("parked checkout");
-            let result = open.await;
-            assert_eq!(
-                progress.stage(),
-                PeerTransportOpenStage::StreamPermitCheckout
-            );
-            if graceful {
-                assert!(matches!(result, Err(PeerTransportError::GoAway)));
-            } else {
-                assert!(matches!(result, Err(PeerTransportError::Quic(_))));
+        let mut waiters = tokio::task::JoinSet::new();
+        for attempt in 0..attempts {
+            let waiting = link.clone();
+            let (ready, parked) = tokio::sync::oneshot::channel();
+            let abort = waiters.spawn(async move {
+                let progress = PeerOpenProgress::new();
+                let open = waiting.open_with_progress(post("pending"), &progress);
+                tokio::pin!(open);
+                assert!(futures_util::poll!(&mut open).is_pending());
+                ready.send(()).expect("parked checkout");
+                let result = open.await;
+                assert_eq!(
+                    progress.stage(),
+                    PeerTransportOpenStage::StreamPermitCheckout
+                );
+                match stop {
+                    Stop::Local => assert!(matches!(result, Err(PeerTransportError::Cancelled))),
+                    Stop::GoAway => assert!(matches!(result, Err(PeerTransportError::GoAway))),
+                    Stop::Terminal => assert!(matches!(result, Err(PeerTransportError::Quic(_)))),
+                }
+            });
+            parked.await?;
+            if attempt % 2 == 1 {
+                abort.abort();
+                let cancelled = waiters
+                    .join_next()
+                    .await
+                    .expect("aborted checkout")
+                    .unwrap_err();
+                assert!(cancelled.is_cancelled());
             }
-        });
-        parked.await?;
-        if graceful {
-            planned.cancel();
-        } else {
-            shutdown.cancel();
         }
-        waiter.await?;
+        assert_eq!(waiters.len(), attempts.div_ceil(2));
+        assert_eq!(link.body_bytes_charged(), 1);
+        match stop {
+            Stop::Local if attempts == 1 => local_stop_in_one_turn(&link).await?,
+            Stop::Local => link.shutdown().await?,
+            Stop::GoAway => planned.cancel(),
+            Stop::Terminal => shutdown.cancel(),
+        }
+        while let Some(result) = waiters.join_next().await {
+            result?;
+        }
         let stats = client.pool_stats_for(&destination).await.expect("link");
         assert_eq!(stats.closed, !graceful);
         assert_eq!(stats.available_stream_permits, 0);
@@ -204,6 +278,9 @@ async fn queued_checkout_on_stop(graceful: bool) -> TestResult {
         drop(frame);
         assert_eq!(link.body_bytes_charged(), 0);
         drop(link);
+        if matches!(stop, Stop::Local) {
+            shutdown.cancel();
+        }
         serving.await??;
         client.shutdown().await?;
         TestResult::Ok(())
@@ -213,12 +290,31 @@ async fn queued_checkout_on_stop(graceful: bool) -> TestResult {
 
 #[tokio::test]
 async fn an_ended_link_wakes_stream_permit_waiters() -> TestResult {
-    queued_checkout_on_stop(false).await
+    queued_checkout_on_stop(Stop::Terminal, 1).await
 }
 
 #[tokio::test]
 async fn a_live_goaway_wakes_stream_permit_waiters() -> TestResult {
-    queued_checkout_on_stop(true).await
+    queued_checkout_on_stop(Stop::GoAway, 1).await
+}
+
+#[tokio::test]
+async fn local_shutdown_wakes_stream_permit_waiters() -> TestResult {
+    queued_checkout_on_stop(Stop::Local, 1).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "repeated loopback closes with live and cancelled queued requests"]
+async fn stream_permit_waiters_under_repeated_close_load() -> TestResult {
+    timeout(Duration::from_secs(90), async {
+        for _ in 0..8 {
+            for stop in [Stop::Local, Stop::Terminal, Stop::GoAway] {
+                queued_checkout_on_stop(stop, 64).await?;
+            }
+        }
+        TestResult::Ok(())
+    })
+    .await?
 }
 
 fn payload(kib: usize) -> Vec<u8> {
