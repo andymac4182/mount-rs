@@ -316,9 +316,24 @@ impl Pack {
         }
         let mut end = old;
         let mut wrote = false;
-        for put in puts.iter_mut().flat_map(|p| p.submission.parts_mut()) {
-            put.id = self.write_block(&mut end, &put.bytes, put.digest)?;
-            wrote |= put.id.is_some();
+        for put in puts.iter_mut() {
+            let parts = put.submission.parts_mut();
+            // An append-only pack cannot reclaim a prefix of a failed group.
+            // Check its entire charge in the writer turn, after earlier puts.
+            if parts.len() > 1 && self.reuse.get().is_none() {
+                // Admission bounds each group to 2048 pages, including empty blocks.
+                let pages: u64 = parts
+                    .iter()
+                    .map(|part| (part.bytes.len().max(1) as u64).div_ceil(PAGE))
+                    .sum();
+                if pages > (self.limit / PAGE).saturating_sub(end.div_ceil(PAGE)) {
+                    continue;
+                }
+            }
+            for part in parts {
+                part.id = self.write_block(&mut end, &part.bytes, part.digest)?;
+                wrote |= part.id.is_some();
+            }
         }
         // A write to a recycled page needs exactly the same publication
         // barrier even when it didn't extend the file.
@@ -1034,6 +1049,30 @@ async fn one_group_holds_all_page_permits_through_a_single_barrier() {
     assert_eq!(store.0.pages.available_permits(), LOCAL_PAGES);
     assert_eq!(worker.pages.available_permits(), available);
     assert_eq!(Arc::strong_count(&exact), 2);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejected_append_only_group_preserves_capacity_across_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("v");
+    let limit = Some(4 * PAGE - 1);
+    let old = {
+        let (_metadata, store) = crate::open(&dir, limit).await.unwrap();
+        let old = store.put(b"before").await.unwrap();
+        let writer = store.shared_writer().unwrap();
+        let err = writer
+            .try_put_batch(&[BlockInput::Borrowed(b""), BlockInput::Borrowed(b"over")])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Enospc);
+        assert_eq!(store.0.pack.commits.load(Ordering::Relaxed), 1);
+        old
+    };
+    let (_metadata, store) = crate::open(&dir, limit).await.unwrap();
+    let new = store.put(b"retry").await.unwrap();
+    assert_eq!(store.get(&new).await.unwrap(), b"retry");
+    assert_eq!(store.get(&old).await.unwrap(), b"before");
 }
 
 #[cfg(test)]

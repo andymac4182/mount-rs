@@ -91,6 +91,25 @@ impl RemoteFsDriver {
         })
     }
 
+    async fn open_handle(&self, body: Value) -> mount_rs_core::Result<Arc<dyn FileHandle>> {
+        let reply = self
+            .connection
+            .request(
+                &self.drive_id,
+                Operation {
+                    name: OperationName::Open,
+                    body,
+                },
+            )
+            .await
+            .map_err(fs_error)?;
+        let id = reply
+            .as_u64()
+            .filter(|id| *id != 0)
+            .ok_or_else(|| self.invalid_file_response())?;
+        Ok(self.handle(id))
+    }
+
     fn invalid_file_response(&self) -> FsError {
         // A malformed reply may leave an unidentifiable open handle or
         // an ambiguous write. Terminate the session and never replay.
@@ -278,36 +297,40 @@ impl FsDriver for RemoteFsDriver {
         if !self.guarded_mutations {
             return Err(FsError::enotsup("guarded mutation"));
         }
+        let expects_handle = matches!(&request, GuardedMutation::Open { .. });
         let body = serde_json::to_value(request).map_err(|_| FsError::new(ErrorCode::Einval))?;
         let response: Value = self.call(OperationName::GuardedMutation, body).await?;
-        match response.get("kind").and_then(Value::as_str) {
-            Some("applied") => Ok(GuardedMutationResult::Applied),
-            Some("created") => {
+        // A different success variant can hide an allocated handle. Reject
+        // it here before a lookup can treat it as an unsupported pin.
+        match (expects_handle, response.get("kind").and_then(Value::as_str)) {
+            (false, Some("applied")) => Ok(GuardedMutationResult::Applied),
+            (false, Some("created")) => {
                 let identity: PathIdentity = serde_json::from_value(
                     response
                         .get("identity")
                         .cloned()
-                        .ok_or_else(|| FsError::new(ErrorCode::Eproto))?,
+                        .ok_or_else(|| self.invalid_file_response())?,
                 )
-                .map_err(|_| FsError::new(ErrorCode::Eproto))?;
+                .map_err(|_| self.invalid_file_response())?;
                 Ok(GuardedMutationResult::Created(identity))
             }
-            Some("opened") => {
+            (true, Some("opened")) => {
                 let identity: PathIdentity = serde_json::from_value(
                     response
                         .get("identity")
                         .cloned()
-                        .ok_or_else(|| FsError::new(ErrorCode::Eproto))?,
+                        .ok_or_else(|| self.invalid_file_response())?,
                 )
-                .map_err(|_| FsError::new(ErrorCode::Eproto))?;
+                .map_err(|_| self.invalid_file_response())?;
                 let id = response
                     .get("handle")
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| FsError::new(ErrorCode::Eproto))?;
+                    .filter(|id| *id != 0)
+                    .ok_or_else(|| self.invalid_file_response())?;
                 let handle = self.handle(id);
                 Ok(GuardedMutationResult::Opened { handle, identity })
             }
-            _ => Err(FsError::new(ErrorCode::Eproto)),
+            _ => Err(self.invalid_file_response()),
         }
     }
 
@@ -401,13 +424,8 @@ impl FsDriver for RemoteFsDriver {
         flags: &str,
         mode: u32,
     ) -> mount_rs_core::Result<Arc<dyn FileHandle>> {
-        let id: u64 = self
-            .call(
-                OperationName::Open,
-                json!({"path":path,"flags":flags,"mode":mode}),
-            )
-            .await?;
-        Ok(self.handle(id))
+        self.open_handle(json!({"path":path,"flags":flags,"mode":mode}))
+            .await
     }
     async fn open_flags(
         &self,
@@ -415,13 +433,8 @@ impl FsDriver for RemoteFsDriver {
         flags: mount_rs_core::OpenFlags,
         mode: u32,
     ) -> mount_rs_core::Result<Arc<dyn FileHandle>> {
-        let id: u64 = self
-            .call(
-                OperationName::Open,
-                json!({"path":path,"flags":flags,"mode":mode}),
-            )
-            .await?;
-        Ok(self.handle(id))
+        self.open_handle(json!({"path":path,"flags":flags,"mode":mode}))
+            .await
     }
     async fn mkdir(
         &self,
@@ -537,6 +550,7 @@ mod tests {
         seen: Mutex<Vec<Operation>>,
         guards: bool,
         inline: Option<Value>,
+        open_reply: Option<Value>,
         bad_write_reply: bool,
         stall_read: bool,
         closed: tokio::sync::Notify,
@@ -575,8 +589,11 @@ mod tests {
                 OperationName::GuardedRead => {
                     json!({"Stat":{"dev":1,"ino":2,"mode":33188,"nlink":1,"uid":0,"gid":0,"rdev":0,"size":0,"blksize":4096,"blocks":0,"atime_ms":0,"mtime_ms":0,"ctime_ms":0,"birthtime_ms":0}})
                 }
-                OperationName::GuardedMutation => json!({"kind":"applied"}),
-                OperationName::Open => json!(7),
+                OperationName::GuardedMutation => self
+                    .open_reply
+                    .clone()
+                    .unwrap_or_else(|| json!({"kind":"applied"})),
+                OperationName::Open => self.open_reply.clone().unwrap_or(json!(7)),
                 OperationName::OpenRead => self.inline.clone().expect("unsupported extension"),
                 OperationName::Write if self.bad_write_reply => json!("unexpected"),
                 _ => Value::Null,
@@ -718,6 +735,62 @@ mod tests {
             }
             assert_eq!(seen[seen.len() - 2].name, OperationName::Open);
             assert_eq!(seen.last().unwrap().name, OperationName::HandleClose);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_open_replies_invalidate_the_session_without_replay() {
+        for reply in [json!(0), Value::Null, json!("7")] {
+            let transport = Arc::new(FakeTransport {
+                open_reply: Some(reply),
+                ..Default::default()
+            });
+            let connection = RemoteConnection::from_transport(transport.clone());
+            let driver = RemoteFsDriver::new(connection, "drive".into())
+                .await
+                .unwrap();
+            let Err(error) = driver.open("/a", "w", 0o644).await else {
+                panic!("accepted invalid handle")
+            };
+            assert_eq!(error.code, ErrorCode::Eproto);
+            assert!(driver.stat("/a").await.is_err());
+            assert_eq!(transport.seen.lock().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_guarded_open_discards_the_session() {
+        for reply in [
+            json!({"kind":"applied"}),
+            json!({"kind":"created","identity":{"dev":1,"ino":2}}),
+            json!({"kind":"opened","handle":7}),
+            json!({"kind":"opened","handle":0,"identity":{"dev":1,"ino":2}}),
+        ] {
+            let transport = Arc::new(FakeTransport {
+                guards: true,
+                open_reply: Some(reply),
+                ..Default::default()
+            });
+            let connection = RemoteConnection::from_transport(transport.clone());
+            let driver = RemoteFsDriver::new(connection, "drive".into())
+                .await
+                .unwrap();
+            let request = GuardedMutation::Open {
+                parent: mount_rs_core::PathGuard {
+                    path: "/".into(),
+                    identity: PathIdentity { dev: 1, ino: 1 },
+                },
+                name: "a".into(),
+                observed: mount_rs_core::ObservedEntry::Any,
+                flags: mount_rs_core::OpenFlags::parse("w", "/a").unwrap(),
+                mode: 0o644,
+            };
+            let Err(error) = driver.guarded_mutation(request).await else {
+                panic!("accepted invalid guarded handle")
+            };
+            assert_eq!(error.code, ErrorCode::Eproto);
+            assert!(driver.stat("/a").await.is_err());
+            assert_eq!(transport.seen.lock().unwrap().len(), 2);
         }
     }
 

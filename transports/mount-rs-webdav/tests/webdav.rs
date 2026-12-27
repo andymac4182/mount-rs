@@ -1160,6 +1160,7 @@ async fn server() -> WebdavServer {
 struct DurableBarrierFs {
     inner: MemoryFs,
     syncfs_calls: AtomicUsize,
+    fail_next_read_open: AtomicBool,
     fail_next_rename: AtomicBool,
     unlinks: AtomicUsize,
     fail_next_syncfs: AtomicBool,
@@ -1173,6 +1174,7 @@ impl DurableBarrierFs {
         Arc::new(Self {
             inner: MemoryFs::empty(),
             syncfs_calls: AtomicUsize::new(0),
+            fail_next_read_open: AtomicBool::new(false),
             fail_next_rename: AtomicBool::new(false),
             unlinks: AtomicUsize::new(0),
             fail_next_syncfs: AtomicBool::new(false),
@@ -1220,6 +1222,9 @@ impl FsDriver for DurableBarrierFs {
     }
 
     async fn open(&self, path: &str, flags: &str, mode: u32) -> FsResult<Arc<dyn FileHandle>> {
+        if flags == "r" && self.fail_next_read_open.swap(false, Ordering::SeqCst) {
+            return Err(FsError::new(ErrorCode::Eio).with_syscall("open"));
+        }
         self.inner.open(path, flags, mode).await
     }
 
@@ -1246,6 +1251,27 @@ impl FsDriver for DurableBarrierFs {
     async fn utimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> FsResult<()> {
         self.inner.utimes(path, atime_ms, mtime_ms).await
     }
+}
+
+#[tokio::test]
+async fn failed_copy_source_open_preserves_destination_and_can_be_retried() {
+    let driver = DurableBarrierFs::new();
+    driver.inner.write_file("/from", b"new").await.unwrap();
+    driver.inner.write_file("/to", b"old").await.unwrap();
+    let session = WebdavSession::new(driver.clone(), Default::default());
+    let request = || WebdavRequestHead {
+        method: "COPY".into(),
+        target: "/from".into(),
+        headers: [("destination".into(), "/to".into())].into(),
+    };
+    driver.fail_next_read_open.store(true, Ordering::SeqCst);
+    assert_eq!(session.handle_request(request(), b"").await.status, 207);
+    assert_eq!(driver.unlinks.load(Ordering::SeqCst), 0);
+    assert_eq!(driver.inner.read_file("/to").await.unwrap(), b"old");
+    assert_eq!(driver.syncfs_calls(), 0);
+    assert_eq!(session.handle_request(request(), b"").await.status, 204);
+    assert_eq!(driver.inner.read_file("/to").await.unwrap(), b"new");
+    assert_eq!(driver.syncfs_calls(), 1);
 }
 
 #[tokio::test]

@@ -89,7 +89,7 @@ struct StreamWriteRequest<'a> {
     max_body_bytes: usize,
     exclusive: bool,
     create_parent: bool,
-    staging_quota: &'a mut StagingQuota,
+    cleanup: &'a mut StagedPathCleanup,
 }
 
 // One slot per backing driver in this session. Hold the async turn only
@@ -226,6 +226,7 @@ struct StagedPathCleanup {
     driver: Arc<dyn FsDriver>,
     path: String,
     armed: bool,
+    handle: Option<Arc<dyn mount_rs_core::FileHandle>>,
     quota: Option<StagingQuota>,
 }
 
@@ -235,6 +236,7 @@ impl StagedPathCleanup {
             driver,
             path: path.into(),
             armed: true,
+            handle: None,
             quota: None,
         }
     }
@@ -242,6 +244,17 @@ impl StagedPathCleanup {
     fn charged(mut self, quota: StagingQuota) -> Self {
         self.quota = Some(quota);
         self
+    }
+
+    // Retain ownership through close so cancellation can retry it before
+    // unlinking the staging path and releasing its quota.
+    async fn close_handle(&mut self) -> mount_rs_core::Result<()> {
+        let Some(handle) = &self.handle else {
+            return Ok(());
+        };
+        let result = handle.close().await;
+        self.handle = None;
+        result
     }
 
     async fn remove(driver: &dyn FsDriver, path: &str, quota: &mut Option<StagingQuota>) {
@@ -256,6 +269,7 @@ impl StagedPathCleanup {
 
     async fn cleanup_now(&mut self) {
         if self.armed {
+            let _ = self.close_handle().await;
             Self::remove(self.driver.as_ref(), &self.path, &mut self.quota).await;
             self.armed = false;
         }
@@ -284,7 +298,11 @@ impl Drop for StagedPathCleanup {
         let driver = Arc::clone(&self.driver);
         let path = self.path.clone();
         let mut quota = self.quota.take();
+        let handle = self.handle.take();
         runtime.spawn(async move {
+            if let Some(handle) = handle {
+                let _ = handle.close().await;
+            }
             Self::remove(driver.as_ref(), &path, &mut quota).await;
         });
     }
@@ -1452,7 +1470,7 @@ impl S3Session {
             max_body_bytes: self.options.max_body_bytes,
             exclusive: false,
             create_parent: true,
-            staging_quota: cleanup.quota.as_mut().expect("streaming PUT has a quota"),
+            cleanup: &mut cleanup,
         })
         .await;
         if let Err(error) = write_result {
@@ -1638,6 +1656,7 @@ impl S3Session {
                 .open(&staging_path, "w", 0o666)
                 .await
                 .map_err(S3Failure::Fs)?;
+            cleanup.handle = Some(destination_handle.clone());
             let mut destination_position = 0_u64;
             let copy_result = copy_file_between_drivers(
                 &source_driver,
@@ -1649,7 +1668,7 @@ impl S3Session {
                 &mut destination_position,
             )
             .await;
-            let close_result = destination_handle.close().await.map_err(S3Failure::Fs);
+            let close_result = cleanup.close_handle().await.map_err(S3Failure::Fs);
             copy_result.and(close_result)?;
             apply_mtime(&destination_driver, &staging_path, mtime).await?;
             let guard = self.publication(&destination_driver, destination).await;
@@ -1927,7 +1946,7 @@ impl S3Session {
                 max_body_bytes: max_part_bytes,
                 exclusive: true,
                 create_parent: false,
-                staging_quota: cleanup.quota.as_mut().expect("streamed part has a quota"),
+                cleanup: &mut cleanup,
             })
             .await?;
             ensure_upload_not_finalizing(&driver, upload_id).await?;
@@ -2045,6 +2064,7 @@ impl S3Session {
                     .open(&staging_path, "r+", 0o666)
                     .await
                     .map_err(S3Failure::Fs)?;
+                staging_cleanup.handle = Some(destination.clone());
                 let mut position = 0_u64;
                 let copy_result: S3Result<()> = async {
                     // A replacement can already be past its marker check.
@@ -2065,7 +2085,7 @@ impl S3Session {
                     Ok(())
                 }
                 .await;
-                let close_result = destination.close().await.map_err(S3Failure::Fs);
+                let close_result = staging_cleanup.close_handle().await.map_err(S3Failure::Fs);
                 copy_result.and(close_result)?;
                 if let Some(mtime) = manifest.mtime_ms {
                     apply_mtime(&driver, &staging_path, mtime).await?;
@@ -2851,7 +2871,7 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
         max_body_bytes,
         exclusive,
         create_parent,
-        staging_quota,
+        cleanup,
     } = request;
     let chunked = aws_chunked_body(headers);
     let declared_length = if chunked {
@@ -2868,7 +2888,8 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
     };
     let mut decoder = StreamingBodyDecoder::new(headers, max_body_bytes, verified, credentials)?;
     let mut payload_hash = StreamingPayloadHash::new(headers)?;
-    let mut handle: Option<Arc<dyn mount_rs_core::FileHandle>> = None;
+    let staging_quota = cleanup.quota.as_mut().expect("streaming write has a quota");
+    let handle = &mut cleanup.handle;
     let mut position = 0_u64;
     let operation: S3Result<()> = async {
         while let Some(chunk) = next_request_body(&mut body).await {
@@ -2901,7 +2922,7 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
                     }
                     staging_quota.extend(payload.len())?;
                     if handle.is_none() {
-                        handle =
+                        *handle =
                             Some(open_stream_handle(driver, path, exclusive, create_parent).await?);
                     }
                     write_stream_chunk(
@@ -2926,7 +2947,7 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
                 }
                 staging_quota.extend(payload.len())?;
                 if handle.is_none() {
-                    handle =
+                    *handle =
                         Some(open_stream_handle(driver, path, exclusive, create_parent).await?);
                 }
                 write_stream_chunk(
@@ -2943,16 +2964,12 @@ async fn write_stream_body(request: StreamWriteRequest<'_>) -> S3Result<u64> {
             payload_hash.verify()?;
         }
         if handle.is_none() {
-            handle = Some(open_stream_handle(driver, path, exclusive, create_parent).await?);
+            *handle = Some(open_stream_handle(driver, path, exclusive, create_parent).await?);
         }
         Ok(())
     }
     .await;
-    let close_result = if let Some(handle) = handle {
-        handle.close().await.map_err(S3Failure::Fs)
-    } else {
-        Ok(())
-    };
+    let close_result = cleanup.close_handle().await.map_err(S3Failure::Fs);
     operation.and(close_result).map(|()| position)
 }
 

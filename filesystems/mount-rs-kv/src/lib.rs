@@ -1117,11 +1117,20 @@ where
             .get_item_raw(&source_key)
             .await
             .map_err(|error| self.store_error(error, "rename", from))?
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                FsError::new(ErrorCode::Enoent)
+                    .with_syscall("rename")
+                    .with_path(from)
+                    .with_dest(to)
+            })?;
         self.store
             .set_item_raw(&destination_key, value)
             .await
             .map_err(|error| self.store_error(error, "rename", to))?;
+        // Only detach the old destination once the replacement is stored.
+        // A rejected or cancelled copy must leave dirty handles flushable.
+        self.mark_orphan(to)?;
+        self.remove_attributes(to);
         self.store
             .remove_item(&source_key)
             .await
@@ -1659,12 +1668,6 @@ where
             _ => {}
         }
 
-        if destination != Kind::Missing {
-            self.inner.mark_orphan(&to)?;
-            self.inner.remove_attributes(&to);
-            self.inner.set_empty_directory(&to, false);
-        }
-
         if directory {
             let base = key_of(&from, "rename")?;
             let prefix = prefix_of(&base);
@@ -1679,6 +1682,10 @@ where
                 let child = path_of(key);
                 let destination = normalize_path(&format!("{to}{}", &child[from.len()..]));
                 self.inner.move_value(&child, &destination).await?;
+            }
+            if destination == Kind::Directory {
+                self.inner.remove_attributes(&to);
+                self.inner.set_empty_directory(&to, false);
             }
         } else {
             self.inner.move_value(&from, &to).await?;

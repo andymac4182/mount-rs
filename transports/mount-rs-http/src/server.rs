@@ -3454,8 +3454,7 @@ async fn publish_staged<'a>(
             if !publication.disconnected()
                 && let Ok(directory) = bounded(config, driver.open(parent_path(path), "r", 0)).await
             {
-                let _ = bounded(config, directory.sync()).await;
-                let _ = bounded(config, directory.close()).await;
+                sync_upload_directory(directory, config).await;
             }
             Ok((written, lock))
         }
@@ -3473,6 +3472,14 @@ async fn publish_staged<'a>(
             Err(error)
         }
     }
+}
+
+async fn sync_upload_directory(directory: Arc<dyn FileHandle>, config: &RequestConfig) {
+    let guard = FileCloseGuard::new(directory, &config.control);
+    let _ = bounded(config, guard.handle().sync()).await;
+    // A timeout stops waiting for the close. Keep the same close running
+    // under the server's drain counter even if the request is cancelled.
+    let _ = tokio::time::timeout(config.request_timeout, guard.close_before_headers()).await;
 }
 
 /// Write an upload through a symbolic link, in place.
@@ -6765,6 +6772,35 @@ mod tests {
             assert!(body.frame().await.is_none());
             assert_eq!(file.reads.lock().unwrap().len(), index);
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_upload_directory_close_remains_tracked_until_drained() {
+        let server = HttpServer::unbound(DriveRegistry::new(), HttpServerOptions::default());
+        let config = &server.state.config;
+        let release = Arc::new(Notify::new());
+        let directory = Arc::new(PendingCloseHandle {
+            release: Arc::clone(&release),
+            read_limit: 0,
+            reads: Default::default(),
+        });
+        {
+            let mut sync = std::pin::pin!(sync_upload_directory(directory, config));
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(sync.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(config.control.background_tasks.load(Ordering::Acquire), 1);
+        release.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_drain(
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&config.control.background_tasks),
+                Arc::clone(&config.control.drained),
+            ),
+        )
+        .await
+        .expect("upload directory close did not drain");
     }
 
     #[tokio::test]

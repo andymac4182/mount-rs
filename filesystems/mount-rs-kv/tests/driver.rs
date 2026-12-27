@@ -754,6 +754,49 @@ async fn keeps_special_node_mknod_explicitly_unsupported() {
 }
 
 #[tokio::test]
+async fn missing_rename_payload_does_not_replace_destination_with_empty_bytes() {
+    let (store, fs) = setup();
+    store.put("source", b"source");
+    store.put("target", b"target");
+    let handle = fs.open("/source", "r", 0).await.unwrap();
+    // The open entry still satisfies lookup after the backing key disappears.
+    store.remove_item("source").await.unwrap();
+    let err = fs.rename("/source", "/target").await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Enoent);
+    assert_eq!(store.bytes("target").unwrap(), b"target");
+    handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_rename_preserves_dirty_destination_until_copy_succeeds() {
+    for cancel in [false, true] {
+        let (store, fs) = setup();
+        fs.write_file("/source", b"source").await.unwrap();
+        fs.write_file("/target", b"old").await.unwrap();
+        let handle = fs.open("/target", "r+", 0).await.unwrap();
+        handle.write(b"new", Some(0)).await.unwrap();
+        let ino = fs.stat("/target").await.unwrap().ino;
+        if cancel {
+            store
+                .held_set
+                .armed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            tokio::select! {
+                _ = store.held_set.entered.notified() => {}
+                result = fs.rename("/source", "/target") => panic!("unexpected rename: {result:?}"),
+            }
+        } else {
+            store.fail_next_set();
+            fs.rename("/source", "/target").await.unwrap_err();
+        }
+        handle.close().await.unwrap();
+        assert_eq!(store.bytes("target").unwrap(), b"new");
+        assert_eq!(store.bytes("source").unwrap(), b"source");
+        assert_eq!(fs.stat("/target").await.unwrap().ino, ino);
+    }
+}
+
+#[tokio::test]
 async fn cancelled_save_keeps_the_current_buffer_for_sync_and_last_close() {
     use std::sync::atomic::Ordering;
 

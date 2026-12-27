@@ -218,9 +218,32 @@ struct MountState {
 }
 
 struct Release {
+    // EOF can finish server cleanup while the kernel mount still exists.
+    detached: bool,
     done: bool,
     /// Joined by the release, which is the only thing that touches it.
     serve_task: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl Release {
+    async fn join_server(&mut self) {
+        // A cancelled waiter must not detach the task from the next retry.
+        if let Some(task) = self.serve_task.as_mut() {
+            let _ = task.await;
+            self.serve_task = None;
+        }
+    }
+
+    async fn detach_once(
+        &mut self,
+        detach: impl Future<Output = io::Result<()>>,
+    ) -> io::Result<()> {
+        if !self.detached {
+            detach.await?;
+            self.detached = true;
+        }
+        Ok(())
+    }
 }
 
 impl P9Mount {
@@ -246,18 +269,17 @@ impl P9Mount {
         // The holder waits only for the unmount helper, the server close and
         // the serve task; none of them takes this lock.
         let mut release = self.state.release.lock().await;
+        // Leave the connection visible until detach succeeds. A failed or
+        // cancelled helper must not strand a serving mount as inactive.
+        release
+            .detach_once(unmount_path(&self.mountpoint, self.state.timeout))
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
         self.state.stopping.store(true, Ordering::Release);
-        let result = match unmount_path(&self.mountpoint, self.state.timeout).await {
-            Ok(()) => self.state.finish_locked(&mut release).await,
-            Err(error) => Err(error),
-        };
-        if let Err(error) = &result {
-            // The mount is still live, so keep answering it and allow a later
-            // call to retry after the process holding the mount lets go.
-            self.state.stopping.store(false, Ordering::Release);
-            return Err(io::Error::other(error.to_string()));
-        }
-        result
+        self.state
+            .finish_locked(&mut release)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 }
 
@@ -275,11 +297,7 @@ impl MountState {
             return Ok(());
         }
         let server_result = self.server.close().await;
-        if let Some(task) = release.serve_task.take() {
-            match task.await {
-                Ok(Ok(())) | Ok(Err(_)) | Err(_) => {}
-            }
-        }
+        release.join_server().await;
         if let Some(directory) = &self.socket_dir {
             match std::fs::remove_dir(directory) {
                 Ok(()) => {}
@@ -642,6 +660,7 @@ where
     let state = Arc::new(MountState {
         stopping: AtomicBool::new(false),
         release: TurnLock::new(Release {
+            detached: false,
             done: false,
             serve_task,
         }),
@@ -923,6 +942,52 @@ fn unescape_mount_path(path: &str) -> String {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancelled_server_join_preserves_the_task_for_retry() {
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let mut release = Release {
+            detached: true,
+            done: false,
+            serve_task: Some(tokio::spawn(async move {
+                wait.await.unwrap();
+                Ok(())
+            })),
+        };
+        {
+            let mut join = std::pin::pin!(release.join_server());
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(join.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+        }
+        assert!(release.serve_task.is_some());
+        finish.send(()).unwrap();
+        release.join_server().await;
+        assert!(release.serve_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn detach_retries_failure_but_never_detaches_a_reused_path() {
+        let mut release = Release {
+            detached: false,
+            done: true,
+            serve_task: None,
+        };
+        // The connection monitor already finished server cleanup.
+        let failed = release
+            .detach_once(async { Err(io::Error::other("busy")) })
+            .await;
+        assert!(failed.is_err());
+        assert!(!release.detached);
+        release.detach_once(async { Ok(()) }).await.unwrap();
+        assert!(release.detached);
+        release
+            .detach_once(async { panic!("path may now belong to another mount") })
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn mount_options_encode_unix_defaults_and_read_only() {
         let options = P9MountOptions {
@@ -1083,6 +1148,7 @@ mod tests {
             // No serve task: the server is shared, as when a caller passes
             // its own already-serving server to the mount.
             release: TurnLock::new(Release {
+                detached: false,
                 done: false,
                 serve_task: None,
             }),

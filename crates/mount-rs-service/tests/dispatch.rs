@@ -351,6 +351,37 @@ async fn dispatcher_enforces_current_drive_grant_and_partition() {
             .unwrap(),
         json!([104, 105])
     );
+    // A rejected w+ must leave the existing file intact, even when
+    // every other slot belongs to a read-only open.
+    let reader = Operation {
+        name: OperationName::Open,
+        body: json!({"path":"/file","flags":"r","mode":0}),
+    };
+    for _ in 1..mount_rs_remote_protocol::MAX_SESSION_HANDLES {
+        dispatcher
+            .dispatch_with_handles(&identity, "data", &reader, &handles)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        dispatcher
+            .dispatch_with_handles(&identity, "data", &open, &handles)
+            .await
+            .unwrap_err()
+            .code,
+        "EMFILE"
+    );
+    let contents = Operation {
+        name: OperationName::OpenRead,
+        body: json!({"path":"/file"}),
+    };
+    assert_eq!(
+        dispatcher
+            .dispatch(&identity, "data", &contents)
+            .await
+            .unwrap(),
+        json!({"complete":"aGk="})
+    );
     let other_connection = SessionHandles::default();
     assert_eq!(
         dispatcher

@@ -1571,12 +1571,13 @@ impl P9Session {
                         .open_flags(&snapshot.path, open.flags, 0)
                         .await?
                 };
-                if request.datasync == 0 {
-                    handle.sync().await?;
+                let result = if request.datasync == 0 {
+                    handle.sync().await
                 } else {
-                    handle.datasync().await?;
-                }
+                    handle.datasync().await
+                };
                 let _ = handle.close().await;
+                result?;
             }
         }
         self.frame(header, P9_RFSYNC, 8, |_| Ok(()))
@@ -2505,6 +2506,7 @@ mod tests {
     /// after the entry has moved.
     struct RaceDriver {
         inner: MemoryFs,
+        fail_temporary_sync: bool,
         opens: AtomicU64,
         closes: Arc<AtomicU64>,
         lchown_barrier: Option<tokio::sync::Barrier>,
@@ -2522,6 +2524,7 @@ mod tests {
         fn new(inner: MemoryFs) -> Self {
             Self {
                 inner,
+                fail_temporary_sync: false,
                 opens: AtomicU64::new(0),
                 closes: Arc::new(AtomicU64::new(0)),
                 lchown_barrier: None,
@@ -2539,12 +2542,14 @@ mod tests {
             self.opens.fetch_add(1, Ordering::SeqCst);
             CountedHandle {
                 inner: handle,
+                fail_sync: self.fail_temporary_sync,
                 closes: Arc::clone(&self.closes),
             }
         }
     }
 
     struct CountedHandle {
+        fail_sync: bool,
         inner: Arc<dyn mount_rs_core::FileHandle>,
         closes: Arc<AtomicU64>,
     }
@@ -2592,6 +2597,27 @@ mod tests {
             Box::pin(async move { self.inner.truncate(length).await })
         }
 
+        fn sync<'a, 'async_trait>(&'a self) -> DriverFuture<'async_trait, ()>
+        where
+            'a: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if self.fail_sync {
+                    return Err(FsError::new(ErrorCode::Eio));
+                }
+                self.inner.sync().await
+            })
+        }
+
+        fn datasync<'a, 'async_trait>(&'a self) -> DriverFuture<'async_trait, ()>
+        where
+            'a: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.sync()
+        }
+
         fn close<'a, 'async_trait>(&'a self) -> DriverFuture<'async_trait, ()>
         where
             'a: 'async_trait,
@@ -2606,7 +2632,11 @@ mod tests {
 
     impl FsDriver for RaceDriver {
         fn capabilities(&self) -> mount_rs_core::Capabilities {
-            self.inner.capabilities()
+            let mut capabilities = self.inner.capabilities();
+            if self.fail_temporary_sync {
+                capabilities.handles = false;
+            }
+            capabilities
         }
 
         fn stat<'a, 'b, 'async_trait>(&'a self, path: &'b str) -> DriverFuture<'async_trait, Stats>
@@ -2754,6 +2784,50 @@ mod tests {
             Ok(())
         })
         .expect("fid request encodes")
+    }
+
+    #[tokio::test]
+    async fn failed_fsync_closes_each_temporary_handle() {
+        let mut driver = RaceDriver::new(MemoryFs::empty());
+        driver.fail_temporary_sync = true;
+        driver
+            .inner
+            .open("/file", "w", 0o644)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let driver = Arc::new(driver);
+        let session = P9Session::from_arc(Arc::clone(&driver) as Arc<dyn FsDriver>);
+        session.inner.msize.store(8192, Ordering::SeqCst);
+        session.fid_create(1, "/file").unwrap();
+        let open = encode_message(P9_TLOPEN, 1, 32, |writer| {
+            write_tlopen(
+                writer,
+                Tlopen {
+                    fid: 1,
+                    flags: P9_O_RDWR,
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let reply = session.handle_call(&open).await.unwrap();
+        assert_eq!(decode_message(&reply).unwrap().0.type_, P9_RLOPEN);
+        for datasync in [0, 1] {
+            let request = encode_message(P9_TFSYNC, 2, 32, |writer| {
+                write_tfsync(writer, Tfsync { fid: 1, datasync });
+                Ok(())
+            })
+            .unwrap();
+            let reply = session.handle_call(&request).await.unwrap();
+            let (header, mut body) = decode_message(&reply).unwrap();
+            assert_eq!(header.type_, P9_RLERROR);
+            assert_eq!(read_rlerror(&mut body).unwrap().ecode, 5);
+        }
+        assert_eq!(driver.opens.load(Ordering::SeqCst), 3);
+        assert_eq!(driver.closes.load(Ordering::SeqCst), 3);
     }
 
     /// Two Tlcreate on one fid both pass the "not open yet" check and then

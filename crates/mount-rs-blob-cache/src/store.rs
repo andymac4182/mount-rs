@@ -160,9 +160,7 @@ pub struct DistributedRuntime {
     flights: crate::flights::Flights,
     stopping: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
-    // Set once and only ever swapped out, never loaded, so whoever takes it
-    // holds the last pointer.
-    worker: ArcSwapOption<tokio::task::JoinHandle<()>>,
+    worker: tokio::task::JoinHandle<()>,
 }
 impl DistributedRuntime {
     pub fn new(
@@ -202,7 +200,14 @@ impl DistributedRuntime {
             deadline: config.deadline,
         };
         let read_source = discovery.clone().read_source();
-        let worker = tokio::spawn(maintenance::run(placer, receiver, hints, stopped, schedule));
+        // Keep a receiver until maintenance has released its queues. Every
+        // shutdown caller can wait on closed(), even if a previous wait was
+        // cancelled or maintenance drops its own stop receiver early.
+        let running = stopped.clone();
+        let worker = tokio::spawn(async move {
+            maintenance::run(placer, receiver, hints, stopped, schedule).await;
+            drop(running);
+        });
         Ok(Arc::new(Self {
             read_source,
             discovery,
@@ -216,7 +221,7 @@ impl DistributedRuntime {
             advertisement_period,
             stopping: AtomicBool::new(false),
             stop,
-            worker: ArcSwapOption::from_pointee(worker),
+            worker,
         }))
     }
     fn touch(&self, cache: &LocalCache, scope: &Arc<CacheScope>, id: &BlockId, key: &CacheKey) {
@@ -284,23 +289,17 @@ impl DistributedRuntime {
     pub async fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
         let _ = self.stop.send(true);
-        let worker = self.worker.swap(None).and_then(Arc::into_inner);
-        if let Some(mut worker) = worker
-            && timeout(self.config.deadline + Duration::from_secs(1), &mut worker)
-                .await
-                .is_err()
-        {
-            worker.abort();
-            let _ = worker.await;
+        let wait = self.config.deadline.saturating_add(Duration::from_secs(1));
+        if timeout(wait, self.stop.closed()).await.is_err() {
+            self.worker.abort();
+            self.stop.closed().await;
         }
     }
 }
 impl Drop for DistributedRuntime {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
-        if let Some(worker) = self.worker.swap(None).and_then(Arc::into_inner) {
-            worker.abort();
-        }
+        self.worker.abort();
     }
 }
 #[derive(Clone)]
@@ -1523,6 +1522,24 @@ mod tests {
         )
         .unwrap()
     }
+    #[tokio::test]
+    async fn cancelled_shutdown_still_waits_for_both_maintenance_queues_on_retry() {
+        let runtime = runtime(Arc::new(TestPeer {
+            bytes: None,
+            calls: AtomicU64::new(0),
+        }));
+        // The current-thread executor cannot poll the worker until we yield.
+        {
+            let mut first = std::pin::pin!(runtime.shutdown());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(first.as_mut(), &mut cx).is_pending());
+        }
+        assert!(!runtime.queue.is_closed());
+        runtime.shutdown().await;
+        assert!(runtime.queue.is_closed());
+        assert!(runtime.advertisements.is_closed());
+    }
+
     #[tokio::test]
     async fn redis_refreshes_only_ready_hints_in_bounded_fifo_batches() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

@@ -44,7 +44,7 @@ async fn indexed_reads_only_remote_skips_redis_unless_the_list_is_clipped() {
             bytes: Some(b"original".to_vec()),
             calls: AtomicU64::new(0),
         });
-        let runtime = DistributedRuntime::new(
+        let mut runtime = DistributedRuntime::new(
             reader.clone(),
             peer.clone(),
             local.clone(),
@@ -56,7 +56,7 @@ async fn indexed_reads_only_remote_skips_redis_unless_the_list_is_clipped() {
         )
         .unwrap();
         // Isolate reads from the maintenance task's first heartbeat.
-        let worker = runtime.worker.swap(None).and_then(Arc::into_inner).unwrap();
+        let worker = &mut Arc::get_mut(&mut runtime).unwrap().worker;
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
         assert!(!reader.has_owner());
@@ -119,7 +119,7 @@ async fn indexed_reads_only_remote_fetch_leaves_redis_unstarted() {
     .unwrap();
     // On this current-thread runtime the worker hasn't been polled.
     // Pause its independent heartbeat and observe both queues ourselves.
-    let worker = runtime.worker.swap(None).and_then(Arc::into_inner).unwrap();
+    let worker = &mut Arc::get_mut(&mut runtime).unwrap().worker;
     worker.abort();
     assert!(worker.await.unwrap_err().is_cancelled());
     let (ads, mut hints) = mpsc::channel(2);

@@ -58,6 +58,21 @@ pub struct SessionHandles {
     interrupted: TurnCell<Vec<CloseWork>>,
 }
 
+// Charge capacity before a provider can create or truncate a file. A
+// cancelled or failed open returns the charge until a published slot owns it.
+struct OpenReservation<'a> {
+    count: &'a AtomicUsize,
+    published: bool,
+}
+
+impl Drop for OpenReservation<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 type CloseWork = std::pin::Pin<Box<dyn Future<Output = mount_rs_core::Result<()>> + Send>>;
 
 struct PendingClose<'a> {
@@ -190,7 +205,24 @@ impl SessionHandles {
         revision: u64,
         handle: Arc<dyn FileHandle>,
     ) -> Result<u64, WireError> {
-        match self.publish(drive, revision, &handle) {
+        self.insert_reserved(drive, revision, handle, None).await
+    }
+
+    async fn insert_reserved(
+        &self,
+        drive: &str,
+        revision: u64,
+        handle: Arc<dyn FileHandle>,
+        reservation: Option<OpenReservation<'_>>,
+    ) -> Result<u64, WireError> {
+        let admission = match reservation {
+            Some(slot) => Ok(slot),
+            None => self.reserve(revision),
+        };
+        match admission
+            .map_err(|reason| (reason, true))
+            .and_then(|slot| self.publish(drive, revision, &handle, slot))
+        {
             Ok(id) => Ok(id),
             Err((reason, close)) => {
                 if close {
@@ -201,6 +233,24 @@ impl SessionHandles {
         }
     }
 
+    fn reserve(&self, revision: u64) -> Result<OpenReservation<'_>, HandleRejection> {
+        admit_handle(
+            self.closed.load(Ordering::SeqCst),
+            self.current_revision(),
+            revision,
+            self.len.load(Ordering::SeqCst),
+            self.next.load(Ordering::SeqCst),
+        )?;
+        if self.len.fetch_add(1, Ordering::SeqCst) >= HANDLE_LIMIT {
+            self.len.fetch_sub(1, Ordering::SeqCst);
+            return Err(HandleRejection::Full);
+        }
+        Ok(OpenReservation {
+            count: &self.len,
+            published: false,
+        })
+    }
+
     /// Publishes `handle` under a new id. On rejection the flag says whether
     /// the caller still owns the handle and must close it; it is false when a
     /// concurrent `close_all` or revision change already took and closed it.
@@ -209,19 +259,8 @@ impl SessionHandles {
         drive: &str,
         revision: u64,
         handle: &Arc<dyn FileHandle>,
+        mut reservation: OpenReservation<'_>,
     ) -> Result<u64, (HandleRejection, bool)> {
-        admit_handle(
-            self.closed.load(Ordering::SeqCst),
-            self.current_revision(),
-            revision,
-            self.len.load(Ordering::SeqCst),
-            self.next.load(Ordering::SeqCst),
-        )
-        .map_err(|reason| (reason, true))?;
-        if self.len.fetch_add(1, Ordering::SeqCst) >= HANDLE_LIMIT {
-            self.len.fetch_sub(1, Ordering::SeqCst);
-            return Err((HandleRejection::Full, true));
-        }
         let slots = self
             .slots
             .get_or_init(|| (0..HANDLE_LIMIT).map(|_| Slot::empty()).collect());
@@ -233,7 +272,6 @@ impl SessionHandles {
                     next.checked_add(1)
                 })
             else {
-                self.len.fetch_sub(1, Ordering::SeqCst);
                 return Err((HandleRejection::Full, true));
             };
             let id = previous + 1;
@@ -252,6 +290,7 @@ impl SessionHandles {
                 .compare_and_swap(&current, Some(Arc::clone(&entry)))
                 .is_none()
             {
+                reservation.published = true;
                 break (id, slot, entry);
             }
         };
@@ -781,6 +820,11 @@ impl DriveDispatcher {
                     let request: mount_rs_core::GuardedMutation =
                         serde_json::from_value(body.clone()).map_err(|_| error("EINVAL"))?;
                     validate_guarded_mutation(&request)?;
+                    let reservation =
+                        matches!(&request, mount_rs_core::GuardedMutation::Open { .. })
+                            .then(|| handles.reserve(catalog.revision))
+                            .transpose()
+                            .map_err(|reason| error(reason.code()))?;
                     match driver.guarded_mutation(request).await.map_err(fs_error)? {
                         mount_rs_core::GuardedMutationResult::Applied => {
                             Ok(serde_json::json!({"kind":"applied"}))
@@ -789,7 +833,9 @@ impl DriveDispatcher {
                             Ok(serde_json::json!({"kind":"created","identity":identity}))
                         }
                         mount_rs_core::GuardedMutationResult::Opened { handle, identity } => {
-                            let id = handles.insert(drive_id, catalog.revision, handle).await?;
+                            let id = handles
+                                .insert_reserved(drive_id, catalog.revision, handle, reservation)
+                                .await?;
                             Ok(serde_json::json!({"kind":"opened","identity":identity,"handle":id}))
                         }
                     }
@@ -823,6 +869,9 @@ impl DriveDispatcher {
                 }
                 OperationName::Open => {
                     let flags = body.get("flags").ok_or_else(|| error("EINVAL"))?;
+                    let reservation = handles
+                        .reserve(catalog.revision)
+                        .map_err(|reason| error(reason.code()))?;
                     let handle = if let Some(flags) = flags.as_str() {
                         driver
                             .open(path(body)?, flags, integer(body, "mode")?)
@@ -838,7 +887,11 @@ impl DriveDispatcher {
                             .await
                     }
                     .map_err(fs_error)?;
-                    encode(handles.insert(drive_id, catalog.revision, handle).await?)
+                    encode(
+                        handles
+                            .insert_reserved(drive_id, catalog.revision, handle, Some(reservation))
+                            .await?,
+                    )
                 }
                 OperationName::HandleRead
                 | OperationName::HandleStat
@@ -1501,6 +1554,21 @@ mod tests {
             .await;
         assert_eq!(result.unwrap_err().code, "EBADF");
         assert_eq!(closed.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pending_open_reserves_the_last_slot_until_cancelled() {
+        let handles = SessionHandles::default();
+        handles.refresh_revision(1).await;
+        let mut pending = Vec::new();
+        for _ in 0..HANDLE_LIMIT {
+            pending.push(handles.reserve(1).unwrap());
+        }
+        assert!(matches!(handles.reserve(1), Err(HandleRejection::Full)));
+        drop(pending.pop());
+        let slot = handles.reserve(1).unwrap();
+        drop((slot, pending));
+        assert_eq!(handles.len.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

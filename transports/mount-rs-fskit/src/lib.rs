@@ -946,20 +946,6 @@ impl DriverWorker {
         })
     }
 
-    fn allocate_handle(
-        &mut self,
-        handle: Arc<dyn FileHandle>,
-    ) -> std::result::Result<u64, FsError> {
-        let id = self
-            .next_handle
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| FsError::new(mount_rs_core::ErrorCode::Emfile).with_syscall("open"))?;
-        self.handles.insert(id, handle);
-        Ok(id)
-    }
-
     async fn close_handle(&mut self, id: u64) -> std::result::Result<(), FsError> {
         let handle = self.handles.remove(&id).ok_or_else(|| {
             FsError::new(mount_rs_core::ErrorCode::Ebadf)
@@ -970,22 +956,14 @@ impl DriverWorker {
     }
 
     async fn shutdown(&mut self) -> std::result::Result<(), FsError> {
-        let handles = self
-            .handles
-            .drain()
-            .map(|(_, handle)| handle)
-            .collect::<Vec<_>>();
-        let mut first_error = None;
-        for handle in handles {
-            if let Err(error) = handle.close().await {
-                first_error.get_or_insert(error);
-            }
+        // Keep unvisited handles owned by the worker if shutdown is cancelled.
+        let ids = self.handles.keys().copied().collect::<Vec<_>>();
+        let mut result = Ok(());
+        for id in ids {
+            result = result.and(self.close_handle(id).await);
         }
-        let result = if let Some(error) = first_error {
-            Err(error)
-        } else {
-            self.driver.syncfs().await
-        };
+        // Even a failed close must not prevent flushing unrelated files.
+        let result = result.and(self.driver.syncfs().await);
         let Some(shutdown_hook) = &self.shutdown_hook else {
             return result;
         };
@@ -1050,9 +1028,22 @@ impl DriverWorker {
             }
             Request::Open { path, flags, mode } => {
                 let path = mount_rs_core::path::normalize_path(&path);
+                // Check capacity before an open can create or truncate a file.
+                let handle_id = self.next_handle.load(Ordering::Acquire);
+                let next = handle_id.checked_add(1).ok_or_else(|| {
+                    FsError::new(mount_rs_core::ErrorCode::Emfile).with_syscall("open")
+                })?;
                 let handle = self.driver.open(&path, &flags, mode).await?;
-                let stats = handle.stat().await?;
-                let handle_id = self.allocate_handle(handle)?;
+                let stats = match handle.stat().await {
+                    Ok(stats) => stats,
+                    Err(error) => {
+                        let _ = handle.close().await;
+                        return Err(error);
+                    }
+                };
+                // Dispatch holds exclusive access across both awaits.
+                self.next_handle.store(next, Ordering::Release);
+                self.handles.insert(handle_id, handle);
                 Ok(OperationResponse::Open {
                     handle: handle_id,
                     stats,
@@ -1422,7 +1413,12 @@ pub unsafe extern "C" fn mount_rs_fskit_destroy_worker(worker: *mut RustWorkerHa
     if !worker.is_null() {
         // SAFETY: the pointer is owned by the caller under the function
         // contract and is consumed exactly once here.
-        unsafe { drop(Box::from_raw(worker)) };
+        let mut worker = unsafe { Box::from_raw(worker) };
+        // A disconnected client may never send the Shutdown frame. The
+        // provider hook needs the runtime, so run it before dropping either.
+        if !worker.worker.is_shutting_down() {
+            let _ = worker.runtime.block_on(worker.worker.shutdown());
+        }
     }
 }
 
@@ -1921,6 +1917,65 @@ mod tests {
         let error: WorkerError = serde_json::from_slice(&response.body).expect("worker error");
         assert_eq!(error.errno, 2);
         assert_eq!(error.code, "ENOENT");
+    }
+
+    #[test]
+    fn exhausted_handle_ids_do_not_create_files() {
+        let mut worker = DriverWorker::memory(false);
+        worker.next_handle.store(u64::MAX, Ordering::Release);
+        let runtime = Runtime::new().unwrap();
+        let error = runtime
+            .block_on(worker.dispatch_operation(OperationRequest::Open {
+                path: "/unexpected".to_owned(),
+                flags: "w".to_owned(),
+                mode: 0o644,
+            }))
+            .unwrap_err();
+        assert_eq!(error.code, mount_rs_core::ErrorCode::Emfile);
+        assert_eq!(
+            runtime
+                .block_on(worker.driver.stat("/unexpected"))
+                .unwrap_err()
+                .code,
+            mount_rs_core::ErrorCode::Enoent
+        );
+    }
+
+    #[test]
+    fn destroy_worker_runs_cleanup_once_with_or_without_shutdown_frame() {
+        for explicit in [false, true] {
+            let calls = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&calls);
+            let hook: DriverShutdown = Arc::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            });
+            let mut worker =
+                DriverWorker::with_shutdown_hook(Arc::new(MemoryFs::empty()), false, hook);
+            let runtime = Runtime::new().unwrap();
+            let handle = runtime
+                .block_on(worker.driver.open("/held", "w", 0o644))
+                .unwrap();
+            worker.handles.insert(1, Arc::clone(&handle));
+            if explicit {
+                let response = runtime
+                    .block_on(worker.dispatch(frame(MessageKind::Shutdown, 1, &[])))
+                    .unwrap();
+                assert_eq!(response.kind, MessageKind::Reply);
+            }
+            let raw = Box::into_raw(Box::new(RustWorkerHandle { runtime, worker }));
+            // SAFETY: unique live worker consumed exactly once.
+            unsafe { mount_rs_fskit_destroy_worker(raw) };
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                Runtime::new()
+                    .unwrap()
+                    .block_on(handle.stat())
+                    .unwrap_err()
+                    .code,
+                mount_rs_core::ErrorCode::Ebadf
+            );
+        }
     }
 
     #[test]

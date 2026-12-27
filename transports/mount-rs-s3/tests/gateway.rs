@@ -1459,7 +1459,11 @@ async fn overlapping_streams_reserve_bytes_across_aliases_until_cleanup() {
 #[tokio::test]
 async fn cancelled_streaming_put_removes_private_staging_and_request_ticket() {
     let driver = MemoryFs::empty();
-    let session = Arc::new(S3Session::new(driver.clone()));
+    let signals = ProbeSignals::new();
+    let session = Arc::new(S3Session::new(ProbeFs {
+        inner: driver.clone(),
+        signals: signals.clone(),
+    }));
     let first_polled = Arc::new(Notify::new());
     let first_notification = first_polled.notified();
     let body_notification = Arc::clone(&first_polled);
@@ -1482,9 +1486,12 @@ async fn cancelled_streaming_put_removes_private_staging_and_request_ticket() {
 
     first_notification.await;
     wait_for_root_staging(&driver).await;
+    let opened = signals.opens.load(Ordering::Relaxed);
+    assert_eq!(signals.closes.load(Ordering::Relaxed) + 1, opened);
     task.abort();
     assert!(matches!(task.await, Err(error) if error.is_cancelled()));
     wait_for_no_root_staging(&driver).await;
+    assert_eq!(signals.closes.load(Ordering::Relaxed), opened);
 
     assert!(driver.stat("/cancelled-stream.txt").await.is_err());
     assert!(session.assertions().is_empty());
@@ -1536,7 +1543,13 @@ async fn streaming_publish_rename_failure_removes_staging_and_preserves_object()
 #[tokio::test]
 async fn cancelled_streaming_part_preserves_existing_part_and_staging_budget() {
     let driver = MemoryFs::empty();
-    let session = Arc::new(S3Session::new(driver.clone()));
+    let signals = ProbeSignals::new();
+    // Let the probe's second manifest read finish before polling the body.
+    signals.release_read.notify_one();
+    let session = Arc::new(S3Session::new(ProbeFs {
+        inner: driver.clone(),
+        signals: signals.clone(),
+    }));
     let initiated = session
         .handle(request("POST", "/mountx/atomic-part.bin?uploads", [], &[]))
         .await;
@@ -1587,9 +1600,12 @@ async fn cancelled_streaming_part_preserves_existing_part_and_staging_budget() {
         has_part_staging,
         "streaming overwrite reached private staging"
     );
+    let opened = signals.opens.load(Ordering::Relaxed);
+    assert_eq!(signals.closes.load(Ordering::Relaxed) + 1, opened);
     task.abort();
     assert!(matches!(task.await, Err(error) if error.is_cancelled()));
     wait_for_no_part_staging(&driver, &upload_id).await;
+    assert_eq!(signals.closes.load(Ordering::Relaxed), opened);
 
     let path = format!("/.mountx-multipart/{upload_id}/part-1");
     let stats = driver.stat(&path).await.expect("original part remains");

@@ -311,7 +311,7 @@ impl AutoMount {
             Self::Nfs { mount, .. } => mount.unmount().await.map_err(AutoMountError::Nfs),
         };
         if result.is_ok() {
-            unregister_mountpoint(self.mountpoint());
+            change_live(|mounts| mounts.retain(|mount| !same_mount(mount, self)));
         }
         result
     }
@@ -358,8 +358,17 @@ fn register_mount(mount: AutoMount) {
     change_live(|mounts| mounts.push(mount.clone()));
 }
 
-fn unregister_mountpoint(mountpoint: &Path) {
-    change_live(|mounts| mounts.retain(|mount| mount.mountpoint() != mountpoint));
+// A previous owner can finish teardown after the path has been reused.
+// Match the shared lifecycle, including clones held outside the registry.
+fn same_mount(left: &AutoMount, right: &AutoMount) -> bool {
+    match (left, right) {
+        (AutoMount::Fuse { mount: a, .. }, AutoMount::Fuse { mount: b, .. }) => Arc::ptr_eq(a, b),
+        (AutoMount::P9 { mount: a, .. }, AutoMount::P9 { mount: b, .. }) => Arc::ptr_eq(a, b),
+        (AutoMount::Nfs { mount: a, .. }, AutoMount::Nfs { mount: b, .. }) => {
+            std::ptr::eq(a.server(), b.server())
+        }
+        _ => false,
+    }
 }
 
 /// Facade-created live FUSE/9P mounts, plus all live NFS mounts once this
@@ -835,6 +844,22 @@ fn current_uid_is_root() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn stale_unmount_keeps_the_replacement_at_the_same_path() {
+        // The unsupported-platform FuseMount is a mount-free unit struct.
+        let make = || AutoMount::Fuse {
+            mount: Arc::new(FuseMount),
+            mountpoint: PathBuf::from("/reused"),
+        };
+        let old = make();
+        let replacement = make();
+        let mut mounts = vec![old.clone(), replacement.clone()];
+        mounts.retain(|mount| !same_mount(mount, &old));
+        assert_eq!(mounts.len(), 1);
+        assert!(same_mount(&mounts[0], &replacement));
+    }
 
     fn p9_probe(overrides: impl FnOnce(&mut P9ClientProbe)) -> P9ClientProbe {
         let mut probe = P9ClientProbe {
