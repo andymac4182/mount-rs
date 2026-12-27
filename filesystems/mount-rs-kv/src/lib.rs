@@ -6,26 +6,31 @@
 //! handles, buffering, and process-local metadata overlay. It is not a
 //! replacement for the independent metadata/block-store integrations.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::hash::{BuildHasher, RandomState};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Bound;
-use std::sync::Arc;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use im::{HashMap as SharedMap, OrdSet};
+use mount_rs_core::drain_gate::{DrainExclusive, DrainGate, DrainShared};
 use mount_rs_core::driver::{FileHandle, FsDriver};
 use mount_rs_core::error::{ErrorCode, FsError, Result, backend_error};
 use mount_rs_core::handle::{OpenFlags, checked_position};
 use mount_rs_core::park_cell::ParkCell;
 use mount_rs_core::path::{dirname, is_path_inside, normalize_path, split_path};
-use mount_rs_core::turn_gate::TurnGate;
+use mount_rs_core::turn_gate::{TurnGate, TurnLock};
 use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, now_ms,
 };
+use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 const BLOCK_SIZE: u64 = 4096;
 const KEY_SEPARATOR: &str = ":";
@@ -241,15 +246,16 @@ impl std::ops::Deref for OpenEntry {
     }
 }
 
-/// The caller holds the save turn while this guard exists. New writes set
-/// their own dirty bit, so an acknowledgement must never clear that bit.
-struct PendingSave<'a>(Option<&'a OpenEntry>);
+/// The save turn or an interrupted callback owns this snapshot. Restore
+/// its dirty bit only on failure. A newer write sets its own dirty bit,
+/// which a successful acknowledgement must never clear.
+struct PendingSave(Option<Arc<OpenEntry>>);
 
-impl Drop for PendingSave<'_> {
+impl Drop for PendingSave {
     fn drop(&mut self) {
-        // A dropped store future can have an unknown outcome. Keep the
-        // current buffer available to a later sync or last close.
-        if let Some(entry) = self.0
+        // Keep the current buffer available to a later sync or last
+        // close even if the interrupted store call ultimately fails.
+        if let Some(entry) = &self.0
             && let Ok(mut file) = entry.lock()
         {
             file.dirty = true;
@@ -299,31 +305,325 @@ enum Inserted {
     Stale,
 }
 
+type StoreWrite = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+// Reserve a slot before dispatch so even simultaneous cancellations have
+// room to keep their callbacks. Excess callers wait before touching the
+// provider. A cancelled rename-source removal occupies two names, one slot.
+const MAX_STORE_WRITES: usize = 1024;
+
+struct Interrupted {
+    any: AtomicBool,
+    slots: Arc<Semaphore>,
+    writes: ParkCell<BTreeMap<Arc<str>, Arc<Deferred>>>,
+}
+
+/// A provider may finish independently of its caller (e.g. a JS Promise).
+/// Keep both the exact callback and its success continuation until settled.
+/// A runtime can shut down while the filesystem is still in use.
+struct Deferred {
+    owner: Weak<Interrupted>,
+    path: Arc<str>,
+    destination: Option<Arc<str>>,
+    write: TurnLock<Option<StoreWrite>>,
+    worker: TurnLock<Option<JoinHandle<()>>>,
+    fallback: TurnLock<Option<JoinHandle<()>>>,
+}
+
+/// Captured before spawning, so even shutdown before the first poll
+/// hands the callback to the shared worker. Driver teardown is terminal.
+struct ResumeOnShutdown(Option<Arc<Deferred>>);
+
+impl ResumeOnShutdown {
+    async fn run(mut self) {
+        self.0
+            .as_ref()
+            .expect("scheduled callback")
+            .complete()
+            .await;
+        self.0 = None;
+    }
+}
+
+impl Drop for ResumeOnShutdown {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(pending) = self.0.take()
+            && let Some(_owner) = pending.owner.upgrade()
+        {
+            pending.start_fallback();
+        }
+    }
+}
+
+impl Deferred {
+    fn names(&self) -> impl Iterator<Item = &Arc<str>> {
+        std::iter::once(&self.path).chain(&self.destination)
+    }
+
+    fn start_fallback(self: &Arc<Self>) {
+        // Only the original worker, or its creator when no runtime was
+        // entered, can reach this point. Waiters join that worker first.
+        if let Some(runtime) = fallback_runtime() {
+            let pending = Arc::clone(self);
+            let mut task = self.fallback.try_lock().expect("unscheduled fallback");
+            *task = Some(runtime.spawn(async move { pending.complete().await }));
+        }
+    }
+
+    async fn wait(self: &Arc<Self>) {
+        // A waiter may be parked or dropped at any point. Leave the
+        // callback running independently even if the waiter got here
+        // before the scheduled worker had its first poll.
+        for slot in [&self.worker, &self.fallback] {
+            let mut worker = slot.lock().await;
+            if let Some(task) = worker.as_mut() {
+                let finished = task.await.is_ok();
+                *worker = None;
+                if finished {
+                    return;
+                }
+            }
+        }
+        // The fallback worker could not be created, or a previous waiter
+        // already joined it and completed the operation.
+        // The callback stays in its slot if this waiter also goes away.
+        self.complete().await;
+    }
+
+    async fn complete(self: &Arc<Self>) {
+        let mut write = self.write.lock().await;
+        if let Some(operation) = write.as_mut() {
+            // A returned error has no caller left. The operation itself
+            // applies the namespace change only on provider success.
+            let _ = operation.await;
+            *write = None;
+            if let Some(owner) = self.owner.upgrade() {
+                let mut writes = owner.writes.lock_recovered();
+                for name in self.names() {
+                    if writes.get(name).is_some_and(|job| Arc::ptr_eq(job, self)) {
+                        writes.remove(name);
+                    }
+                }
+                owner.any.store(!writes.is_empty(), Ordering::Release);
+            }
+        }
+    }
+}
+
+struct InFlight<'a> {
+    owner: &'a Arc<Interrupted>,
+    path: &'a str,
+    destination: Option<Arc<str>>,
+    write: Option<StoreWrite>,
+}
+
+impl InFlight<'_> {
+    async fn finish(mut self) -> Result<()> {
+        let result = self.write.as_mut().expect("pending store mutation").await;
+        self.write = None;
+        result
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let Some(write) = self.write.take() else {
+            return;
+        };
+        let pending = Arc::new(Deferred {
+            owner: Arc::downgrade(self.owner),
+            path: Arc::from(self.path),
+            destination: self.destination.take(),
+            write: TurnLock::new(Some(write)),
+            worker: TurnLock::default(),
+            fallback: TurnLock::default(),
+        });
+        let mut worker = pending.worker.try_lock().expect("unpublished callback");
+        {
+            // The original publication or saving turn is still held.
+            let mut writes = self.owner.writes.lock_recovered();
+            for name in pending.names() {
+                writes.insert(Arc::clone(name), Arc::clone(&pending));
+            }
+            self.owner.any.store(true, Ordering::Release);
+        }
+        // A provider can hold the last permit needed by unrelated calls.
+        // Do not wait for another operation on this path to poll it again.
+        if let Ok(runtime) = Handle::try_current() {
+            let operation = ResumeOnShutdown(Some(Arc::clone(&pending)));
+            *worker = Some(runtime.spawn(operation.run()));
+        } else {
+            pending.start_fallback();
+        }
+    }
+}
+
+/// Synchronous callers need no runtime. For a cancellation from a non-Tokio
+/// executor, share one worker lazily, only if a callback actually suspended.
+/// If worker creation fails the original future remains available to waiters.
+fn fallback_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static FALLBACK: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    FALLBACK
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("kv-cancel")
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+impl Drop for Interrupted {
+    fn drop(&mut self) {
+        // Workers hold weak references to the driver and this table. On
+        // teardown a never-resolving callback must not keep its provider.
+        let writes = std::mem::take(&mut *self.writes.lock_recovered());
+        for pending in writes.into_values() {
+            for slot in [&pending.worker, &pending.fallback] {
+                if let Some(worker) = slot.try_lock()
+                    && let Some(task) = worker.as_ref()
+                {
+                    task.abort();
+                }
+            }
+        }
+    }
+}
+
+impl Interrupted {
+    fn new() -> Self {
+        Self {
+            any: AtomicBool::new(false),
+            slots: Arc::new(Semaphore::new(MAX_STORE_WRITES)),
+            writes: ParkCell::default(),
+        }
+    }
+
+    async fn settle(&self, path: &str) {
+        if self.any.load(Ordering::Acquire) {
+            let pending = self.writes.lock_recovered().get(path).cloned();
+            if let Some(pending) = pending {
+                pending.wait().await;
+            }
+        }
+    }
+
+    fn overlapping(&self, path: &str) -> Vec<Arc<Deferred>> {
+        // The root has no backing value and cannot be moved or removed.
+        let Some((low, high)) = below(path) else {
+            return Vec::new();
+        };
+        let writes = self.writes.lock_recovered();
+        let mut pending = Vec::new();
+        for (end, _) in path.match_indices('/').skip(1) {
+            if let Some(job) = writes.get(&path[..end]) {
+                pending.push(Arc::clone(job));
+            }
+        }
+        if let Some(job) = writes.get(path) {
+            pending.push(Arc::clone(job));
+        }
+        let bounds = (
+            Bound::Included(low.as_str()),
+            Bound::Excluded(high.as_str()),
+        );
+        pending.extend(
+            writes
+                .range::<str, _>(bounds)
+                .map(|(_, job)| Arc::clone(job)),
+        );
+        pending
+    }
+}
+
+#[derive(Default)]
+struct Publication<'a> {
+    shared: Vec<DrainShared<'a>>,
+    exclusive: Vec<DrainExclusive<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Metadata,
+    Entry,
+    RecursiveMkdir,
+}
+
 /// The open files by path: a fixed array of buckets, each an immutable
-/// list replaced whole by a compare-and-swap. An open or a close copies
-/// one bucket. Rename also fences publication of new buffers in its two
-/// buckets, including when neither path has an open entry yet.
+/// list replaced whole by a compare-and-swap. Allocate the publication
+/// gates lazily so a small filesystem need not pay for 1024 reader lists.
 struct OpenTable {
+    interrupted: Arc<Interrupted>,
     hasher: RandomState,
     buckets: Box<[ArcSwapOption<OpenBucket>]>,
-    publication: Box<[TurnGate]>,
+    gates: Box<[OnceLock<Box<DrainGate>>]>,
 }
 
 impl OpenTable {
     fn new() -> Self {
         Self {
+            interrupted: Arc::new(Interrupted::new()),
             hasher: RandomState::new(),
-            publication: (0..OPEN_BUCKETS).map(|_| TurnGate::new()).collect(),
+            gates: (0..OPEN_BUCKETS).map(|_| OnceLock::new()).collect(),
             buckets: (0..OPEN_BUCKETS).map(|_| ArcSwapOption::empty()).collect(),
         }
     }
 
-    fn index(&self, path: &str) -> usize {
-        (self.hasher.hash_one(path) % OPEN_BUCKETS as u64) as usize
+    /// Protect a name and its place in the tree, from lookup through
+    /// publication. Siblings share their ancestors. Moving a directory
+    /// excludes publication anywhere below it, including names not yet
+    /// in the store when we check that the destination is empty.
+    async fn publish(&self, paths: &[&str], access: Access) -> Publication<'_> {
+        let mut buckets = Vec::new();
+        for path in paths {
+            // Hash each component once, including its leading slash. The
+            // same prefix produces the same gate as a standalone name.
+            let mut hasher = self.hasher.build_hasher();
+            let mut start = 0;
+            for end in path
+                .match_indices('/')
+                .skip(1)
+                .map(|(end, _)| end)
+                .chain([path.len()])
+            {
+                hasher.write(&path.as_bytes()[start..end]);
+                let index = (hasher.finish() % OPEN_BUCKETS as u64) as usize;
+                let exclusive = access == Access::RecursiveMkdir
+                    || (end == path.len() && access == Access::Entry);
+                buckets.push((index, exclusive));
+                start = end;
+            }
+        }
+        // Take each bucket once, exclusively if any use requires it.
+        // All paths use this order, then take any per-entry save turns.
+        buckets.sort_unstable_by_key(|&(index, exclusive)| (index, !exclusive));
+        buckets.dedup_by_key(|(index, _)| *index);
+        let mut held = Publication::default();
+        for (index, exclusive) in buckets {
+            let gate = self.gates[index].get_or_init(Box::default);
+            if exclusive {
+                held.exclusive.push(gate.write().await);
+            } else {
+                held.shared.push(gate.read().await);
+            }
+        }
+        // A pending create may be invisible to listings. A pending
+        // deletion may still need to orphan or move an open entry. Wait
+        // for both the provider and the local commit before any lookup.
+        if self.interrupted.any.load(Ordering::Acquire) {
+            for path in paths {
+                for pending in self.interrupted.overlapping(path) {
+                    pending.wait().await;
+                }
+            }
+        }
+        held
     }
 
     fn bucket(&self, path: &str) -> &ArcSwapOption<OpenBucket> {
-        &self.buckets[self.index(path)]
+        &self.buckets[(self.hasher.hash_one(path) % OPEN_BUCKETS as u64) as usize]
     }
 
     /// The file open under `path`, and the bucket's removal count as of
@@ -499,8 +799,18 @@ fn members_below(set: &OrdSet<Arc<str>>, parent: &str) -> Vec<Arc<str>> {
     set.range::<_, str>(bounds).cloned().collect()
 }
 
+/// The local effect of a successful provider mutation. The two stages
+/// of rename can complete separately, including after cancellation.
+enum Commit {
+    Create(u32),
+    Save(PendingSave),
+    Replace,
+    Unlink,
+    Move(Arc<str>, PendingSave),
+}
+
 struct Inner<S> {
-    store: S,
+    store: Arc<S>,
     options: UnstorageOptions,
     created_ms: i64,
     next_ino: AtomicU64,
@@ -546,7 +856,7 @@ where
 {
     KeyValueFs {
         inner: Arc::new(Inner {
-            store,
+            store: Arc::new(store),
             options,
             created_ms: now_ms(),
             next_ino: AtomicU64::new(1),
@@ -885,8 +1195,8 @@ where
     }
 
     fn remove_closed(&self, entry: &Arc<OpenEntry>) -> Result<()> {
-        // The caller holds the entry's saving turn, so a clean buffer here
-        // is one the store already holds. The count is read, the entry
+        // The save turn or its deferred completion ensures a clean buffer
+        // here is one the store already holds. The count is read, the entry
         // leaves the table and it is marked detached all under the entry's
         // lock, which an open must take to count itself: it either is
         // counted before this looks, and the entry stays, or finds the
@@ -1079,41 +1389,89 @@ where
             })
     }
 
-    async fn write_value(&self, path: &str, data: Vec<u8>, syscall: &str) -> Result<()> {
-        let key = key_of(path, syscall)?;
-        self.store
-            .set_item_raw(&key, data)
-            .await
-            .map_err(|error| self.store_error(error, syscall, path))?;
-        self.touch(path, syscall)
-    }
-
-    async fn remove_value(&self, path: &str, syscall: &str) -> Result<()> {
-        let key = key_of(path, syscall)?;
-        self.store
-            .remove_item(&key)
-            .await
-            .map_err(|error| self.store_error(error, syscall, path))
-    }
-
-    async fn move_value(&self, from: &str, to: &str) -> Result<()> {
-        let source_key = key_of(from, "rename")?;
-        let destination_key = key_of(to, "rename")?;
-        // Lock buckets in a stable order (once for collisions). This excludes
-        // competing moves and new buffer publication, but permits an open
-        // to read optimistically and validate its generation afterwards.
-        let table = &self.open_files;
-        let a = table.index(from);
-        let b = table.index(to);
-        let _first = table.publication[a.min(b)].lock().await;
-        let _second = if a != b {
-            Some(table.publication[a.max(b)].lock().await)
-        } else {
-            None
+    /// All store mutations enter under publication or the entry's saving
+    /// turn. Keep the provider and the local commit in the same future. A
+    /// cancelled caller cannot drop the commit after dispatching the write.
+    async fn mutate(
+        self: &Arc<Self>,
+        path: &str,
+        data: Option<Vec<u8>>,
+        commit: Commit,
+    ) -> Result<()> {
+        let syscall = match &commit {
+            Commit::Create(_) => "open",
+            Commit::Save(_) => "fsync",
+            Commit::Unlink => "unlink",
+            Commit::Replace | Commit::Move(..) => "rename",
         };
-        // Only rename needs two save turns, and the buckets above already
-        // exclude another rename sharing either entry. A last close that
-        // won its turn has finished saving before we read the source.
+        let key = key_of(path, syscall)?;
+        let owner = &self.open_files.interrupted;
+        owner.settle(path).await;
+        let slot = Arc::clone(&owner.slots)
+            .acquire_owned()
+            .await
+            .expect("the store write limit is never closed");
+        let destination = match &commit {
+            Commit::Move(to, _) => Some(Arc::clone(to)),
+            _ => None,
+        };
+        let store = Arc::clone(&self.store);
+        let inner = Arc::downgrade(self);
+        let name = path.to_owned();
+        let write = Box::pin(async move {
+            let _slot = slot;
+            match data {
+                Some(bytes) => store.set_item_raw(&key, bytes).await,
+                None => store.remove_item(&key).await,
+            }
+            .map_err(backend_error)?;
+            // The driver retains interrupted writes, so hold it weakly
+            // across provider I/O. No suspension between success and commit.
+            if let Some(inner) = inner.upgrade() {
+                match commit {
+                    Commit::Create(mode) => {
+                        inner.update_attributes(&name, "open", |attributes| {
+                            attributes.mode = Some(mode & 0o7777);
+                        })?;
+                        inner.touch(&name, "open")?;
+                    }
+                    Commit::Save(mut pending) => {
+                        inner.touch(&name, "fsync")?;
+                        // The caller may have abandoned its last close.
+                        // Only remove the buffer if no newer write dirtied it.
+                        if let Some(entry) = pending.0.take() {
+                            inner.remove_closed(&entry)?;
+                        }
+                    }
+                    Commit::Replace | Commit::Unlink => {
+                        inner.mark_orphan(&name)?;
+                        inner.set_empty_directory(&name, false);
+                        inner.remove_attributes(&name);
+                    }
+                    Commit::Move(to, mut pending) => {
+                        inner.finish_move(&name, &to)?;
+                        pending.0 = None;
+                    }
+                }
+            }
+            Ok(())
+        });
+        InFlight {
+            owner,
+            path,
+            destination,
+            write: Some(write),
+        }
+        .finish()
+        .await
+        .map_err(|error| error.with_syscall(syscall).with_path(path))
+    }
+
+    async fn move_value(self: &Arc<Self>, from: &str, to: &str) -> Result<()> {
+        let source_key = key_of(from, "rename")?;
+        // The caller holds both names (or both directory roots) for
+        // the entire rename. Never reacquire a child bucket here.
+        let table = &self.open_files;
         let source = table.get(from);
         let destination = table.get(to);
         let _source_save = match &source {
@@ -1124,7 +1482,10 @@ where
             Some(entry) => Some(entry.saving.lock().await),
             None => None,
         };
-        let value = self
+        // An earlier save may have been cancelled while we waited for
+        // its turn, after the initial namespace check.
+        table.interrupted.settle(from).await;
+        let mut value = self
             .store
             .get_item_raw(&source_key)
             .await
@@ -1135,26 +1496,40 @@ where
                     .with_path(from)
                     .with_dest(to)
             })?;
-        self.store
-            .set_item_raw(&destination_key, value)
+        // A failed or cancelled last close can leave newer bytes with
+        // no handle left to save them. Carry those bytes in the copy.
+        // Restore the dirty bit on any failure, including source removal.
+        let mut pending = PendingSave(None);
+        if let Some(entry) = &source {
+            let mut file = entry.lock().map_err(|_| FsError::new(ErrorCode::Eio))?;
+            if file.refs == 0 && file.dirty && !file.orphan {
+                value.clone_from(&file.data);
+                file.dirty = false;
+                pending.0 = Some(Arc::clone(entry));
+            }
+        }
+        self.mutate(to, Some(value), Commit::Replace).await?;
+        self.mutate(from, None, Commit::Move(Arc::from(to), pending))
             .await
-            .map_err(|error| self.store_error(error, "rename", to))?;
-        // A rejected or cancelled copy must leave dirty handles flushable.
-        self.mark_orphan(to)?;
-        self.remove_attributes(to);
-        self.store
-            .remove_item(&source_key)
-            .await
-            .map_err(|error| self.store_error(error, "rename", from))?;
-        // Move each buffer before releasing its save turn, even for a child
-        // of a directory whose remaining keys have yet to move.
+    }
+
+    fn finish_move(&self, from: &str, to: &str) -> Result<()> {
+        // Both names remain protected until the buffer and attributes
+        // have followed the bytes, including on a partial directory move.
+        let table = &self.open_files;
         if let Some(entry) = table.remove(from) {
             let mut file = entry.lock().map_err(|_| FsError::new(ErrorCode::Eio))?;
             file.path = to.to_owned();
             file.attributes = None;
-            table.insert(to, &entry);
+            if file.refs == 0 && !file.dirty {
+                file.detached = true;
+            } else {
+                table.insert(to, &entry);
+            }
         }
-        Ok(())
+        // A later sibling may fail or be cancelled. Leave the attributes
+        // of each completed move with its bytes even on a partial rename.
+        self.move_paths(from, to)
     }
 
     fn touch(&self, path: &str, syscall: &str) -> Result<()> {
@@ -1178,9 +1553,8 @@ where
         syscall: &str,
     ) -> Result<Option<Arc<PathAttributes>>> {
         if file.orphan {
-            // The path may belong to another file by now. Whatever is
-            // there is stamped, as it always was.
-            self.touch(&file.path, syscall)?;
+            // The path is free for reuse. An orphan's writes must not
+            // change timestamps on a replacement or recreate its overlay.
             return Ok(None);
         }
         if let Some(attributes) = &file.attributes
@@ -1380,7 +1754,7 @@ where
         if self.close_complete.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.inner.save_and_remove_closed(&self.entry).await?;
+        self.inner.save(&self.entry).await?;
         self.close_complete.store(true, Ordering::Release);
         Ok(())
     }
@@ -1493,7 +1867,7 @@ where
         // the new buffer is visible, without recursively calling acquire.
         let table = &self.inner.open_files;
         let publication = if flags.create {
-            Some(table.publication[table.index(&path)].lock().await)
+            Some(table.publish(&[&path], Access::Entry).await)
         } else {
             None
         };
@@ -1505,10 +1879,9 @@ where
                     .with_syscall("open")
                     .with_path(&path));
             }
-            self.inner.update_attributes(&path, "open", |attributes| {
-                attributes.mode = Some(mode & 0o7777);
-            })?;
-            self.inner.write_value(&path, Vec::new(), "open").await?;
+            self.inner
+                .mutate(&path, Some(Vec::new()), Commit::Create(mode))
+                .await?;
             let entry = OpenEntry::new(&path, Vec::new());
             table.insert(&path, &entry);
             return Ok(Arc::new(KvFileHandle {
@@ -1542,14 +1915,15 @@ where
 
         let entry = self.inner.acquire(&path, flags.truncate, "open").await?;
         if flags.truncate {
-            {
+            let attributes = {
                 let mut file = entry
                     .lock()
                     .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("truncate"))?;
                 resize_bytes(&mut file.data, 0, "truncate")?;
                 file.dirty = true;
-            }
-            self.inner.touch(&path, "truncate")?;
+                self.inner.touch_open(&mut file, "truncate")?
+            };
+            stamp(attributes);
         }
         Ok(Arc::new(KvFileHandle {
             inner: Arc::clone(&self.inner),
@@ -1565,6 +1939,12 @@ where
     async fn mkdir(&self, path: &str, options: MkdirOptions) -> Result<Option<String>> {
         let path = normalize_path(path);
         self.inner.mutable("mkdir", &path)?;
+        let access = if options.recursive {
+            Access::RecursiveMkdir
+        } else {
+            Access::Entry
+        };
+        let _publication = self.inner.open_files.publish(&[&path], access).await;
         let mode = options.mode.unwrap_or(0o777) & 0o7777;
         let mut scope = Scope::default();
         if options.recursive {
@@ -1614,6 +1994,7 @@ where
     async fn rmdir(&self, path: &str) -> Result<()> {
         let path = normalize_path(path);
         self.inner.mutable("rmdir", &path)?;
+        let _publication = self.inner.open_files.publish(&[&path], Access::Entry).await;
         let mut scope = Scope::default();
         match self.inner.lookup(&path, "rmdir", &mut scope).await? {
             Kind::Missing => {
@@ -1649,7 +2030,7 @@ where
         // Use the same order as rename. A save already in flight must
         // finish before removal, and later saves must observe the orphan.
         let table = &self.inner.open_files;
-        let _publication = table.publication[table.index(&path)].lock().await;
+        let _publication = table.publish(&[&path], Access::Entry).await;
         let mut scope = Scope::default();
         match self.inner.lookup(&path, "unlink", &mut scope).await? {
             Kind::Missing => {
@@ -1669,17 +2050,18 @@ where
             Some(entry) => Some(entry.saving.lock().await),
             None => None,
         };
-        self.inner.remove_value(&path, "unlink").await?;
-        self.inner.mark_orphan(&path)?;
-        self.inner.set_empty_directory(&path, false);
-        self.inner.remove_attributes(&path);
-        Ok(())
+        self.inner.mutate(&path, None, Commit::Unlink).await
     }
 
     async fn rename(&self, old_path: &str, new_path: &str) -> Result<()> {
         let from = normalize_path(old_path);
         let to = normalize_path(new_path);
         self.inner.mutable("rename", &from)?;
+        let _publication = self
+            .inner
+            .open_files
+            .publish(&[&from, &to], Access::Entry)
+            .await;
         let mut scope = Scope::default();
         let source = self.inner.lookup(&from, "rename", &mut scope).await?;
         if source == Kind::Missing {
@@ -1745,12 +2127,10 @@ where
                 self.inner.remove_attributes(&to);
                 self.inner.set_empty_directory(&to, false);
             }
+            self.inner.move_paths(&from, &to)?;
+            self.inner.set_empty_directory(&to, true);
         } else {
             self.inner.move_value(&from, &to).await?;
-        }
-        self.inner.move_paths(&from, &to)?;
-        if directory {
-            self.inner.set_empty_directory(&to, true);
         }
         self.inner.touch(&to, "rename")
     }
@@ -1776,18 +2156,31 @@ where
             }
             // No suspension between joining and giving back our reference.
             file.refs -= 1;
-            (result, file.refs == 0)
+            let last = file.refs == 0;
+            let attributes = result.and_then(|()| {
+                if last {
+                    Ok(None)
+                } else {
+                    self.inner.touch_open(&mut file, "truncate")
+                }
+            });
+            (attributes, last)
         };
         if last {
-            return changed.and(self.inner.flush_and_remove_closed(&entry).await);
+            return changed.and(self.inner.flush(&entry).await);
         }
-        changed?;
-        self.inner.touch(&path, "truncate")
+        stamp(changed?);
+        Ok(())
     }
 
     async fn chmod(&self, path: &str, mode: u32) -> Result<()> {
         let path = normalize_path(path);
         self.inner.mutable("chmod", &path)?;
+        let _publication = self
+            .inner
+            .open_files
+            .publish(&[&path], Access::Metadata)
+            .await;
         self.inner
             .stat_of(&path, "chmod", &mut Scope::default())
             .await?;
@@ -1801,6 +2194,11 @@ where
     async fn chown(&self, path: &str, uid: u32, gid: u32) -> Result<()> {
         let path = normalize_path(path);
         self.inner.mutable("chown", &path)?;
+        let _publication = self
+            .inner
+            .open_files
+            .publish(&[&path], Access::Metadata)
+            .await;
         self.inner
             .stat_of(&path, "chown", &mut Scope::default())
             .await?;
@@ -1823,6 +2221,11 @@ where
     async fn utimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> Result<()> {
         let path = normalize_path(path);
         self.inner.mutable("utime", &path)?;
+        let _publication = self
+            .inner
+            .open_files
+            .publish(&[&path], Access::Metadata)
+            .await;
         self.inner
             .stat_of(&path, "utime", &mut Scope::default())
             .await?;
@@ -2093,6 +2496,9 @@ where
         syscall: &str,
     ) -> Result<Arc<OpenEntry>> {
         loop {
+            // Joining an existing buffer skips publication. It must still
+            // observe a cancelled delete that finished after its caller.
+            self.open_files.interrupted.settle(path).await;
             let (existing, removals) = self.open_files.find(path);
             if let Some(entry) = existing {
                 if self.join_open_file(&entry, syscall)? {
@@ -2129,9 +2535,7 @@ where
             // this path that was opened, written, saved and dropped during
             // the read would leave this one holding contents older than
             // the store's, and its save would undo that write.
-            let _publication = self.open_files.publication[self.open_files.index(path)]
-                .lock()
-                .await;
+            let _publication = self.open_files.publish(&[path], Access::Entry).await;
             match self.open_files.insert_if_absent(path, &candidate, removals) {
                 Inserted::Done => return Ok(candidate),
                 Inserted::Existing(entry) => {
@@ -2144,7 +2548,7 @@ where
         }
     }
 
-    async fn flush(&self, entry: &Arc<OpenEntry>) -> Result<()> {
+    async fn flush(self: &Arc<Self>, entry: &Arc<OpenEntry>) -> Result<()> {
         // Taken before looking at the buffer, even a clean one: a save in
         // flight has already marked it clean, and whoever sees it clean
         // must find the store already holding it.
@@ -2152,40 +2556,36 @@ where
         self.save(entry).await
     }
 
-    /// Saves the buffer, then drops it from the open-file table if its
-    /// last handle is closed. Both happen in one turn of the entry's
-    /// saves: the buffer is dropped for being clean, and it is marked
-    /// clean when a save starts, so a save by a later handle still on its
-    /// way to the store would otherwise let the next open read the store
-    /// too early and build its buffer without that save.
-    async fn flush_and_remove_closed(&self, entry: &Arc<OpenEntry>) -> Result<()> {
-        let _saving = entry.saving.lock().await;
-        self.save_and_remove_closed(entry).await
-    }
-
-    // Caller holds the saving turn across both operations.
-    async fn save_and_remove_closed(&self, entry: &Arc<OpenEntry>) -> Result<()> {
-        let result = self.save(entry).await;
-        let cleanup = self.remove_closed(entry);
-        result.and(cleanup)
-    }
-
     /// The body of a save. The caller holds the entry's saving turn.
-    async fn save(&self, entry: &Arc<OpenEntry>) -> Result<()> {
+    async fn save(self: &Arc<Self>, entry: &Arc<OpenEntry>) -> Result<()> {
+        // A cancelled unlink or rename may still change the orphan bit
+        // or the path. Settle it before taking either part of the snapshot.
+        let interrupted = &self.open_files.interrupted;
+        if interrupted.any.load(Ordering::Acquire) {
+            let path = entry
+                .lock()
+                .map_err(|_| FsError::new(ErrorCode::Eio))?
+                .path
+                .clone();
+            interrupted.settle(&path).await;
+        }
         let (path, snapshot) = {
             let mut file = entry
                 .lock()
                 .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("fsync"))?;
             if !file.dirty || file.orphan {
+                if file.refs == 0 {
+                    drop(file);
+                    return self.remove_closed(entry);
+                }
                 return Ok(());
             }
             file.dirty = false;
             (file.path.clone(), file.data.clone())
         };
-        let mut pending = PendingSave(Some(entry));
-        self.write_value(&path, snapshot, "fsync").await?;
-        pending.0 = None;
-        Ok(())
+        let pending = PendingSave(Some(Arc::clone(entry)));
+        self.mutate(&path, Some(snapshot), Commit::Save(pending))
+            .await
     }
 }
 
@@ -2290,6 +2690,120 @@ mod tests {
         {
             Poll::Ready(output) => output,
             Poll::Pending => panic!("the in-memory store never waits"),
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_store_call_holds_capacity_until_completion() {
+        let store = Store::default();
+        let fs = create_unstorage_driver(store.clone(), UnstorageOptions::default());
+        let handle = fs.open("/dirty", "w+", 0).await.unwrap();
+        handle.write(b"kept", Some(0)).await.unwrap();
+        let owner = &fs.inner.open_files.interrupted;
+        // Leave one slot for a callback that outlives its caller.
+        let _busy = owner
+            .slots
+            .try_acquire_many((MAX_STORE_WRITES - 1) as u32)
+            .unwrap();
+        let last = Arc::clone(&owner.slots).try_acquire_owned().unwrap();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = std::pin::pin!(
+                InFlight {
+                    owner,
+                    path: "/one",
+                    destination: Some(Arc::from("/two")),
+                    write: Some(Box::pin(async move {
+                        let _slot = last;
+                        wait.await.unwrap();
+                        Ok(())
+                    })),
+                }
+                .finish()
+            );
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(owner.slots.available_permits(), 0);
+        assert_eq!(owner.writes.lock_recovered().len(), 2);
+        {
+            let mut extra = std::pin::pin!(fs.open("/other", "wx", 0));
+            assert!(
+                extra
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        {
+            let mut sync = std::pin::pin!(handle.sync());
+            assert!(
+                sync.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        // Dropping a queued caller dispatches nothing and consumes no slot.
+        assert_eq!(store.bytes("dirty"), Some(Vec::new()));
+        assert_eq!(store.bytes("other"), None);
+        assert_eq!(owner.writes.lock_recovered().len(), 2);
+        release.send(()).unwrap();
+        handle.close().await.unwrap();
+        assert_eq!(store.bytes("dirty").unwrap(), b"kept");
+        fs.open("/other", "wx", 0)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        assert_eq!(owner.slots.available_permits(), 1);
+        assert!(owner.writes.lock_recovered().is_empty());
+        assert!(!owner.any.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancelled_callbacks_drain_without_a_runtime_or_after_its_shutdown() {
+        for shutdown in [false, true] {
+            let owner = Arc::new(Interrupted::new());
+            let runtime = shutdown.then(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+            });
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let (done, observed) = std::sync::mpsc::channel();
+            {
+                // An entered runtime accepts the worker but never polls it.
+                let _entered = runtime.as_ref().map(|runtime| runtime.enter());
+                let mut pending = std::pin::pin!(
+                    InFlight {
+                        owner: &owner,
+                        path: "/file",
+                        destination: None,
+                        write: Some(Box::pin(async move {
+                            wait.await.unwrap();
+                            done.send(()).unwrap();
+                            Ok(())
+                        })),
+                    }
+                    .finish()
+                );
+                assert!(
+                    pending
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            drop(runtime);
+            release.send(()).unwrap();
+            observed
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
         }
     }
 

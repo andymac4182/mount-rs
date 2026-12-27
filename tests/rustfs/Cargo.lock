@@ -1496,6 +1496,7 @@ dependencies = [
  "im",
  "libc",
  "mount-rs-core",
+ "tokio",
 ]
 
 [[package]]
