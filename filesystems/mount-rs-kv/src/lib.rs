@@ -1068,12 +1068,15 @@ where
 
     async fn read_value(&self, path: &str, syscall: &str) -> Result<Vec<u8>> {
         let key = key_of(path, syscall)?;
-        Ok(self
-            .store
+        self.store
             .get_item_raw(&key)
             .await
             .map_err(|error| self.store_error(error, syscall, path))?
-            .unwrap_or_default())
+            .ok_or_else(|| {
+                FsError::new(ErrorCode::Enoent)
+                    .with_syscall(syscall)
+                    .with_path(path)
+            })
     }
 
     async fn write_value(&self, path: &str, data: Vec<u8>, syscall: &str) -> Result<()> {
@@ -1537,8 +1540,7 @@ where
             }));
         }
 
-        let known = flags.truncate.then(Vec::new);
-        let entry = self.inner.acquire(&path, known, "open").await?;
+        let entry = self.inner.acquire(&path, flags.truncate, "open").await?;
         if flags.truncate {
             {
                 let mut file = entry
@@ -1644,6 +1646,10 @@ where
     async fn unlink(&self, path: &str) -> Result<()> {
         let path = normalize_path(path);
         self.inner.mutable("unlink", &path)?;
+        // Use the same order as rename. A save already in flight must
+        // finish before removal, and later saves must observe the orphan.
+        let table = &self.inner.open_files;
+        let _publication = table.publication[table.index(&path)].lock().await;
         let mut scope = Scope::default();
         match self.inner.lookup(&path, "unlink", &mut scope).await? {
             Kind::Missing => {
@@ -1658,6 +1664,11 @@ where
             }
             Kind::File => {}
         }
+        let entry = table.get(&path);
+        let _saving = match &entry {
+            Some(entry) => Some(entry.saving.lock().await),
+            None => None,
+        };
         self.inner.remove_value(&path, "unlink").await?;
         self.inner.mark_orphan(&path)?;
         self.inner.set_empty_directory(&path, false);
@@ -1754,10 +1765,7 @@ where
         // Take a reference just like open. A buffer can leave the table
         // after a lookup, or be written, saved and removed while the
         // store is answering a read. acquire retries both races.
-        let entry = self
-            .inner
-            .acquire(&path, (length == 0).then(Vec::new), "truncate")
-            .await?;
+        let entry = self.inner.acquire(&path, length == 0, "truncate").await?;
         let (changed, last) = {
             let mut file = entry
                 .lock()
@@ -2081,7 +2089,7 @@ where
     async fn acquire(
         &self,
         path: &str,
-        known: Option<Vec<u8>>,
+        truncate_to_zero: bool,
         syscall: &str,
     ) -> Result<Arc<OpenEntry>> {
         loop {
@@ -2095,9 +2103,24 @@ where
             }
             // Read again on every pass: the buffer that was just dropped
             // may have been saved since the last read.
-            let data = match &known {
-                Some(data) => data.clone(),
-                None => self.read_value(path, syscall).await?,
+            let data = if truncate_to_zero {
+                // Truncation skips the payload, never the existence check.
+                // A rename or unlink may have invalidated the initial lookup
+                // even before our first observation of the bucket generation.
+                let key = key_of(path, syscall)?;
+                if !self
+                    .store
+                    .has_item(&key)
+                    .await
+                    .map_err(|error| self.store_error(error, syscall, path))?
+                {
+                    return Err(FsError::new(ErrorCode::Enoent)
+                        .with_syscall(syscall)
+                        .with_path(path));
+                }
+                Vec::new()
+            } else {
+                self.read_value(path, syscall).await?
             };
             let candidate = OpenEntry::new(path, data);
             // The candidate already counts its one handle and nobody can

@@ -776,6 +776,65 @@ async fn assert_pending_once<F: Future>(mut future: std::pin::Pin<&mut F>) {
 }
 
 #[tokio::test]
+async fn rename_invalidates_source_open_and_truncate_without_recreating_the_key() {
+    let (store, fs) = setup();
+    store.put("source", b"original");
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut rename = std::pin::pin!(fs.rename("/source", "/target"));
+    assert_pending_once(rename.as_mut()).await;
+    store.held_set.entered.notified().await;
+
+    // Each operation saw the old source but still needs to publish a buffer.
+    let mut opening = std::pin::pin!(fs.open("/source", "r+", 0));
+    let mut zero = std::pin::pin!(fs.truncate("/source", 0));
+    let mut shorten = std::pin::pin!(fs.truncate("/source", 2));
+    assert_pending_once(opening.as_mut()).await;
+    assert_pending_once(zero.as_mut()).await;
+    assert_pending_once(shorten.as_mut()).await;
+    store.held_set.resume.notify_one();
+    rename.await.unwrap();
+    let (opened, zeroed, shortened) = tokio::join!(opening, zero, shorten);
+    let Err(error) = opened else {
+        panic!("open published a buffer for the removed source");
+    };
+    assert_eq!(error.code, ErrorCode::Enoent);
+    assert_eq!(zeroed.unwrap_err().code, ErrorCode::Enoent);
+    assert_eq!(shortened.unwrap_err().code, ErrorCode::Enoent);
+    assert_eq!(
+        fs.stat("/source").await.unwrap_err().code,
+        ErrorCode::Enoent
+    );
+    assert_eq!(store.bytes("source"), None);
+    assert_eq!(store.bytes("target").unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn unlink_drains_an_inflight_save_before_removing_the_key() {
+    let (store, fs) = setup();
+    store.put("file", b"old");
+    let handle = fs.open("/file", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut sync = std::pin::pin!(handle.sync());
+    assert_pending_once(sync.as_mut()).await;
+    store.held_set.entered.notified().await;
+    let mut unlink = std::pin::pin!(fs.unlink("/file"));
+    assert_pending_once(unlink.as_mut()).await;
+    store.held_set.resume.notify_one();
+    sync.await.unwrap();
+    unlink.await.unwrap();
+    handle.write(b"orphan", Some(0)).await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(store.bytes("file"), None);
+}
+
+#[tokio::test]
 async fn exclusive_create_waits_for_rename_before_testing_absence() {
     let (store, fs) = setup();
     store.put("source", b"replacement");
