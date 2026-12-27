@@ -217,6 +217,23 @@ struct OpenEntry {
     saving: TurnGate,
 }
 
+impl OpenEntry {
+    fn new(path: &str, data: Vec<u8>) -> Arc<Self> {
+        Arc::new(Self {
+            file: ParkCell::new(OpenFile {
+                path: path.to_owned(),
+                data,
+                refs: 1,
+                dirty: false,
+                orphan: false,
+                detached: false,
+                attributes: None,
+            }),
+            saving: TurnGate::new(),
+        })
+    }
+}
+
 impl std::ops::Deref for OpenEntry {
     type Target = ParkCell<OpenFile>;
     fn deref(&self) -> &Self::Target {
@@ -284,23 +301,29 @@ enum Inserted {
 
 /// The open files by path: a fixed array of buckets, each an immutable
 /// list replaced whole by a compare-and-swap. An open or a close copies
-/// one bucket, which holds one file in every thousand open, and waits for
-/// nobody.
+/// one bucket. Rename also fences publication of new buffers in its two
+/// buckets, including when neither path has an open entry yet.
 struct OpenTable {
     hasher: RandomState,
     buckets: Box<[ArcSwapOption<OpenBucket>]>,
+    publication: Box<[TurnGate]>,
 }
 
 impl OpenTable {
     fn new() -> Self {
         Self {
             hasher: RandomState::new(),
+            publication: (0..OPEN_BUCKETS).map(|_| TurnGate::new()).collect(),
             buckets: (0..OPEN_BUCKETS).map(|_| ArcSwapOption::empty()).collect(),
         }
     }
 
+    fn index(&self, path: &str) -> usize {
+        (self.hasher.hash_one(path) % OPEN_BUCKETS as u64) as usize
+    }
+
     fn bucket(&self, path: &str) -> &ArcSwapOption<OpenBucket> {
-        &self.buckets[(self.hasher.hash_one(path) % OPEN_BUCKETS as u64) as usize]
+        &self.buckets[self.index(path)]
     }
 
     /// The file open under `path`, and the bucket's removal count as of
@@ -412,11 +435,14 @@ impl OpenTable {
     /// Takes out whatever is open under `path`.
     fn remove(&self, path: &str) -> Option<Arc<OpenEntry>> {
         self.change(path, |bucket| {
-            let Some((_, removed)) = bucket.slots.iter().find(|(held, _)| &**held == path) else {
-                return Err(None);
-            };
+            // Invalidate pending reads even if no buffer was installed.
+            let removed = bucket
+                .slots
+                .iter()
+                .find(|(held, _)| &**held == path)
+                .map(|(_, entry)| Arc::clone(entry));
             let next = Self::without(bucket, |(held, _)| &**held == path);
-            Ok((next, Some(Arc::clone(removed))))
+            Ok((next, removed))
         })
     }
 
@@ -429,29 +455,6 @@ impl OpenTable {
             }
             Ok((Self::without(bucket, held), true))
         })
-    }
-
-    /// The files open at `from` or below it, as seen bucket by bucket.
-    fn inside(&self, from: &str) -> Vec<OpenSlot> {
-        let below = below(from);
-        let mut inside = Vec::new();
-        for bucket in self.buckets.iter() {
-            let bucket = bucket.load();
-            let Some(bucket) = bucket.as_ref() else {
-                continue;
-            };
-            inside.extend(
-                bucket
-                    .slots
-                    .iter()
-                    .filter(|(path, _)| match &below {
-                        None => true,
-                        Some((prefix, _)) => &**path == from || path.starts_with(prefix.as_str()),
-                    })
-                    .cloned(),
-            );
-        }
-        inside
     }
 }
 
@@ -581,6 +584,7 @@ struct KvFileHandle<S> {
     flags: OpenFlags,
     fd: u64,
     closed: AtomicBool,
+    close_complete: AtomicBool,
     // Only read and written while `entry` is held, which orders this handle's
     // reads and writes, so a load and a later store are one step.
     position: AtomicU64,
@@ -901,26 +905,6 @@ where
     }
 
     fn move_paths(&self, from: &str, to: &str) -> Result<()> {
-        // The open files move first, one at a time, each under its own
-        // lock: an open or a last close of that file waits, and afterwards
-        // finds the table and the file's own path agreeing on the new name.
-        // Until the attributes follow, a stat of the new name numbers the
-        // path afresh and the move below replaces that entry, which is what
-        // a stat between the store's move and this one has always done.
-        for (path, entry) in self.open_files.inside(from) {
-            let mut file = entry.lock().map_err(|_| FsError::new(ErrorCode::Eio))?;
-            // Closed or unlinked since the scan: it is no longer this
-            // path's open file.
-            if !self.open_files.remove_entry(&path, &entry) {
-                continue;
-            }
-            let destination = remap_path(from, to, &path);
-            self.open_files.insert(&destination, &entry);
-            file.path = destination;
-            // What a write remembered was found under the old name.
-            file.attributes = None;
-        }
-
         // One published value moves the path in both tables. The attribute
         // entries themselves move, so an update in flight on a moved path
         // lands on the entry under its new name.
@@ -1112,6 +1096,31 @@ where
     async fn move_value(&self, from: &str, to: &str) -> Result<()> {
         let source_key = key_of(from, "rename")?;
         let destination_key = key_of(to, "rename")?;
+        // Lock buckets in a stable order (once for collisions). This excludes
+        // competing moves and new buffer publication, but permits an open
+        // to read optimistically and validate its generation afterwards.
+        let table = &self.open_files;
+        let a = table.index(from);
+        let b = table.index(to);
+        let _first = table.publication[a.min(b)].lock().await;
+        let _second = if a != b {
+            Some(table.publication[a.max(b)].lock().await)
+        } else {
+            None
+        };
+        // Only rename needs two save turns, and the buckets above already
+        // exclude another rename sharing either entry. A last close that
+        // won its turn has finished saving before we read the source.
+        let source = table.get(from);
+        let destination = table.get(to);
+        let _source_save = match &source {
+            Some(entry) => Some(entry.saving.lock().await),
+            None => None,
+        };
+        let _destination_save = match &destination {
+            Some(entry) => Some(entry.saving.lock().await),
+            None => None,
+        };
         let value = self
             .store
             .get_item_raw(&source_key)
@@ -1127,14 +1136,22 @@ where
             .set_item_raw(&destination_key, value)
             .await
             .map_err(|error| self.store_error(error, "rename", to))?;
-        // Only detach the old destination once the replacement is stored.
         // A rejected or cancelled copy must leave dirty handles flushable.
         self.mark_orphan(to)?;
         self.remove_attributes(to);
         self.store
             .remove_item(&source_key)
             .await
-            .map_err(|error| self.store_error(error, "rename", from))
+            .map_err(|error| self.store_error(error, "rename", from))?;
+        // Move each buffer before releasing its save turn, even for a child
+        // of a directory whose remaining keys have yet to move.
+        if let Some(entry) = table.remove(from) {
+            let mut file = entry.lock().map_err(|_| FsError::new(ErrorCode::Eio))?;
+            file.path = to.to_owned();
+            file.attributes = None;
+            table.insert(to, &entry);
+        }
+        Ok(())
     }
 
     fn touch(&self, path: &str, syscall: &str) -> Result<()> {
@@ -1217,7 +1234,7 @@ where
     }
 
     /// Checked again once the entry's lock is held. A close marks the
-    /// handle closed before it takes that lock to give up its reference,
+    /// handle closed under that lock as it gives up its reference,
     /// so a call that holds the lock and still finds the handle open is
     /// ahead of the close, which then saves what it wrote. Without this a
     /// call could pass `begin`, lose the processor while the close ran to
@@ -1342,9 +1359,26 @@ where
     }
 
     async fn close(&self) -> Result<()> {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.inner.release(&self.entry).await?;
+        if self.close_complete.load(Ordering::Acquire) {
+            return Ok(());
         }
+        // Release exactly once before suspending. A cancelled wait or
+        // store write still owes the save and cleanup on the next close.
+        {
+            let mut file = self
+                .entry
+                .lock()
+                .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("close"))?;
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                file.refs = file.refs.saturating_sub(1);
+            }
+        }
+        let _saving = self.entry.saving.lock().await;
+        if self.close_complete.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.inner.save_and_remove_closed(&self.entry).await?;
+        self.close_complete.store(true, Ordering::Release);
         Ok(())
     }
 }
@@ -1451,6 +1485,15 @@ where
         if flags.write || flags.create || flags.truncate {
             self.inner.mutable("open", &path)?;
         }
+        // A create must decide existence under the same gate that protects
+        // rename, before writing even an empty value. Keep the gate until
+        // the new buffer is visible, without recursively calling acquire.
+        let table = &self.inner.open_files;
+        let publication = if flags.create {
+            Some(table.publication[table.index(&path)].lock().await)
+        } else {
+            None
+        };
         let mut scope = Scope::default();
         let kind = self.inner.lookup(&path, "open", &mut scope).await?;
         if kind == Kind::Missing {
@@ -1463,16 +1506,19 @@ where
                 attributes.mode = Some(mode & 0o7777);
             })?;
             self.inner.write_value(&path, Vec::new(), "open").await?;
-            let entry = self.inner.acquire(&path, Some(Vec::new()), "open").await?;
+            let entry = OpenEntry::new(&path, Vec::new());
+            table.insert(&path, &entry);
             return Ok(Arc::new(KvFileHandle {
                 inner: Arc::clone(&self.inner),
                 entry,
                 flags,
                 fd: self.inner.allocate_fd()?,
                 closed: AtomicBool::new(false),
+                close_complete: AtomicBool::new(false),
                 position: AtomicU64::new(0),
             }));
         }
+        drop(publication);
         if flags.exclusive {
             return Err(FsError::new(ErrorCode::Eexist)
                 .with_syscall("open")
@@ -1509,6 +1555,7 @@ where
             flags,
             fd: self.inner.allocate_fd()?,
             closed: AtomicBool::new(false),
+            close_complete: AtomicBool::new(false),
             position: AtomicU64::new(0),
         }))
     }
@@ -2052,24 +2099,16 @@ where
                 Some(data) => data.clone(),
                 None => self.read_value(path, syscall).await?,
             };
-            let candidate = Arc::new(OpenEntry {
-                file: ParkCell::new(OpenFile {
-                    path: path.to_owned(),
-                    data,
-                    refs: 1,
-                    dirty: false,
-                    orphan: false,
-                    detached: false,
-                    attributes: None,
-                }),
-                saving: TurnGate::new(),
-            });
+            let candidate = OpenEntry::new(path, data);
             // The candidate already counts its one handle and nobody can
             // reach it until the table holds it. It goes in only if no
             // buffer has left the bucket since the look above: one for
             // this path that was opened, written, saved and dropped during
             // the read would leave this one holding contents older than
             // the store's, and its save would undo that write.
+            let _publication = self.open_files.publication[self.open_files.index(path)]
+                .lock()
+                .await;
             match self.open_files.insert_if_absent(path, &candidate, removals) {
                 Inserted::Done => return Ok(candidate),
                 Inserted::Existing(entry) => {
@@ -2098,6 +2137,11 @@ where
     /// too early and build its buffer without that save.
     async fn flush_and_remove_closed(&self, entry: &Arc<OpenEntry>) -> Result<()> {
         let _saving = entry.saving.lock().await;
+        self.save_and_remove_closed(entry).await
+    }
+
+    // Caller holds the saving turn across both operations.
+    async fn save_and_remove_closed(&self, entry: &Arc<OpenEntry>) -> Result<()> {
         let result = self.save(entry).await;
         let cleanup = self.remove_closed(entry);
         result.and(cleanup)
@@ -2119,16 +2163,6 @@ where
         self.write_value(&path, snapshot, "fsync").await?;
         pending.0 = None;
         Ok(())
-    }
-
-    async fn release(&self, entry: &Arc<OpenEntry>) -> Result<()> {
-        {
-            let mut file = entry
-                .lock()
-                .map_err(|_| FsError::new(ErrorCode::Eio).with_syscall("close"))?;
-            file.refs = file.refs.saturating_sub(1);
-        }
-        self.flush_and_remove_closed(entry).await
     }
 }
 

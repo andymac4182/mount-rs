@@ -767,6 +767,168 @@ async fn missing_rename_payload_does_not_replace_destination_with_empty_bytes() 
     handle.close().await.unwrap();
 }
 
+async fn assert_pending_once<F: Future>(mut future: std::pin::Pin<&mut F>) {
+    std::future::poll_fn(|cx| {
+        assert!(future.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn exclusive_create_waits_for_rename_before_testing_absence() {
+    let (store, fs) = setup();
+    store.put("source", b"replacement");
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut rename = std::pin::pin!(fs.rename("/source", "/target"));
+    assert_pending_once(rename.as_mut()).await;
+    store.held_set.entered.notified().await;
+
+    let mut create = std::pin::pin!(fs.open("/target", "wx", 0));
+    assert_pending_once(create.as_mut()).await;
+    assert_eq!(store.bytes("target"), None);
+    store.held_set.resume.notify_one();
+    rename.await.unwrap();
+    let Err(error) = create.await else {
+        panic!("exclusive create replaced the renamed file");
+    };
+    assert_eq!(error.code, ErrorCode::Eexist);
+    assert_eq!(read(&fs, "/target").await, b"replacement");
+    assert_eq!(store.bytes("source"), None);
+}
+
+#[tokio::test]
+async fn cancelled_source_close_retries_after_rename_and_during_save() {
+    let (store, fs) = setup();
+    store.put("source", b"old");
+    let source = fs.open("/source", "r+", 0).await.unwrap();
+    source.write(b"new", Some(0)).await.unwrap();
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut rename = std::pin::pin!(fs.rename("/source", "/target"));
+    assert_pending_once(rename.as_mut()).await;
+    store.held_set.entered.notified().await;
+    {
+        let mut close = std::pin::pin!(source.close());
+        assert_pending_once(close.as_mut()).await;
+    }
+    store.held_set.resume.notify_one();
+    rename.await.unwrap();
+    assert_eq!(store.bytes("target").unwrap(), b"old");
+
+    // Cancel the retry after it has taken the save turn and submitted I/O.
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut close = std::pin::pin!(source.close());
+        assert_pending_once(close.as_mut()).await;
+        store.held_set.entered.notified().await;
+    }
+    source.close().await.unwrap();
+    assert_eq!(store.bytes("target").unwrap(), b"new");
+    assert_eq!(store.bytes("source"), None);
+}
+
+#[tokio::test]
+async fn rename_invalidates_a_destination_open_started_during_replacement() {
+    let (store, fs) = setup();
+    store.put("source", b"replacement");
+    store.put("target", b"old");
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut rename = std::pin::pin!(fs.rename("/source", "/target"));
+    assert_pending_once(rename.as_mut()).await;
+    store.held_set.entered.notified().await;
+
+    // With no destination handle, this reads the old bytes but cannot
+    // install them in a writable buffer while the copy is suspended.
+    let mut opening = std::pin::pin!(fs.open("/target", "r+", 0));
+    assert_pending_once(opening.as_mut()).await;
+    store.held_set.resume.notify_one();
+    rename.await.unwrap();
+    let handle = opening.await.unwrap();
+    assert_eq!(read_handle(&handle, 32).await, b"replacement");
+    handle.write(b"R", Some(0)).await.unwrap();
+    handle.sync().await.unwrap();
+    handle.close().await.unwrap();
+    assert_eq!(store.bytes("target").unwrap(), b"Replacement");
+    assert_eq!(store.bytes("source"), None);
+}
+
+#[tokio::test]
+async fn rename_orders_source_close_behind_a_pending_destination_save() {
+    let (store, fs) = setup();
+    store.put("source", b"old");
+    store.put("target", b"target");
+    let source = fs.open("/source", "r+", 0).await.unwrap();
+    let target = fs.open("/target", "r+", 0).await.unwrap();
+    source.write(b"new", Some(0)).await.unwrap();
+    target.write(b"dirty!", Some(0)).await.unwrap();
+    store
+        .held_set
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut sync = std::pin::pin!(target.sync());
+    assert_pending_once(sync.as_mut()).await;
+    store.held_set.entered.notified().await;
+
+    let mut rename = std::pin::pin!(fs.rename("/source", "/target"));
+    assert_pending_once(rename.as_mut()).await;
+    let mut close = std::pin::pin!(source.close());
+    assert_pending_once(close.as_mut()).await;
+    store.held_set.resume.notify_one();
+    sync.await.unwrap();
+    rename.await.unwrap();
+    close.await.unwrap();
+    target.close().await.unwrap();
+    assert_eq!(store.bytes("source"), None);
+    assert_eq!(store.bytes("target").unwrap(), b"new");
+}
+
+#[tokio::test]
+async fn rename_serializes_replacement_with_destination_sync_in_both_orders() {
+    for sync_first in [true, false] {
+        let (store, fs) = setup();
+        store.put("source", b"replacement");
+        store.put("target", b"old");
+        let handle = fs.open("/target", "r+", 0).await.unwrap();
+        handle.write(b"dirty", Some(0)).await.unwrap();
+        store
+            .held_set
+            .armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut sync = std::pin::pin!(handle.sync());
+        let mut rename = std::pin::pin!(fs.rename("/source", "/target"));
+        // Poll the first operation up to the suspended store write, then
+        // drive the other once. Neither may complete before the release.
+        if sync_first {
+            assert_pending_once(sync.as_mut()).await;
+            store.held_set.entered.notified().await;
+            assert_pending_once(rename.as_mut()).await;
+        } else {
+            assert_pending_once(rename.as_mut()).await;
+            store.held_set.entered.notified().await;
+            assert_pending_once(sync.as_mut()).await;
+        }
+        assert_eq!(store.bytes("target").unwrap(), b"old");
+        store.held_set.resume.notify_one();
+        tokio::try_join!(sync, rename).unwrap();
+        handle.close().await.unwrap();
+        assert_eq!(store.bytes("source"), None);
+        assert_eq!(store.bytes("target").unwrap(), b"replacement");
+    }
+}
+
 #[tokio::test]
 async fn interrupted_rename_preserves_dirty_destination_until_copy_succeeds() {
     for cancel in [false, true] {
