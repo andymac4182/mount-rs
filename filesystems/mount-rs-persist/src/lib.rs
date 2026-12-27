@@ -262,6 +262,40 @@ impl<S: StateStore + 'static> FileHandle for PersistedHandle<S> {
         self.inner.fd()
     }
 
+    fn try_live_stat(&self, path: &str) -> Option<Stats> {
+        self.inner.try_live_stat(path)
+    }
+
+    fn try_visit_read_at(
+        &self,
+        path: &str,
+        position: u64,
+        limit: usize,
+        receive: &mut dyn FnMut(&[u8], &Stats),
+    ) {
+        self.inner.try_visit_read_at(path, position, limit, receive)
+    }
+
+    fn try_read_into_at_with_stat(
+        &self,
+        path: &str,
+        position: u64,
+        output: &mut [u8],
+    ) -> Option<(usize, Stats)> {
+        self.inner
+            .try_read_into_at_with_stat(path, position, output)
+    }
+
+    fn try_read_range_at_with_stat(
+        &self,
+        path: &str,
+        position: u64,
+        limit: usize,
+    ) -> Option<(mount_rs_core::ReadRange, Stats)> {
+        self.inner
+            .try_read_range_at_with_stat(path, position, limit)
+    }
+
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize> {
         self.inner.read(buffer, position).await
     }
@@ -310,6 +344,12 @@ impl<S: StateStore + 'static> FileHandle for PersistedHandle<S> {
 
 #[async_trait]
 impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
+    fn supports_live_handle_attributes(&self) -> bool {
+        // Reads and lstat share this core for the lifetime of the filesystem.
+        // Only the core can attest that a name still refers to the open inode.
+        self.core.supports_live_handle_attributes()
+    }
+
     fn supports_detached_handle_attributes(&self) -> bool {
         self.core.supports_detached_handle_attributes()
     }
@@ -430,6 +470,11 @@ impl<S: StateStore + 'static> FsDriver for PersistedFs<S> {
 
     async fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         self.core.write_file(path, data).await?;
+        self.persist().await
+    }
+
+    async fn write_file_owned(&self, path: &str, data: Vec<u8>) -> Result<()> {
+        self.core.write_file_owned(path, data).await?;
         self.persist().await
     }
 
@@ -1042,6 +1087,58 @@ mod tests {
     }
 
     #[test]
+    fn owned_write_keeps_exact_upload_and_saves_once() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            let before = store.save_calls();
+            let bytes = vec![42; 4096];
+            let address = bytes.as_ptr();
+            fs.write_file_owned("/file", bytes).await.unwrap();
+            assert_eq!(store.save_calls(), before + 1);
+
+            // Inspect the core allocation independently of the adapter's read path.
+            let file = fs.core().open("/file", "r", 0).await.unwrap();
+            fs.core().lstat("/file").await.unwrap();
+            let (range, _) = file.try_read_range_at_with_stat("/file", 0, 4096).unwrap();
+            assert_eq!(range.as_ptr(), address);
+            assert_eq!(range.as_ref(), &[42; 4096]);
+            file.close().await.unwrap();
+            let saved = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            assert_eq!(read_file(&saved, "/file"), &[42; 4096]);
+        });
+    }
+
+    #[test]
+    fn owned_write_preserves_core_and_save_failures() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            fs.write_file("/file", b"old").await.unwrap();
+            let before = store.save_calls();
+            let snapshot = store.snapshot();
+            assert!(fs.write_file_owned("/missing/file", vec![1]).await.is_err());
+            assert_eq!(store.save_calls(), before);
+
+            store.fail_next_save();
+            let error = fs
+                .write_file_owned("/file", b"new".to_vec())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ErrorCode::Eio);
+            assert_eq!(store.save_calls(), before + 1);
+            assert_eq!(store.snapshot(), snapshot);
+            assert!(fs.health().is_err());
+
+            fs.syncfs().await.unwrap();
+            assert!(fs.health().is_ok());
+            assert_eq!(store.save_calls(), before + 2);
+            let saved = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            assert_eq!(read_file(&saved, "/file"), b"new");
+        });
+    }
+
+    #[test]
     fn failed_save_is_reported_and_can_be_retried() {
         let store = TestStore::new();
         let fs = block_on(PersistedFs::open(store.clone())).unwrap();
@@ -1534,6 +1631,135 @@ mod tests {
         fs.health().unwrap();
         let saved = MemoryFs::from_snapshot(&fs.store.snapshot()).unwrap();
         assert_eq!(read_file(&saved, "/included"), b"second");
+    }
+
+    fn assert_live_miss(file: &dyn FileHandle, path: &str) {
+        assert!(file.try_live_stat(path).is_none());
+        file.try_visit_read_at(path, 0, 8, &mut |_, _| panic!("unexpected read of {path}"));
+        let mut output = [0xa5; 8];
+        assert!(
+            file.try_read_into_at_with_stat(path, 0, &mut output)
+                .is_none()
+        );
+        assert_eq!(output, [0xa5; 8]);
+        assert!(file.try_read_range_at_with_stat(path, 0, 8).is_none());
+    }
+
+    #[test]
+    fn live_reads_respect_snapshot_retirement_pin_and_close() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            assert!(fs.supports_live_handle_attributes());
+            fs.write_file("/live", b"abcdef").await.unwrap();
+            fs.utimes("/live", 1, 2).await.unwrap();
+            let file = fs.open("/live", "r", 0).await.unwrap();
+            let id =
+                mount_rs_core::PathIdentity::from_stats(&fs.lstat("/live").await.unwrap()).unwrap();
+            let before = store.save_calls();
+            let lookup = fs.open_lookup_read("/live", id).await.unwrap().unwrap();
+            let stats = fs.lstat("/live").await.unwrap();
+            assert_eq!(file.try_live_stat("/live"), Some(stats.clone()));
+            assert_eq!(lookup.try_live_stat("/live"), Some(stats));
+
+            let mut observed = None;
+            lookup.try_visit_read_at("/live", 1, 3, &mut |part, stats| {
+                assert_eq!(part, b"bcd");
+                assert!(observed.replace(stats.clone()).is_none());
+            });
+            assert_eq!(observed.unwrap(), fs.lstat("/live").await.unwrap());
+            let mut output = [0; 4];
+            let (count, stats) = lookup
+                .try_read_into_at_with_stat("/live", 4, &mut output)
+                .unwrap();
+            assert_eq!(count, 2);
+            assert_eq!(&output, b"ef\0\0");
+            assert_eq!(stats, fs.lstat("/live").await.unwrap());
+            let (range, stats) = file.try_read_range_at_with_stat("/live", 1, 4).unwrap();
+            assert_eq!(range.as_ref(), b"bcde");
+            assert_eq!(stats, fs.lstat("/live").await.unwrap());
+            assert_ne!(stats.atime_ms, 1);
+            assert_eq!(store.save_calls(), before);
+
+            // Snapshotting clears the published view and reconciles the read clock.
+            fs.syncfs().await.unwrap();
+            assert_live_miss(lookup.as_ref(), "/live");
+            let saved = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            assert_eq!(saved.lstat("/live").await.unwrap().atime_ms, stats.atime_ms);
+            assert_eq!(lookup.read(&mut output, None).await.unwrap(), 4);
+            assert_eq!(&output, b"abcd");
+            lookup.close().await.unwrap();
+            let current = fs.lstat("/live").await.unwrap();
+            assert_eq!(file.try_live_stat("/live"), Some(current));
+            assert_live_miss(lookup.as_ref(), "/live");
+            file.pin_read_version().await.unwrap().unwrap();
+            fs.lstat("/live").await.unwrap();
+            assert_live_miss(file.as_ref(), "/live");
+            assert_eq!(store.save_calls(), before + 1);
+            file.close().await.unwrap();
+            assert_eq!(store.save_calls(), before + 2);
+        });
+    }
+
+    #[test]
+    fn live_lookup_checks_the_supplied_name_across_links_and_replacement() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            fs.write_file("/live", b"old").await.unwrap();
+            fs.write_file("/other", b"new").await.unwrap();
+            let id =
+                mount_rs_core::PathIdentity::from_stats(&fs.lstat("/live").await.unwrap()).unwrap();
+            let file = fs.open_lookup_read("/live", id).await.unwrap().unwrap();
+            fs.lstat("/live").await.unwrap();
+            let (range, _) = file.try_read_range_at_with_stat("/live", 0, 3).unwrap();
+            let before = store.save_calls();
+            fs.link("/live", "/alias").await.unwrap();
+            fs.symlink("/live", "/link").await.unwrap();
+            fs.stat("/link").await.unwrap();
+            assert_live_miss(file.as_ref(), "/link");
+            fs.rename("/other", "/live").await.unwrap();
+            let alias = fs.lstat("/alias").await.unwrap();
+            assert_eq!(file.try_live_stat("/alias"), Some(alias));
+            assert_ne!(fs.lstat("/live").await.unwrap().ino, id.ino);
+            assert_live_miss(file.as_ref(), "/live");
+            fs.unlink("/alias").await.unwrap();
+            fs.write_file("/alias", b"again").await.unwrap();
+            fs.lstat("/alias").await.unwrap();
+            assert_live_miss(file.as_ref(), "/alias");
+            file.close().await.unwrap();
+            assert_eq!(range.as_ref(), b"old");
+            assert_eq!(store.save_calls(), before + 5);
+        });
+    }
+
+    #[test]
+    fn live_reads_do_not_acknowledge_a_failed_save() {
+        block_on(async {
+            let store = TestStore::new();
+            let fs = PersistedFs::open(store.clone()).await.unwrap();
+            fs.write_file("/live", b"old").await.unwrap();
+            let file = fs.open("/live", "r", 0).await.unwrap();
+            fs.lstat("/live").await.unwrap();
+            assert!(file.try_live_stat("/live").is_some());
+            let before = store.save_calls();
+            let saved = store.snapshot();
+            store.fail_next_save();
+            assert!(fs.write_file("/live", b"changed").await.is_err());
+            assert_live_miss(file.as_ref(), "/live");
+            fs.lstat("/live").await.unwrap();
+            let (range, stats) = file.try_read_range_at_with_stat("/live", 0, 8).unwrap();
+            assert_eq!(range.as_ref(), b"changed");
+            assert_eq!(stats, fs.lstat("/live").await.unwrap());
+            assert_eq!(store.snapshot(), saved);
+            assert_eq!(store.save_calls(), before + 1);
+            assert_eq!(fs.health().unwrap_err().code, ErrorCode::Eio);
+            file.close().await.unwrap();
+            assert!(fs.health().is_ok());
+            assert_eq!(store.save_calls(), before + 2);
+            let recovered = MemoryFs::from_snapshot(&store.snapshot()).unwrap();
+            assert_eq!(read_file(&recovered, "/live"), b"changed");
+        });
     }
 
     #[test]
