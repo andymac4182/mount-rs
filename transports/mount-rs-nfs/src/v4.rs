@@ -720,6 +720,7 @@ struct V4State {
     clients: HashMap<u64, ClientState>,
     sessions: HashMap<[u8; NFS4_SESSIONID_SIZE], SessionState>,
     opens: HashMap<[u8; NFS4_OTHER_SIZE], OpenState>,
+    unfinished: RetiredOpens,
     locks: HashMap<[u8; NFS4_OTHER_SIZE], LockState>,
     exclusive_creates: HashMap<String, ExclusiveV4>,
 }
@@ -750,7 +751,7 @@ impl V4State {
             .collect::<Vec<_>>();
         for other in open_ids {
             if let Some(open) = self.opens.remove(&other) {
-                released.push((open.handle_id, open.into_handles()));
+                released.push(open.retire());
             }
         }
         true
@@ -784,7 +785,96 @@ impl V4State {
 }
 
 /// Pinned handle id and backend handles of each open a retired client held.
-type RetiredOpens = Vec<(u64, Vec<Arc<dyn FileHandle>>)>;
+type RetiredOpens = Vec<RetiredOpen>;
+
+/// The open table owns one reference. Only a descriptor user selected
+/// under the state cell may take another. Closing removes the table entry
+/// first, so the last reference marks the end of all admitted uses.
+struct OpenFile {
+    path: String,
+    drained: OnceLock<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Some(signal) = self.drained.take() {
+            let _ = signal.send(());
+        }
+    }
+}
+
+struct DescriptorUse {
+    handle: Arc<dyn FileHandle>,
+    file: Arc<OpenFile>,
+}
+
+type Handles = [Option<Arc<dyn FileHandle>>; 2];
+type CloseResult = Result<(), (FsError, Handles)>;
+type CloseAttempt = std::pin::Pin<Box<dyn Future<Output = CloseResult> + Send>>;
+
+/// One pin per open, even when OPEN upgrades added a second descriptor.
+/// Keep an in-progress provider future across caller cancellation. An
+/// explicit failure instead retries just the descriptors that failed.
+struct RetiredOpen {
+    handle_id: u64,
+    attempt: Option<CloseAttempt>,
+}
+
+impl fmt::Debug for RetiredOpen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetiredOpen")
+            .field("handle_id", &self.handle_id)
+            .finish_non_exhaustive()
+    }
+}
+
+fn close_attempt(
+    mut handles: Handles,
+    drained: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> CloseAttempt {
+    Box::pin(async move {
+        if let Some(drained) = drained {
+            let _ = drained.await;
+        }
+        let mut failure = None;
+        for slot in &mut handles {
+            if let Some(handle) = slot {
+                match handle.close().await {
+                    Ok(()) => *slot = None,
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err((error, handles)),
+            None => Ok(()),
+        }
+    })
+}
+
+/// The caller owns its batch until completion. If the request is dropped,
+/// hand unfinished attempts back to the session before releasing the
+/// namespace guard. A later exclusive destroy can resume them.
+struct CloseBatch<'a> {
+    session: &'a Nfs4Session,
+    opens: RetiredOpens,
+}
+
+impl Drop for CloseBatch<'_> {
+    fn drop(&mut self) {
+        self.opens.retain(|open| open.attempt.is_some());
+        if !self.opens.is_empty() {
+            let mut state = self.session.state.lock().expect("NFSv4 state lock");
+            if state.unfinished.is_empty() {
+                std::mem::swap(&mut state.unfinished, &mut self.opens);
+            } else {
+                state.unfinished.append(&mut self.opens);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct ExclusiveV4 {
@@ -792,13 +882,12 @@ struct ExclusiveV4 {
     attrset: Vec<u32>,
 }
 
-#[derive(Clone)]
 struct OpenState {
     stateid: Stateid4,
     clientid: u64,
     handle_id: u64,
     file_id: u64,
-    path: String,
+    file: Arc<OpenFile>,
     // A same-owner OPEN may add access later. Keep the original descriptor
     // for in-flight I/O and add the new mode without assuming it can be used
     // through the first descriptor's OS open flags.
@@ -810,27 +899,37 @@ struct OpenState {
 }
 
 impl OpenState {
-    fn any_handle(&self) -> Arc<dyn FileHandle> {
-        self.read_handle
-            .as_ref()
-            .or(self.write_handle.as_ref())
-            .expect("OPEN state owns at least one backend handle")
-            .clone()
+    fn descriptor(&self, access: u32) -> DescriptorUse {
+        let handle = match access {
+            OPEN4_SHARE_ACCESS_READ => self.read_handle.as_ref(),
+            OPEN4_SHARE_ACCESS_WRITE => self.write_handle.as_ref(),
+            _ => self.read_handle.as_ref().or(self.write_handle.as_ref()),
+        };
+        DescriptorUse {
+            handle: Arc::clone(handle.expect("OPEN owns the granted descriptor")),
+            file: Arc::clone(&self.file),
+        }
     }
 
-    fn into_handles(self) -> Vec<Arc<dyn FileHandle>> {
-        let mut handles = Vec::with_capacity(2);
-        if let Some(handle) = self.read_handle {
-            handles.push(handle);
-        }
-        if let Some(handle) = self.write_handle
-            && !handles
-                .iter()
-                .any(|existing| Arc::ptr_eq(existing, &handle))
+    fn retire(self) -> RetiredOpen {
+        // The common case has no other users and needs no signal.
+        let drained = Arc::try_unwrap(self.file).err().map(|file| {
+            let (signal, wait) = tokio::sync::oneshot::channel();
+            file.drained
+                .set(signal)
+                .expect("only one retirement per open");
+            wait
+        });
+        let mut handles = [self.read_handle, self.write_handle];
+        if let [Some(read), Some(write)] = &handles
+            && Arc::ptr_eq(read, write)
         {
-            handles.push(handle);
+            handles[1] = None;
         }
-        handles
+        RetiredOpen {
+            handle_id: self.handle_id,
+            attempt: Some(close_attempt(handles, drained)),
+        }
     }
 }
 
@@ -841,7 +940,7 @@ impl fmt::Debug for OpenState {
             .field("stateid", &self.stateid)
             .field("clientid", &self.clientid)
             .field("file_id", &self.file_id)
-            .field("path", &self.path)
+            .field("path", &self.file.path)
             .field("access", &self.access)
             .field("deny", &self.deny)
             .field("owner", &self.owner)
@@ -1965,18 +2064,32 @@ impl Nfs4Session {
             }
             (removed, handles)
         };
-        self.release_opens(handles).await;
+        let _ = self.release_opens(handles).await;
         removed
     }
 
-    /// Unpin and close the backend handles of opens removed from the state.
-    async fn release_opens(&self, released: RetiredOpens) {
-        for (handle_id, backend_handles) in released {
-            self.handles.unpin(handle_id);
-            for handle in backend_handles {
-                let _ = handle.close().await;
+    /// No state or handle-table cell spans a provider await. The namespace
+    /// guard held by the caller keeps teardown behind outstanding compounds.
+    async fn release_opens(&self, opens: RetiredOpens) -> Result<(), FsError> {
+        let mut batch = CloseBatch {
+            session: self,
+            opens,
+        };
+        let mut failure = None;
+        for open in &mut batch.opens {
+            let attempt = open.attempt.as_mut().expect("unfinished close");
+            match attempt.await {
+                Ok(()) => {
+                    open.attempt = None;
+                    self.handles.unpin(open.handle_id);
+                }
+                Err((error, pending)) => {
+                    open.attempt = Some(close_attempt(pending, None));
+                    failure.get_or_insert(error);
+                }
             }
         }
+        failure.map_or(Ok(()), Err)
     }
 
     /// Sweep expired NFSv4 clients and release their process-local state.
@@ -1985,32 +2098,35 @@ impl Nfs4Session {
         self.expire_expired_clients().await
     }
 
+    /// Stop serving requests and close descriptors. Use [Self::try_destroy]
+    /// when the caller must distinguish completion from a retryable failure.
     pub async fn destroy(&self) {
+        let _ = self.try_destroy().await;
+    }
+
+    /// Returns true once every retired descriptor has closed. A failed or
+    /// interrupted attempt keeps its pins and can be retried on this session.
+    pub async fn try_destroy(&self) -> bool {
         let _guard = self.path_lock.write().await;
         self.destroyed.store(true, Ordering::Release);
-        if self.owns_handle_table {
-            self.handles.clear();
-        }
         self.snapshots.clear();
-        let open_handles = {
+        let opens = {
             let mut state = self.state.lock().expect("NFSv4 state lock");
             state.clients.clear();
             state.sessions.clear();
-            let open_handles = state
-                .opens
-                .drain()
-                .map(|(_, open)| (open.handle_id, open.into_handles()))
-                .collect::<Vec<_>>();
             state.locks.clear();
             state.exclusive_creates.clear();
-            open_handles
+            let mut opens = std::mem::take(&mut state.unfinished);
+            opens.extend(state.opens.drain().map(|(_, open)| open.retire()));
+            opens
         };
-        for (handle_id, backend_handles) in open_handles {
-            self.handles.unpin(handle_id);
-            for handle in backend_handles {
-                let _ = handle.close().await;
-            }
+        if self.release_opens(opens).await.is_err() {
+            return false;
         }
+        if self.owns_handle_table {
+            self.handles.clear();
+        }
+        true
     }
 
     /// Handle one unframed RPC message.  The v4 service accepts only the
@@ -2735,7 +2851,7 @@ impl Nfs4Session {
                 (id, false)
             }
         };
-        self.release_opens(released).await;
+        let _ = self.release_opens(released).await;
         let mut body = XdrWriter::with_capacity(128 + owner.len());
         body.u64(clientid);
         body.u32(1);
@@ -2908,7 +3024,7 @@ impl Nfs4Session {
             });
             result
         };
-        self.release_opens(released).await;
+        let _ = self.release_opens(released).await;
         result
     }
 
@@ -2982,7 +3098,7 @@ impl Nfs4Session {
                 NFS4ERR_STALE_CLIENTID
             }
         };
-        self.release_opens(released).await;
+        let _ = self.release_opens(released).await;
         V4OpResult::new(OP_DESTROY_CLIENTID, status)
     }
 
@@ -3068,7 +3184,7 @@ impl Nfs4Session {
         if share_deny > OPEN4_SHARE_DENY_BOTH {
             return V4OpResult::new(OP_OPEN_DOWNGRADE, NFS4ERR_INVAL);
         }
-        if let Err(status) = self.validate_stateid(stateid, cursor, None) {
+        if let Err(status) = self.validate_stateid(stateid, cursor, None, |_| ()) {
             return V4OpResult::new(OP_OPEN_DOWNGRADE, status);
         }
         let mut state = self.state.lock().expect("NFSv4 state lock");
@@ -3346,14 +3462,14 @@ impl Nfs4Session {
         Some(state.retire_v3.clone())
     }
 
-    fn open_handle_for_file_id(&self, file_id: u64) -> Option<Arc<dyn FileHandle>> {
+    fn open_handle_for_file_id(&self, file_id: u64) -> Option<DescriptorUse> {
         self.state
             .lock()
             .expect("NFSv4 state lock")
             .opens
             .values()
             .find(|open| open.file_id == file_id)
-            .map(OpenState::any_handle)
+            .map(|open| open.descriptor(OPEN4_SHARE_ACCESS_BOTH))
     }
 
     async fn lookup(&self, name: &str, cursor: &mut Cursor) -> V4OpResult {
@@ -3413,7 +3529,7 @@ impl Nfs4Session {
                 let Some(open_handle) = self.open_handle_for_file_id(entry.fileid) else {
                     return V4OpResult::new(OP_GETATTR, error_status(&path_error));
                 };
-                let stats = match open_handle.stat().await {
+                let stats = match open_handle.handle.stat().await {
                     Ok(stats) => stats,
                     Err(error) => return V4OpResult::new(OP_GETATTR, error_status(&error)),
                 };
@@ -3984,7 +4100,7 @@ impl Nfs4Session {
     async fn setattr(&self, stateid: &Stateid4, attrs: &Fattr4, cursor: &Cursor) -> V4OpResult {
         if attrs.values.size.is_some()
             && let Err(status) =
-                self.validate_stateid(stateid, cursor, Some(OPEN4_SHARE_ACCESS_WRITE))
+                self.validate_stateid(stateid, cursor, Some(OPEN4_SHARE_ACCESS_WRITE), |_| ())
         {
             return V4OpResult::with_body(OP_SETATTR, status, bitmap_body(&[]));
         }
@@ -4046,28 +4162,23 @@ impl Nfs4Session {
         V4OpResult::new(if negated { OP_NVERIFY } else { OP_VERIFY }, status)
     }
 
-    fn validate_stateid(
+    fn validate_stateid<T>(
         &self,
         stateid: &Stateid4,
         cursor: &Cursor,
         required_access: Option<u32>,
-    ) -> Result<Option<OpenState>, u32> {
+        select: impl FnOnce(&OpenState) -> T,
+    ) -> Result<Option<T>, u32> {
         if is_zero_stateid(stateid) {
             return Ok(None);
         }
         if is_invalid_stateid(stateid) {
             return Err(NFS4ERR_BAD_STATEID);
         }
-        // Every check below reads this copy of the open, so the section ends
-        // here rather than spanning the handle table's own cell.
-        let open = self
-            .state
-            .lock()
-            .expect("NFSv4 state lock")
-            .opens
-            .get(&stateid.other)
-            .cloned();
-        let Some(open) = open else {
+        // Select only what this operation needs. Taking a descriptor's
+        // use reference and removing an open are mutually exclusive.
+        let state = self.state.lock().expect("NFSv4 state lock");
+        let Some(open) = state.opens.get(&stateid.other) else {
             return Err(NFS4ERR_BAD_STATEID);
         };
         if cursor.clientid != Some(open.clientid) {
@@ -4085,14 +4196,17 @@ impl Nfs4Session {
         {
             return Err(NFS4ERR_OPENMODE);
         }
+        let file_id = open.file_id;
+        let selected = select(open);
+        drop(state);
         if let Some(handle) = cursor.current.as_deref()
             && let Ok(entry) = self.handles.decode(handle)
-            && entry.fileid != open.file_id
+            && entry.fileid != file_id
         {
             return Err(NFS4ERR_BAD_STATEID);
         }
         let _ = cursor.session;
-        Ok(Some(open))
+        Ok(Some(selected))
     }
 
     /// Take a byte-range lock for the current session's client and open.
@@ -4153,17 +4267,19 @@ impl Nfs4Session {
             let Some(open_stateid) = locker.open_stateid.as_ref() else {
                 return V4OpResult::new(OP_LOCK, NFS4ERR_BAD_STATEID);
             };
-            let open = match self.validate_stateid(open_stateid, cursor, Some(access)) {
-                Ok(Some(open)) => open,
+            let file_id = match self
+                .validate_stateid(open_stateid, cursor, Some(access), |open| open.file_id)
+            {
+                Ok(Some(id)) => id,
                 Ok(None) | Err(NFS4ERR_BAD_STATEID) => {
                     return V4OpResult::new(OP_LOCK, NFS4ERR_BAD_STATEID);
                 }
                 Err(status) => return V4OpResult::new(OP_LOCK, status),
             };
-            if open.file_id != entry.fileid {
+            if file_id != entry.fileid {
                 return V4OpResult::new(OP_LOCK, NFS4ERR_BAD_STATEID);
             }
-            Some(open.stateid.other)
+            Some(open_stateid.other)
         } else {
             None
         };
@@ -4627,7 +4743,10 @@ impl Nfs4Session {
                             clientid,
                             handle_id: entry.id,
                             file_id: entry.fileid,
-                            path: path.clone(),
+                            file: Arc::new(OpenFile {
+                                path,
+                                drained: OnceLock::new(),
+                            }),
                             read_handle: flags.read.then(|| backend_handle.clone()),
                             write_handle: flags.write.then_some(backend_handle),
                             access,
@@ -4675,43 +4794,38 @@ impl Nfs4Session {
     }
 
     async fn close(&self, _seqid: u32, stateid: &Stateid4, cursor: &mut Cursor) -> V4OpResult {
-        if let Err(status) = self.validate_stateid(stateid, cursor, None) {
+        if let Err(status) = self.validate_stateid(stateid, cursor, None, |_| ()) {
             return V4OpResult::new(OP_CLOSE, status);
         }
-        let handle = {
+        let open = {
             let mut state = self.state.lock().expect("NFSv4 state lock");
-            let Some(open) = state.opens.get(&stateid.other).cloned() else {
+            let Some(open) = state.opens.get(&stateid.other) else {
                 return V4OpResult::new(OP_CLOSE, NFS4ERR_BAD_STATEID);
             };
-            if state.locks.values().any(|lock| {
-                lock.clientid == open.clientid
-                    && lock.file_id == open.file_id
-                    && lock.open_other == open.stateid.other
-                    && !lock.ranges.is_empty()
-            }) {
+            // The same owner could have upgraded its open since the
+            // handle-table check. A non-wildcard CLOSE must still match.
+            if stateid.seqid != 0 && stateid.seqid != open.stateid.seqid {
+                return V4OpResult::new(OP_CLOSE, NFS4ERR_OLD_STATEID);
+            }
+            let clientid = open.clientid;
+            let file_id = open.file_id;
+            let owns = |lock: &LockState| {
+                lock.clientid == clientid
+                    && lock.file_id == file_id
+                    && lock.open_other == stateid.other
+            };
+            if state
+                .locks
+                .values()
+                .any(|lock| owns(lock) && !lock.ranges.is_empty())
+            {
                 return V4OpResult::new(OP_CLOSE, NFS4ERR_LOCKS_HELD);
             }
-            state.locks.retain(|_, lock| {
-                !(lock.clientid == open.clientid
-                    && lock.file_id == open.file_id
-                    && lock.open_other == open.stateid.other)
-            });
-            state
-                .opens
-                .remove(&stateid.other)
-                .map(|open| (open.handle_id, open.into_handles()))
+            state.locks.retain(|_, lock| !owns(lock));
+            state.opens.remove(&stateid.other).expect("validated open")
         };
-        if let Some((handle_id, backend_handles)) = handle {
-            let mut error = None;
-            for handle in backend_handles {
-                if let Err(failure) = handle.close().await {
-                    error.get_or_insert(failure);
-                }
-            }
-            self.handles.unpin(handle_id);
-            if let Some(error) = error {
-                return V4OpResult::new(OP_CLOSE, error_status(&error));
-            }
+        if let Err(error) = self.release_opens(vec![open.retire()]).await {
+            return V4OpResult::new(OP_CLOSE, error_status(&error));
         }
         cursor.stateid = Stateid4::zero();
         let mut body = XdrWriter::with_capacity(16);
@@ -4726,25 +4840,22 @@ impl Nfs4Session {
         requested_count: u32,
         cursor: &Cursor,
     ) -> V4OpResult {
-        let open = match self.validate_stateid(stateid, cursor, Some(OPEN4_SHARE_ACCESS_READ)) {
-            Ok(open) => open,
-            Err(status) => return V4OpResult::new(OP_READ, status),
-        };
-        let (path, held_handle) = match open {
-            Some(open) => (
-                open.path,
-                Some(
-                    open.read_handle
-                        .expect("READ-granted OPEN owns a readable handle"),
-                ),
-            ),
-            None => (
-                match self.current_path(cursor) {
-                    Ok(path) => path,
-                    Err(error) => return V4OpResult::new(OP_READ, error_status(&error)),
-                },
-                None,
-            ),
+        let open =
+            match self.validate_stateid(stateid, cursor, Some(OPEN4_SHARE_ACCESS_READ), |open| {
+                open.descriptor(OPEN4_SHARE_ACCESS_READ)
+            }) {
+                Ok(open) => open,
+                Err(status) => return V4OpResult::new(OP_READ, status),
+            };
+        let anonymous;
+        let path = if let Some(open) = &open {
+            open.file.path.as_str()
+        } else {
+            anonymous = match self.current_path(cursor) {
+                Ok(path) => path,
+                Err(error) => return V4OpResult::new(OP_READ, error_status(&error)),
+            };
+            anonymous.as_str()
         };
         let offset = match offset(requested_offset, "read") {
             Ok(offset) => offset,
@@ -4754,13 +4865,16 @@ impl Nfs4Session {
             .unwrap_or(DEFAULT_MAX_READ)
             .min(DEFAULT_MAX_READ)
             .min(self.options.rtmax);
-        let close_after = held_handle.is_none();
-        let handle = match held_handle {
-            Some(handle) => handle,
-            None => match self.driver.open_flags(&path, OpenFlags::READ_ONLY, 0).await {
+        let close_after = open.is_none();
+        let temporary;
+        let handle = if let Some(open) = &open {
+            &open.handle
+        } else {
+            temporary = match self.driver.open_flags(path, OpenFlags::READ_ONLY, 0).await {
                 Ok(handle) => handle,
                 Err(error) => return V4OpResult::new(OP_READ, error_status(&error)),
-            },
+            };
+            &temporary
         };
         let mut data = vec![0_u8; count];
         let result = async {
@@ -4779,7 +4893,7 @@ impl Nfs4Session {
         };
         let size = match size {
             Some(size) => Some(size),
-            None => self.stat_of(&path).await.ok().map(|stats| stats.size),
+            None => self.stat_of(path).await.ok().map(|stats| stats.size),
         };
         let eof = size.is_some_and(|size| offset.saturating_add(data.len() as u64) >= size);
         let mut body = XdrWriter::with_capacity(data.len() + 8);
@@ -4796,25 +4910,22 @@ impl Nfs4Session {
         data: &[u8],
         cursor: &Cursor,
     ) -> V4OpResult {
-        let open = match self.validate_stateid(stateid, cursor, Some(OPEN4_SHARE_ACCESS_WRITE)) {
-            Ok(open) => open,
-            Err(status) => return V4OpResult::new(OP_WRITE, status),
-        };
-        let (path, held_handle) = match open {
-            Some(open) => (
-                open.path,
-                Some(
-                    open.write_handle
-                        .expect("WRITE-granted OPEN owns a writable handle"),
-                ),
-            ),
-            None => (
-                match self.current_path(cursor) {
-                    Ok(path) => path,
-                    Err(error) => return V4OpResult::new(OP_WRITE, error_status(&error)),
-                },
-                None,
-            ),
+        let open =
+            match self.validate_stateid(stateid, cursor, Some(OPEN4_SHARE_ACCESS_WRITE), |open| {
+                open.descriptor(OPEN4_SHARE_ACCESS_WRITE)
+            }) {
+                Ok(open) => open,
+                Err(status) => return V4OpResult::new(OP_WRITE, status),
+            };
+        let anonymous;
+        let path = if let Some(open) = &open {
+            open.file.path.as_str()
+        } else {
+            anonymous = match self.current_path(cursor) {
+                Ok(path) => path,
+                Err(error) => return V4OpResult::new(OP_WRITE, error_status(&error)),
+            };
+            anonymous.as_str()
         };
         if stable > FILE_SYNC4 {
             return V4OpResult::new(OP_WRITE, NFS4ERR_INVAL);
@@ -4832,13 +4943,16 @@ impl Nfs4Session {
             append: false,
             exclusive: false,
         };
-        let close_after = held_handle.is_none();
-        let handle = match held_handle {
-            Some(handle) => handle,
-            None => match self.driver.open_flags(&path, flags, 0).await {
+        let close_after = open.is_none();
+        let temporary;
+        let handle = if let Some(open) = &open {
+            &open.handle
+        } else {
+            temporary = match self.driver.open_flags(path, flags, 0).await {
                 Ok(handle) => handle,
                 Err(error) => return V4OpResult::new(OP_WRITE, error_status(&error)),
-            },
+            };
+            &temporary
         };
         let result = handle.write(&data[..count], Some(offset)).await;
         let written = match result {

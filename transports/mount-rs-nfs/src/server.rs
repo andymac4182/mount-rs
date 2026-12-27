@@ -457,6 +457,13 @@ impl NfsServer {
                 "NFS connections remain active; retry server.close()",
             ));
         }
+        // Both versions share the table. V3 clears it on success, so
+        // first drain V4 without discarding the pins of failed closes.
+        if !self.v4_session.try_destroy().await {
+            return Err(io::Error::other(
+                "NFSv4 backend file handles remain open; retry server.close()",
+            ));
+        }
         // Aborted workers may still be dropping a backend read. Let them
         // finish before closing its descriptor, but bound the extra wait.
         let v3_closed = self.session.destroy_with_reader_grace(Some(grace)).await;
@@ -465,10 +472,6 @@ impl NfsServer {
                 "NFSv3 backend file handles remain open; retry server.close()",
             ));
         }
-        // Both sessions share one FileHandleTable. V3 clears it only after
-        // every retained descriptor has closed and released its pin; the
-        // server-derived V4 session only tears down its own state.
-        self.v4_session.destroy().await;
         Ok(())
     }
 }
