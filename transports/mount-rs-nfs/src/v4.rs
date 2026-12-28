@@ -735,6 +735,43 @@ struct V4State {
 }
 
 impl V4State {
+    // A cancelled batch can have untouched descriptors behind the one
+    // that was awaiting the provider. Start one per turn with at most four
+    // outstanding. Already suspended providers must always resume so they
+    // can release turns held across cancellation. Never retry explicit
+    // errors as a side effect of an unrelated request.
+    fn advance_unstarted(&mut self) {
+        const WINDOW: usize = 4;
+        if self
+            .unfinished
+            .iter()
+            .filter(|open| open.worker.is_some())
+            .take(WINDOW)
+            .count()
+            < WINDOW
+            && let Some(open) = self
+                .unfinished
+                .iter_mut()
+                .find(|open| !open.failed && open.worker.is_none())
+        {
+            open.resume_interrupted();
+        }
+    }
+
+    fn collect_finished(&mut self) -> RetiredOpens {
+        let ready = self
+            .unfinished
+            .extract_if(.., |open| {
+                open.worker
+                    .as_ref()
+                    .is_some_and(tokio::task::JoinHandle::is_finished)
+            })
+            .take(16)
+            .collect();
+        self.advance_unstarted();
+        ready
+    }
+
     fn defer(&mut self, mut open: RetiredOpen) {
         if !open.deferred {
             open.deferred = true;
@@ -759,7 +796,10 @@ impl V4State {
         if open.deferred {
             self.deferred -= 1;
         }
-        let id = open.handle_id?;
+        self.finish_pin(open.handle_id?)
+    }
+
+    fn finish_pin(&mut self, id: u64) -> Option<crate::session::RetireV3> {
         let remaining = self.unlinked.get_mut(&id)?;
         *remaining -= 1;
         if *remaining != 0 {
@@ -857,6 +897,7 @@ struct OpenReservation<'a> {
     session: &'a Nfs4Session,
     stateid: Stateid4,
     registered: bool,
+    reuse: Option<[u8; NFS4_OTHER_SIZE]>,
     file_id: Option<u64>,
     handle: Option<Arc<dyn FileHandle>>,
 }
@@ -886,8 +927,10 @@ impl OpenReservation<'_> {
         }
         Some(RetiredOpen {
             handle_id: None,
+            other_handles: Vec::new(),
             file_id: self.file_id,
             deferred: false,
+            failed: false,
             attempt: Some(close_attempt([Some(handle), None], None)),
             worker: None,
         })
@@ -944,8 +987,10 @@ type CloseAttempt = std::pin::Pin<Box<dyn Future<Output = CloseResult> + Send>>;
 /// explicit failure instead retries just the descriptors that failed.
 struct RetiredOpen {
     handle_id: Option<u64>,
+    other_handles: Vec<u64>,
     file_id: Option<u64>,
     deferred: bool,
+    failed: bool,
     attempt: Option<CloseAttempt>,
     worker: Option<tokio::task::JoinHandle<CloseResult>>,
 }
@@ -953,18 +998,15 @@ struct RetiredOpen {
 // One lazy worker shared by all sessions. A caller's current-thread runtime
 // may never run again, and another active RPC can be waiting for a save
 // turn held by precisely this close.
-fn close_runtime() -> Option<&'static tokio::runtime::Runtime> {
-    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
-    RUNTIME
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .thread_name("nfs4-close")
-                .enable_all()
-                .build()
-                .ok()
-        })
-        .as_ref()
+static CLOSE_RUNTIME: tokio::sync::OnceCell<tokio::runtime::Runtime> =
+    tokio::sync::OnceCell::const_new();
+
+fn start_close_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("nfs4-close")
+        .enable_all()
+        .build()
 }
 
 impl RetiredOpen {
@@ -976,9 +1018,12 @@ impl RetiredOpen {
 
     fn resume_interrupted(&mut self) {
         if self.worker.is_none()
-            && let Some(runtime) = close_runtime()
+            // Before initialization no provider turn can be held. A
+            // foreground retry can safely drive such an unstarted attempt.
+            && let Some(runtime) = CLOSE_RUNTIME.get()
             && let Some(attempt) = self.attempt.take()
         {
+            self.failed = false;
             self.worker = Some(runtime.spawn(attempt));
         }
     }
@@ -1017,11 +1062,24 @@ impl fmt::Debug for RetiredOpen {
 // Keep the caller's task and waker for normal closes. Children and timers
 // must belong to the independent runtime from the first poll. Moving their
 // parent's future after cancellation cannot move them out of an idle runtime.
-async fn close_provider(handle: &dyn FileHandle) -> Result<(), FsError> {
-    let runtime = close_runtime();
+async fn close_provider(
+    handle: &dyn FileHandle,
+    runtime: &tokio::sync::OnceCell<tokio::runtime::Runtime>,
+    start: fn() -> std::io::Result<tokio::runtime::Runtime>,
+) -> Result<(), FsError> {
+    // Keep startup errors retryable. Never enter provider code that may
+    // acquire a save turn until a cancelled attempt has somewhere to run.
+    let runtime = runtime
+        .get_or_try_init(|| async { start() })
+        .await
+        .map_err(|error| {
+            FsError::new(ErrorCode::Eio)
+                .with_syscall("close")
+                .with_message(error.to_string())
+        })?;
     let mut operation = handle.close();
     std::future::poll_fn(|cx| {
-        let _entered = runtime.map(|runtime| runtime.enter());
+        let _entered = runtime.enter();
         operation.as_mut().poll(cx)
     })
     .await
@@ -1038,7 +1096,7 @@ fn close_attempt(
         let mut failure = None;
         for slot in &mut handles {
             if let Some(handle) = slot {
-                match close_provider(handle.as_ref()).await {
+                match close_provider(handle.as_ref(), &CLOSE_RUNTIME, start_close_runtime).await {
                     Ok(()) => *slot = None,
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -1056,8 +1114,8 @@ fn close_attempt(
 /// The caller owns its batch until completion. If the request is dropped,
 /// hand unfinished attempts back to the session before releasing the
 /// namespace guard. Only the currently polled future can be holding
-/// provider resources. Leave unstarted closes and explicit errors for
-/// foreground retry, without spawning a whole batch on cancellation.
+/// provider resources. Resume it independently and advance the untouched
+/// tail in bounded steps, without spawning the entire batch.
 struct CloseBatch<'a> {
     session: &'a Nfs4Session,
     opens: RetiredOpens,
@@ -1084,6 +1142,9 @@ impl Drop for CloseBatch<'_> {
             } else {
                 state.unfinished.append(&mut self.opens);
             }
+            if self.polling.is_some() {
+                state.advance_unstarted();
+            }
         }
     }
 }
@@ -1098,6 +1159,10 @@ struct OpenState {
     stateid: Stateid4,
     clientid: u64,
     handle_id: u64,
+    // A hard link discovered after the original name was removed can
+    // bind a second opaque ID. Keep every FH returned by the same OPEN
+    // state until its final close. Ordinary opens allocate no alias list.
+    other_handles: Vec<u64>,
     file_id: u64,
     file: Arc<OpenFile>,
     // A same-owner OPEN may add access later. Keep the original descriptor
@@ -1140,8 +1205,10 @@ impl OpenState {
         }
         RetiredOpen {
             handle_id: Some(self.handle_id),
+            other_handles: self.other_handles,
             file_id: Some(self.file_id),
             deferred: false,
+            failed: false,
             attempt: Some(close_attempt(handles, drained)),
             worker: None,
         }
@@ -2247,14 +2314,37 @@ impl Nfs4Session {
         now.saturating_duration_since(renewed) >= self.lease_duration()
     }
 
-    fn has_expired_clients(&self) -> bool {
+    async fn check_leases(&self) -> bool {
         let now = self.now();
-        self.state
-            .lock()
-            .expect("NFSv4 state lock")
-            .clients
-            .values()
-            .any(|client| self.expired(client.renewed, now))
+        let (expired, pending) = {
+            let state = self.state.lock().expect("NFSv4 state lock");
+            (
+                state
+                    .clients
+                    .values()
+                    .any(|client| self.expired(client.renewed, now)),
+                !state.unfinished.is_empty(),
+            )
+        };
+        if pending && !expired {
+            // No new expired lease is required to collect a late worker.
+            // An OPEN dropped before its first provider close can leave
+            // the runtime cold. Bootstrap outside the state cell.
+            if CLOSE_RUNTIME.get().is_none() {
+                let _ = CLOSE_RUNTIME
+                    .get_or_try_init(|| async { start_close_runtime() })
+                    .await;
+            }
+            let ready = self
+                .state
+                .lock()
+                .expect("NFSv4 state lock")
+                .collect_finished();
+            if !ready.is_empty() {
+                let _ = self.release_opens(ready).await;
+            }
+        }
+        expired
     }
 
     /// Remove clients whose leases have expired, including their sessions,
@@ -2270,17 +2360,7 @@ impl Nfs4Session {
                     self.expired(client.renewed, now).then_some(*clientid)
                 })
                 .collect::<Vec<_>>();
-            // Ordinary lease and namespace maintenance may collect completed
-            // workers. Never wait for a running one or retry a failed save on
-            // every unrelated COMPOUND.
-            let mut handles: RetiredOpens = state
-                .unfinished
-                .extract_if(.., |open| {
-                    open.worker
-                        .as_ref()
-                        .is_some_and(tokio::task::JoinHandle::is_finished)
-                })
-                .collect();
+            let mut handles = state.collect_finished();
             let mut removed = 0;
             for clientid in expired {
                 if state.retire_client(clientid, &mut handles) {
@@ -2321,8 +2401,18 @@ impl Nfs4Session {
                     {
                         retirement.removed(id);
                     }
+                    for &id in &open.other_handles {
+                        self.handles.unpin(id);
+                        let retire = self.state.lock().expect("NFSv4 state lock").finish_pin(id);
+                        if let Some(retire) = retire
+                            && self.handles.forget_orphan(id)
+                        {
+                            retire.removed(id);
+                        }
+                    }
                 }
                 Err((error, pending)) => {
+                    open.failed = true;
                     open.attempt = Some(close_attempt(pending, None));
                     failure.get_or_insert(error);
                 }
@@ -2528,7 +2618,7 @@ impl Nfs4Session {
                 // Keep ordinary compounds on the shared read path. Only an
                 // actual expired lease needs the exclusive path-map gate.
                 let guard = self.path_lock.read().await;
-                if !self.has_expired_clients() {
+                if !self.check_leases().await {
                     break guard;
                 }
                 drop(guard);
@@ -3710,12 +3800,14 @@ impl Nfs4Session {
                 state
                     .opens
                     .values()
-                    .filter(|open| open.handle_id == id)
+                    .filter(|open| open.handle_id == id || open.other_handles.contains(&id))
                     .count()
                     + state
                         .unfinished
                         .iter()
-                        .filter(|open| open.handle_id == Some(id))
+                        .filter(|open| {
+                            open.handle_id == Some(id) || open.other_handles.contains(&id)
+                        })
                         .count()
             });
             (pins, state.retire_v3.clone())
@@ -4858,6 +4950,7 @@ impl Nfs4Session {
         &self,
         cursor: &Cursor,
         intent: OpenIntent,
+        allow_reuse: bool,
     ) -> Result<OpenReservation<'_>, u32> {
         let mut state = self.state.lock().expect("NFSv4 state lock");
         self.open_client(&state, cursor, intent.clientid)?;
@@ -4866,6 +4959,7 @@ impl Nfs4Session {
             .and_then(|id| state.closing.get(&id).copied())
             .unwrap_or(0);
         let mut upgrade = false;
+        let mut reuse = None;
         for open in state
             .opens
             .values()
@@ -4873,6 +4967,11 @@ impl Nfs4Session {
         {
             if open.clientid == intent.clientid && open.owner == intent.owner {
                 upgrade = true;
+                // Reopening a granted mode for the same owner requires no
+                // provisional descriptor and therefore no redundant close.
+                if allow_reuse && intent.access & !open.access == 0 {
+                    reuse = Some(open.stateid.other);
+                }
             } else if open.deny & intent.access != 0 || intent.deny & open.access != 0 {
                 return Err(NFS4ERR_SHARE_DENIED);
             }
@@ -4896,10 +4995,10 @@ impl Nfs4Session {
         }
         // Once failures accumulate, reserve the remaining recovery budget
         // before mutation. Later unrelated failures cannot revoke admission.
-        if !upgrade
-            && (count >= self.options.nfs4.max_opens_per_file.max(1)
-                || (state.deferred != 0
-                    && state.deferred + state.opening.len() >= self.deferred_limit()))
+        if (!upgrade && count >= self.options.nfs4.max_opens_per_file.max(1))
+            || (reuse.is_none()
+                && state.deferred != 0
+                && state.deferred + state.opening.len() >= self.deferred_limit())
         {
             return Err(NFS4ERR_RESOURCE);
         }
@@ -4909,6 +5008,7 @@ impl Nfs4Session {
             session: self,
             stateid,
             registered: true,
+            reuse,
             file_id,
             handle: None,
         })
@@ -4984,20 +5084,22 @@ impl Nfs4Session {
         } else if args.open_type == OPEN4_CREATE {
             match args.create_mode.unwrap_or(UNCHECKED4) {
                 GUARDED4 if existing.is_some() => return V4OpResult::new(OP_OPEN, NFS4ERR_EXIST),
-                EXCLUSIVE4 | EXCLUSIVE4_1 if existing.is_none() => should_create = true,
-                UNCHECKED4 if existing.is_none() => should_create = true,
+                GUARDED4 | UNCHECKED4 | EXCLUSIVE4 | EXCLUSIVE4_1 if existing.is_none() => {
+                    should_create = true
+                }
                 _ => {}
             }
         } else {
             return V4OpResult::new(OP_OPEN, NFS4ERR_INVAL);
         }
-        let file_id = existing.as_ref().and_then(|stats| {
+        let identify = |stats: &Stats, path: &str| {
             if stats.ino != 0 {
                 Some(stats.ino)
             } else {
-                self.handles.ids_at(&path).map(|(_, id)| id)
+                self.handles.ids_at(path).map(|(_, id)| id)
             }
-        });
+        };
+        let mut file_id = existing.as_ref().and_then(|stats| identify(stats, &path));
         if pending_cleanup {
             self.reclaim_for_open(file_id).await;
         }
@@ -5005,39 +5107,61 @@ impl Nfs4Session {
             path,
             drained: OnceLock::new(),
         });
-        let intent = OpenIntent {
-            file: Arc::clone(&file),
-            owner: args.owner.clone(),
-            file_id,
-            clientid,
-            access,
-            deny: args.share_deny,
-            creating: should_create,
-        };
-        let mut permit = match self.reserve_open(cursor, intent) {
-            Ok(permit) => permit,
-            Err(status) => return V4OpResult::new(OP_OPEN, status),
-        };
         let path = file.path.as_str();
         let mode = args
             .create_attrs
             .as_ref()
             .and_then(|attrs| attrs.values.mode)
             .unwrap_or(0o666);
-        let flags = OpenFlags {
-            read: access & OPEN4_SHARE_ACCESS_READ != 0,
-            write: access & OPEN4_SHARE_ACCESS_WRITE != 0,
-            create: should_create,
-            truncate: false,
-            append: false,
-            exclusive: matches!(args.create_mode, Some(EXCLUSIVE4 | EXCLUSIVE4_1)) && should_create,
-        };
-        permit.handle = Some(
+        let (mut permit, flags) = loop {
+            let intent = OpenIntent {
+                file: Arc::clone(&file),
+                owner: args.owner.clone(),
+                file_id,
+                clientid,
+                access,
+                deny: args.share_deny,
+                creating: should_create,
+            };
+            let mut permit =
+                match self.reserve_open(cursor, intent, args.open_type == OPEN4_NOCREATE) {
+                    Ok(permit) => permit,
+                    Err(status) => return V4OpResult::new(OP_OPEN, status),
+                };
+            let flags = OpenFlags {
+                read: access & OPEN4_SHARE_ACCESS_READ != 0,
+                write: access & OPEN4_SHARE_ACCESS_WRITE != 0,
+                create: should_create,
+                truncate: false,
+                append: false,
+                // ENOENT may be stale. Only a provider-confirmed new file
+                // can receive create attributes under a name reservation.
+                exclusive: should_create,
+            };
+            if permit.reuse.is_some() {
+                break (permit, flags);
+            }
             match self.driver.open_flags(path, flags, mode & 0o7777).await {
-                Ok(handle) => handle,
+                Ok(handle) => {
+                    permit.handle = Some(handle);
+                    break (permit, flags);
+                }
+                Err(error)
+                    if should_create
+                        && error.code == ErrorCode::Eexist
+                        && args.create_mode.unwrap_or(UNCHECKED4) == UNCHECKED4 =>
+                {
+                    // Another creator won. Re-admit exactly once against the
+                    // winning identity before opening or truncating anything.
+                    file_id = match self.stat_of(path).await {
+                        Ok(stats) => identify(&stats, path),
+                        Err(error) => return V4OpResult::new(OP_OPEN, error_status(&error)),
+                    };
+                    should_create = false;
+                }
                 Err(error) => return V4OpResult::new(OP_OPEN, error_status(&error)),
-            },
-        );
+            }
+        };
         // Provider OPEN may have overlapped a replacement CREATE_SESSION.
         // Fence any further mutations and retain a failed provisional close.
         let client = self.open_client(
@@ -5091,7 +5215,7 @@ impl Nfs4Session {
         // The share reservation check and the insert of the open it allows
         // are one section. Were they two, a second owner could pass the
         // check before the first had recorded the access it was granted.
-        let (stateid, refused, joined_existing) = {
+        let (stateid, refused, duplicate_pin) = {
             let mut state = self.state.lock().expect("NFSv4 state lock");
             let intent = permit.take_intent(&mut state);
             let share_conflict = state.opens.values().any(|open| {
@@ -5110,6 +5234,10 @@ impl Nfs4Session {
                 .map(|(key, _)| *key);
             if let Err(status) = self.open_client(&state, cursor, clientid) {
                 (None, Some(status), false)
+            } else if permit.reuse.is_some() && permit.reuse != existing_key {
+                // CLOSE won after the reuse decision. No descriptor was
+                // acquired and the new OPEN must not resurrect the old one.
+                (None, Some(NFS4ERR_DELAY), false)
             } else if share_conflict {
                 (None, Some(NFS4ERR_SHARE_DENIED), false)
             } else if let Some(key) = existing_key {
@@ -5132,7 +5260,12 @@ impl Nfs4Session {
                 open.access |= access;
                 open.deny |= args.share_deny;
                 open.stateid.seqid = bump_stateid_seq(open.stateid.seqid);
-                (Some(open.stateid.clone()), None, true)
+                let already_pinned =
+                    open.handle_id == entry.id || open.other_handles.contains(&entry.id);
+                if !already_pinned {
+                    open.other_handles.push(entry.id);
+                }
+                (Some(open.stateid.clone()), None, already_pinned)
             } else if !should_create
                 && file_id != Some(entry.fileid)
                 && state.open_count(entry.fileid) >= self.options.nfs4.max_opens_per_file.max(1)
@@ -5160,6 +5293,7 @@ impl Nfs4Session {
                         stateid: stateid.clone(),
                         clientid,
                         handle_id: entry.id,
+                        other_handles: Vec::new(),
                         file_id: entry.fileid,
                         file: intent.file,
                         read_handle: flags.read.then(|| backend_handle.clone()),
@@ -5172,8 +5306,10 @@ impl Nfs4Session {
                 (Some(stateid), None, false)
             }
         };
-        if joined_existing || refused.is_some() {
+        if duplicate_pin || refused.is_some() {
             self.handles.unpin(entry.id);
+        }
+        if permit.handle.is_some() {
             permit.discard().await;
         }
         if let Some(status) = refused {

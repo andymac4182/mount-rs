@@ -26,6 +26,8 @@ struct Counts {
     changed: Notify,
     park: AtomicBool,
     park_open: AtomicBool,
+    park_bind: AtomicBool,
+    park_missing: AtomicBool,
     fail_close: AtomicBool,
     park_close: AtomicBool,
     spawn_save: AtomicBool,
@@ -144,7 +146,27 @@ impl FsDriver for Driver {
         self.fs.stat(path).await
     }
     async fn lstat(&self, path: &str) -> Result<Stats> {
-        self.fs.lstat(path).await
+        if path == "/file"
+            && self.counts.opens.load(SeqCst) > 0
+            && self.counts.park_bind.swap(false, SeqCst)
+        {
+            self.counts.entered.notify_one();
+            self.counts.resume.notified().await;
+        }
+        let result = self.fs.lstat(path).await;
+        if path == "/file"
+            && result
+                .as_ref()
+                .is_err_and(|e| e.code == mount_rs_core::ErrorCode::Enoent)
+            && self.counts.park_missing.swap(false, SeqCst)
+        {
+            self.counts.entered.notify_one();
+            self.counts.resume.notified().await;
+        }
+        result
+    }
+    async fn truncate(&self, path: &str, length: u64) -> Result<()> {
+        self.fs.truncate(path, length).await
     }
     async fn readdir(&self, path: &str) -> Result<Vec<mount_rs_core::DirEntry>> {
         self.fs.readdir(path).await
@@ -850,6 +872,368 @@ async fn v4_admission_collects_finished_save_at_automatic_expiry() {
     })
     .await
     .expect("ordinary compounds collect completed closes");
+}
+
+// A saw no file. B then created that name and committed a share before
+// A could reserve or truncate it. The stale lookup must grant no rights.
+async fn stale_create(deny: bool) {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(1);
+        if !deny {
+            v4.options.nfs4.max_opens_per_file = 1;
+        }
+        let mut a = super::open_file_args(b"delayed", nfs4::OPEN4_SHARE_ACCESS_WRITE, 0);
+        a.open_type = nfs4::OPEN4_CREATE;
+        a.create_mode = Some(nfs4::UNCHECKED4);
+        a.create_attrs = Some(nfs4::Fattr4 {
+            mask: nfs4::bitmap_of([nfs4::FATTR4_SIZE]),
+            values: nfs4::AttrValues {
+                size: Some(0),
+                ..Default::default()
+            },
+            unsupported: false,
+        });
+        d.counts.park_missing.store(true, SeqCst);
+        let mut cursor = super::root_cursor(&v4);
+        let delayed = v4.open(&a, &mut cursor);
+        tokio::pin!(delayed);
+        tokio::select! {
+            _=d.counts.entered.notified()=>{}
+            _=&mut delayed=>panic!("expected negative lookup"),
+        }
+        let mut b = super::open_file_args(
+            b"winner",
+            nfs4::OPEN4_SHARE_ACCESS_WRITE,
+            if deny {
+                nfs4::OPEN4_SHARE_DENY_WRITE
+            } else {
+                0
+            },
+        );
+        b.open_type = nfs4::OPEN4_CREATE;
+        b.create_mode = Some(nfs4::UNCHECKED4);
+        let mut winner = super::root_cursor(&v4);
+        assert_eq!(v4.open(&b, &mut winner).await.status, nfs4::NFS4_OK);
+        let handle = d.fs.open("/file", "r+", 0).await.unwrap();
+        assert_eq!(handle.write(b"protected", Some(0)).await.unwrap(), 9);
+        handle.close().await.unwrap();
+        d.counts.resume.notify_one();
+        let status = delayed.await.status;
+        if deny {
+            assert_eq!(status, nfs4::NFS4ERR_SHARE_DENIED);
+        } else {
+            assert_eq!(status, nfs4::NFS4ERR_RESOURCE);
+        }
+        assert_eq!(d.fs.read_file("/file").await.unwrap(), b"protected");
+        assert_eq!(d.counts.opens.load(SeqCst), 1);
+        assert_eq!(v4.state.lock().unwrap().opens.len(), 1);
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("stale CREATE");
+}
+
+#[tokio::test]
+async fn v4_admission_stale_create_does_not_truncate_denied_data() {
+    stale_create(true).await;
+}
+
+#[tokio::test]
+async fn v4_admission_stale_create_does_not_bypass_file_limit() {
+    stale_create(false).await;
+}
+
+#[tokio::test]
+async fn v4_admission_undiscovered_alias_keeps_each_returned_handle() {
+    timeout(LIMIT, async {
+        let (d, v3, v4) = sessions_with_cap(5, None);
+        d.fs.write_file("/file", b"contents").await.unwrap();
+        d.fs.link("/file", "/alias").await.unwrap();
+        let first = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        remove(&v4, 0, "file").await;
+        let alias = lookup(&v3, "alias").await;
+        assert_ne!(first.current.as_ref(), Some(&alias));
+        let mut args = super::open_file_args(b"owner", nfs4::OPEN4_SHARE_ACCESS_BOTH, 0);
+        args.name = Some("alias".into());
+        let mut joined = super::root_cursor(&v4);
+        assert_eq!(v4.open(&args, &mut joined).await.status, nfs4::NFS4_OK);
+        assert_eq!(first.stateid.other, joined.stateid.other);
+        assert_eq!(joined.current.as_ref(), Some(&alias));
+        remove(&v4, 1, "alias").await;
+        assert_eq!(
+            descriptor_rpc(&v4, 2, nfs4::OP_READ, &joined).await,
+            nfs4::NFS4_OK
+        );
+        let mut original = joined.clone();
+        original.current = first.current;
+        assert_eq!(
+            descriptor_rpc(&v4, 3, nfs4::OP_READ, &original).await,
+            nfs4::NFS4_OK
+        );
+        assert_eq!(
+            descriptor_rpc(&v4, 4, nfs4::OP_CLOSE, &joined).await,
+            nfs4::NFS4_OK
+        );
+        assert_eq!(read(&v3, &alias).await.status, NFS3ERR_STALE);
+        assert!(
+            v4.handles
+                .decode(original.current.as_ref().unwrap())
+                .is_err()
+        );
+        assert!(v4.state.lock().unwrap().unlinked.is_empty());
+        expect_drained(&d, &v3, &v4, 3).await;
+    })
+    .await
+    .expect("upgraded unknown hard link");
+}
+
+async fn collect_after_expiry(cancel_batch: bool) {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(2);
+        d.fs.write_file("/file", b"old").await.unwrap();
+        let first = open_v4(&v4, b"a", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        let id = v4.handles.at("/file").unwrap().id;
+        if cancel_batch {
+            let _second = open_v4(&v4, b"b", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        }
+        remove(&v4, 0, "file").await;
+        d.counts.park_close.store(true, SeqCst);
+        if !cancel_batch {
+            cancel_during_provider_close(&d.counts, descriptor_rpc(&v4, 1, nfs4::OP_CLOSE, &first))
+                .await;
+        }
+        let later = v4.now() + v4.lease_duration() + Duration::from_secs(1);
+        v4.options.nfs4.clock = crate::Nfs4Clock::from_fn(move || later);
+        let expiry = v4_root_name_call(&v4, 1, nfs4::OP_LOOKUP, "unrelated");
+        if cancel_batch {
+            cancel_during_provider_close(&d.counts, expiry).await;
+        } else {
+            assert_eq!(expiry.await, nfs4::NFS4ERR_BADSESSION);
+        }
+        assert!(v4.state.lock().unwrap().clients.is_empty());
+        assert!(v4.handles.entry(id).is_some());
+        d.counts.resume.notify_one();
+        d.counts.changed.notified().await;
+        while !v4
+            .state
+            .lock()
+            .unwrap()
+            .unfinished
+            .iter()
+            .all(nfs4::RetiredOpen::ready_to_retry)
+        {
+            tokio::task::yield_now().await;
+        }
+        add_race_client(&v4);
+        add_wire_session(&v4, 2);
+        for slot in 0..2 {
+            assert_eq!(
+                v4_root_name_call(&v4, slot, nfs4::OP_LOOKUP, "unrelated").await,
+                nfs4::NFS4ERR_NOENT
+            );
+        }
+        let expected = if cancel_batch { 2 } else { 1 };
+        assert_eq!(
+            d.counts.closes.load(SeqCst),
+            expected,
+            "unstarted expired opens need a driver"
+        );
+        assert_eq!(d.counts.attempts.load(SeqCst), expected);
+        assert!(
+            v4.handles.entry(id).is_none(),
+            "no new expired client should be needed"
+        );
+        assert!(v4.state.lock().unwrap().unfinished.is_empty());
+        assert!(v4.try_destroy().await);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("post-expiry cleanup");
+}
+
+#[tokio::test]
+async fn v4_admission_finished_worker_after_expiry_is_reaped() {
+    collect_after_expiry(false).await;
+}
+
+#[tokio::test]
+async fn v4_admission_cancelled_multi_open_expiry_resumes_untouched_closes() {
+    collect_after_expiry(true).await;
+}
+
+// An initialization error must neither call the provider without an
+// independent executor nor prevent a later attempt from starting one.
+#[test]
+fn v4_admission_runtime_failure_precedes_any_provider_turn() {
+    let worker = tokio::sync::OnceCell::const_new();
+    super::block_on(async {
+        let d = Driver {
+            fs: MemoryFs::empty(),
+            counts: Arc::default(),
+        };
+        d.fs.write_file("/file", b"saved").await.unwrap();
+        let handle = d.open("/file", "r", 0).await.unwrap();
+        let failed = nfs4::close_provider(handle.as_ref(), &worker, || {
+            Err(std::io::Error::other("simulated startup failure"))
+        })
+        .await;
+        assert_eq!(failed.unwrap_err().code, mount_rs_core::ErrorCode::Eio);
+        assert!(worker.get().is_none());
+        assert_eq!(d.counts.attempts.load(SeqCst), 0);
+        nfs4::close_provider(handle.as_ref(), &worker, nfs4::start_close_runtime)
+            .await
+            .unwrap();
+        assert!(worker.get().is_some());
+        assert_eq!(d.counts.attempts.load(SeqCst), 1);
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+    });
+    // Drop the test-only worker outside the caller's runtime.
+}
+
+#[tokio::test]
+async fn v4_admission_keeps_alias_and_waits_for_every_v4_pin() {
+    timeout(LIMIT, async {
+        for with_alias in [false, true] {
+            let (d, v3, v4) = sessions_with_cap(5, None);
+            d.fs.write_file("/file", b"contents").await.unwrap();
+            let fh = lookup(&v3, "file").await;
+            if with_alias {
+                d.fs.link("/file", "/alias").await.unwrap();
+                assert_eq!(lookup(&v3, "alias").await, fh);
+            }
+            let first = open_v4(&v4, b"a", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+            let last = open_v4(&v4, b"b", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+            d.counts.fail_once.store(true, SeqCst);
+            assert_eq!(
+                descriptor_rpc(&v4, 0, nfs4::OP_CLOSE, &first).await,
+                nfs4::NFS4ERR_IO
+            );
+            remove(&v4, 1, "file").await;
+            assert_eq!(v4.sweep_expired().await, 0);
+            assert_eq!(d.counts.closes.load(SeqCst), 1);
+            assert_eq!(read(&v3, &fh).await.data, b"contents");
+            if with_alias {
+                remove(&v4, 2, "alias").await;
+            }
+            assert_eq!(
+                descriptor_rpc(&v4, 3, nfs4::OP_READ, &last).await,
+                nfs4::NFS4_OK
+            );
+            assert_eq!(
+                descriptor_rpc(&v4, 4, nfs4::OP_CLOSE, &last).await,
+                nfs4::NFS4_OK
+            );
+            assert_eq!(read(&v3, &fh).await.status, NFS3ERR_STALE);
+            assert!(v4.state.lock().unwrap().unlinked.is_empty());
+            expect_drained(&d, &v3, &v4, 3).await;
+        }
+    })
+    .await
+    .expect("mixed final pin or alias still held");
+}
+
+#[tokio::test]
+async fn v4_admission_precedes_unchecked_truncation() {
+    let (d, v3, mut v4) = sessions(1);
+    v4.options.nfs4.max_opens_per_file = 1;
+    d.fs.write_file("/file", b"keep").await.unwrap();
+    let _first = open_v4(&v4, b"a", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+    let mut args = super::open_file_args(b"truncate", nfs4::OPEN4_SHARE_ACCESS_WRITE, 0);
+    args.open_type = nfs4::OPEN4_CREATE;
+    args.create_mode = Some(nfs4::UNCHECKED4);
+    args.create_attrs = Some(nfs4::Fattr4 {
+        mask: nfs4::bitmap_of([nfs4::FATTR4_SIZE]),
+        values: nfs4::AttrValues {
+            size: Some(0),
+            ..Default::default()
+        },
+        unsupported: false,
+    });
+    assert_eq!(
+        v4.open(&args, &mut super::root_cursor(&v4)).await.status,
+        nfs4::NFS4ERR_RESOURCE
+    );
+    assert_eq!(d.counts.opens.load(SeqCst), 1);
+    assert_eq!(d.fs.read_file("/file").await.unwrap(), b"keep");
+    assert!(v4.try_destroy().await);
+    assert!(v3.destroy().await);
+}
+
+#[tokio::test]
+async fn v4_admission_duplicate_owner_cannot_grow_provisional_failures() {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(1);
+        v4.options.nfs4.max_opens_per_file = 1;
+        d.fs.write_file("/file", b"keep").await.unwrap();
+        let _original = open_v4(&v4, b"a", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        d.counts.fail_close.store(true, SeqCst);
+        for _ in 0..8 {
+            let (status, _) = super::open_file(&v4, b"a", nfs4::OPEN4_SHARE_ACCESS_READ, 0).await;
+            assert_eq!(status, nfs4::NFS4_OK);
+            assert_eq!(
+                v4.state.lock().unwrap().deferred,
+                0,
+                "redundant provider CLOSE"
+            );
+        }
+        assert_eq!(d.counts.opens.load(SeqCst), 1);
+        assert_eq!(d.counts.attempts.load(SeqCst), 0);
+        d.counts.fail_close.store(false, SeqCst);
+        assert_eq!(v4.sweep_expired().await, 0);
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.opens.load(SeqCst), d.counts.closes.load(SeqCst));
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("duplicate owner provisional cleanup");
+}
+
+#[tokio::test]
+async fn v4_admission_reclaims_an_open_cancelled_before_bind() {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(1);
+        v4.options.nfs4.max_opens_per_file = 1;
+        d.fs.write_file("/file", b"keep").await.unwrap();
+        d.counts.park_bind.store(true, SeqCst);
+        {
+            let open = super::open_file(
+                &v4,
+                b"interrupted",
+                nfs4::OPEN4_SHARE_ACCESS_WRITE,
+                nfs4::OPEN4_SHARE_DENY_BOTH,
+            );
+            tokio::pin!(open);
+            tokio::select! {
+                _ = d.counts.entered.notified() => {}
+                _ = &mut open => panic!("expected the post-open stat barrier"),
+            }
+            // A pending share is charged even before publication.
+            let (status, _) =
+                super::open_file(&v4, b"waiter", nfs4::OPEN4_SHARE_ACCESS_READ, 0).await;
+            assert_eq!(status, nfs4::NFS4ERR_SHARE_DENIED);
+            assert_eq!(d.counts.opens.load(SeqCst), 1);
+        }
+        assert!(v4.state.lock().unwrap().opening.is_empty());
+        // A pending worker may still be running. Explicit maintenance can
+        // only collect it after completion, without issuing a second close.
+        loop {
+            assert_eq!(v4.sweep_expired().await, 0);
+            if v4.state.lock().unwrap().unfinished.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(d.counts.attempts.load(SeqCst), 1);
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        let _reader = open_v4(&v4, b"waiter", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.closes.load(SeqCst), 2);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("OPEN cancelled before binding its provider handle");
 }
 
 #[tokio::test]
