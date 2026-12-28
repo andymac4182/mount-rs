@@ -315,21 +315,100 @@ impl MetadataStore for AmbiguousMetadata {
     }
 }
 
+fn ambiguous_claim(volume: &Volume) -> AmbiguousMetadata {
+    AmbiguousMetadata {
+        inner: SqliteMetadataStore::open(volume.0.join("metadata.db")).unwrap(),
+        checkout_error: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        checkout_stale: Default::default(),
+        hide_after_stale: false,
+        state_unavailable_once: Default::default(),
+        checkin_error: Default::default(),
+        publication_conflicts: Default::default(),
+        suspend_release: Default::default(),
+    }
+}
+
+#[test]
+fn shutdown_reconciles_an_ambiguous_checkout_without_releasing_a_successor() {
+    block_on(async {
+        for (successor, retry_lookup) in [(false, false), (false, true), (true, false)] {
+            let volume = Volume::new();
+            let next = volume.open(options("next")).await.unwrap();
+            let metadata = ambiguous_claim(&volume);
+            let fs = ChunkedFs::open(
+                metadata.clone(),
+                SqliteBlockStore::open(volume.0.join("blocks.db")).unwrap(),
+                options("ambiguous"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                fs.checkout_scope("/").await.unwrap_err().code,
+                ErrorCode::Eio
+            );
+            let authority = metadata.delegation_state().await.unwrap().unwrap();
+            let original = &authority.grants[&1].token;
+            if successor {
+                metadata
+                    .inner
+                    .recover(&DelegatedRecovery {
+                        backing: authority.backing,
+                        root: original.root,
+                        expected_fence: original.fence,
+                    })
+                    .await
+                    .unwrap();
+                let replacement = next.checkout_scope("/").await.unwrap();
+                fs.shutdown().await.unwrap();
+                assert_eq!(next.delegation_status().await.unwrap(), Some(replacement));
+            } else {
+                if retry_lookup {
+                    metadata
+                        .state_unavailable_once
+                        .store(true, Ordering::SeqCst);
+                    assert_eq!(fs.shutdown().await.unwrap_err().code, ErrorCode::Eio);
+                    assert!(!fs.shutdown_complete());
+                }
+                fs.clone().shutdown().await.unwrap();
+                let released = metadata.delegation_state().await.unwrap().unwrap();
+                assert!(released.retired.contains(original));
+                assert!(released.grants.is_empty());
+                next.checkout_scope("/").await.unwrap();
+            }
+            assert!(fs.shutdown_complete());
+            next.shutdown().await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn failed_open_checks_in_the_ambiguous_initial_claim() {
+    block_on(async {
+        let volume = Volume::new();
+        let next = volume.open(options("next")).await.unwrap();
+        let metadata = ambiguous_claim(&volume);
+        let opened = ChunkedFs::open(
+            metadata.clone(),
+            SqliteBlockStore::open(volume.0.join("blocks.db")).unwrap(),
+            options("ambiguous").with_checkout_path("/"),
+        )
+        .await;
+        assert_eq!(opened.err().unwrap().code, ErrorCode::Eio);
+        let released = metadata.delegation_state().await.unwrap().unwrap();
+        assert!(released.grants.is_empty());
+        assert_eq!(released.retired.len(), 1);
+        next.checkout_scope("/").await.unwrap();
+        next.shutdown().await.unwrap();
+    });
+}
+
 #[test]
 fn ambiguous_claim_and_release_retries_keep_identity_and_block_file_operations() {
     block_on(async {
         let volume = Volume::new();
         let bootstrap = volume.open(options("bootstrap")).await.unwrap();
-        let metadata = AmbiguousMetadata {
-            inner: SqliteMetadataStore::open(volume.0.join("metadata.db")).unwrap(),
-            checkout_error: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            checkout_stale: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            hide_after_stale: false,
-            state_unavailable_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            checkin_error: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            publication_conflicts: std::sync::Arc::new(AtomicU64::new(0)),
-            suspend_release: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        };
+        let metadata = ambiguous_claim(&volume);
+        metadata.checkin_error.store(true, Ordering::SeqCst);
         let fs = ChunkedFs::open(
             metadata.clone(),
             SqliteBlockStore::open(volume.0.join("blocks.db")).unwrap(),

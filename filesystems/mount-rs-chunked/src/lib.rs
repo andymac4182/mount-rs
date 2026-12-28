@@ -326,8 +326,11 @@ struct RuntimeState {
     /// published. They are reclaimed on the last close or process restart.
     orphans: Orphans,
     failure: Option<FsError>,
-    /// The failure arose during shutdown and no caller has received it yet.
+    /// Shutdown still owes the caller an unreported durability failure.
     shutdown_error_pending: bool,
+    /// Reacquisition has committed but validation is still in flight. This
+    /// token is only for cleanup if the heartbeat abandons the renewal.
+    validating_lease: Option<Arc<WriterLease>>,
     closed: bool,
 }
 
@@ -873,6 +876,19 @@ impl StateCell {
             guard,
             cell: self,
         })
+    }
+
+    // No caller received this error. If the failed coordinator also holds
+    // staged writes, shutdown is the last chance to report their loss.
+    fn fail_unobserved(&self, error: FsError) {
+        if let Ok(mut state) = self.lock()
+            && state.failure.is_none()
+        {
+            if state.pending_namespace {
+                state.shutdown_error_pending = true;
+            }
+            state.failure = Some(error);
+        }
     }
 
     /// The committed namespace without the mutex, or `None` when the caller
@@ -1670,11 +1686,8 @@ impl<'a> PublicationGuard<'a> {
 
 impl Drop for PublicationGuard<'_> {
     fn drop(&mut self) {
-        if self.active
-            && let Ok(mut state) = self.state.lock()
-            && state.failure.is_none()
-        {
-            state.failure = Some(
+        if self.active {
+            self.state.fail_unobserved(
                 FsError::new(ErrorCode::Eio)
                     .with_syscall("metadata-publish")
                     .with_message("metadata publication canceled before its outcome was known"),
@@ -1683,13 +1696,17 @@ impl Drop for PublicationGuard<'_> {
     }
 }
 
-/// Only armed for a healthy shutdown drain. If the caller cancels during
-/// publication, the inner publication guard records the failure first.
-struct ShutdownDrainGuard<'a>(&'a StateCell);
+/// A healthy shutdown may fail during its drain or final lease refresh.
+/// Keep the failure pending if the caller cancels before release returns.
+struct ShutdownGuard<'a> {
+    state: &'a StateCell,
+    active: bool,
+}
 
-impl Drop for ShutdownDrainGuard<'_> {
+impl Drop for ShutdownGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0.lock()
+        if self.active
+            && let Ok(mut state) = self.state.lock()
             && state.failure.is_some()
         {
             state.shutdown_error_pending = true;
@@ -1722,12 +1739,8 @@ impl<'a> MutationAcknowledgementGuard<'a> {
 
 impl Drop for MutationAcknowledgementGuard<'_> {
     fn drop(&mut self) {
-        if !self.observed
-            && self.committed.load(Ordering::Acquire)
-            && let Ok(mut state) = self.state.lock()
-            && state.failure.is_none()
-        {
-            state.failure = Some(
+        if !self.observed && self.committed.load(Ordering::Acquire) {
+            self.state.fail_unobserved(
                 FsError::new(ErrorCode::Eio)
                     .with_syscall("mutation-batch")
                     .with_message("caller canceled before observing a committed mutation"),
@@ -2234,6 +2247,7 @@ where
                         orphans: Orphans::default(),
                         failure: None,
                         shutdown_error_pending: false,
+                        validating_lease: None,
                         closed: false,
                     },
                     options.atime_policy,
@@ -2251,14 +2265,64 @@ where
                 reuse_worker: Default::default(),
             }),
         };
-        if let Some(path) = checkout {
-            fs.checkout_scope(&path).await?;
+        if let Some(path) = checkout
+            && let Err(error) = fs.checkout_scope(&path).await
+        {
+            // A failed open has no caller-owned driver to retry cleanup.
+            // The provider may already have committed the checkout.
+            let _ = fs.checkin_scope().await;
+            return Err(error);
         }
         Ok(fs)
     }
 
     fn local_grant(&self) -> Result<Option<DirectoryGrant>> {
         Ok(self.inner.delegation.load().as_deref().cloned())
+    }
+
+    // A lost checkout reply does not authorize a fresh claim. Look up only
+    // the session that was sent, on the verified physical backing.
+    async fn pending_grant(&self, request: &CheckoutRequest) -> Result<Option<DirectoryGrant>> {
+        self.inner
+            .blocks
+            .verify_concurrent_backing(request.backing)
+            .await?;
+        let authority = self
+            .inner
+            .metadata
+            .delegation_state()
+            .await?
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+        if authority.backing != request.backing {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        let Some((root, grant)) = authority
+            .grants
+            .into_iter()
+            .find(|(_, grant)| grant.token.owner == request.owner)
+        else {
+            return Ok(None);
+        };
+        if root != request.root || grant.token.root != request.root {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        Ok(Some(grant))
+    }
+
+    fn next_delegation_generation(&self) -> Result<u64> {
+        self.inner
+            .delegation_generation
+            .load(Ordering::SeqCst)
+            .checked_add(1)
+            .ok_or_else(|| FsError::new(ErrorCode::Eoverflow))
+    }
+
+    fn record_checkout(&self, grant: DirectoryGrant, generation: u64) {
+        self.inner.delegation.store(Some(Arc::new(grant)));
+        self.inner
+            .delegation_generation
+            .store(generation, Ordering::SeqCst);
+        self.inner.pending_checkout.store(None);
     }
 
     async fn refresh_delegation(&self) -> Result<()> {
@@ -2317,12 +2381,7 @@ where
         self.refresh_concurrent_namespace().await?;
         let (namespace, _) = self.snapshot()?;
         let root = resolve(&namespace, &normalize_path(path), true, "checkout")?;
-        let generation = self
-            .inner
-            .delegation_generation
-            .load(Ordering::SeqCst)
-            .checked_add(1)
-            .ok_or_else(|| FsError::new(ErrorCode::Eoverflow))?;
+        let generation = self.next_delegation_generation()?;
         static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let sequence = NEXT_SESSION.fetch_add(1, Ordering::SeqCst);
         if sequence == u64::MAX {
@@ -2364,31 +2423,8 @@ where
             Err(error) => {
                 // A physical-authority check can report ESTALE after a committed claim.
                 // Clear a denied request only after a fresh verified state proves it is inactive.
-                let verified_stale_denial = if error.code == ErrorCode::Estale {
-                    let verified = async {
-                        self.inner
-                            .blocks
-                            .verify_concurrent_backing(request.backing)
-                            .await?;
-                        let authority = self
-                            .inner
-                            .metadata
-                            .delegation_state()
-                            .await?
-                            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-                        Ok::<_, FsError>(
-                            authority.backing == request.backing
-                                && !authority
-                                    .grants
-                                    .values()
-                                    .any(|grant| grant.token.owner == request.owner),
-                        )
-                    }
-                    .await;
-                    verified.unwrap_or(false)
-                } else {
-                    false
-                };
+                let verified_stale_denial = error.code == ErrorCode::Estale
+                    && matches!(self.pending_grant(&request).await, Ok(None));
                 if verified_stale_denial
                     || matches!(
                         error.code,
@@ -2406,11 +2442,7 @@ where
                 return Err(error);
             }
         };
-        self.inner.pending_checkout.store(None);
-        self.inner.delegation.store(Some(Arc::new(grant.clone())));
-        self.inner
-            .delegation_generation
-            .store(generation, Ordering::SeqCst);
+        self.record_checkout(grant.clone(), generation);
         // Always reload after the claim: a disjoint owner may have published while checkout was pending.
         self.refresh_concurrent_namespace().await?;
         Ok(grant)
@@ -2421,10 +2453,34 @@ where
         if !self.inner.options.delegated {
             return Err(FsError::new(ErrorCode::Enotsup));
         }
+        self.finish_checkin(false).await
+    }
+
+    async fn finish_checkin(&self, shutdown: bool) -> Result<()> {
         let _lifecycle = self.inner.lifecycle.write().await;
         let gate_profile = Span::new(Event::GateWait);
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
+        self.checkin_locked().await?;
+        if shutdown {
+            // Do not let a clone claim a new grant between checkin and close.
+            self.lock_state()?.closed = true;
+        }
+        Ok(())
+    }
+
+    async fn checkin_locked(&self) -> Result<()> {
+        if let Some(request) = self.inner.pending_checkout.load_full() {
+            if let Some(grant) = self.pending_grant(&request).await? {
+                let generation = self.next_delegation_generation()?;
+                // A recovered grant is for checkin only. Cancellation after
+                // this point leaves the exact token held and draining.
+                self.inner.delegation_draining.store(true, Ordering::SeqCst);
+                self.record_checkout(grant, generation);
+            } else {
+                self.inner.pending_checkout.store(None);
+            }
+        }
         let Some(grant) = self.local_grant()? else {
             // Draining only means something while a grant is held. Clearing
             // it here keeps "no grant, still draining" from outliving a
@@ -2445,12 +2501,7 @@ where
                 );
             }
         }
-        let generation = self
-            .inner
-            .delegation_generation
-            .load(Ordering::SeqCst)
-            .checked_add(1)
-            .ok_or_else(|| FsError::new(ErrorCode::Eoverflow))?;
+        let generation = self.next_delegation_generation()?;
         self.inner.delegation_draining.store(true, Ordering::SeqCst);
         let authority = self
             .inner
@@ -2796,6 +2847,7 @@ where
                                 orphans: Orphans::default(),
                                 failure: None,
                                 shutdown_error_pending: false,
+                                validating_lease: None,
                                 closed: false,
                             },
                             options.atime_policy,
@@ -2888,6 +2940,7 @@ where
                         orphans: Orphans::default(),
                         failure: None,
                         shutdown_error_pending: false,
+                        validating_lease: None,
                         closed: false,
                     },
                     options.atime_policy,
@@ -2941,38 +2994,50 @@ where
                     return;
                 };
                 let filesystem = Self { inner };
-                let mut pending = filesystem.inner.lease_gate.lock().await;
-                match filesystem.lock_state() {
-                    Ok(state) if state.failure.is_none() && !state.closed => {}
-                    _ => return,
-                }
-                match tokio::time::timeout(
-                    renewal_limit,
-                    filesystem.renew_lease_inner(&mut pending, true),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(_)) => return,
-                    Err(_) => {
-                        // The owner's own deadline is final. Never replay
-                        // a timed-out heartbeat during shutdown.
-                        *pending = None;
-                        filesystem.fail_closed(
-                            FsError::new(ErrorCode::Estale)
-                                .with_syscall("lease-renew-timeout")
-                                .with_message(
-                                    "owner lease renewal timed out; commit outcome may be unknown",
-                                ),
-                        );
-                        return;
-                    }
+                if !filesystem.renew_heartbeat(renewal_limit).await {
+                    return;
                 }
             }
         });
         self.inner
             .lease_worker
             .store(Some(Arc::new(task.abort_handle())));
+    }
+
+    async fn renew_heartbeat(&self, limit: Duration) -> bool {
+        let mut pending = self.inner.lease_gate.lock().await;
+        match self.lock_state() {
+            Ok(state) if state.failure.is_none() && !state.closed => {}
+            _ => return false,
+        }
+        match tokio::time::timeout(limit, self.renew_lease_inner(&mut pending, true)).await {
+            Ok(Ok(_)) => return true,
+            Ok(Err(_)) => {}
+            Err(_) => {
+                // The owner's deadline is final. Never replay this renewal.
+                *pending = None;
+                self.fail_closed(
+                    FsError::new(ErrorCode::Estale)
+                        .with_syscall("lease-renew-timeout")
+                        .with_message(
+                            "owner lease renewal timed out; commit outcome may be unknown",
+                        ),
+                );
+            }
+        }
+        // No foreground caller received the failure. Record it before a
+        // shutdown waiting on the lease gate can skip the writeback drain.
+        if let Ok(mut state) = self.lock_state() {
+            state.shutdown_error_pending = true;
+            if let Some(lease) = state.validating_lease.take() {
+                // An acquisition already replaced the expired token. Keep
+                // the new one for release only, without ever confirming it.
+                state.closed = true;
+                self.cache_lease_deadline(None);
+                self.inner.lease.store(Some(lease));
+            }
+        }
+        false
     }
 
     /// Validate current owner permission and return its fencing generation.
@@ -3058,9 +3123,7 @@ where
     /// callers should close handles before shutting down the filesystem.
     pub async fn shutdown(&self) -> Result<()> {
         if self.inner.options.delegated {
-            self.checkin_scope().await?;
-            self.lock_state()?.closed = true;
-            return Ok(());
+            return self.finish_checkin(true).await;
         }
         // The scan callback is synchronous and never persists state.
         // Join the worker so it cannot prolong the volume lock on reopen.
@@ -3102,21 +3165,26 @@ where
             let state = self.lock_state()?;
             (state.closed, state.failure.is_some())
         };
-        let drain = if already_closed || failed {
-            Ok(())
-        } else {
-            let _drain = ShutdownDrainGuard(&self.inner.state);
+        let mut shutdown = ShutdownGuard {
+            state: &self.inner.state,
+            active: !already_closed && !failed,
+        };
+        let drain = if shutdown.active {
             match self.drain_writeback().await {
                 Ok(_) => self.flush_pending_atime().await,
                 Err(error) => Err(error),
             }
+        } else {
+            Ok(())
         };
         // A block error before an atime publication can still be retried.
         // Once the drain fails closed, never replay it or strand the lease.
         if drain.is_err() && !self.failed() {
+            shutdown.active = false;
             return drain;
         }
         let release = self.release_shutdown_lease(already_closed).await;
+        shutdown.active = false;
         // No await between consuming the error and returning it. An earlier
         // canceled shutdown may have left only the stored failure to report.
         let mut state = self.lock_state()?;
@@ -3151,8 +3219,9 @@ where
         }
         // A release may be canceled before the provider applies it, or may
         // return an ambiguous error. Keep the exact token for a later retry
-        // until the provider acknowledges release. A failed refresh does not
-        // prevent an attempt to release a still-valid cached token.
+        // until release is acknowledged or the provider rejects that exact
+        // token as stale. Even if refresh failed, attempt to release a
+        // still-valid cached token.
         let Some(lease) = self.current_lease() else {
             return refresh;
         };
@@ -3164,7 +3233,14 @@ where
                 self.inner.lease.store(None);
                 refresh
             }
-            Err(error) => Err(self.fail_closed(with_context(error, "lease-release", None))),
+            Err(error) => {
+                // A canceled call may have committed before losing its
+                // reply. ESTALE cannot be fixed by replaying the old token.
+                if error.code == ErrorCode::Estale {
+                    self.inner.lease.store(None);
+                }
+                Err(self.fail_closed(with_context(error, "lease-release", None)))
+            }
         }
     }
 
@@ -4457,17 +4533,30 @@ where
             }
         };
 
+        // A heartbeat may time out during metadata validation or release.
+        // Preserve the new token separately before either await. It cannot
+        // authorize a read or publication until validation finishes.
+        {
+            let fs = filesystem()?;
+            fs.cache_lease_deadline(None);
+            fs.lock_state()?.validating_lease = Some(Arc::new(acquired.clone()));
+        }
         // A rejected acquisition has replaced the expired token. A failed
         // owner leaves release to shutdown. Otherwise attempt it now and
         // keep the exact token for shutdown if release is unconfirmed.
         // Never confirm a rejected token for reads or publication.
         let reject = async |lease: WriterLease| -> Result<()> {
             let failed = filesystem()?.failed();
-            let released = !failed && metadata.release_writer(&lease).await.is_ok();
+            let released = !failed
+                && match metadata.release_writer(&lease).await {
+                    Ok(()) => true,
+                    Err(error) => error.code == ErrorCode::Estale,
+                };
             let fs = filesystem()?;
-            fs.cache_lease_deadline(None);
+            let mut state = fs.lock_state()?;
+            state.validating_lease = None;
             if !released {
-                fs.lock_state()?.closed = true;
+                state.closed = true;
             }
             fs.inner.lease.store((!released).then(|| Arc::new(lease)));
             Ok(())
@@ -4522,6 +4611,7 @@ where
                 .with_syscall("lease-acquire")
                 .with_message("metadata changed while the writer lease was expired"));
         }
+        filesystem()?.lock_state()?.validating_lease = None;
         Ok(acquired)
     }
 
@@ -5141,13 +5231,13 @@ where
                         request.mark_committed();
                     }
                     if !mutation_reply(request, response) && committed {
-                        let _ = self.fail_closed(
-                            FsError::new(ErrorCode::Eio)
-                                .with_syscall("mutation-batch")
-                                .with_message(
-                                    "committed mutation response was canceled before acknowledgement",
-                                ),
-                        );
+                        let error = FsError::new(ErrorCode::Eio)
+                            .with_syscall("mutation-batch")
+                            .with_message(
+                                "committed mutation response was canceled before acknowledgement",
+                            );
+                        mount_rs_core::diagnostics::trace_failure("chunked", "fail_closed", &error);
+                        self.inner.state.fail_unobserved(error);
                     }
                 }
             }
@@ -11847,6 +11937,8 @@ mod tests {
         active_renewals: Arc<AtomicUsize>,
         max_active_renewals: Arc<AtomicUsize>,
         renewals: Arc<AtomicUsize>,
+        fail_next_renewal: Arc<AtomicBool>,
+        pause_load: Arc<AtomicBool>,
         fail_next_release: Arc<AtomicBool>,
     }
 
@@ -11857,6 +11949,8 @@ mod tests {
                 active_renewals: Arc::default(),
                 max_active_renewals: Arc::default(),
                 renewals: Arc::default(),
+                fail_next_renewal: Arc::default(),
+                pause_load: Arc::default(),
                 fail_next_release: Arc::default(),
             }
         }
@@ -11885,6 +11979,9 @@ mod tests {
 
         async fn load(&self) -> Result<LoadedMetadata> {
             let loaded = self.inner.load().await?;
+            if self.pause_load.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             cooperative_yield().await;
             Ok(loaded)
         }
@@ -11900,7 +11997,11 @@ mod tests {
             self.record_max_active(active);
             self.renewals.fetch_add(1, Ordering::SeqCst);
             cooperative_yield().await;
-            let result = self.inner.renew_writer(lease, ttl).await;
+            let result = if self.fail_next_renewal.swap(false, Ordering::SeqCst) {
+                Err(FsError::new(ErrorCode::Eio))
+            } else {
+                self.inner.renew_writer(lease, ttl).await
+            };
             // Model a worker that has committed but has yet to deliver
             // the new expiry to the requesting task.
             cooperative_yield().await;
@@ -11988,6 +12089,8 @@ mod tests {
                 options("barrier").with_writeback(true),
             ))
             .unwrap();
+            block_on(fs.write_file("/file", b"old")).unwrap();
+            block_on(fs.syncfs()).unwrap();
             let before = block_on(metadata.load()).unwrap().revision;
             block_on(fs.write_file("/file", b"pending")).unwrap();
             if cancel {
@@ -11996,7 +12099,11 @@ mod tests {
                 let waker = Waker::noop();
                 let mut context = Context::from_waker(waker);
                 assert!(matches!(sync.as_mut().poll(&mut context), Poll::Pending));
+                let mut shutdown = Box::pin(fs.shutdown());
+                assert!(shutdown.as_mut().poll(&mut context).is_pending());
                 drop(sync);
+                blocks.pause_flush.store(false, Ordering::SeqCst);
+                assert_eq!(block_on(shutdown).unwrap_err().code, ErrorCode::Eio);
             } else {
                 blocks.fail_flush.store(true, Ordering::SeqCst);
                 assert_eq!(block_on(fs.syncfs()).unwrap_err().code, ErrorCode::Eio);
@@ -12005,7 +12112,48 @@ mod tests {
             assert_eq!(block_on(metadata.load()).unwrap().revision, before);
             assert!(block_on(fs.write_file("/later", b"denied")).is_err());
             block_on(fs.shutdown()).unwrap();
+            let reopened =
+                block_on(ChunkedFs::open(metadata, blocks.inner, options("reopen"))).unwrap();
+            assert_eq!(read_whole(&reopened, "/file"), b"old");
+            block_on(reopened.shutdown()).unwrap();
         }
+    }
+
+    #[test]
+    fn shutdown_reports_lost_writeback_when_a_batched_follower_drops_its_reply() {
+        let metadata = MemoryMetadataStore::new();
+        let blocks = MemoryBlockStore::new();
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            blocks.clone(),
+            options("batched").with_writeback(true),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"old")).unwrap();
+        block_on(fs.syncfs()).unwrap();
+        let mut runner = fs.write_file("/file", b"new");
+        let mut follower = fs.write_file("/other", b"more");
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(runner.as_mut().poll(&mut cx).is_pending());
+        assert!(follower.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(fs.inner.mutations.len.load(Ordering::Acquire), 2);
+        block_on(runner).unwrap();
+        // Both edits are staged. Only the replacement caller received its
+        // acknowledgement before shutdown queued behind the follower.
+        let mut shutdown = Box::pin(fs.shutdown());
+        assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+        drop(follower);
+        let error = block_on(shutdown).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Eio);
+        assert_eq!(error.syscall.as_deref(), Some("mutation-batch"));
+        block_on(fs.shutdown()).unwrap();
+        let reopened = block_on(ChunkedFs::open(metadata, blocks, options("reopen"))).unwrap();
+        assert_eq!(read_whole(&reopened, "/file"), b"old");
+        assert_eq!(
+            block_on(reopened.stat("/other")).unwrap_err().code,
+            ErrorCode::Enoent
+        );
+        block_on(reopened.shutdown()).unwrap();
     }
 
     #[test]
@@ -13644,7 +13792,7 @@ mod tests {
 
     #[test]
     fn a_fence_check_cannot_renew_the_token_being_released() {
-        for cancel in [false, true] {
+        for (cancel, fail_refresh) in [(false, false), (true, false), (true, true)] {
             let clock = Arc::new(ManualClock::new(10));
             let store =
                 LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(clock.clone()));
@@ -13654,6 +13802,9 @@ mod tests {
                 options("releasing"),
             ))
             .unwrap();
+            store
+                .fail_next_renewal
+                .store(fail_refresh, Ordering::SeqCst);
             let mut context = Context::from_waker(Waker::noop());
             let mut shutdown = Box::pin(fs.shutdown());
             // Closing the state precedes the yield in release_writer.
@@ -13670,6 +13821,12 @@ mod tests {
             if cancel {
                 drop(shutdown);
                 assert!(block_on(check).is_err());
+                if fail_refresh {
+                    let error = block_on(fs.shutdown()).unwrap_err();
+                    assert_eq!(error.code, ErrorCode::Eio);
+                    assert_eq!(error.syscall.as_deref(), Some("lease-renew"));
+                    assert!(fs.shutdown_complete());
+                }
                 block_on(fs.shutdown()).unwrap();
             } else {
                 // Give an unguarded check enough polls to finish a renewal.
@@ -15085,6 +15242,79 @@ mod tests {
         fs
     }
 
+    #[tokio::test]
+    async fn queued_shutdown_reports_the_heartbeat_failure_before_discarding_writeback() {
+        let metadata = LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(Arc::new(
+            ManualClock::new(0),
+        )));
+        let fs = stage_replacement_for_failed_shutdown(&metadata);
+        fs.block_store().fail_flush.store(false, Ordering::SeqCst);
+        let before = metadata.load().await.unwrap().revision;
+        metadata.fail_next_renewal.store(true, Ordering::SeqCst);
+        let mut heartbeat = Box::pin(fs.renew_heartbeat(Duration::from_secs(10)));
+        let mut shutdown = Box::pin(fs.shutdown());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(heartbeat.as_mut().poll(&mut cx).is_pending());
+        assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+        assert!(!heartbeat.await);
+        let error = shutdown.await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Eio);
+        assert_eq!(error.syscall.as_deref(), Some("lease-renew"));
+        assert!(fs.shutdown_complete());
+        fs.shutdown().await.unwrap();
+        assert_eq!(metadata.load().await.unwrap().revision, before);
+        let reopened = ChunkedFs::open(
+            metadata.inner,
+            fs.block_store().inner.clone(),
+            options("reopen"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.read_file("/file").await.unwrap(), b"old");
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_timeout_during_validation_keeps_the_new_fence_only_for_shutdown() {
+        let clock = Arc::new(ManualClock::new(0));
+        let metadata =
+            LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(clock.clone()));
+        let fs = stage_replacement_for_failed_shutdown(&metadata);
+        let expired = fs.current_lease().unwrap();
+        clock.set_ms(expired.expires_at_ms);
+        metadata.pause_load.store(true, Ordering::SeqCst);
+        // Leave the serialized renewal waiting in load after acquisition.
+        // The heartbeat resumes that same future with an elapsed deadline.
+        let mut check = Box::pin(fs.checked_owner_fence());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..4 {
+            assert!(check.as_mut().poll(&mut cx).is_pending());
+        }
+        drop(check);
+        let acquired = fs.lock_state().unwrap().validating_lease.clone().unwrap();
+        assert_eq!(acquired.fence, expired.fence + 1);
+        assert_eq!(fs.current_lease().unwrap().fence, expired.fence);
+        assert!(fs.trusted_fence().is_none());
+        assert!(!fs.renew_heartbeat(Duration::ZERO).await);
+        metadata.pause_load.store(false, Ordering::SeqCst);
+        assert!(fs.checked_owner_fence().await.is_err());
+        assert!(!fs.shutdown_complete());
+        let error = fs.shutdown().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Estale);
+        assert_eq!(error.syscall.as_deref(), Some("lease-renew-timeout"));
+        assert!(fs.shutdown_complete());
+        let reopened = ChunkedFs::open(
+            metadata.inner,
+            fs.block_store().inner.clone(),
+            options("reopen"),
+        )
+        .await
+        .expect("release the acquired lease without waiting for expiry");
+        assert_eq!(reopened.current_lease().unwrap().fence, acquired.fence + 1);
+        assert_eq!(reopened.read_file("/file").await.unwrap(), b"old");
+        reopened.shutdown().await.unwrap();
+    }
+
     #[test]
     fn canceled_shutdown_reports_the_unobserved_drain_error_on_retry() {
         for cancel_in_flush in [false, true] {
@@ -15887,7 +16117,12 @@ mod tests {
             block_on(filesystem.stat("/")).expect_err("fenced").code,
             ErrorCode::Estale
         );
-        block_on(filesystem.shutdown()).ok();
+        assert_eq!(
+            block_on(filesystem.shutdown()).unwrap_err().code,
+            ErrorCode::Estale
+        );
+        assert!(filesystem.shutdown_complete());
+        block_on(filesystem.shutdown()).unwrap();
         assert!(filesystem.health().is_err());
         assert_eq!(block_on(metadata.release_writer(&newer)).unwrap(), ());
     }

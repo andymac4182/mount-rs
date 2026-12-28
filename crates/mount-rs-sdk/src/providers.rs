@@ -98,20 +98,31 @@ impl ProviderResource {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CloseProbe {
+    pub(crate) attempts: std::sync::atomic::AtomicUsize,
+    pub(crate) gate: mount_rs_core::turn_gate::TurnGate,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct StorageResources {
     pub(crate) disk_cache: Option<DiskCachedBlockStore<dyn BlockStore>>,
     pub(crate) cache: Option<CachedBlockStore<dyn BlockStore>>,
     resources: Vec<ProviderResource>,
     #[cfg(test)]
-    pub(crate) close_attempted: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) close_probe: Arc<CloseProbe>,
 }
 
 impl StorageResources {
     pub(crate) async fn close(&self) -> Result<()> {
         #[cfg(test)]
-        self.close_attempted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            self.close_probe
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _turn = self.close_probe.gate.lock().await;
+        }
         let mut first_error = None;
         for resource in &self.resources {
             if let Err(error) = resource.close().await
@@ -349,7 +360,7 @@ pub(crate) async fn open_storage_layered(
             disk_cache,
             resources: metadata_resources,
             #[cfg(test)]
-            close_attempted: Arc::default(),
+            close_probe: Arc::default(),
         },
     })
 }

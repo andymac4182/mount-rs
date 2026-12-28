@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use mount_rs_chunked::{
@@ -11,6 +12,7 @@ use mount_rs_chunked::{
 use mount_rs_core::storage::{
     BlockStore, ConcurrentBackingId, DelegatedRecovery, DelegationState, MetadataStore,
 };
+use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_core::versioning::VolumeId;
 use mount_rs_core::{ErrorCode, FsDriver, FsError, Result};
 use mount_rs_host::{DiskCacheBudget, DiskCacheStats, HostFs, HostFsOptions};
@@ -59,8 +61,25 @@ enum FilesystemInner {
     Sqlite(Arc<SqliteFs>),
     Split(
         Arc<ChunkedFs<ErasedMetadataStore, ErasedBlockStore>>,
-        StorageResources,
+        Arc<SplitResources>,
     ),
+}
+
+struct SplitResources {
+    providers: StorageResources,
+    shutdown: TurnLock<SplitShutdown>,
+}
+
+// Keep the driver result and the in-flight close together across cancellation.
+// The future owns only provider handles, never the gate that stores it.
+type PendingClose = Pin<Box<dyn Future<Output = (Result<()>, Result<()>)> + Send>>;
+
+#[derive(Default)]
+enum SplitShutdown {
+    #[default]
+    Open,
+    Closing(PendingClose),
+    Closed,
 }
 
 impl Filesystem {
@@ -283,6 +302,10 @@ impl Filesystem {
                     let _ = resources.close().await;
                     return Err(error);
                 }
+                let resources = Arc::new(SplitResources {
+                    providers: resources,
+                    shutdown: TurnLock::default(),
+                });
                 Ok(Self {
                     inner: FilesystemInner::Split(Arc::new(driver), resources),
                 })
@@ -308,7 +331,7 @@ impl Filesystem {
     /// Cache counters for split stores with the optional local RAM cache enabled.
     pub async fn block_cache_stats(&self) -> Option<BlockCacheStats> {
         match &self.inner {
-            FilesystemInner::Split(_, resources) => match &resources.cache {
+            FilesystemInner::Split(_, resources) => match &resources.providers.cache {
                 Some(cache) => Some(cache.stats().await),
                 None => None,
             },
@@ -320,7 +343,7 @@ impl Filesystem {
     /// untouched. Useful for cache administration and explicit cold-read audits.
     pub async fn clear_block_cache(&self) {
         if let FilesystemInner::Split(_, resources) = &self.inner
-            && let Some(cache) = &resources.cache
+            && let Some(cache) = &resources.providers.cache
         {
             cache.clear().await;
         }
@@ -332,6 +355,7 @@ impl Filesystem {
     pub fn clear_idle_block_cache(&self, period: std::time::Duration) -> bool {
         match &self.inner {
             FilesystemInner::Split(_, resources) => resources
+                .providers
                 .cache
                 .as_ref()
                 .is_some_and(|cache| cache.clear_if_idle(period)),
@@ -342,7 +366,7 @@ impl Filesystem {
     /// Counters for the optional persistent disk cache (independent of RAM).
     pub async fn disk_cache_stats(&self) -> Result<Option<DiskCacheStats>> {
         if let FilesystemInner::Split(_, resources) = &self.inner
-            && let Some(cache) = &resources.disk_cache
+            && let Some(cache) = &resources.providers.disk_cache
         {
             return cache.stats().await.map(Some);
         }
@@ -353,7 +377,7 @@ impl Filesystem {
     /// Clear both tiers while requests are quiescent for a fully cold audit.
     pub async fn clear_disk_cache(&self) -> Result<()> {
         if let FilesystemInner::Split(_, resources) = &self.inner
-            && let Some(cache) = &resources.disk_cache
+            && let Some(cache) = &resources.providers.disk_cache
         {
             cache.clear().await?;
         }
@@ -573,14 +597,31 @@ impl Filesystem {
     /// Release writer leases and provider resources in the safe order.
     /// Retry shutdown after a transient flush or release failure. Split
     /// providers stay open while the driver still needs them for cleanup.
+    /// Any clone can resume interrupted provider teardown and receive the
+    /// driver's original error.
     pub async fn shutdown(&self) -> Result<()> {
         match &self.inner {
             FilesystemInner::Split(driver, resources) => {
-                let driver_result = driver.shutdown().await;
-                if driver_result.is_err() && !driver.shutdown_complete() {
-                    return driver_result;
+                let mut shutdown = resources.shutdown.lock().await;
+                if matches!(*shutdown, SplitShutdown::Open) {
+                    let driver_result = driver.shutdown().await;
+                    if driver_result.is_err() && !driver.shutdown_complete() {
+                        return driver_result;
+                    }
+                    let providers = resources.providers.clone();
+                    *shutdown = SplitShutdown::Closing(Box::pin(async move {
+                        (driver_result, providers.close().await)
+                    }));
                 }
-                let resources_result = resources.close().await;
+                let SplitShutdown::Closing(close) = &mut *shutdown else {
+                    return Ok(());
+                };
+                let (driver_result, resources_result) = close.await;
+                *shutdown = if resources_result.is_ok() {
+                    SplitShutdown::Closed
+                } else {
+                    SplitShutdown::Open
+                };
                 driver_result.and(resources_result)
             }
             FilesystemInner::Memory(_) | FilesystemInner::Host(_) | FilesystemInner::Sqlite(_) => {
@@ -740,6 +781,7 @@ mod tests {
     use super::*;
     use mount_rs_core::storage::BlockId;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Waker};
 
     #[derive(Default)]
     struct FailNextFlush(Arc<AtomicBool>);
@@ -807,11 +849,12 @@ mod tests {
             }
             fault.0.store(true, Ordering::SeqCst);
             assert_eq!(fs.shutdown().await.unwrap_err().code, ErrorCode::Enospc);
-            assert_eq!(resources.close_attempted.load(Ordering::SeqCst), writeback);
+            let attempts = &resources.providers.close_probe.attempts;
+            assert_eq!(attempts.load(Ordering::SeqCst), usize::from(writeback));
             assert_eq!(metadata.load().await.unwrap().revision, before);
             if !writeback {
                 fs.clone().shutdown().await.unwrap();
-                assert!(resources.close_attempted.load(Ordering::SeqCst));
+                assert_eq!(attempts.load(Ordering::SeqCst), 1);
                 assert_eq!(metadata.load().await.unwrap().revision, before + 1);
             }
             let reopened = ChunkedFs::open(
@@ -823,6 +866,85 @@ mod tests {
             .expect("shutdown must release the lease before closing providers");
             reopened.shutdown().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn cloned_shutdown_resumes_close_and_reports_the_unobserved_drain_error_once() {
+        let fault = FailNextFlush::default();
+        let fs = Filesystem::split_with_block_decorator(
+            SplitOptions::memory("shutdown", 4096).with_writeback(true),
+            &fault,
+        )
+        .await
+        .unwrap();
+        let other = fs.clone();
+        let FilesystemInner::Split(driver, resources) = &fs.inner else {
+            unreachable!()
+        };
+        driver.write_file("/file", b"old").await.unwrap();
+        driver.syncfs().await.unwrap();
+        driver.write_file("/file", b"replacement").await.unwrap();
+        fault.0.store(true, Ordering::SeqCst);
+
+        let probe = &resources.providers.close_probe;
+        let hold = probe.gate.lock().await;
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(fs.shutdown());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(driver.shutdown_complete());
+        assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
+        let mut retry = Box::pin(other.shutdown());
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        assert!(retry.as_mut().poll(&mut cx).is_pending());
+        drop(hold);
+        let error = retry.await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Enospc);
+        assert_eq!(error.syscall.as_deref(), Some("block-flush"));
+        fs.shutdown().await.unwrap();
+        assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
+
+        let reopened = ChunkedFs::open(
+            driver.metadata_store().as_ref().clone(),
+            driver.block_store().as_ref().clone(),
+            ChunkedOptions::fixed("reopened", 4096).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reopened.read_file("/file").await.unwrap(), b"old");
+        reopened.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cloned_shutdown_closes_providers_after_canceled_committed_release() {
+        let fs = Filesystem::split(SplitOptions::memory("shutdown", 4096))
+            .await
+            .unwrap();
+        let other = fs.clone();
+        let FilesystemInner::Split(driver, resources) = &fs.inner else {
+            unreachable!()
+        };
+        let metadata = driver.metadata_store();
+        let reply = metadata.release_reply.lock().await;
+        let mut first = Box::pin(fs.shutdown());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        // The release committed, but the original caller never got its reply.
+        let successor = metadata
+            .acquire_writer("next", std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        drop(first);
+        drop(reply);
+        assert!(!driver.shutdown_complete());
+        let attempts = &resources.providers.close_probe.attempts;
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        let error = other.shutdown().await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Estale);
+        assert!(driver.shutdown_complete());
+        fs.shutdown().await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        metadata.release_writer(&successor).await.unwrap();
     }
 
     #[tokio::test]

@@ -24,17 +24,28 @@ pub(crate) struct ErasedMetadataStore {
     inner: Arc<dyn MetadataStore>,
     #[cfg(feature = "observability")]
     telemetry: Telemetry,
+    #[cfg(test)]
+    pub(crate) release_reply: Arc<mount_rs_core::turn_gate::TurnGate>,
 }
 
 impl ErasedMetadataStore {
     #[cfg(feature = "observability")]
     pub(crate) fn new(inner: Arc<dyn MetadataStore>, telemetry: Telemetry) -> Self {
-        Self { inner, telemetry }
+        Self {
+            inner,
+            telemetry,
+            #[cfg(test)]
+            release_reply: Arc::default(),
+        }
     }
 
     #[cfg(not(feature = "observability"))]
     pub(crate) fn new(inner: Arc<dyn MetadataStore>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(test)]
+            release_reply: Arc::default(),
+        }
     }
 }
 
@@ -391,19 +402,20 @@ impl MetadataStore for ErasedMetadataStore {
 
     async fn release_writer(&self, lease: &WriterLease) -> Result<()> {
         #[cfg(feature = "observability")]
-        {
-            return self
-                .telemetry
-                .observe_fs(
-                    "provider.metadata",
-                    "lease.release",
-                    None,
-                    self.inner.release_writer(lease),
-                )
-                .await;
-        }
+        let result = self
+            .telemetry
+            .observe_fs(
+                "provider.metadata",
+                "lease.release",
+                None,
+                self.inner.release_writer(lease),
+            )
+            .await;
         #[cfg(not(feature = "observability"))]
-        self.inner.release_writer(lease).await
+        let result = self.inner.release_writer(lease).await;
+        #[cfg(test)]
+        let _reply = self.release_reply.lock().await;
+        result
     }
 
     async fn publish(
