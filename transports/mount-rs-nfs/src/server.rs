@@ -186,6 +186,16 @@ impl NfsConnection {
     }
 }
 
+/// The existing listener turn protects ownership across both shutdown
+/// waits. Dropping a close future leaves the next caller the same task
+/// or the same partially drained connection set to join.
+#[derive(Default)]
+struct ListenerTasks {
+    shutdown: Option<oneshot::Sender<()>>,
+    accept: Option<JoinHandle<JoinSet<()>>>,
+    connections: JoinSet<()>,
+}
+
 /// TCP server with backend file handles that require asynchronous teardown.
 /// Call [`Self::close`] before dropping a server while its driver is shared
 /// with another live mount. Dropping only aborts transport tasks.
@@ -195,19 +205,12 @@ pub struct NfsServer {
     options: NfsServerOptions,
     hooks: NfsServerHooks,
     address: Arc<OnceLock<SocketAddr>>,
-    // Stored once by `listen` and taken once by `close` or `Drop`; nothing
-    // reads either in place, so a swap is all the exclusion they need.
-    shutdown: ArcSwapOption<oneshot::Sender<()>>,
-    /// The accept loop owns the connection tasks and hands them back when
-    /// it is told to stop. Aborting it instead drops the set, which aborts
-    /// every connection.
-    accept_task: ArcSwapOption<JoinHandle<JoinSet<()>>>,
+    listen_lock: TurnLock<ListenerTasks>,
     /// The accept loop inserts and each task removes its own ID. The
     /// registry shares unchanged branches and connection records across
     /// snapshots, including retries when multiple disconnects race.
     clients: Arc<ArcSwap<ClientMap>>,
     next_connection_id: Arc<AtomicU64>,
-    listen_lock: Arc<TurnLock<()>>,
     closed: AtomicBool,
 }
 
@@ -277,11 +280,9 @@ impl NfsServer {
             options,
             hooks,
             address: Arc::new(OnceLock::new()),
-            shutdown: ArcSwapOption::empty(),
-            accept_task: ArcSwapOption::empty(),
+            listen_lock: TurnLock::default(),
             clients: Arc::new(ArcSwap::from_pointee(ClientMap::new())),
             next_connection_id: Arc::new(AtomicU64::new(1)),
-            listen_lock: Arc::new(TurnLock::new(())),
             closed: AtomicBool::new(false),
         }
     }
@@ -337,7 +338,7 @@ impl NfsServer {
     }
 
     pub async fn listen(&self) -> io::Result<SocketAddr> {
-        let _listen_guard = self.listen_lock.lock().await;
+        let mut tasks = self.listen_lock.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -351,7 +352,6 @@ impl NfsServer {
         let address = listener.local_addr()?;
         let _ = self.address.set(address);
         let (shutdown_sender, mut shutdown_receiver) = oneshot::channel();
-        self.shutdown.store(Some(Arc::new(shutdown_sender)));
         let session = self.session.clone();
         let v4_session = self.v4_session.clone();
         let record_limit = self.options.record_limit;
@@ -417,26 +417,28 @@ impl NfsServer {
             }
             connections
         });
-        self.accept_task.store(Some(Arc::new(task)));
+        tasks.shutdown = Some(shutdown_sender);
+        tasks.accept = Some(task);
         Ok(address)
     }
 
     pub async fn close(&self) -> io::Result<()> {
-        let _listen_guard = self.listen_lock.lock().await;
+        let mut tasks = self.listen_lock.lock().await;
         self.closed.store(true, Ordering::Release);
-        if let Some(sender) = self.shutdown.swap(None).and_then(Arc::into_inner) {
+        if let Some(sender) = tasks.shutdown.take() {
             let _ = sender.send(());
         }
-        let accept_task = self.accept_task.swap(None).and_then(Arc::into_inner);
-        let mut connections = match accept_task {
-            // A loop that failed dropped its set, which aborted its tasks.
-            Some(task) => task.await.unwrap_or_default(),
-            None => JoinSet::new(),
-        };
-        let clients = self.clients()?;
-        for client in &clients {
+        if let Some(task) = tasks.accept.as_mut() {
+            // Await by reference. Transfer the returned set before the
+            // next suspension so cancellation cannot detach either phase.
+            let connections = task.await.unwrap_or_default();
+            tasks.accept = None;
+            tasks.connections = connections;
+        }
+        for client in self.clients.load().values() {
             client.control.stop();
         }
+        let connections = &mut tasks.connections;
         // Let serving tasks observe shutdown and drain their request workers
         // before close returns. Aborting a serving task immediately drops its
         // JoinSet without waiting for those workers to observe cancellation.
@@ -448,32 +450,41 @@ impl NfsServer {
         if graceful.is_err() {
             connections.shutdown().await;
         }
+        // A failed accept task drops its set and initiates aborts. Its
+        // connection guards can still be running on another thread.
+        if self.connections() != 0 {
+            return Err(io::Error::other(
+                "NFS connections remain active; retry server.close()",
+            ));
+        }
+        // Both versions share the table. V3 clears it on success, so
+        // first drain V4 without discarding the pins of failed closes.
+        if !self.v4_session.try_destroy().await {
+            return Err(io::Error::other(
+                "NFSv4 backend file handles remain open; retry server.close()",
+            ));
+        }
         // Aborted workers may still be dropping a backend read. Let them
         // finish before closing its descriptor, but bound the extra wait.
         let v3_closed = self.session.destroy_with_reader_grace(Some(grace)).await;
-        debug_assert_eq!(self.connections(), 0);
         if !v3_closed {
             return Err(io::Error::other(
                 "NFSv3 backend file handles remain open; retry server.close()",
             ));
         }
-        // Both sessions share one FileHandleTable. V3 clears it only after
-        // every retained descriptor has closed and released its pin; the
-        // server-derived V4 session only tears down its own state.
-        self.v4_session.destroy().await;
         Ok(())
     }
 }
 
 impl Drop for NfsServer {
     fn drop(&mut self) {
-        if let Some(sender) = self.shutdown.swap(None).and_then(Arc::into_inner) {
+        let tasks = self.listen_lock.get_mut();
+        if let Some(sender) = tasks.shutdown.take() {
             let _ = sender.send(());
         }
-        // Aborting the accept loop drops its connection set, which aborts
-        // every connection. A loop that already stopped left the set in its
-        // handle, and dropping the handle does the same.
-        if let Some(task) = self.accept_task.swap(None).and_then(Arc::into_inner) {
+        // Before handoff the accept task owns the set. After handoff
+        // dropping ListenerTasks aborts its remaining connections.
+        if let Some(task) = tasks.accept.take() {
             task.abort();
         }
     }
@@ -1713,6 +1724,79 @@ mod tests {
         assert_eq!(server.connections(), 0);
     }
 
+    async fn interrupt_close(server: &NfsServer) {
+        let mut close = std::pin::pin!(server.close());
+        std::future::poll_fn(|cx| {
+            assert!(close.as_mut().poll(cx).is_pending());
+            assert!(server.closed.load(Ordering::Acquire));
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interrupted_close_rejoins_the_accept_task_before_destroy() {
+        timeout(Duration::from_secs(5), async {
+            let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+            let address = server.listen().await.unwrap();
+            let stream = TcpStream::connect(address).await.unwrap();
+            while server.connections() == 0 {
+                tokio::task::yield_now().await;
+            }
+            let client = server.clients().unwrap().pop().unwrap();
+
+            // On one thread the accept task cannot acknowledge shutdown
+            // during this poll. Retry immediately, with the client idle.
+            interrupt_close(&server).await;
+            assert_eq!(server.connections(), 1);
+            assert!(!server.session().destroyed());
+            server.close().await.unwrap();
+            assert_eq!(server.connections(), 0);
+            assert!(client.is_closed());
+            assert!(server.session().destroyed());
+            assert!(server.v4_session().destroyed());
+            drop(stream);
+            assert!(
+                TcpStream::connect(address).await.is_err(),
+                "listener still live"
+            );
+            let rebound = TcpListener::bind(address)
+                .await
+                .expect("listener address released");
+            assert_eq!(rebound.local_addr().unwrap(), address);
+        })
+        .await
+        .expect("retry drains listener and idle client");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn interrupted_close_keeps_an_already_handed_off_connection_set() {
+        timeout(Duration::from_secs(5), async {
+            let server = NfsServer::new(MemoryFs::empty(), NfsServerOptions::default());
+            let (release, held) = oneshot::channel();
+            server
+                .listen_lock
+                .lock()
+                .await
+                .connections
+                .spawn(async move {
+                    held.await.unwrap();
+                });
+            // Simulate cancellation after the accept task returned its
+            // set. A second close must still wait for that same task.
+            interrupt_close(&server).await;
+            interrupt_close(&server).await;
+            assert!(!server.session().destroyed());
+            assert!(!server.v4_session().destroyed());
+            release.send(()).unwrap();
+            server.close().await.unwrap();
+            assert!(server.listen_lock.lock().await.connections.is_empty());
+            assert!(server.session().destroyed());
+        })
+        .await
+        .expect("retry joins handed-off connections");
+    }
+
     /// Connections coming and going from many threads at once never lose
     /// an insert or resurrect a removed entry in the copy-on-write registry.
     #[test]
@@ -2829,8 +2913,7 @@ mod tests {
 
     /// The first close is draining a connection whose READ is still in the
     /// backend. READ holds no path lock, so nothing but `listen_lock` keeps
-    /// a second close, which finds the accept task already taken and has
-    /// nothing of its own to drain, from destroying the session under it.
+    /// a second close from destroying the session under it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_second_close_waits_for_the_first_to_drain_its_connections() {
         let backing = MemoryFs::empty();
@@ -2883,9 +2966,7 @@ mod tests {
             let server = Arc::clone(&server);
             async move { server.close().await }
         });
-        // `closed` is set by a close that has its turn. Looking at the
-        // accept task itself would hold a reference to it, and close takes
-        // the task only when it holds the last one.
+        // `closed` is set by a close that has its turn.
         timeout(Duration::from_secs(5), async {
             while !server.closed.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;

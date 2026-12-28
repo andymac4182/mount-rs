@@ -1990,7 +1990,10 @@ impl Nfs3Session {
         &self,
         grace: Option<std::time::Duration>,
     ) -> bool {
-        let _path_guard = self.path_lock.write().await;
+        let write = self.path_lock.write();
+        #[cfg(test)]
+        let write = writer_timing::observe(write);
+        let _path_guard = write.await;
         self.destroyed.store(true, Ordering::SeqCst);
         // An opener counts itself active and then reads this flag, so every
         // opener that read it as unset is already counted. Wait for each to
@@ -2062,7 +2065,11 @@ impl Nfs3Session {
             // registry and table for a later destroy attempt.
             return false;
         }
+        #[cfg(test)]
+        writer_timing::clearing();
         self.handles.clear();
+        #[cfg(test)]
+        writer_timing::cleared();
         self.snapshots.clear();
         self.mounts.store(Arc::default());
         self.exclusive_creates.clear();
@@ -2155,7 +2162,10 @@ impl Nfs3Session {
             (NFS_PROGRAM, NFSPROC3_REMOVE | NFSPROC3_RMDIR | NFSPROC3_RENAME) => {
                 // Destructive namespace changes must wait for a stat/bind in
                 // either version, or an unlinked path can be rebound later.
-                let _guard = self.path_lock.write().await;
+                let write = self.path_lock.write();
+                #[cfg(test)]
+                let write = writer_timing::observe(write);
+                let _guard = write.await;
                 if self.destroyed() {
                     return Ok(encode_accept_error(call.xid, RPC_SYSTEM_ERR, None));
                 }
@@ -6709,3 +6719,6 @@ mod tests {
 
 #[cfg(test)]
 mod live_observation_tests;
+
+#[cfg(test)]
+mod writer_timing;

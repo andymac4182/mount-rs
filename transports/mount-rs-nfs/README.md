@@ -165,6 +165,82 @@ form, and incoming names from a different domain return `NFS4ERR_BADOWNER`.
 Both Rust and N-API callers may also provide synchronous `nameOf`/`idOf`
 callbacks; they take precedence over the static entries for that request.
 
+## Synthetic writer admission and teardown
+
+The opt-in `sparse-handle-clear` experiment skips empty read slots while
+`FileHandleTable::clear` owns the same table cell used to fill them. It leaves
+directory snapshots and the default build unchanged. Test both builds on
+one revision, sequentially from the repository root. These offline checks
+use synthetic data without a mount, socket or external service.
+
+```sh
+set -eu
+nfs_phase_checks() {
+    ./scripts/cargo-shared test --release --locked --offline -p mount-rs-nfs --lib "$@" -- \
+        --test-threads=1 handles::tests::clear session::writer_timing::writer_phase_boundaries \
+        read_slot_collision_does_not_retire_an_unrelated_live_alias \
+        retired_descriptor_waits_for_a_borrowed_registry_snapshot \
+        retired_descriptor_can_be_retried_when_its_final_lease_outlives_the_runtime \
+        namespace_drains_every_reader_before_remove_and_cleanup \
+        v4_remove_waits_for_a_v3_lookup_between_stat_and_bind
+}
+nfs_phase_checks
+nfs_phase_checks --features sparse-handle-clear
+```
+
+For a quiet measurement window, keep both release builds warm. Run two
+matched pairs in opposite orders and save raw samples outside the checkout.
+
+```sh
+set -eu
+nfs_results=$(mktemp -d)
+printf 'NFS results in %s\n' "$nfs_results"
+nfs_phase_run() {
+    name=$1
+    arm=$2
+    shift 2
+    ./scripts/cargo-shared test --release --locked --offline -p mount-rs-nfs --lib "$@" -- \
+        --exact --ignored --nocapture --test-threads=1 \
+        session::writer_timing::bench_writer_phases handles::tests::bench_handle_clear_density \
+        >"$nfs_results/$name.log"
+    awk -F, -v arm="$arm" '/^NFS_WRITER,/ {
+        if (NF != 12 || ($2 != "arm" && $2 != arm)) bad=1
+        print
+        n++
+    } END { if (bad || n != 16385) exit 1 }' "$nfs_results/$name.log" >"$nfs_results/$name-writer.csv"
+    awk -F, -v arm="$arm" '/^NFS_CLEAR,/ {
+        if (NF != 5 || ($2 != "arm" && $2 != arm)) bad=1
+        print
+        n++
+    } END { if (bad || n != 4097) exit 1 }' "$nfs_results/$name.log" >"$nfs_results/$name-clear.csv"
+}
+nfs_phase_run 1-base base
+nfs_phase_run 1-sparse sparse --features sparse-handle-clear
+nfs_phase_run 2-sparse sparse --features sparse-handle-clear
+nfs_phase_run 2-base base
+```
+
+Each writer case warms 128 times and records 4,096 verified operations.
+A fresh `MemoryFs` session completes LOOKUP before each v3 REMOVE or session
+destroy. Both reader counts use the same single-thread Tokio spawn and join.
+With four readers, four fixed threads acquire the guards. The caller releases
+them after the actual writer future first returns pending. No extra read
+attempt can wake that writer. REMOVE is a control with cleanup after timing.
+
+`total_ns` sums submission through first gate poll (`submit_ns`), admission
+(`wait_ns`), work after admission (`service_ns`) and result delivery
+(`join_ns`). The wait includes the synthetic hold and release handshake.
+`resume_ns` is the part after the final release, zero for an unheld gate.
+`clear_ns` is the handle-table portion of destroy service, zero for REMOVE.
+Do not add either subset twice. The isolated clear probe fixes 128 indexed
+names and varies occupied slots across 0, 1, 64 and 128, with 64 warmups
+and 1,024 measured clears per occupancy. Setup and validation are untimed.
+
+Report nearest-rank p50, p95 and p99 per case and run, including index zero.
+Compare sparse to base within each pair. Check the full-slot cost alongside
+the empty-slot result before changing defaults. These timings include test
+instrumentation and do not measure mounted or TCP throughput.
+
 ## Loopback TCP benchmark
 
 The `nfs_tcp` example starts a fresh `MemoryFs` and `NfsServer` on
