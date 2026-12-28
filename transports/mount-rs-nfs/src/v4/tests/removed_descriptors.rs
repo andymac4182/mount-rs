@@ -28,10 +28,13 @@ struct Counts {
     park_open: AtomicBool,
     fail_close: AtomicBool,
     park_close: AtomicBool,
+    spawn_save: AtomicBool,
     failed: Notify,
     active: AtomicUsize,
     peak: AtomicUsize,
     hold_closes: std::sync::OnceLock<tokio::sync::Semaphore>,
+    save_gate: std::sync::OnceLock<mount_rs_core::turn_gate::TurnGate>,
+    queued: Notify,
     entered: Notify,
     resume: Notify,
 }
@@ -86,11 +89,30 @@ impl FileHandle for Handle {
             self.counts.failed.notify_one();
             return Err(mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Eio));
         }
+        let _saving = if let Some(gate) = self.counts.save_gate.get() {
+            Some(if let Some(turn) = gate.try_lock() {
+                turn
+            } else {
+                self.counts.queued.notify_one();
+                gate.lock().await
+            })
+        } else {
+            None
+        };
         let active = self.counts.active.fetch_add(1, SeqCst) + 1;
         self.counts.peak.fetch_max(active, SeqCst);
         if let Some(gate) = self.counts.hold_closes.get() {
             self.counts.entered.notify_one();
             gate.acquire().await.unwrap().forget();
+        }
+        if self.counts.spawn_save.swap(false, SeqCst) {
+            let counts = Arc::clone(&self.counts);
+            tokio::spawn(async move {
+                counts.entered.notify_one();
+                counts.resume.notified().await;
+            })
+            .await
+            .expect("provider child");
         }
         if self.counts.park_close.swap(false, SeqCst) {
             self.counts.entered.notify_one();
@@ -385,6 +407,252 @@ async fn v4_destroy_resumes_interrupted_rpc_or_teardown_and_releases_both_pins()
         .await
         .expect("resumed v4 drain");
     }
+}
+
+// Model the KV provider's save turn shared by two descriptors for one file.
+// The holder cannot finish until the test releases it. Queue the other
+// caller behind that exact turn before dropping either RPC.
+async fn shared_save_turn(cancel_owner_first: bool, keep_waiter: bool) {
+    timeout(LIMIT, async {
+        let (d, v3, v4) = sessions(2);
+        d.fs.write_file("/file", b"saved").await.unwrap();
+        let owner = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_WRITE).await;
+        let waiter = open_v4(&v4, b"waiter", nfs4::OPEN4_SHARE_ACCESS_WRITE).await;
+        d.counts.save_gate.get_or_init(Default::default);
+        d.counts.park_close.store(true, SeqCst);
+        let request = |slot, cursor: nfs4::Cursor| {
+            let session = v4.clone();
+            tokio::spawn(
+                async move { descriptor_rpc(&session, slot, nfs4::OP_CLOSE, &cursor).await },
+            )
+        };
+        let owner = request(0, owner);
+        d.counts.entered.notified().await;
+        let waiter = request(1, waiter);
+        d.counts.queued.notified().await;
+        assert_eq!(d.counts.attempts.load(SeqCst), 2);
+        assert_eq!(d.counts.active.load(SeqCst), 1);
+        if cancel_owner_first {
+            owner.abort();
+            assert!(owner.await.unwrap_err().is_cancelled());
+            if keep_waiter {
+                d.counts.resume.notify_one();
+                // The surviving RPC holds a namespace reader. It must finish
+                // without destroy taking the exclusive gate to help it.
+                assert_eq!(waiter.await.unwrap(), nfs4::NFS4_OK);
+            } else {
+                waiter.abort();
+                assert!(waiter.await.unwrap_err().is_cancelled());
+                d.counts.resume.notify_one();
+            }
+        } else {
+            waiter.abort();
+            assert!(waiter.await.unwrap_err().is_cancelled());
+            owner.abort();
+            assert!(owner.await.unwrap_err().is_cancelled());
+            d.counts.resume.notify_one();
+        }
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.closes.load(SeqCst), 2);
+        assert_eq!(d.counts.attempts.load(SeqCst), 2);
+        assert_eq!(d.counts.peak.load(SeqCst), 1);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("cancelled close stranded the provider save turn");
+}
+
+#[tokio::test]
+async fn v4_interrupted_save_waiter_cancelled_first() {
+    shared_save_turn(false, false).await;
+}
+
+#[tokio::test]
+async fn v4_interrupted_save_owner_cancelled_first() {
+    shared_save_turn(true, false).await;
+}
+
+#[tokio::test]
+async fn v4_interrupted_save_owner_cannot_block_a_surviving_waiter() {
+    shared_save_turn(true, true).await;
+}
+
+// A child spawned on the caller's runtime cannot be moved by transferring
+// its parent's future after cancellation. Keep that runtime alive but idle.
+#[test]
+fn v4_interrupted_save_keeps_provider_child_running_on_idle_caller() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let caller = runtime();
+    let (d, v3, v4) = caller.block_on(async {
+        timeout(LIMIT, async {
+            let (d, v3, v4) = sessions(1);
+            d.fs.write_file("/file", b"saved").await.unwrap();
+            let cursor = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_WRITE).await;
+            d.counts.spawn_save.store(true, SeqCst);
+            cancel_during_provider_close(
+                &d.counts,
+                descriptor_rpc(&v4, 0, nfs4::OP_CLOSE, &cursor),
+            )
+            .await;
+            (d, v3, v4)
+        })
+        .await
+        .expect("provider child entered")
+    });
+    runtime().block_on(async {
+        d.counts.resume.notify_one();
+        assert!(
+            timeout(LIMIT, v4.try_destroy())
+                .await
+                .expect("provider child stranded on idle runtime")
+        );
+        assert_eq!(d.counts.attempts.load(SeqCst), 1);
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert!(v3.destroy().await);
+    });
+    drop(caller);
+}
+
+#[tokio::test]
+async fn v4_failed_close_bounds_different_files_until_sweep_recovers() {
+    timeout(LIMIT, async {
+        let (d, v3, v4) = sessions(2);
+        d.counts.fail_close.store(true, SeqCst);
+        for (slot, name) in ["one", "two", "three"].into_iter().enumerate() {
+            d.fs.write_file(&format!("/{name}"), b"data").await.unwrap();
+            let mut args = super::open_file_args(b"owner", nfs4::OPEN4_SHARE_ACCESS_WRITE, 0);
+            args.name = Some(name.to_owned());
+            let mut cursor = super::root_cursor(&v4);
+            let status = v4.open(&args, &mut cursor).await.status;
+            if slot < 2 {
+                assert_eq!(status, nfs4::NFS4_OK);
+                assert_eq!(
+                    descriptor_rpc(&v4, slot as u32, nfs4::OP_CLOSE, &cursor).await,
+                    nfs4::NFS4ERR_IO
+                );
+            } else {
+                assert_eq!(status, nfs4::NFS4ERR_RESOURCE);
+                assert_eq!(d.counts.opens.load(SeqCst), 2);
+                d.counts.fail_close.store(false, SeqCst);
+                assert_eq!(v4.sweep_expired().await, 0);
+                assert_eq!(d.counts.closes.load(SeqCst), 2);
+                assert_eq!(v4.open(&args, &mut cursor).await.status, nfs4::NFS4_OK);
+            }
+        }
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.opens.load(SeqCst), 3);
+        assert_eq!(d.counts.closes.load(SeqCst), 3);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("unbounded failure across files");
+}
+
+#[tokio::test]
+async fn v4_failed_close_retry_stays_charged_while_pending() {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(1);
+        v4.options.nfs4.max_opens_per_file = 1;
+        d.fs.write_file("/file", b"one").await.unwrap();
+        let cursor = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        d.counts.fail_once.store(true, SeqCst);
+        assert_eq!(
+            descriptor_rpc(&v4, 0, nfs4::OP_CLOSE, &cursor).await,
+            nfs4::NFS4ERR_IO
+        );
+        d.counts.park_close.store(true, SeqCst);
+        let open = |owner| super::open_file(&v4, owner, nfs4::OPEN4_SHARE_ACCESS_READ, 0);
+        let first = open(b"first");
+        tokio::pin!(first);
+        tokio::select! {
+            _ = d.counts.entered.notified() => {}
+            _ = &mut first => panic!("provider retry should be parked"),
+        }
+        assert_eq!(open(b"second").await.0, nfs4::NFS4ERR_RESOURCE);
+        assert_eq!(d.counts.attempts.load(SeqCst), 2);
+        assert_eq!(d.counts.opens.load(SeqCst), 1);
+        d.counts.resume.notify_one();
+        assert_eq!(first.await.0, nfs4::NFS4_OK);
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.opens.load(SeqCst), 2);
+        assert_eq!(d.counts.closes.load(SeqCst), 2);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("pending retry lost its slot");
+}
+
+#[tokio::test]
+async fn v4_failed_close_before_remove_retains_pin_until_retry() {
+    timeout(LIMIT, async {
+        let (d, v3, v4) = sessions(2);
+        d.fs.write_file("/file", b"old").await.unwrap();
+        let cursor = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        let id = v4.handles.at("/file").unwrap().id;
+        d.counts.fail_close.store(true, SeqCst);
+        assert_eq!(
+            descriptor_rpc(&v4, 0, nfs4::OP_CLOSE, &cursor).await,
+            nfs4::NFS4ERR_IO
+        );
+        remove(&v4, 1, "file").await;
+        assert!(v4.handles.at("/file").is_none());
+        assert!(
+            v4.handles.entry(id).is_some(),
+            "REMOVE dropped a failed CLOSE pin"
+        );
+        d.fs.write_file("/file", b"new").await.unwrap();
+        let next = v4.handles.bind("/file", &d.fs.stat("/file").await.unwrap());
+        assert_ne!(id, next.id);
+        assert!(!v4.try_destroy().await);
+        assert!(v4.handles.entry(id).is_some());
+        d.counts.fail_close.store(false, SeqCst);
+        assert!(v4.try_destroy().await);
+        assert!(v4.handles.entry(id).is_none());
+        assert_eq!(v4.handles.at("/file").unwrap().id, next.id);
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("failed-close REMOVE and retry");
+}
+
+#[tokio::test]
+async fn v4_failed_close_bounds_admission_and_recovers_before_shutdown() {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(2);
+        v4.options.nfs4.max_opens_per_file = 1;
+        d.fs.write_file("/file", b"one").await.unwrap();
+        let cursor = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        d.counts.fail_close.store(true, SeqCst);
+        assert_eq!(
+            descriptor_rpc(&v4, 0, nfs4::OP_CLOSE, &cursor).await,
+            nfs4::NFS4ERR_IO
+        );
+        for _ in 0..4 {
+            let (status, _) =
+                super::open_file(&v4, b"other", nfs4::OPEN4_SHARE_ACCESS_READ, 0).await;
+            assert_eq!(status, nfs4::NFS4ERR_RESOURCE);
+            assert_eq!(
+                d.counts.opens.load(SeqCst),
+                1,
+                "admission must precede provider OPEN"
+            );
+        }
+        d.counts.fail_close.store(false, SeqCst);
+        let _next = open_v4(&v4, b"other", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        assert_eq!(d.counts.opens.load(SeqCst), 2);
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.closes.load(SeqCst), 2);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("failed close remains bounded");
 }
 
 #[tokio::test]

@@ -720,12 +720,42 @@ struct V4State {
     clients: HashMap<u64, ClientState>,
     sessions: HashMap<[u8; NFS4_SESSIONID_SIZE], SessionState>,
     opens: HashMap<[u8; NFS4_OTHER_SIZE], OpenState>,
+    // Moving an OPEN out of the live map ends its share reservation,
+    // but its pin and its slot count until provider close succeeds.
+    closing: HashMap<u64, usize>,
     unfinished: RetiredOpens,
+    // Includes retries temporarily checked out of unfinished by OPEN.
+    deferred: usize,
     locks: HashMap<[u8; NFS4_OTHER_SIZE], LockState>,
     exclusive_creates: HashMap<String, ExclusiveV4>,
 }
 
 impl V4State {
+    fn retire_open(&mut self, open: OpenState) -> RetiredOpen {
+        *self.closing.entry(open.file_id).or_default() += 1;
+        open.retire()
+    }
+
+    fn finish_close(&mut self, open: &RetiredOpen) {
+        let count = self.closing.get_mut(&open.file_id).expect("retired open");
+        *count -= 1;
+        if *count == 0 {
+            self.closing.remove(&open.file_id);
+        }
+        if open.deferred {
+            self.deferred -= 1;
+        }
+    }
+
+    fn open_count(&self, file_id: u64) -> usize {
+        self.closing.get(&file_id).copied().unwrap_or(0)
+            + self
+                .opens
+                .values()
+                .filter(|open| open.file_id == file_id)
+                .count()
+    }
+
     fn allocate_stateid(&mut self) -> Option<Stateid4> {
         let token = self.next_stateid;
         self.next_stateid = token.checked_add(1)?;
@@ -751,7 +781,7 @@ impl V4State {
             .collect::<Vec<_>>();
         for other in open_ids {
             if let Some(open) = self.opens.remove(&other) {
-                released.push(open.retire());
+                released.push(self.retire_open(open));
             }
         }
         true
@@ -817,7 +847,66 @@ type CloseAttempt = std::pin::Pin<Box<dyn Future<Output = CloseResult> + Send>>;
 /// explicit failure instead retries just the descriptors that failed.
 struct RetiredOpen {
     handle_id: u64,
+    file_id: u64,
+    deferred: bool,
     attempt: Option<CloseAttempt>,
+    worker: Option<tokio::task::JoinHandle<CloseResult>>,
+}
+
+// One lazy worker shared by all sessions. A caller's current-thread runtime
+// may never run again, and another active RPC can be waiting for a save
+// turn held by precisely this close.
+fn close_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("nfs4-close")
+                .enable_all()
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+impl RetiredOpen {
+    fn ready_to_retry(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
+    }
+
+    fn resume_interrupted(&mut self) {
+        if self.worker.is_none()
+            && let Some(runtime) = close_runtime()
+            && let Some(attempt) = self.attempt.take()
+        {
+            self.worker = Some(runtime.spawn(attempt));
+        }
+    }
+
+    async fn finish(&mut self) -> CloseResult {
+        if let Some(worker) = &mut self.worker {
+            // Only this record can abort its worker, on final drop. A
+            // cancelled join leaves the original provider call running.
+            let result = worker.await.expect("NFSv4 provider close panicked");
+            self.worker = None;
+            result
+        } else {
+            let result = self.attempt.as_mut().expect("unfinished close").await;
+            self.attempt = None;
+            result
+        }
+    }
+}
+
+impl Drop for RetiredOpen {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
 }
 
 impl fmt::Debug for RetiredOpen {
@@ -826,6 +915,19 @@ impl fmt::Debug for RetiredOpen {
             .field("handle_id", &self.handle_id)
             .finish_non_exhaustive()
     }
+}
+
+// Keep the caller's task and waker for normal closes. Children and timers
+// must belong to the independent runtime from the first poll. Moving their
+// parent's future after cancellation cannot move them out of an idle runtime.
+async fn close_provider(handle: &dyn FileHandle) -> Result<(), FsError> {
+    let runtime = close_runtime();
+    let mut operation = handle.close();
+    std::future::poll_fn(|cx| {
+        let _entered = runtime.map(|runtime| runtime.enter());
+        operation.as_mut().poll(cx)
+    })
+    .await
 }
 
 fn close_attempt(
@@ -839,7 +941,7 @@ fn close_attempt(
         let mut failure = None;
         for slot in &mut handles {
             if let Some(handle) = slot {
-                match handle.close().await {
+                match close_provider(handle.as_ref()).await {
                     Ok(()) => *slot = None,
                     Err(error) => {
                         failure.get_or_insert(error);
@@ -856,17 +958,30 @@ fn close_attempt(
 
 /// The caller owns its batch until completion. If the request is dropped,
 /// hand unfinished attempts back to the session before releasing the
-/// namespace guard. A later exclusive destroy can resume them.
+/// namespace guard. Only the currently polled future can be holding
+/// provider resources. Leave unstarted closes and explicit errors for
+/// foreground retry, without spawning a whole batch on cancellation.
 struct CloseBatch<'a> {
     session: &'a Nfs4Session,
     opens: RetiredOpens,
+    polling: Option<usize>,
 }
 
 impl Drop for CloseBatch<'_> {
     fn drop(&mut self) {
-        self.opens.retain(|open| open.attempt.is_some());
+        if let Some(index) = self.polling {
+            self.opens[index].resume_interrupted();
+        }
+        self.opens
+            .retain(|open| open.attempt.is_some() || open.worker.is_some());
         if !self.opens.is_empty() {
             let mut state = self.session.state.lock().expect("NFSv4 state lock");
+            for open in &mut self.opens {
+                if !open.deferred {
+                    open.deferred = true;
+                    state.deferred += 1;
+                }
+            }
             if state.unfinished.is_empty() {
                 std::mem::swap(&mut state.unfinished, &mut self.opens);
             } else {
@@ -928,7 +1043,10 @@ impl OpenState {
         }
         RetiredOpen {
             handle_id: self.handle_id,
+            file_id: self.file_id,
+            deferred: false,
             attempt: Some(close_attempt(handles, drained)),
+            worker: None,
         }
     }
 }
@@ -2074,14 +2192,20 @@ impl Nfs4Session {
         let mut batch = CloseBatch {
             session: self,
             opens,
+            polling: None,
         };
         let mut failure = None;
-        for open in &mut batch.opens {
-            let attempt = open.attempt.as_mut().expect("unfinished close");
-            match attempt.await {
+        for (index, open) in batch.opens.iter_mut().enumerate() {
+            batch.polling = Some(index);
+            let result = open.finish().await;
+            batch.polling = None;
+            match result {
                 Ok(()) => {
-                    open.attempt = None;
                     self.handles.unpin(open.handle_id);
+                    self.state
+                        .lock()
+                        .expect("NFSv4 state lock")
+                        .finish_close(open);
                 }
                 Err((error, pending)) => {
                     open.attempt = Some(close_attempt(pending, None));
@@ -2093,8 +2217,18 @@ impl Nfs4Session {
     }
 
     /// Sweep expired NFSv4 clients and release their process-local state.
+    /// Retry old failures once and collect finished background closes. An
+    /// unrelated, still-running worker does not hold up this sweep.
     pub async fn sweep_expired(&self) -> usize {
         let _guard = self.path_lock.write().await;
+        let retry = self
+            .state
+            .lock()
+            .expect("NFSv4 state lock")
+            .unfinished
+            .extract_if(.., |open| open.ready_to_retry())
+            .collect();
+        let _ = self.release_opens(retry).await;
         self.expire_expired_clients().await
     }
 
@@ -2117,7 +2251,8 @@ impl Nfs4Session {
             state.locks.clear();
             state.exclusive_creates.clear();
             let mut opens = std::mem::take(&mut state.unfinished);
-            opens.extend(state.opens.drain().map(|(_, open)| open.retire()));
+            let live = std::mem::take(&mut state.opens);
+            opens.extend(live.into_values().map(|open| state.retire_open(open)));
             opens
         };
         if self.release_opens(opens).await.is_err() {
@@ -3456,7 +3591,9 @@ impl Nfs4Session {
     /// Directories have no file OPEN but can still contain stale bindings.
     fn retirement_if_unopened(&self, file_id: Option<u64>) -> Option<crate::session::RetireV3> {
         let state = self.state.lock().expect("NFSv4 state lock");
-        if file_id.is_some_and(|id| state.opens.values().any(|open| open.file_id == id)) {
+        if file_id.is_some_and(|id| {
+            state.closing.contains_key(&id) || state.opens.values().any(|open| open.file_id == id)
+        }) {
             return None;
         }
         Some(state.retire_v3.clone())
@@ -4533,6 +4670,61 @@ impl Nfs4Session {
         V4OpResult::with_body(OP_LOCKU, NFS4_OK, body.into_bytes())
     }
 
+    // Stop admitting new descriptors under sustained close failure, even
+    // if the client changes names. Already live opens must still be able
+    // to retire. Reuse the table budget or a finite fallback for unlimited
+    // tables. Successful synchronous closes do not consume this budget.
+    fn deferred_limit(&self) -> usize {
+        self.options
+            .max_handles
+            .filter(|limit| *limit > 0)
+            .unwrap_or(crate::session::DEFAULT_NFS4_MAX_OPENS_PER_FILE)
+    }
+
+    // At most one retry per admission. Never wait for an active worker or
+    // detach a second attempt for the same descriptor. The closing counts
+    // stay charged while the retry is outside the state cell.
+    async fn reclaim_for_open(&self, file_id: Option<u64>, clientid: u64, owner: &[u8]) -> bool {
+        let limit = self.deferred_limit();
+        let retry = {
+            let mut state = self.state.lock().expect("NFSv4 state lock");
+            let matching = state
+                .unfinished
+                .iter()
+                .position(|open| Some(open.file_id) == file_id && open.ready_to_retry());
+            let candidate = matching.or_else(|| {
+                if state.deferred >= limit {
+                    state
+                        .unfinished
+                        .iter()
+                        .position(RetiredOpen::ready_to_retry)
+                } else {
+                    None
+                }
+            });
+            candidate.map(|index| state.unfinished.remove(index))
+        };
+        if let Some(open) = retry {
+            let _ = self.release_opens(vec![open]).await;
+        }
+        let state = self.state.lock().expect("NFSv4 state lock");
+        if let Some(id) = file_id {
+            if state
+                .opens
+                .values()
+                .any(|open| open.file_id == id && open.clientid == clientid && open.owner == owner)
+            {
+                return true;
+            }
+            if state.closing.contains_key(&id)
+                && state.open_count(id) >= self.options.nfs4.max_opens_per_file.max(1)
+            {
+                return false;
+            }
+        }
+        state.deferred < limit
+    }
+
     async fn open(&self, args: &OpenArgs, cursor: &mut Cursor) -> V4OpResult {
         let Some(access) = open_access_bits(args.share_access) else {
             return V4OpResult::new(OP_OPEN, NFS4ERR_INVAL);
@@ -4543,7 +4735,7 @@ impl Nfs4Session {
         let Some(clientid) = cursor.clientid else {
             return V4OpResult::new(OP_OPEN, NFS4ERR_OP_NOT_IN_SESSION);
         };
-        {
+        let closing = {
             let state = self.state.lock().expect("NFSv4 state lock");
             let Some(client) = state.clients.get(&clientid) else {
                 return V4OpResult::new(OP_OPEN, NFS4ERR_STALE_CLIENTID);
@@ -4551,7 +4743,8 @@ impl Nfs4Session {
             if self.options.nfs4.require_reclaim_complete && !client.reclaim_complete {
                 return V4OpResult::new(OP_OPEN, NFS4ERR_GRACE);
             }
-        }
+            !state.closing.is_empty()
+        };
         let path = if args.claim == CLAIM_NULL {
             let directory = match self.current_path(cursor) {
                 Ok(path) => path,
@@ -4611,6 +4804,18 @@ impl Nfs4Session {
             }
         } else {
             return V4OpResult::new(OP_OPEN, NFS4ERR_INVAL);
+        }
+        if closing {
+            let file_id = existing.as_ref().and_then(|stats| {
+                if stats.ino != 0 {
+                    Some(stats.ino)
+                } else {
+                    self.handles.ids_at(&path).map(|(_, id)| id)
+                }
+            });
+            if !self.reclaim_for_open(file_id, clientid, &args.owner).await {
+                return V4OpResult::new(OP_OPEN, NFS4ERR_RESOURCE);
+            }
         }
         let mode = args
             .create_attrs
@@ -4716,12 +4921,9 @@ impl Nfs4Session {
                 open.stateid.seqid = bump_stateid_seq(open.stateid.seqid);
                 (Some(open.stateid.clone()), None, true)
             } else {
-                let open_count = state
-                    .opens
-                    .values()
-                    .filter(|open| open.file_id == entry.fileid)
-                    .count();
-                if open_count >= self.options.nfs4.max_opens_per_file.max(1) {
+                if state.open_count(entry.fileid) >= self.options.nfs4.max_opens_per_file.max(1)
+                    || state.deferred >= self.deferred_limit()
+                {
                     (None, Some(NFS4ERR_RESOURCE), false)
                 } else if let Some(stateid) = state.allocate_stateid() {
                     if should_create
@@ -4822,9 +5024,10 @@ impl Nfs4Session {
                 return V4OpResult::new(OP_CLOSE, NFS4ERR_LOCKS_HELD);
             }
             state.locks.retain(|_, lock| !owns(lock));
-            state.opens.remove(&stateid.other).expect("validated open")
+            let open = state.opens.remove(&stateid.other).expect("validated open");
+            state.retire_open(open)
         };
-        if let Err(error) = self.release_opens(vec![open.retire()]).await {
+        if let Err(error) = self.release_opens(vec![open]).await {
             return V4OpResult::new(OP_CLOSE, error_status(&error));
         }
         cursor.stateid = Stateid4::zero();
