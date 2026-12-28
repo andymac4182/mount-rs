@@ -764,25 +764,60 @@ impl FileHandleTable {
     /// a held backend handle.  A new object is never allowed to inherit the
     /// old inode key after the last name is removed.
     pub fn orphan(&self, path: &str) -> Option<HandleEntry> {
-        let mut state = self.state.lock().expect("handle table lock");
-        let id = state.by_path.get(path).copied()?;
-        detach_preserve_locked(&mut state, id, path);
-        let key = state
-            .by_id
-            .get(&id)
-            .filter(|entry| entry.paths.is_empty())
-            .and_then(|entry| entry.key.clone());
-        if let Some(key) = key {
-            state.by_key.remove(&key);
-        }
-        touch_locked(&mut state, id);
-        enforce_limit_locked(&mut state, self.max_handles, id);
-        state.by_id.get(&id).map(|entry| HandleEntry {
+        self.orphan_with(path, None, |entry| HandleEntry {
             id: entry.id,
             fileid: entry.fileid,
             key: entry.key.clone(),
             path: path.to_owned(),
         })
+    }
+
+    /// Report only the final alias of the identity selected by REMOVE.
+    pub(crate) fn orphan_v4(&self, path: &str, id: u64) -> bool {
+        self.orphan_with(path, Some(id), |entry| entry.paths.is_empty())
+            .unwrap_or(false)
+    }
+
+    fn orphan_with<T>(
+        &self,
+        path: &str,
+        expected: Option<u64>,
+        inspect: impl FnOnce(&Entry) -> T,
+    ) -> Option<T> {
+        let mut state = self.state.lock().expect("handle table lock");
+        let id = state.by_path.get(path).copied()?;
+        if expected.is_some_and(|target| target != id) {
+            return None;
+        }
+        detach_preserve_locked(&mut state, id, path);
+        let HandleState { by_id, by_key, .. } = &mut *state;
+        if let Some(entry) = by_id.get(&id)
+            && entry.paths.is_empty()
+            && let Some(key) = &entry.key
+            && by_key.get(key) == Some(&id)
+        {
+            by_key.remove(key);
+        }
+        touch_locked(&mut state, id);
+        enforce_limit_locked(&mut state, self.max_handles, id);
+        state.by_id.get(&id).map(inspect)
+    }
+
+    /// The final v4 pin on an unlinked identity has gone. Invalidate its
+    /// v3 binding before notifying the retained registry, just as forget_tree
+    /// does. A late cold reader will see the missing id on publication.
+    pub(crate) fn forget_orphan(&self, id: u64) -> bool {
+        let mut state = self.state.lock().expect("handle table lock");
+        if id == ROOT_HANDLE_ID
+            || state
+                .by_id
+                .get(&id)
+                .is_none_or(|entry| !entry.paths.is_empty())
+        {
+            return false;
+        }
+        drop_entry_locked(&mut state, id);
+        true
     }
 
     /// Move all remembered names below `old_path` to `new_path` after a

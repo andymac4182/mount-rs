@@ -180,12 +180,16 @@ impl FsDriver for Driver {
 }
 
 fn sessions(slots: usize) -> (Driver, Nfs3Session, Nfs4Session) {
+    sessions_with_cap(slots, Some(2))
+}
+
+fn sessions_with_cap(slots: usize, cap: Option<usize>) -> (Driver, Nfs3Session, Nfs4Session) {
     let d = Driver {
         fs: MemoryFs::empty(),
         counts: Arc::default(),
     };
     let options = NfsSessionOptions {
-        max_handles: Some(2),
+        max_handles: cap,
         ..NfsSessionOptions::default()
     };
     let v3 = Nfs3Session::new(d.clone(), options.clone());
@@ -585,6 +589,267 @@ async fn v4_failed_close_retry_stays_charged_while_pending() {
     })
     .await
     .expect("pending retry lost its slot");
+}
+
+#[tokio::test]
+async fn v4_admission_survives_unrelated_failures_after_exclusive_create() {
+    timeout(LIMIT, async {
+        let (d, v3, v4) = sessions(2);
+        d.fs.write_file("/file", b"original").await.unwrap();
+        let first = open_v4(&v4, b"a", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        let second = open_v4(&v4, b"b", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        let mut args = super::open_file_args(b"create", nfs4::OPEN4_SHARE_ACCESS_WRITE, 0);
+        args.name = Some("new".into());
+        args.open_type = nfs4::OPEN4_CREATE;
+        args.create_mode = Some(nfs4::EXCLUSIVE4);
+        args.create_verf = Some(*b"verifier");
+        d.counts.park_open.store(true, SeqCst);
+        let mut cursor = super::root_cursor(&v4);
+        let status = {
+            let create = v4.open(&args, &mut cursor);
+            tokio::pin!(create);
+            tokio::select! {
+                _ = d.counts.entered.notified() => {}
+                _ = &mut create => panic!("exclusive create should be parked"),
+            }
+            assert_eq!(d.fs.stat("/new").await.unwrap().size, 0);
+            d.counts.fail_close.store(true, SeqCst);
+            for (slot, old) in [(0, &first), (1, &second)] {
+                assert_eq!(
+                    descriptor_rpc(&v4, slot, nfs4::OP_CLOSE, old).await,
+                    nfs4::NFS4ERR_IO
+                );
+            }
+            d.counts.resume.notify_one();
+            create.await.status
+        };
+        assert_eq!(
+            status,
+            nfs4::NFS4_OK,
+            "admitted CREATE refused after mutation"
+        );
+        assert_eq!(d.counts.attempts.load(SeqCst), 2);
+        d.counts.fail_close.store(false, SeqCst);
+        let data = d.fs.open("/new", "r+", 0).await.unwrap();
+        assert_eq!(data.write(b"keep", Some(0)).await.unwrap(), 4);
+        data.close().await.unwrap();
+        assert_eq!(v4.sweep_expired().await, 0);
+        let mut replay = super::root_cursor(&v4);
+        assert_eq!(v4.open(&args, &mut replay).await.status, nfs4::NFS4_OK);
+        assert_eq!(replay.current, cursor.current);
+        args.create_verf = Some(*b"otherkey");
+        assert_eq!(
+            v4.open(&args, &mut super::root_cursor(&v4)).await.status,
+            nfs4::NFS4ERR_EXIST
+        );
+        assert_eq!(d.fs.read_file("/new").await.unwrap(), b"keep");
+        assert!(v4.try_destroy().await);
+        assert_eq!(d.counts.opens.load(SeqCst), d.counts.closes.load(SeqCst));
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("CREATE admission and verifier replay");
+}
+
+async fn mixed_remove_after_failed_close(cap: Option<usize>) {
+    timeout(LIMIT, async {
+        const FILES: usize = 4;
+        let (d, v3, v4) = sessions_with_cap(2 * FILES, cap);
+        let mut stale = Vec::new();
+        for i in 0..FILES {
+            d.fs.write_file("/file", &[i as u8; 16]).await.unwrap();
+            let fh = lookup(&v3, "file").await;
+            assert!(!stale.contains(&fh));
+            assert_eq!(read(&v3, &fh).await.data, [i as u8; 16]);
+            let open = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+            assert_eq!(open.current.as_ref(), Some(&fh));
+            d.counts.fail_once.store(true, SeqCst);
+            assert_eq!(
+                descriptor_rpc(&v4, 2 * i as u32, nfs4::OP_CLOSE, &open).await,
+                nfs4::NFS4ERR_IO
+            );
+            remove(&v4, 2 * i as u32 + 1, "file").await;
+            assert!(v4.handles.decode(&fh).is_ok(), "lost outstanding v4 pin");
+            assert_eq!(v4.sweep_expired().await, 0);
+            stale.push(fh);
+            for old in &stale {
+                assert_eq!(
+                    read(&v3, old).await.status,
+                    NFS3ERR_STALE,
+                    "v3 reader survived v4 unlink and successful retry"
+                );
+            }
+            while d.counts.closes.load(SeqCst) < 2 * (i + 1) {
+                d.counts.changed.notified().await;
+            }
+            assert_eq!(d.counts.opens.load(SeqCst), 2 * (i + 1));
+            assert_eq!(d.counts.closes.load(SeqCst), 2 * (i + 1));
+        }
+        assert!(v4.try_destroy().await);
+        assert!(v3.destroy().await);
+        assert_eq!(d.counts.closes.load(SeqCst), 2 * FILES);
+    })
+    .await
+    .expect("mixed REMOVE must release both descriptors before shutdown");
+}
+
+#[tokio::test]
+async fn v4_admission_mixed_remove_capped() {
+    mixed_remove_after_failed_close(Some(2)).await;
+}
+
+#[tokio::test]
+async fn v4_admission_mixed_remove_populated_slots() {
+    mixed_remove_after_failed_close(None).await;
+}
+
+async fn replace_client(v4: &Nfs4Session) {
+    let exchange = v4
+        .exchange_id(&nfs4::Op::ExchangeId {
+            verifier: vec![1; 8],
+            owner: b"client".to_vec(),
+            flags: 0,
+            state_protect: nfs4::SP4_NONE,
+        })
+        .await;
+    assert_eq!(exchange.status, nfs4::NFS4_OK);
+    let clientid = u64::from_be_bytes(exchange.body[..8].try_into().unwrap());
+    assert_ne!(clientid, super::RACE_CLIENT);
+    let attrs = nfs4::ChannelAttrs4 {
+        headerpadsize: 0,
+        maxrequestsize: 65536,
+        maxresponsesize: 65536,
+        maxresponsesize_cached: 65536,
+        maxoperations: 8,
+        maxrequests: 4,
+    };
+    let confirm = v4
+        .create_session(&nfs4::Op::CreateSession {
+            clientid,
+            sequence: 1,
+            flags: 0,
+            fore: attrs,
+            back: attrs,
+        })
+        .await;
+    assert_eq!(confirm.status, nfs4::NFS4_OK);
+    assert!(
+        !v4.state
+            .lock()
+            .unwrap()
+            .clients
+            .contains_key(&super::RACE_CLIENT)
+    );
+}
+
+async fn replace_during_open(during_retry: bool) {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(1);
+        v4.options.nfs4.max_opens_per_file = 1;
+        d.fs.write_file("/file", b"old").await.unwrap();
+        if during_retry {
+            let old = open_v4(&v4, b"old", nfs4::OPEN4_SHARE_ACCESS_READ).await;
+            d.counts.fail_once.store(true, SeqCst);
+            assert_eq!(
+                descriptor_rpc(&v4, 0, nfs4::OP_CLOSE, &old).await,
+                nfs4::NFS4ERR_IO
+            );
+            d.counts.park_close.store(true, SeqCst);
+        } else {
+            d.counts.park_open.store(true, SeqCst);
+        }
+        let open = super::open_file(
+            &v4,
+            b"obsolete",
+            nfs4::OPEN4_SHARE_ACCESS_READ,
+            nfs4::OPEN4_SHARE_DENY_WRITE,
+        );
+        tokio::pin!(open);
+        tokio::select! {
+            _ = d.counts.entered.notified() => {}
+            _ = &mut open => panic!("OPEN must reach the provider barrier"),
+        }
+        replace_client(&v4).await;
+        if !during_retry {
+            // Even the provisional descriptor's close can itself fail.
+            d.counts.fail_once.store(true, SeqCst);
+        }
+        d.counts.resume.notify_one();
+        assert_eq!(open.await.0, nfs4::NFS4ERR_STALE_CLIENTID);
+        assert_eq!(
+            d.counts.opens.load(SeqCst),
+            1,
+            "recheck before calling OPEN again"
+        );
+        assert_eq!(v4.sweep_expired().await, 0);
+        {
+            let state = v4.state.lock().unwrap();
+            assert!(
+                state.opens.is_empty() && state.unfinished.is_empty() && state.closing.is_empty()
+            );
+            assert_eq!(state.deferred, 0);
+        }
+        assert_eq!(d.counts.closes.load(SeqCst), 1, "lost provisional close");
+        assert!(v4.try_destroy().await);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("client replacement must fence in-flight opens");
+}
+
+#[tokio::test]
+async fn v4_admission_fences_replaced_client_after_retry() {
+    replace_during_open(true).await;
+}
+
+#[tokio::test]
+async fn v4_admission_fences_replaced_client_after_provider_open() {
+    replace_during_open(false).await;
+}
+
+#[tokio::test]
+async fn v4_admission_collects_finished_save_at_automatic_expiry() {
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions(2);
+        d.fs.write_file("/file", b"old").await.unwrap();
+        let open = open_v4(&v4, b"owner", nfs4::OPEN4_SHARE_ACCESS_WRITE).await;
+        let id = v4.handles.at("/file").unwrap().id;
+        remove(&v4, 0, "file").await;
+        d.counts.park_close.store(true, SeqCst);
+        cancel_during_provider_close(&d.counts, descriptor_rpc(&v4, 1, nfs4::OP_CLOSE, &open))
+            .await;
+        assert!(v4.handles.entry(id).is_some());
+        d.counts.resume.notify_one();
+        d.counts.changed.notified().await;
+        while !v4
+            .state
+            .lock()
+            .unwrap()
+            .unfinished
+            .iter()
+            .all(nfs4::RetiredOpen::ready_to_retry)
+        {
+            tokio::task::yield_now().await;
+        }
+        // A fresh request, without an explicit sweep or shutdown, drives
+        // the ordinary lease check even though its old session was fenced.
+        let later = v4.now() + v4.lease_duration() + Duration::from_secs(1);
+        v4.options.nfs4.clock = crate::Nfs4Clock::from_fn(move || later);
+        assert_eq!(
+            v4_root_name_call(&v4, 0, nfs4::OP_LOOKUP, "unrelated").await,
+            nfs4::NFS4ERR_BADSESSION
+        );
+        assert!(v4.state.lock().unwrap().clients.is_empty());
+        assert!(
+            v4.handles.entry(id).is_none(),
+            "completed worker pin survived automatic lease expiration"
+        );
+        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert!(v4.try_destroy().await);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("ordinary compounds collect completed closes");
 }
 
 #[tokio::test]
