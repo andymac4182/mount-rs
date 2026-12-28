@@ -1760,6 +1760,10 @@ mod tests {
                 TcpStream::connect(address).await.is_err(),
                 "listener still live"
             );
+            let rebound = TcpListener::bind(address)
+                .await
+                .expect("listener address released");
+            assert_eq!(rebound.local_addr().unwrap(), address);
         })
         .await
         .expect("retry drains listener and idle client");

@@ -829,7 +829,9 @@ async fn child_server() {
     let root = std::env::var_os(ROOT_ENV).expect("child server backend root");
     let server = NfsServer::new(HostFs::new(root), NfsServerOptions::default());
     let address = server.listen().await.expect("listen child NFS server");
-    println!("READY {}", address.port());
+    // With one test thread libtest writes "test <name> ... " without
+    // a newline. Always put the readiness marker on its own line.
+    println!("\nREADY {}", address.port());
     std::io::stdout().flush().expect("flush child readiness");
     assert!(role == "seed" || role == "replacement");
     std::future::pending::<()>().await;
