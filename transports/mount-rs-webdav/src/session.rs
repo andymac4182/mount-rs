@@ -96,8 +96,10 @@ impl WebdavRequestBody for BytesRequestBody {
 /// cancelled during a body read or provider write. The pinned WebDAV session
 /// uses `try/finally` around the same write loop; an async `Drop` equivalent is
 /// needed here because a cancelled future cannot await its normal close path.
+#[derive(Default)]
 struct MutationFileCloseGuard {
     handle: Option<Arc<dyn FileHandle>>,
+    transfer: Option<Arc<Transfer>>,
     // Some drivers reject unlink of an open file. Retain a staged COPY
     // through the writer's close, including its cancellation fallback.
     stage: Option<Arc<Temporary>>,
@@ -107,6 +109,15 @@ impl MutationFileCloseGuard {
     fn new(handle: Arc<dyn FileHandle>) -> Self {
         Self {
             handle: Some(handle),
+            transfer: None,
+            stage: None,
+        }
+    }
+
+    fn copying(handle: Arc<dyn FileHandle>, transfer: Arc<Transfer>) -> Self {
+        Self {
+            handle: Some(handle),
+            transfer: Some(transfer),
             stage: None,
         }
     }
@@ -140,9 +151,11 @@ impl Drop for MutationFileCloseGuard {
             return;
         };
         let stage = self.stage.take();
+        let transfer = self.transfer.take();
         runtime.spawn(async move {
             let _ = handle.close().await;
             drop(stage);
+            drop(transfer);
         });
     }
 }
@@ -301,6 +314,7 @@ pub struct WebdavSession {
     pub locks: Arc<ArcSwap<DavLockTable>>,
     pub options: WebdavSessionOptions,
     hooks: WebdavSessionHooks,
+    pub(crate) transfer_tasks: Option<crate::server::TransferTasks>,
     requests: AtomicU64,
     replies: AtomicU64,
     errors: AtomicU64,
@@ -312,6 +326,36 @@ pub struct WebdavSession {
     methods: [OnceLock<(String, AtomicU64)>; METHOD_KEY_LIMIT],
     /// Requests whose method arrived after every slot was claimed.
     other_methods: AtomicU64,
+}
+
+// Only the state an in-flight COPY or MOVE may need after its request
+// has gone away. Includes a share of the server's drain accounting.
+struct Transfer {
+    driver: Arc<dyn FsDriver>,
+    locks: Arc<ArcSwap<DavLockTable>>,
+    now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+    read_chunk_bytes: usize,
+    _task: Option<crate::server::StreamTaskGuard>,
+}
+
+impl Transfer {
+    fn new(session: &WebdavSession) -> Arc<Self> {
+        Arc::new(Self {
+            driver: session.driver.clone(),
+            locks: session.locks.clone(),
+            now: session.options.now.clone(),
+            read_chunk_bytes: session.options.read_chunk_bytes.max(1),
+            _task: session.transfer_tasks.as_ref().map(|tasks| tasks.begin()),
+        })
+    }
+
+    async fn committed(&self, source: Option<&str>, destination: &str) -> Result<(), WebdavError> {
+        let now = self.now.as_ref().map_or_else(now_ms, |clock| clock());
+        for path in source.into_iter().chain([destination]) {
+            discard_unmapped(self.driver.as_ref(), &self.locks, path, now).await;
+        }
+        durability_barrier(self.driver.as_ref()).await
+    }
 }
 
 /// How many distinct method strings are counted under their own name. The
@@ -345,6 +389,7 @@ impl WebdavSession {
             ))),
             options,
             hooks,
+            transfer_tasks: None,
             requests: AtomicU64::new(0),
             replies: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -851,10 +896,7 @@ impl WebdavSession {
     /// durable drivers must implement `syncfs` or the request fails rather
     /// than reporting a false durable success.
     async fn durability_barrier(&self) -> Result<(), WebdavError> {
-        if self.driver.capabilities().durable_writes {
-            self.driver.syncfs().await?;
-        }
-        Ok(())
+        durability_barrier(self.driver.as_ref()).await
     }
 
     async fn delete(
@@ -882,7 +924,7 @@ impl WebdavSession {
         self.require_writable(path, guard, true)?;
         let locked = self.locked_members(path, guard)?;
         if !locked.is_empty() {
-            return Ok(self.multistatus(&locked));
+            return Ok(Self::multistatus(&locked));
         }
         // A failure on the request resource is an ordinary HTTP error.
         // Only recursive collection deletion collects per-resource failures
@@ -901,7 +943,7 @@ impl WebdavSession {
         if failures.is_empty() {
             Ok(WebdavResponse::empty(204))
         } else {
-            Ok(self.multistatus(&failures))
+            Ok(Self::multistatus(&failures))
         }
     }
 
@@ -1045,7 +1087,7 @@ impl WebdavSession {
             locked.extend(self.locked_members(&destination, guard)?);
         }
         if !locked.is_empty() {
-            return Ok(self.multistatus(&locked));
+            return Ok(Self::multistatus(&locked));
         }
         if existing.is_some() && !overwrite {
             return Err(refuse(412)
@@ -1076,7 +1118,9 @@ impl WebdavSession {
                 }
             }
         }
-        if stats.is_directory() {
+        // A file can also displace a directory. Its destination parent
+        // must be usable for the guarded rename back from the backup.
+        if stats.is_directory() || existing.as_ref().is_some_and(Stats::is_directory) {
             self.check_collection_overlap(&destination, &stats).await?;
         }
         // Even a non-atomic driver may need to read the source before
@@ -1084,27 +1128,28 @@ impl WebdavSession {
         let replace_on_move =
             moving && stats.is_file() && existing.as_ref().is_some_and(Stats::is_file);
         if !moving && !stats.is_file() && !stats.is_directory() {
-            return Ok(self.multistatus(&[Failure {
+            return Ok(Self::multistatus(&[Failure {
                 path: path.to_owned(),
                 collection: false,
                 status: 403,
             }]));
         }
+        let transfer = Transfer::new(self);
         if let Some(target) = &existing
             && !replace_on_move
             && self.driver.capabilities().atomic_rename
         {
-            return self
+            return transfer
                 .overwrite(path, &destination, &stats, target, moving, depth)
                 .await;
         }
         // Open once before destructive overwrite. A successful stat does
         // not guarantee that the source can be opened for reading.
         let copy_source = if !moving && existing.is_some() && stats.is_file() {
-            match CopySource::open(self.driver.clone(), path).await {
+            match CopySource::open(transfer.clone(), path).await {
                 Ok(source) => Some(source),
                 Err(error) => {
-                    return Ok(self.multistatus(&[Failure {
+                    return Ok(Self::multistatus(&[Failure {
                         path: path.to_owned(),
                         collection: false,
                         status: status_for_error(error.code),
@@ -1143,16 +1188,13 @@ impl WebdavSession {
                 if mutated {
                     self.durability_barrier().await?;
                 }
-                return Ok(self.multistatus(&failures));
+                return Ok(Self::multistatus(&failures));
             }
         }
         if moving {
-            self.driver.rename(path, &destination).await?;
-            mutated = true;
-            self.discard_unmapped(path).await?;
-            self.discard_unmapped(&destination).await?;
+            transfer.move_direct(path, &destination, &stats).await?;
         } else {
-            let (failures, copied) = self
+            let (failures, copied) = transfer
                 .copy_tree(
                     path,
                     &destination,
@@ -1164,15 +1206,12 @@ impl WebdavSession {
                 .await;
             mutated |= copied;
             self.discard_unmapped(&destination).await?;
-            if !failures.is_empty() {
-                if mutated {
-                    self.durability_barrier().await?;
-                }
-                return Ok(self.multistatus(&failures));
+            if mutated {
+                self.durability_barrier().await?;
             }
-        }
-        if mutated {
-            self.durability_barrier().await?;
+            if !failures.is_empty() {
+                return Ok(Self::multistatus(&failures));
+            }
         }
         Ok(WebdavResponse::empty(if existing.is_some() {
             204
@@ -1201,9 +1240,11 @@ impl WebdavSession {
         }
         Ok(())
     }
+}
 
+impl Transfer {
     fn copy_tree<'a>(
-        &'a self,
+        self: &'a Arc<Self>,
         source: &'a str,
         destination: &'a str,
         stats: &'a Stats,
@@ -1264,7 +1305,7 @@ impl WebdavSession {
     }
 
     async fn copy_children(
-        &self,
+        self: &Arc<Self>,
         source: &str,
         destination: &str,
         deep: bool,
@@ -1291,7 +1332,7 @@ impl WebdavSession {
         for entry in entries {
             let child = join(source, &entry.name);
             let target = join(destination, &entry.name);
-            let child_stats = match self.stat_or_absent(&child).await {
+            let child_stats = match stat_or_absent(self.driver.as_ref(), &child).await {
                 Ok(Some(stats)) => stats,
                 // Do not replace a complete tree with a staged tree that
                 // silently lost a listed source member.
@@ -1330,7 +1371,7 @@ impl WebdavSession {
     }
 
     async fn copy_file(
-        &self,
+        self: &Arc<Self>,
         source: &str,
         destination: &str,
         copy_source: Option<CopySource>,
@@ -1338,15 +1379,11 @@ impl WebdavSession {
     ) -> Result<(), WebdavError> {
         let from = match copy_source {
             Some(handle) => handle,
-            None => CopySource::open(self.driver.clone(), source).await?,
+            None => CopySource::open(self.clone(), source).await?,
         };
         let opened = match stage {
             Some(stage) => stage.create_child(destination).await,
-            None => self
-                .driver
-                .open(destination, "w", 0o666)
-                .await
-                .map(MutationFileCloseGuard::new),
+            None => self.open_copy_file(destination, "w", 0o666).await,
         };
         let to = match opened {
             Ok(handle) => handle,
@@ -1361,14 +1398,13 @@ impl WebdavSession {
     async fn copy_handles(
         &self,
         from: CopySource,
-        to: MutationFileCloseGuard,
+        mut to: MutationFileCloseGuard,
     ) -> Result<(), FsError> {
         let size = from.size;
         let from_handle = from.file.handle();
-        let to_handle = to.handle();
         let result = async {
             let mut position = 0_u64;
-            let mut buffer = vec![0_u8; self.options.read_chunk_bytes.max(1)];
+            let mut buffer = vec![0_u8; self.read_chunk_bytes];
             while position < size {
                 let wanted = (size - position).min(buffer.len() as u64) as usize;
                 let count = from_handle
@@ -1386,8 +1422,8 @@ impl WebdavSession {
                 }
                 let mut written = 0;
                 while written < count {
-                    let n = to_handle
-                        .write(&buffer[written..count], Some(position + written as u64))
+                    let n = to
+                        .write_copy(&mut buffer, written..count, position + written as u64)
                         .await?;
                     if n == 0 || n > count - written {
                         return Err(FsError::new(ErrorCode::Eio).with_syscall("write"));
@@ -1403,7 +1439,9 @@ impl WebdavSession {
         let close_from = from.file.finish_copy().await;
         result.and(close_to).and(close_from)
     }
+}
 
+impl WebdavSession {
     async fn propfind<B>(
         &self,
         head: &WebdavRequestHead,
@@ -2031,16 +2069,7 @@ impl WebdavSession {
     }
 
     async fn discard_unmapped(&self, path: &str) -> Result<(), WebdavError> {
-        let now = self.now();
-        let locks = self.locks.load().within_at(path, now);
-        for lock in locks {
-            // A provider error leaves the namespace unknown. Retain the lock
-            // until absence is confirmed instead of treating an I/O failure
-            // as proof that its root was unmapped.
-            if matches!(self.stat_or_absent(&lock.path).await, Ok(None)) {
-                remove_lock(&self.locks, &lock.token);
-            }
-        }
+        discard_unmapped(self.driver.as_ref(), &self.locks, path, self.now()).await;
         Ok(())
     }
 
@@ -2055,11 +2084,7 @@ impl WebdavSession {
     }
 
     async fn stat_or_absent(&self, path: &str) -> Result<Option<Stats>, WebdavError> {
-        match self.driver.stat(path).await {
-            Ok(stats) => Ok(Some(stats)),
-            Err(error) if is_absent(&error) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        stat_or_absent(self.driver.as_ref(), path).await
     }
 
     async fn link_stat(&self, path: &str) -> Result<Stats, WebdavError> {
@@ -2099,7 +2124,7 @@ impl WebdavSession {
         }
     }
 
-    fn multistatus(&self, failures: &[Failure]) -> WebdavResponse {
+    fn multistatus(failures: &[Failure]) -> WebdavResponse {
         let entries = failures
             .iter()
             .map(|failure| MultistatusEntry {
@@ -2110,6 +2135,38 @@ impl WebdavSession {
             .collect::<Vec<_>>();
         crate::protocol::xml_body(207, &encode_multistatus(&entries), BTreeMap::new())
     }
+}
+
+async fn stat_or_absent(driver: &dyn FsDriver, path: &str) -> Result<Option<Stats>, WebdavError> {
+    match driver.stat(path).await {
+        Ok(stats) => Ok(Some(stats)),
+        Err(error) if is_absent(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn discard_unmapped(
+    driver: &dyn FsDriver,
+    locks: &ArcSwap<DavLockTable>,
+    path: &str,
+    now: i64,
+) {
+    let affected = locks.load().within_at(path, now);
+    for lock in affected {
+        // A provider error leaves the namespace unknown. Retain the lock
+        // until absence is confirmed instead of treating an I/O failure
+        // as proof that its root was unmapped.
+        if matches!(stat_or_absent(driver, &lock.path).await, Ok(None)) {
+            remove_lock(locks, &lock.token);
+        }
+    }
+}
+
+async fn durability_barrier(driver: &dyn FsDriver) -> Result<(), WebdavError> {
+    if driver.capabilities().durable_writes {
+        driver.syncfs().await?;
+    }
+    Ok(())
 }
 
 async fn next_body_chunk<B>(body: &mut B) -> Option<Result<Bytes, WebdavError>>

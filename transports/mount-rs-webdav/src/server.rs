@@ -247,12 +247,15 @@ impl WebdavServer {
         hooks: WebdavServerHooks,
         session_hooks: WebdavSessionHooks,
     ) -> Self {
+        let mut session = WebdavSession::new_with_hooks(driver, options.session, session_hooks);
+        let background_tasks = Arc::new(AtomicUsize::new(0));
+        let drained = Arc::new(Notify::new());
+        session.transfer_tasks = Some(TransferTasks {
+            counter: background_tasks.clone(),
+            drained: drained.clone(),
+        });
         Self {
-            session: Arc::new(WebdavSession::new_with_hooks(
-                driver,
-                options.session,
-                session_hooks,
-            )),
+            session: Arc::new(session),
             host: options.host,
             requested_port: options.port,
             actual_port: AtomicU16::new(options.port),
@@ -260,8 +263,8 @@ impl WebdavServer {
             drain_timeout: options.drain_timeout,
             shutdown: Arc::new(Notify::new()),
             closing: Arc::new(AtomicUsize::new(0)),
-            drained: Arc::new(Notify::new()),
-            background_tasks: Arc::new(AtomicUsize::new(0)),
+            drained,
+            background_tasks,
             lifecycle: TurnLock::new(ServerState {
                 task: None,
                 closed: false,
@@ -440,7 +443,10 @@ impl WebdavServer {
         &self,
         lifecycle: &mut TurnLockGuard<'_, ServerState>,
     ) -> Result<(), WebdavServerError> {
-        if lifecycle.task.is_none() && self.closing.load(Ordering::Acquire) == 0 {
+        if lifecycle.task.is_none()
+            && self.closing.load(Ordering::Acquire) == 0
+            && self.background_tasks.load(Ordering::Acquire) == 0
+        {
             return Ok(());
         }
         self.closing.store(1, Ordering::Release);
@@ -780,7 +786,21 @@ fn stream_file(file: crate::protocol::FileBody, control: StreamControl) -> HttpB
     .boxed_unsync()
 }
 
-struct StreamTaskGuard {
+/// A transfer can outlive the connection that started it. Count it until
+/// the last owner finishes, including a close followed by scratch cleanup.
+pub(crate) struct TransferTasks {
+    counter: Arc<AtomicUsize>,
+    drained: Arc<Notify>,
+}
+
+impl TransferTasks {
+    pub(crate) fn begin(&self) -> StreamTaskGuard {
+        self.counter.fetch_add(1, Ordering::AcqRel);
+        StreamTaskGuard::from_parts(self.counter.clone(), self.drained.clone())
+    }
+}
+
+pub(crate) struct StreamTaskGuard {
     counter: Arc<AtomicUsize>,
     drained: Arc<Notify>,
 }

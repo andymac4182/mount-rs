@@ -1,22 +1,24 @@
 //! Replacing an existing resource on a driver with atomic rename.
-//! A staged COPY owns only its new sibling. A saved destination belongs to
-//! the caller until publication succeeds and must be restored on failure.
+//! Until publication, a COPY owns its stage and a saved destination still
+//! belongs to the caller. Only a confirmed publication transfers ownership.
 
 use std::future::Future;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use mount_rs_core::{
-    ErrorCode, FsDriver, FsError, GuardedMutation, MkdirOptions, ObservedEntry, PathGuard,
-    PathIdentity, Result, Stats,
-};
+use mount_rs_core::turn_cell::TurnCell;
+use mount_rs_core::{ErrorCode, FsError, ObservedEntry, PathGuard, PathIdentity, Result, Stats};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use super::{
-    Depth, Failure, MAX_DIRECTORY_ENTRIES, MutationFileCloseGuard, WebdavError, WebdavResponse,
-    WebdavSession, basename, join, parent, status_for_error, status_of_error,
+    Depth, Failure, MAX_DIRECTORY_ENTRIES, MutationFileCloseGuard, Transfer, WebdavError,
+    WebdavResponse, WebdavSession, basename, join, parent, status_for_error,
 };
+
+mod owned;
+use owned::{Tree, directory, identity, lookup, observe, rename, stale};
 
 // Creation may have taken effect before the driver returns its handle.
 // Finish that same operation on cancellation so its result has an owner.
@@ -43,57 +45,138 @@ impl MutationFileCloseGuard {
     pub(super) async fn finish_copy(mut self) -> Result<()> {
         finish_on_cancel(async move { self.close().await }).await
     }
+
+    // An opted-in writer may already be committing metadata. Keep its
+    // buffer, close guard and stage together until that exact write settles.
+    pub(super) async fn write_copy(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        range: Range<usize>,
+        offset: u64,
+    ) -> Result<usize> {
+        let handle = self.handle.as_ref().expect("open COPY writer");
+        if !handle.write_requires_completion() {
+            return handle.write(&buffer[range], Some(offset)).await;
+        }
+        let writer = std::mem::take(self);
+        let bytes = std::mem::take(buffer);
+        let (writer, bytes, result) = finish_on_cancel(async move {
+            let result = writer.handle().write(&bytes[range], Some(offset)).await;
+            (writer, bytes, result)
+        })
+        .await;
+        *self = writer;
+        *buffer = bytes;
+        result
+    }
 }
 
-fn sibling(destination: &str) -> String {
-    join(&parent(destination), &format!(".dav-{}", Uuid::new_v4()))
-}
-
-enum Cleanup {
-    File,
-    Tree,
-    Restore {
-        destination: String,
-        incoming: Option<PathIdentity>,
-    },
+fn sibling(parent: &PathGuard) -> String {
+    join(&parent.path, &format!(".dav-{}", Uuid::new_v4()))
 }
 
 pub(super) struct Temporary {
-    driver: Arc<dyn FsDriver>,
-    path: String,
-    cleanup: Option<Cleanup>,
+    transfer: Arc<Transfer>,
+    parent: PathGuard,
+    root: PathGuard,
+    // The walk creates one child at a time. A cancelled create can own
+    // the last reference and must record its result before releasing it.
+    tree: Option<TurnCell<Tree>>,
 }
 
 impl Temporary {
+    fn new(
+        transfer: Arc<Transfer>,
+        parent: PathGuard,
+        path: String,
+        id: PathIdentity,
+        directory: bool,
+    ) -> Self {
+        Self {
+            transfer,
+            parent,
+            root: PathGuard { path, identity: id },
+            tree: Some(TurnCell::new(Tree::new(id, directory))),
+        }
+    }
+
     async fn file(
-        driver: Arc<dyn FsDriver>,
-        destination: &str,
+        transfer: Arc<Transfer>,
+        parent: PathGuard,
     ) -> Result<(Arc<Self>, MutationFileCloseGuard)> {
-        let path = sibling(destination);
+        let path = sibling(&parent);
         finish_on_cancel(async move {
-            let file = driver.open(&path, "wx", 0o666).await?;
-            let staged = Arc::new(Self {
-                driver,
-                path,
-                cleanup: Some(Cleanup::File),
-            });
-            let mut writer = MutationFileCloseGuard::new(file);
-            writer.stage = Some(Arc::clone(&staged));
+            let (mut writer, id) = owned::create_file(&transfer, &parent, &path).await?;
+            let staged = Arc::new(Self::new(transfer, parent, path, id, false));
+            writer.stage = Some(staged.clone());
             Ok((staged, writer))
         })
         .await
+    }
+
+    async fn directory(
+        transfer: Arc<Transfer>,
+        parent: PathGuard,
+        mode: Option<u32>,
+    ) -> Result<Self> {
+        let path = sibling(&parent);
+        finish_on_cancel(async move {
+            let id = owned::mkdir(transfer.driver.as_ref(), &parent, &path, mode).await?;
+            Ok(Self::new(transfer, parent, path, id, true))
+        })
+        .await
+    }
+
+    fn with_directory<T>(&self, path: &str, f: impl FnOnce(&mut Tree) -> T) -> Result<T> {
+        let mut tree = self
+            .tree
+            .as_ref()
+            .ok_or_else(stale)?
+            .lock()
+            .map_err(|_| stale())?;
+        let mut dir = &mut *tree;
+        if path != self.root.path {
+            let relative = path
+                .strip_prefix(&self.root.path)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or_else(stale)?;
+            for name in relative.split('/') {
+                dir = dir
+                    .children
+                    .as_mut()
+                    .and_then(|c| c.get_mut(name))
+                    .ok_or_else(stale)?;
+            }
+        }
+        if dir.children.is_none() {
+            return Err(stale());
+        }
+        Ok(f(dir))
+    }
+
+    fn child_parent(&self, path: &str) -> Result<PathGuard> {
+        let path = parent(path);
+        let identity = self.with_directory(&path, |dir| dir.identity)?;
+        Ok(PathGuard { path, identity })
+    }
+
+    fn record(&self, parent: &PathGuard, path: &str, child: Tree) -> Result<()> {
+        self.with_directory(&parent.path, |dir| {
+            dir.children.as_mut().unwrap().insert(basename(path), child);
+        })
     }
 
     pub(super) async fn create_child(
         self: &Arc<Self>,
         path: &str,
     ) -> Result<MutationFileCloseGuard> {
-        let stage = Arc::clone(self);
+        let stage = self.clone();
+        let parent = self.child_parent(path)?;
         let path = path.to_owned();
         finish_on_cancel(async move {
-            let file = stage.driver.open(&path, "wx", 0o666).await?;
-            let mut writer = MutationFileCloseGuard::new(file);
-            writer.stage = Some(stage);
+            let (mut writer, id) = owned::create_file(&stage.transfer, &parent, &path).await?;
+            writer.stage = Some(stage.clone());
+            stage.record(&parent, &path, Tree::new(id, false))?;
             Ok(writer)
         })
         .await
@@ -103,10 +186,15 @@ impl Temporary {
         self: &Arc<Self>,
         path: &str,
     ) -> Result<Option<String>> {
-        let stage = Arc::clone(self);
+        let stage = self.clone();
+        let parent = self.child_parent(path)?;
         let path = path.to_owned();
-        finish_on_cancel(async move { stage.driver.mkdir(&path, MkdirOptions::default()).await })
-            .await
+        finish_on_cancel(async move {
+            let id = owned::mkdir(stage.transfer.driver.as_ref(), &parent, &path, None).await?;
+            stage.record(&parent, &path, Tree::new(id, true))?;
+            Ok(None)
+        })
+        .await
     }
 
     // On a failed close a fallback can still hold the stage. It will do
@@ -118,97 +206,28 @@ impl Temporary {
         Ok(())
     }
 
-    async fn directory(
-        driver: Arc<dyn FsDriver>,
-        destination: &str,
-        mode: Option<u32>,
-    ) -> Result<Self> {
-        let path = sibling(destination);
-        finish_on_cancel(async move {
-            driver
-                .mkdir(
-                    &path,
-                    MkdirOptions {
-                        recursive: false,
-                        mode,
-                    },
-                )
-                .await?;
-            Ok(Self {
-                driver,
-                path,
-                cleanup: Some(Cleanup::Tree),
-            })
-        })
-        .await
-    }
-
-    // A rename cannot replace a nonempty directory or change types.
-    // Save the entire resource inside a directory we exclusively created.
-    async fn save(
-        driver: Arc<dyn FsDriver>,
-        destination: &str,
-        incoming: Option<PathIdentity>,
-    ) -> Result<Self> {
-        let mut saved = Self::directory(driver, destination, Some(0o700)).await?;
-        saved.cleanup = Some(Cleanup::Restore {
-            destination: destination.to_owned(),
-            incoming,
-        });
-        let old = join(&saved.path, "old");
-        if let Err(error) = saved.driver.rename(destination, &old).await {
-            saved.cleanup().await?;
-            return Err(error);
-        }
-        Ok(saved)
-    }
-
     fn take_cleanup(
         &mut self,
     ) -> Option<impl Future<Output = Result<()>> + Send + 'static + use<>> {
-        let action = self.cleanup.take()?;
-        let driver = Arc::clone(&self.driver);
-        let path = std::mem::take(&mut self.path);
+        let mut tree = self.tree.take()?;
+        let transfer = self.transfer.clone();
+        let parent = self.parent.clone();
+        let path = self.root.path.clone();
         Some(async move {
-            match action {
-                Cleanup::File => match driver.unlink(&path).await {
-                    Err(error) if error.code == ErrorCode::Enoent => return Ok(()),
-                    result => return result,
-                },
-                Cleanup::Tree => {}
-                Cleanup::Restore {
-                    destination,
-                    incoming,
-                } => {
-                    let saved = join(&path, "old");
-                    match lookup(driver.as_ref(), &destination).await? {
-                        None => {
-                            restore(driver.as_ref(), &saved, &destination).await?;
-                            return driver.rmdir(&path).await;
-                        }
-                        // A driver may have published before its last await.
-                        Some(current)
-                            if incoming.is_some()
-                                && PathIdentity::from_stats(&current) == incoming => {}
-                        // Never overwrite a new occupant or discard the backup
-                        // without evidence that the incoming name was published.
-                        Some(_) => return driver.rmdir(&path).await,
-                    }
+            let tree = tree.get_mut();
+            let driver = transfer.driver.as_ref();
+            // Retry transient cleanup once. Each removal rechecks the
+            // original identity, including after a lost acknowledgement.
+            match tree.remove(driver, &parent, &path).await {
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::Eio | ErrorCode::Ebusy | ErrorCode::Eintr | ErrorCode::Eagain
+                    ) =>
+                {
+                    tree.remove(driver, &parent, &path).await
                 }
-            }
-            // A failed source listing can mean that bounded listing is
-            // unavailable even for our own (empty) staging directory.
-            match driver.rmdir(&path).await {
-                Ok(()) => return Ok(()),
-                Err(error) if error.code == ErrorCode::Enoent => return Ok(()),
-                Err(error) if matches!(error.code, ErrorCode::Enotempty | ErrorCode::Eexist) => {}
-                Err(error) => return Err(error),
-            }
-            let (failures, _) = WebdavSession::delete_tree(driver.as_ref(), &path).await;
-            if failures.is_empty() {
-                Ok(())
-            } else {
-                Err(FsError::new(ErrorCode::Eio).with_syscall("cleanup"))
+                result => result,
             }
         })
     }
@@ -218,6 +237,55 @@ impl Temporary {
             finish_on_cancel(work).await?;
         }
         Ok(())
+    }
+
+    async fn retire_backup(
+        &mut self,
+        original: Tree,
+        destination: &str,
+        incoming: PathIdentity,
+    ) -> Result<()> {
+        // A plain rename can queue after the last ownership check. Preserve
+        // the backup if a different object won the name during that gap.
+        let driver = self.transfer.driver.as_ref();
+        if !driver.supports_guarded_mutations()
+            && let Err(error) =
+                owned::require(driver, destination, ObservedEntry::Identity(incoming)).await
+        {
+            self.tree = None;
+            return Err(FsError::backend(format!(
+                "WebDAV publication identity unconfirmed, saved destination retained ({error})"
+            )));
+        }
+        self.record(&self.root, "old", original)?;
+        self.cleanup().await.map_err(|error| {
+            let message =
+                format!("WebDAV destination already published, backup cleanup failed ({error})");
+            error.with_message(message)
+        })
+    }
+
+    // A refused restore must leave the saved data alone. Never include
+    // "old" in ordinary scratch cleanup until publication is confirmed.
+    async fn restore(&mut self, destination: &str, original: PathIdentity) -> Result<()> {
+        let driver = self.transfer.driver.as_ref();
+        let saved = PathGuard {
+            path: join(&self.root.path, "old"),
+            identity: original,
+        };
+        if observe(driver, &saved.path).await? != ObservedEntry::Absent {
+            rename(
+                driver,
+                &self.root,
+                &saved,
+                &self.parent,
+                destination,
+                ObservedEntry::Absent,
+                || false,
+            )
+            .await?;
+        }
+        self.cleanup().await
     }
 }
 
@@ -231,81 +299,14 @@ impl Drop for Temporary {
     }
 }
 
-async fn lookup(driver: &dyn FsDriver, path: &str) -> Result<Option<Stats>> {
-    let result = match driver.lstat(path).await {
-        Err(error) if error.code == ErrorCode::Enosys => driver.stat(path).await,
-        result => result,
-    };
-    match result {
-        Ok(stats) => Ok(Some(stats)),
-        Err(error) if error.code == ErrorCode::Enoent => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
-// A rollback is never an instruction to overwrite a different writer.
-// Where available, check absence again inside the driver's rename.
-async fn restore(driver: &dyn FsDriver, saved: &str, destination: &str) -> Result<()> {
-    if !driver.supports_guarded_mutations() {
-        return driver.rename(saved, destination).await;
-    }
-    async fn guard(driver: &dyn FsDriver, path: String) -> Result<PathGuard> {
-        let identity = PathIdentity::from_stats(&driver.lstat(&path).await?)
-            .ok_or_else(|| FsError::new(ErrorCode::Estale).with_syscall("rename"))?;
-        Ok(PathGuard { path, identity })
-    }
-    driver
-        .guarded_mutation(GuardedMutation::Rename {
-            from_parent: guard(driver, parent(saved)).await?,
-            from_name: basename(saved),
-            source: ObservedEntry::Identity(guard(driver, saved.to_owned()).await?.identity),
-            to_parent: guard(driver, parent(destination)).await?,
-            to_name: basename(destination),
-            destination: ObservedEntry::Absent,
-        })
-        .await?;
-    Ok(())
-}
-
-// Check the listing bound on the original tree before displacing it.
-// An empty destination collection allows a single directory rename.
-fn check_destination<'a>(
-    driver: &'a dyn FsDriver,
-    path: &'a str,
-) -> Pin<Box<dyn Future<Output = std::result::Result<bool, Failure>> + Send + 'a>> {
-    Box::pin(async move {
-        let entries = driver
-            .readdir_bounded(path, MAX_DIRECTORY_ENTRIES)
-            .await
-            .map_err(|error| Failure {
-                path: path.to_owned(),
-                collection: true,
-                status: status_for_error(error.code),
-            })?;
-        for entry in &entries {
-            if entry.is_directory() {
-                check_destination(driver, &join(path, &entry.name)).await?;
-            }
-        }
-        Ok(entries.is_empty())
-    })
-}
-
 pub(super) struct CopySource {
     pub(super) file: MutationFileCloseGuard,
     pub(super) size: u64,
 }
 
 impl CopySource {
-    pub(super) async fn open(driver: Arc<dyn FsDriver>, path: &str) -> Result<Self> {
-        let path = path.to_owned();
-        let file = finish_on_cancel(async move {
-            driver
-                .open(&path, "r", 0)
-                .await
-                .map(MutationFileCloseGuard::new)
-        })
-        .await?;
+    pub(super) async fn open(transfer: Arc<Transfer>, path: &str) -> Result<Self> {
+        let file = transfer.open_copy_file(path, "r", 0).await?;
         // A delayed open can see a newer file. Use that handle's length,
         // pinning the version where supported, just as for a GET.
         let handle = file.handle();
@@ -329,10 +330,71 @@ impl CopySource {
     }
 }
 
-impl WebdavSession {
-    async fn stage_file(&self, source: &str, destination: &str) -> Result<Arc<Temporary>> {
-        let from = CopySource::open(self.driver.clone(), source).await?;
-        let (staged, to) = match Temporary::file(self.driver.clone(), destination).await {
+type Reply = std::result::Result<WebdavResponse, WebdavError>;
+
+fn failure(path: &str, collection: bool, error: &FsError) -> WebdavResponse {
+    WebdavSession::multistatus(&[Failure {
+        path: path.to_owned(),
+        collection,
+        status: status_for_error(error.code),
+    }])
+}
+
+impl Transfer {
+    pub(super) async fn open_copy_file(
+        self: &Arc<Self>,
+        path: &str,
+        flags: &'static str,
+        mode: u32,
+    ) -> Result<MutationFileCloseGuard> {
+        let path = path.to_owned();
+        let transfer = self.clone();
+        finish_on_cancel(async move {
+            let handle = transfer.driver.open(&path, flags, mode).await?;
+            Ok(MutationFileCloseGuard::copying(handle, transfer))
+        })
+        .await
+    }
+
+    // A provider can apply a rename and then lose the acknowledgement.
+    // Require evidence at both names before retiring a backup.
+    async fn published(&self, from: &str, to: &str, id: PathIdentity) -> bool {
+        let driver = self.driver.as_ref();
+        matches!(observe(driver, to).await, Ok(ObservedEntry::Identity(current)) if current == id)
+            && matches!(observe(driver, from).await, Ok(ObservedEntry::Absent))
+    }
+
+    pub(super) async fn move_direct(
+        self: Arc<Self>,
+        source: &str,
+        destination: &str,
+        stats: &Stats,
+    ) -> std::result::Result<(), WebdavError> {
+        let source = source.to_owned();
+        let destination = destination.to_owned();
+        let identity = PathIdentity::from_stats(stats);
+        finish_on_cancel(async move {
+            let result = self.driver.rename(&source, &destination).await;
+            if result.is_ok()
+                || match identity {
+                    Some(id) => self.published(&source, &destination, id).await,
+                    None => false,
+                }
+            {
+                self.committed(Some(&source), &destination).await?;
+            }
+            result.map_err(WebdavError::from)
+        })
+        .await
+    }
+
+    async fn stage_file(
+        self: &Arc<Self>,
+        source: &str,
+        parent: &PathGuard,
+    ) -> Result<Arc<Temporary>> {
+        let from = CopySource::open(self.clone(), source).await?;
+        let (staged, to) = match Temporary::file(self.clone(), parent.clone()).await {
             Ok(value) => value,
             Err(error) => {
                 let _ = from.file.finish_copy().await;
@@ -347,48 +409,54 @@ impl WebdavSession {
     }
 
     pub(super) async fn overwrite(
-        &self,
+        self: Arc<Self>,
         source: &str,
         destination: &str,
         stats: &Stats,
         target: &Stats,
         moving: bool,
         depth: Depth,
-    ) -> std::result::Result<WebdavResponse, WebdavError> {
-        let save_destination = if target.is_directory() {
-            match check_destination(self.driver.as_ref(), destination).await {
-                Ok(empty) => !empty || !stats.is_directory(),
-                Err(failure) => return Ok(self.multistatus(&[failure])),
-            }
-        } else {
-            stats.is_directory()
+    ) -> Reply {
+        let driver = self.driver.as_ref();
+        let target_parent = directory(driver, parent(destination)).await?;
+        let entry = lookup(driver, destination).await?.ok_or_else(stale)?;
+        if !entry.is_symbolic_link() && identity(&entry)? != identity(target)? {
+            return Err(stale().into());
+        }
+        let original = match Tree::capture(driver, destination, &entry).await {
+            Ok(tree) => tree,
+            Err(error) => return Ok(WebdavSession::multistatus(&[error])),
         };
-        let copy_error = |status| {
-            self.multistatus(&[Failure {
-                path: source.to_owned(),
-                collection: stats.is_directory(),
-                status,
-            }])
-        };
+        let save_destination = stats.is_directory() != entry.is_directory()
+            || original
+                .children
+                .as_ref()
+                .is_some_and(|children| !children.is_empty());
+
         let staged = if moving {
             None
         } else if stats.is_directory() {
-            let tree = match Temporary::directory(self.driver.clone(), destination, None).await {
+            let tree = match Temporary::directory(self.clone(), target_parent.clone(), None).await {
                 Ok(tree) => Arc::new(tree),
-                Err(error) => return Ok(copy_error(status_for_error(error.code))),
+                Err(error) => return Ok(failure(source, true, &error)),
             };
             let failures = self
-                .copy_children(source, &tree.path, depth == Depth::Infinity, Some(&tree))
+                .copy_children(
+                    source,
+                    &tree.root.path,
+                    depth == Depth::Infinity,
+                    Some(&tree),
+                )
                 .await;
             if !failures.is_empty() {
                 Temporary::discard(tree).await?;
-                return Ok(self.multistatus(&failures));
+                return Ok(WebdavSession::multistatus(&failures));
             }
             Some(tree)
         } else {
-            match self.stage_file(source, destination).await {
+            match self.stage_file(source, &target_parent).await {
                 Ok(file) => Some(file),
-                Err(error) => return Ok(copy_error(status_for_error(error.code))),
+                Err(error) => return Ok(failure(source, false, &error)),
             }
         };
 
@@ -397,70 +465,208 @@ impl WebdavSession {
             .map(Arc::try_unwrap)
             .transpose()
             .map_err(|_| FsError::new(ErrorCode::Ebusy).with_syscall("rename"))?;
-        let incoming = staged.as_ref().map_or(source, |entry| entry.path.as_str());
-        let identity = match self.link_stat(incoming).await {
-            Ok(entry) => PathIdentity::from_stats(&entry),
-            Err(error) => {
-                if let Some(staged) = &mut staged {
-                    staged.cleanup().await?;
-                    return Ok(copy_error(status_of_error(&error)));
+        let (incoming_parent, incoming) = match &staged {
+            Some(stage) => (stage.parent.clone(), stage.root.clone()),
+            None => {
+                let entry = lookup(driver, source).await?.ok_or_else(stale)?;
+                let id = identity(&entry)?;
+                if !entry.is_symbolic_link() && id != identity(stats)? {
+                    return Err(stale().into());
                 }
-                return Err(error);
+                (
+                    directory(driver, parent(source)).await?,
+                    PathGuard {
+                        path: source.to_owned(),
+                        identity: id,
+                    },
+                )
             }
         };
-        let mut backup = if save_destination {
-            match Temporary::save(self.driver.clone(), destination, identity).await {
+        let backup = if save_destination {
+            // Do not displace the destination for an already detached
+            // stage. The publication rename checks its identity again.
+            if let Some(stage) = &mut staged
+                && let Err(error) = owned::require(
+                    driver,
+                    &incoming.path,
+                    ObservedEntry::Identity(incoming.identity),
+                )
+                .await
+            {
+                stage.cleanup().await?;
+                return Ok(failure(source, stats.is_directory(), &error));
+            }
+            match Temporary::directory(self.clone(), target_parent.clone(), Some(0o700)).await {
                 Ok(saved) => Some(saved),
                 Err(error) => {
-                    if let Some(staged) = &mut staged {
-                        staged.cleanup().await?;
+                    if let Some(stage) = &mut staged {
+                        stage.cleanup().await?;
                     }
-                    return Ok(self.multistatus(&[Failure {
-                        path: destination.to_owned(),
-                        collection: target.is_directory(),
-                        status: status_for_error(error.code),
-                    }]));
+                    return Ok(failure(destination, target.is_directory(), &error));
                 }
             }
         } else {
             None
         };
-
-        let result = self.driver.rename(incoming, destination).await;
-        // A provider can apply the rename and then fail to acknowledge it.
-        // Preserve that error, but reconcile a confirmed change just like
-        // success, including the lock and durable-driver barriers.
-        let published = result.is_ok()
-            || (identity.is_some()
-                && matches!(lookup(self.driver.as_ref(), destination).await,
-                Ok(Some(current)) if PathIdentity::from_stats(&current) == identity));
-        if published {
-            if let Some(staged) = &mut staged {
-                staged.cleanup = None;
-            }
-            if let Some(saved) = &mut backup {
-                saved.cleanup = Some(Cleanup::Tree);
-            }
+        Publication {
+            transfer: self,
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            collection: stats.is_directory(),
+            target_parent,
+            original,
+            incoming_parent,
+            incoming,
+            staged,
+            backup,
         }
-        let recovery = match &mut backup {
-            Some(saved) => saved.cleanup().await,
+        .start()
+        .await
+    }
+}
+
+struct Publication {
+    transfer: Arc<Transfer>,
+    source: String,
+    destination: String,
+    collection: bool,
+    target_parent: PathGuard,
+    original: Tree,
+    incoming_parent: PathGuard,
+    incoming: PathGuard,
+    staged: Option<Temporary>,
+    backup: Option<Temporary>,
+}
+
+impl Publication {
+    // A provider can dispatch a blocking rename before its future yields.
+    // Dropping that future doesn't recall the job. Keep both names and all
+    // recovery in one owner, even if the reply receiver goes away.
+    async fn start(self) -> Reply {
+        let Ok(runtime) = Handle::try_current() else {
+            return self.run(|| false).await;
+        };
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            let result = self.run(|| reply.is_closed()).await;
+            let _ = reply.send(result);
+        });
+        receiver
+            .await
+            .map_err(|_| FsError::backend("WebDAV publication task stopped"))?
+    }
+
+    async fn rollback(&mut self) -> Result<()> {
+        let restored = match &mut self.backup {
+            Some(saved) => {
+                saved
+                    .restore(&self.destination, self.original.identity)
+                    .await
+            }
             None => Ok(()),
         };
-        if let Some(staged) = &mut staged {
-            staged.cleanup().await?;
+        let discarded = match &mut self.staged {
+            Some(stage) => stage.cleanup().await,
+            None => Ok(()),
+        };
+        restored.and(discarded)
+    }
+
+    async fn publish(&mut self, cancelled: impl Fn() -> bool) -> Result<()> {
+        let driver = self.transfer.driver.as_ref();
+        if cancelled() {
+            return Err(FsError::new(ErrorCode::Eintr));
         }
-        if published {
-            if moving {
-                self.discard_unmapped(source).await?;
+        if self.collection
+            && let Some(stage) = &mut self.staged
+        {
+            let tree = stage.tree.as_mut().unwrap().get_mut();
+            tree.verify(driver, &stage.root.path).await?;
+        }
+        // After a cancelled save, restore once that rename has settled.
+        // Once we submit publication, wait for its actual outcome instead.
+        let expected = if self.backup.is_some() {
+            ObservedEntry::Absent
+        } else {
+            ObservedEntry::Identity(self.original.identity)
+        };
+        rename(
+            driver,
+            &self.incoming_parent,
+            &self.incoming,
+            &self.target_parent,
+            &self.destination,
+            expected,
+            cancelled,
+        )
+        .await
+    }
+
+    async fn run(mut self, cancelled: impl Fn() -> bool) -> Reply {
+        let moving = self.staged.is_none();
+        if cancelled() {
+            self.rollback().await?;
+            return Err(FsError::new(ErrorCode::Eintr).into());
+        }
+        if let Some(saved) = &self.backup {
+            let from = PathGuard {
+                path: self.destination.clone(),
+                identity: self.original.identity,
+            };
+            let old = join(&saved.root.path, "old");
+            let result = rename(
+                self.transfer.driver.as_ref(),
+                &self.target_parent,
+                &from,
+                &saved.root,
+                &old,
+                ObservedEntry::Absent,
+                &cancelled,
+            )
+            .await;
+            if let Err(error) = result {
+                self.rollback().await?;
+                return Ok(failure(
+                    &self.destination,
+                    self.original.children.is_some(),
+                    &error,
+                ));
             }
-            self.discard_unmapped(destination).await?;
-            self.durability_barrier().await?;
         }
-        recovery?;
+
+        let result = self.publish(cancelled).await;
+        let published = result.is_ok()
+            || self
+                .transfer
+                .published(
+                    &self.incoming.path,
+                    &self.destination,
+                    self.incoming.identity,
+                )
+                .await;
+        if published {
+            if let Some(stage) = &mut self.staged {
+                stage.tree = None;
+            }
+            let cleanup = match &mut self.backup {
+                Some(saved) => {
+                    saved
+                        .retire_backup(self.original, &self.destination, self.incoming.identity)
+                        .await
+                }
+                None => Ok(()),
+            };
+            self.transfer
+                .committed(moving.then_some(self.source.as_str()), &self.destination)
+                .await?;
+            cleanup?;
+        } else {
+            self.rollback().await?;
+        }
         match result {
             Ok(()) => Ok(WebdavResponse::empty(204)),
             Err(error) if moving => Err(error.into()),
-            Err(error) => Ok(copy_error(status_for_error(error.code))),
+            Err(error) => Ok(failure(&self.source, self.collection, &error)),
         }
     }
 }

@@ -49,13 +49,26 @@ write or close failure before publication leaves the destination in place.
 Replacing a nonempty collection or switching between file and collection
 requires two renames on these drivers. The session saves the destination
 under a temporary sibling, then publishes the incoming resource. The name
-can be absent between those steps. If publication fails, recovery attempts
-to restore the previous resource. Drivers with guarded mutations also check
-that the name is still absent at restore time. Temporary `.dav-<uuid>`
-siblings can be visible during transfer. Cancellation cleanup needs a live
-Tokio runtime. A crash, ambiguous provider result or refused cleanup can
-leave a sibling behind. Check its `old` entry for the previous resource
-before removing anything.
+can be absent between those steps. On a live Tokio runtime the transfer
+waits for a dispatched rename even if its client disconnects. Cancellation
+before publication or a failed publication triggers a restore attempt.
+A confirmed publication stands. The transfer finishes cleanup, reconciles
+locks and runs the durability barrier before leaving the server drain.
+
+Temporary `.dav-<uuid>` siblings can be visible during transfer. Leave them
+alone. Staging requires nonzero inode identities. The session retains names
+and identities for the staged and saved entries, with the usual 4,096-entry
+listing bound per directory. Guarded drivers check parent and entry identities
+in the mutation itself, including destination absence on restore. Other
+drivers expose a directory's identity only after `mkdir`, and another writer
+can still race a check and the following plain rename or removal. Before
+discarding a backup after a plain rename, the session checks the published
+identity again. These checks do not lock the entire tree.
+
+A crash, ambiguous provider result or refused restore can leave the previous
+resource under a sibling's `old` entry. Inspect it before removing anything.
+Persistent cleanup or sync errors can also surface after publication. Check
+both names before retrying a MOVE.
 
 Drivers without atomic rename can still lose the destination during
 `COPY` or collection replacement. A copy to a new path can leave partial
