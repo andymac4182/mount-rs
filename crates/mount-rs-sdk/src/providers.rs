@@ -103,10 +103,15 @@ pub(crate) struct StorageResources {
     pub(crate) disk_cache: Option<DiskCachedBlockStore<dyn BlockStore>>,
     pub(crate) cache: Option<CachedBlockStore<dyn BlockStore>>,
     resources: Vec<ProviderResource>,
+    #[cfg(test)]
+    pub(crate) close_attempted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl StorageResources {
     pub(crate) async fn close(&self) -> Result<()> {
+        #[cfg(test)]
+        self.close_attempted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut first_error = None;
         for resource in &self.resources {
             if let Err(error) = resource.close().await
@@ -343,6 +348,8 @@ pub(crate) async fn open_storage_layered(
             cache,
             disk_cache,
             resources: metadata_resources,
+            #[cfg(test)]
+            close_attempted: Arc::default(),
         },
     })
 }

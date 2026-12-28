@@ -571,10 +571,15 @@ impl Filesystem {
     }
 
     /// Release writer leases and provider resources in the safe order.
+    /// Retry shutdown after a transient flush or release failure. Split
+    /// providers stay open while the driver still needs them for cleanup.
     pub async fn shutdown(&self) -> Result<()> {
         match &self.inner {
             FilesystemInner::Split(driver, resources) => {
                 let driver_result = driver.shutdown().await;
+                if driver_result.is_err() && !driver.shutdown_complete() {
+                    return driver_result;
+                }
                 let resources_result = resources.close().await;
                 driver_result.and(resources_result)
             }
@@ -733,7 +738,92 @@ impl RuntimeSetup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mount_rs_core::storage::BlockId;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Default)]
+    struct FailNextFlush(Arc<AtomicBool>);
+
+    impl BlockStoreDecorator for FailNextFlush {
+        fn decorate(
+            &self,
+            _config: &StoreConfig,
+            store: Arc<dyn BlockStore>,
+        ) -> Result<Arc<dyn BlockStore>> {
+            Ok(Arc::new(FaultBlocks(store, self.0.clone())))
+        }
+    }
+
+    struct FaultBlocks(Arc<dyn BlockStore>, Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl BlockStore for FaultBlocks {
+        fn durable(&self) -> bool {
+            self.0.durable()
+        }
+
+        async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
+            self.0.put(bytes).await
+        }
+
+        async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
+            self.0.get(id).await
+        }
+
+        async fn flush(&self) -> Result<()> {
+            if self.1.swap(false, Ordering::SeqCst) {
+                return Err(FsError::new(ErrorCode::Enospc));
+            }
+            self.0.flush().await
+        }
+
+        async fn delete(&self, id: &BlockId) -> Result<()> {
+            self.0.delete(id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn split_shutdown_keeps_providers_open_only_while_cleanup_needs_them() {
+        for writeback in [false, true] {
+            let fault = FailNextFlush::default();
+            let fs = Filesystem::split_with_block_decorator(
+                SplitOptions::memory("shutdown", 4096).with_writeback(writeback),
+                &fault,
+            )
+            .await
+            .unwrap();
+            let FilesystemInner::Split(driver, resources) = &fs.inner else {
+                unreachable!()
+            };
+            let metadata = driver.metadata_store();
+            driver.write_file("/file", b"data").await.unwrap();
+            let before = metadata.load().await.unwrap().revision;
+            if !writeback {
+                // A strict read leaves an atime to publish on shutdown.
+                let file = driver.open("/file", "r", 0).await.unwrap();
+                let mut bytes = [0; 4];
+                assert_eq!(file.read(&mut bytes, Some(0)).await.unwrap(), 4);
+                file.close().await.unwrap();
+            }
+            fault.0.store(true, Ordering::SeqCst);
+            assert_eq!(fs.shutdown().await.unwrap_err().code, ErrorCode::Enospc);
+            assert_eq!(resources.close_attempted.load(Ordering::SeqCst), writeback);
+            assert_eq!(metadata.load().await.unwrap().revision, before);
+            if !writeback {
+                fs.clone().shutdown().await.unwrap();
+                assert!(resources.close_attempted.load(Ordering::SeqCst));
+                assert_eq!(metadata.load().await.unwrap().revision, before + 1);
+            }
+            let reopened = ChunkedFs::open(
+                metadata.as_ref().clone(),
+                driver.block_store().as_ref().clone(),
+                ChunkedOptions::fixed("reopened", 4096).unwrap(),
+            )
+            .await
+            .expect("shutdown must release the lease before closing providers");
+            reopened.shutdown().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn driver_access_reuses_storage_across_filesystem_clones() {

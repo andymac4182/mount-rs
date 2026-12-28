@@ -326,6 +326,8 @@ struct RuntimeState {
     /// published. They are reclaimed on the last close or process restart.
     orphans: Orphans,
     failure: Option<FsError>,
+    /// The failure arose during shutdown and no caller has received it yet.
+    shutdown_error_pending: bool,
     closed: bool,
 }
 
@@ -1681,6 +1683,20 @@ impl Drop for PublicationGuard<'_> {
     }
 }
 
+/// Only armed for a healthy shutdown drain. If the caller cancels during
+/// publication, the inner publication guard records the failure first.
+struct ShutdownDrainGuard<'a>(&'a StateCell);
+
+impl Drop for ShutdownDrainGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock()
+            && state.failure.is_some()
+        {
+            state.shutdown_error_pending = true;
+        }
+    }
+}
+
 /// Sending a committed batch response does not prove that its caller observed
 /// it. A follower may be canceled after the one-shot send and before polling
 /// its queued response; that dropped caller must preserve the uncertain result.
@@ -2217,6 +2233,7 @@ where
                         pending_atime: HashMap::new(),
                         orphans: Orphans::default(),
                         failure: None,
+                        shutdown_error_pending: false,
                         closed: false,
                     },
                     options.atime_policy,
@@ -2778,6 +2795,7 @@ where
                                 pending_atime: HashMap::new(),
                                 orphans: Orphans::default(),
                                 failure: None,
+                                shutdown_error_pending: false,
                                 closed: false,
                             },
                             options.atime_policy,
@@ -2869,6 +2887,7 @@ where
                         pending_atime: HashMap::new(),
                         orphans: Orphans::default(),
                         failure: None,
+                        shutdown_error_pending: false,
                         closed: false,
                     },
                     options.atime_policy,
@@ -3086,6 +3105,7 @@ where
         let drain = if already_closed || failed {
             Ok(())
         } else {
+            let _drain = ShutdownDrainGuard(&self.inner.state);
             match self.drain_writeback().await {
                 Ok(_) => self.flush_pending_atime().await,
                 Err(error) => Err(error),
@@ -3096,10 +3116,16 @@ where
         if drain.is_err() && !self.failed() {
             return drain;
         }
-        // Report the original drain error even if release also fails.
-        // The retained token still lets a later shutdown retry release.
         let release = self.release_shutdown_lease(already_closed).await;
-        drain.and(release)
+        // No await between consuming the error and returning it. An earlier
+        // canceled shutdown may have left only the stored failure to report.
+        let mut state = self.lock_state()?;
+        let pending = std::mem::take(&mut state.shutdown_error_pending);
+        drain?;
+        if pending && let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        release
     }
 
     // Called with both the lifecycle and operation gates still held.
@@ -3328,6 +3354,14 @@ where
             .lock()
             .map(|state| state.failure.is_some())
             .unwrap_or(true)
+    }
+
+    /// Whether shutdown has finished using the providers. A terminal drain
+    /// error can still leave the lease released, while a retryable flush
+    /// or an unconfirmed release needs the providers to remain open.
+    pub fn shutdown_complete(&self) -> bool {
+        self.lock_state()
+            .is_ok_and(|state| state.closed && self.inner.lease.load().is_none())
     }
 
     fn lock_state(&self) -> Result<StateGuard<'_>> {
@@ -4423,15 +4457,30 @@ where
             }
         };
 
+        // A rejected acquisition has replaced the expired token. A failed
+        // owner leaves release to shutdown. Otherwise attempt it now and
+        // keep the exact token for shutdown if release is unconfirmed.
+        // Never confirm a rejected token for reads or publication.
+        let reject = async |lease: WriterLease| -> Result<()> {
+            let failed = filesystem()?.failed();
+            let released = !failed && metadata.release_writer(&lease).await.is_ok();
+            let fs = filesystem()?;
+            fs.cache_lease_deadline(None);
+            if !released {
+                fs.lock_state()?.closed = true;
+            }
+            fs.inner.lease.store((!released).then(|| Arc::new(lease)));
+            Ok(())
+        };
         let fence_decision = classify_reacquired_fence(previous_fence, acquired.fence);
         if fence_decision == ReacquiredFence::Overflow {
-            let _ = metadata.release_writer(&acquired).await;
+            reject(acquired).await?;
             return Err(FsError::new(ErrorCode::Eoverflow)
                 .with_syscall("lease-acquire")
                 .with_message("writer lease fence overflow"));
         }
         if fence_decision != ReacquiredFence::Next || acquired.owner != owner {
-            let _ = metadata.release_writer(&acquired).await;
+            reject(acquired).await?;
             return Err(FsError::new(ErrorCode::Estale)
                 .with_syscall("lease-acquire")
                 .with_message("writer lease was fenced by another owner"));
@@ -4440,12 +4489,12 @@ where
         let loaded = match metadata.load().await {
             Ok(loaded) => loaded,
             Err(error) => {
-                let _ = metadata.release_writer(&acquired).await;
+                reject(acquired).await?;
                 return Err(with_context(error, "metadata-load", None));
             }
         };
         if let Err(error) = loaded.validate() {
-            let _ = metadata.release_writer(&acquired).await;
+            reject(acquired).await?;
             return Err(with_context(error, "metadata-validate", None));
         }
         let state_result = filesystem().and_then(|fs| {
@@ -4463,12 +4512,12 @@ where
         let local_revision = match state_result {
             Ok(revision) => revision,
             Err(error) => {
-                let _ = metadata.release_writer(&acquired).await;
+                reject(acquired).await?;
                 return Err(error);
             }
         };
         if loaded.revision != local_revision {
-            let _ = metadata.release_writer(&acquired).await;
+            reject(acquired).await?;
             return Err(FsError::new(ErrorCode::Eagain)
                 .with_syscall("lease-acquire")
                 .with_message("metadata changed while the writer lease was expired"));
@@ -11798,6 +11847,7 @@ mod tests {
         active_renewals: Arc<AtomicUsize>,
         max_active_renewals: Arc<AtomicUsize>,
         renewals: Arc<AtomicUsize>,
+        fail_next_release: Arc<AtomicBool>,
     }
 
     impl LeaseCountingMetadataStore {
@@ -11807,6 +11857,7 @@ mod tests {
                 active_renewals: Arc::default(),
                 max_active_renewals: Arc::default(),
                 renewals: Arc::default(),
+                fail_next_release: Arc::default(),
             }
         }
 
@@ -11859,6 +11910,9 @@ mod tests {
 
         async fn release_writer(&self, lease: &WriterLease) -> Result<()> {
             cooperative_yield().await;
+            if self.fail_next_release.swap(false, Ordering::SeqCst) {
+                return Err(FsError::backend("injected failure before release"));
+            }
             self.inner.release_writer(lease).await
         }
 
@@ -15011,6 +15065,129 @@ mod tests {
         block_on(filesystem.shutdown()).unwrap();
     }
 
+    fn stage_replacement_for_failed_shutdown(
+        metadata: &LeaseCountingMetadataStore,
+    ) -> ChunkedFs<LeaseCountingMetadataStore, FaultBlockStore> {
+        let blocks = FaultBlockStore {
+            fault_code: ErrorCode::Enospc,
+            ..FaultBlockStore::new()
+        };
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            blocks.clone(),
+            options("staged").with_writeback(true),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"old")).unwrap();
+        block_on(fs.syncfs()).unwrap();
+        block_on(fs.write_file("/file", b"replacement")).unwrap();
+        blocks.fail_flush.store(true, Ordering::SeqCst);
+        fs
+    }
+
+    #[test]
+    fn canceled_shutdown_reports_the_unobserved_drain_error_on_retry() {
+        for cancel_in_flush in [false, true] {
+            let metadata = LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(
+                Arc::new(ManualClock::new(0)),
+            ));
+            let fs = stage_replacement_for_failed_shutdown(&metadata);
+            let before = block_on(metadata.load()).unwrap().revision;
+            let mut shutdown = Box::pin(fs.shutdown());
+            let mut cx = Context::from_waker(Waker::noop());
+            if cancel_in_flush {
+                fs.block_store().pause_flush.store(true, Ordering::SeqCst);
+                assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+                assert!(!fs.failed());
+            } else {
+                // The provider yields in release_writer after shutdown marks the
+                // driver closed. The caller has not received the block error yet.
+                for _ in 0..10 {
+                    assert!(shutdown.as_mut().poll(&mut cx).is_pending());
+                    if fs.lock_state().unwrap().closed {
+                        break;
+                    }
+                }
+                assert!(fs.lock_state().unwrap().closed);
+                assert_eq!(fs.health().unwrap_err().code, ErrorCode::Enospc);
+            }
+            drop(shutdown);
+            fs.block_store().pause_flush.store(false, Ordering::SeqCst);
+            fs.block_store().fail_flush.store(false, Ordering::SeqCst);
+            let failure = fs.health().unwrap_err();
+            assert_eq!(
+                failure.code,
+                if cancel_in_flush {
+                    ErrorCode::Eio
+                } else {
+                    ErrorCode::Enospc
+                }
+            );
+            assert!(!fs.shutdown_complete());
+            let error = block_on(fs.shutdown()).unwrap_err();
+            assert_eq!(error.code, failure.code);
+            assert_eq!(error.syscall, failure.syscall);
+            assert!(fs.shutdown_complete());
+            assert_eq!(block_on(metadata.load()).unwrap().revision, before);
+            let reopened = block_on(ChunkedFs::open(
+                metadata.inner,
+                fs.block_store().inner.clone(),
+                options("reopened"),
+            ))
+            .unwrap();
+            assert_eq!(read_whole(&reopened, "/file"), b"old");
+            block_on(fs.shutdown()).unwrap();
+            block_on(reopened.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_shutdown_retries_release_with_the_reacquired_fence() {
+        for (resume_load, intervening_owner) in [(false, false), (true, false), (false, true)] {
+            let clock = Arc::new(ManualClock::new(0));
+            let metadata =
+                LeaseCountingMetadataStore::new(MemoryMetadataStore::with_clock(clock.clone()));
+            let fs = stage_replacement_for_failed_shutdown(&metadata);
+            let expired = fs.current_lease().unwrap();
+            clock.set_ms(expired.expires_at_ms);
+            if resume_load {
+                // Leave a committed acquisition waiting on the metadata load.
+                let mut check = Box::pin(fs.checked_owner_fence());
+                let mut cx = Context::from_waker(Waker::noop());
+                for _ in 0..4 {
+                    assert!(check.as_mut().poll(&mut cx).is_pending());
+                }
+            }
+            if intervening_owner {
+                let other =
+                    block_on(metadata.acquire_writer("other", Duration::from_secs(10))).unwrap();
+                block_on(metadata.release_writer(&other)).unwrap();
+            }
+            metadata.fail_next_release.store(true, Ordering::SeqCst);
+            assert_eq!(block_on(fs.shutdown()).unwrap_err().code, ErrorCode::Enospc);
+            assert!(!fs.shutdown_complete());
+            assert!(!metadata.fail_next_release.load(Ordering::SeqCst));
+            let retained = fs.current_lease().expect("keep the failed release token");
+            assert_eq!(
+                retained.fence,
+                expired.fence + 1 + u64::from(intervening_owner)
+            );
+            assert!(retained.expires_at_ms > expired.expires_at_ms);
+            assert!(block_on(fs.checked_owner_fence()).is_err());
+            block_on(fs.shutdown()).expect("retry the exact replacement token");
+            assert!(fs.shutdown_complete());
+            let reopened = block_on(ChunkedFs::open(
+                metadata.inner,
+                fs.block_store().inner.clone(),
+                options("reopened"),
+            ))
+            .expect("no advance of the provider clock should be necessary");
+            assert_eq!(reopened.current_lease().unwrap().fence, retained.fence + 1);
+            assert_eq!(read_whole(&reopened, "/file"), b"old");
+            block_on(reopened.shutdown()).unwrap();
+        }
+    }
+
     #[test]
     fn shutdown_releases_the_lease_when_the_final_publication_fails() {
         for (writeback, phase) in [
@@ -15060,6 +15237,7 @@ mod tests {
             assert_eq!(error.code, ErrorCode::Enospc);
             assert_eq!(error.syscall.as_deref(), Some(phase));
             assert!(fs.failed());
+            assert!(fs.shutdown_complete());
 
             // The clock cannot expire the old lease. Only the metadata
             // flush fault occurs after this provider applied the replacement.
@@ -15097,9 +15275,11 @@ mod tests {
         blocks.fail_flush.store(true, Ordering::SeqCst);
         assert_eq!(block_on(fs.shutdown()).unwrap_err().code, ErrorCode::Eio);
         fs.health().unwrap();
+        assert!(!fs.shutdown_complete());
         assert_eq!(block_on(metadata.load()).unwrap().revision, before);
         blocks.fail_flush.store(false, Ordering::SeqCst);
         block_on(fs.shutdown()).unwrap();
+        assert!(fs.shutdown_complete());
         assert_eq!(block_on(metadata.load()).unwrap().revision, before + 1);
     }
 
@@ -15741,6 +15921,8 @@ mod tests {
         let error = block_on(filesystem.stat("/")).unwrap_err();
         assert_eq!(error.code, ErrorCode::Estale);
         assert!(filesystem.failed());
+        assert!(filesystem.current_lease().is_none());
+        block_on(filesystem.shutdown()).expect("the rejected acquisition was already released");
     }
 
     #[test]
