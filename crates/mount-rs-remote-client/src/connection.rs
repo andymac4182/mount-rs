@@ -171,8 +171,25 @@ pub struct RemoteConnection {
     renew_lock: TurnGate,
     next_id: AtomicU64,
     cleanup_runtime: tokio::runtime::Handle,
-    dropped_handles: OnceLock<tokio::sync::mpsc::Sender<(Arc<str>, u64)>>,
+    dropped_handles: OnceLock<HandleCleanup>,
     closed: AtomicBool,
+}
+
+struct HandleCleanup {
+    sender: tokio::sync::mpsc::Sender<(Arc<str>, u64)>,
+    worker: tokio::task::AbortHandle,
+}
+
+// The runtime can drop the worker after try_send succeeds, even before
+// its first poll. The session must then rely on the disconnect sweep.
+struct CleanupSession(std::sync::Weak<RemoteConnection>);
+
+impl Drop for CleanupSession {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.upgrade() {
+            connection.close();
+        }
+    }
 }
 
 impl Drop for RemoteConnection {
@@ -202,6 +219,11 @@ impl RemoteConnection {
     }
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            if let Some(cleanup) = self.dropped_handles.get() {
+                // No close can be sent on a terminal session. Release queued
+                // drive names and any outstanding wait on the old connection.
+                cleanup.worker.abort();
+            }
             self.transport.close();
         }
     }
@@ -228,10 +250,15 @@ impl RemoteConnection {
                 Ok(())
             }
             Ok(_) => Err(ClientError::Protocol),
-            Err(error) => {
-                pending.close_on_drop = !matches!(error, ClientError::Remote(_));
-                Err(error)
+            Err(ClientError::Remote(code)) => {
+                // Authorization and drive checks can reject a close before
+                // slot lookup, even if the catalog revision did not change.
+                // The local handle is already gone, so only disconnect can
+                // reclaim that slot. Preserve the original errno.
+                pending.close_on_drop = matches!(code.as_str(), "EACCES" | "ESTALE");
+                Err(ClientError::Remote(code))
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -242,33 +269,36 @@ impl RemoteConnection {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        let sender = self.dropped_handles.get_or_init(|| {
+        let cleanup = self.dropped_handles.get_or_init(|| {
             let (sender, mut receiver) = tokio::sync::mpsc::channel::<(Arc<str>, u64)>(
                 mount_rs_remote_protocol::MAX_SESSION_HANDLES,
             );
             // The last handle can drop on a synchronous mount thread or a
             // different runtime. Drain on the connection's own executor.
-            let session = Arc::downgrade(self);
-            self.cleanup_runtime.spawn(async move {
+            let session = CleanupSession(Arc::downgrade(self));
+            let worker = self.cleanup_runtime.spawn(async move {
                 while let Some((drive, id)) = receiver.recv().await {
-                    let Some(connection) = session.upgrade() else {
+                    let Some(connection) = session.0.upgrade() else {
                         break;
                     };
                     match connection.close_handle(&drive, id).await {
                         Ok(()) => {}
                         Err(ClientError::Remote(code)) if code == "EBADF" => {}
-                        Err(_) => {
-                            connection.close();
-                            break;
-                        }
+                        Err(_) => break,
                     }
                 }
             });
-            sender
+            HandleCleanup {
+                sender,
+                worker: worker.abort_handle(),
+            }
         });
         // A closed executor or a full queue cannot guarantee cleanup. Let
         // the service's disconnect sweep reclaim the entire session.
-        if sender.try_send((drive, id)).is_err() {
+        if self.closed.load(Ordering::Acquire) {
+            // A concurrent close may have missed a still-initializing worker.
+            cleanup.worker.abort();
+        } else if cleanup.sender.try_send((drive, id)).is_err() {
             self.close();
         }
     }
@@ -624,6 +654,132 @@ mod tests {
         assert!(transport.closed.load(Ordering::Acquire));
         tokio::task::yield_now().await;
         assert_eq!(transport.calls.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn denied_close_discards_the_session_without_replaying_the_request() {
+        for (code, terminal) in [
+            ("EACCES", true),
+            ("ESTALE", true),
+            ("EBADF", false),
+            ("EIO", false),
+        ] {
+            let transport = Arc::new(FakeTransport {
+                calls: AtomicUsize::new(0),
+                closed: AtomicBool::new(false),
+                response: Message::Response {
+                    request_id: 1,
+                    result: Err(mount_rs_remote_protocol::WireError { code: code.into() }),
+                },
+            });
+            let connection = RemoteConnection::from_transport(transport.clone());
+            assert_eq!(
+                connection.close_handle("d", 7).await,
+                Err(ClientError::Remote(code.into()))
+            );
+            assert_eq!(transport.closed.load(Ordering::Acquire), terminal, "{code}");
+            assert_eq!(transport.calls.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn losing_the_cleanup_runtime_before_first_poll_closes_the_session() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let transport = Arc::new(FakeTransport {
+            calls: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            response: Message::Response {
+                request_id: 1,
+                result: Ok(Value::Null),
+            },
+        });
+        let connection = {
+            let _entered = runtime.enter();
+            RemoteConnection::from_transport(transport.clone())
+        };
+        connection.abandon_handle("d".into(), 7);
+        assert!(!transport.closed.load(Ordering::Acquire));
+        // This runtime never runs a task. The send succeeded, but there
+        // will be no later send to discover that the receiver was dropped.
+        drop(runtime);
+        assert!(transport.closed.load(Ordering::Acquire));
+        assert_eq!(transport.calls.load(Ordering::Acquire), 0);
+        assert!(connection.closed.load(Ordering::Acquire));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_write_reply_releases_pending_cleanup_before_its_own_deadline() {
+        #[derive(Default)]
+        struct LostReplies {
+            writes: AtomicUsize,
+            closes: AtomicUsize,
+            disconnects: AtomicUsize,
+            closing: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl Transport for LostReplies {
+            async fn exchange(&self, message: Message) -> Result<Message, ClientError> {
+                let Message::Request { operation, .. } = message else {
+                    panic!("expected handle close")
+                };
+                assert_eq!(operation.name, OperationName::HandleClose);
+                assert_eq!(operation.body["handle"], 7);
+                self.closes.fetch_add(1, Ordering::SeqCst);
+                self.closing.notify_one();
+                std::future::pending().await
+            }
+
+            async fn write(
+                &self,
+                _: u64,
+                _: &IoRequest<&str>,
+                _: &[u8],
+            ) -> Result<usize, ClientError> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                std::future::pending().await
+            }
+
+            fn close(&self) {
+                self.disconnects.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let transport = Arc::new(LostReplies::default());
+        let connection = RemoteConnection::from_transport(transport.clone());
+        let write = connection.write("d", 1, None, b"once");
+        tokio::pin!(write);
+        tokio::select! {
+            biased;
+            _ = &mut write => panic!("write completed without a reply"),
+            () = std::future::ready(()) => {}
+        }
+        // Stagger deadlines. One close has reached the server and the
+        // next is still queued when the foreground mutation times out.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        connection.abandon_handle("d".into(), 7);
+        let queued: Arc<str> = "d".into();
+        let held = Arc::downgrade(&queued);
+        connection.abandon_handle(queued, 8);
+        tokio::time::timeout(Duration::from_secs(1), transport.closing.notified())
+            .await
+            .unwrap();
+        assert!(held.upgrade().is_some());
+        assert_eq!(write.await, Err(ClientError::Transport));
+        let cleanup = connection.dropped_handles.get().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cleanup.sender.closed())
+            .await
+            .expect("cleanup waited for the later deadline");
+        assert!(held.upgrade().is_none());
+        assert_eq!(
+            connection.write("d", 1, None, b"again").await,
+            Err(ClientError::Transport)
+        );
+        assert_eq!(transport.writes.load(Ordering::Acquire), 1);
+        assert_eq!(transport.closes.load(Ordering::Acquire), 1);
+        assert_eq!(transport.disconnects.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]

@@ -12,18 +12,50 @@ struct MemoryStore {
     bounded_limits: Arc<Mutex<Vec<usize>>>,
     lexical_listing: Arc<Mutex<bool>>,
     fail_next_set: Arc<Mutex<bool>>,
+    fail_next_remove: Arc<std::sync::atomic::AtomicBool>,
+    write_permit: Option<Arc<tokio::sync::Semaphore>>,
     held_set: Arc<HeldSet>,
     held_get: Arc<HeldSet>,
+    held_list: Arc<HeldSet>,
+    held_remove: Arc<HeldSet>,
+    dispatched_set: Arc<HeldSet>,
+    dispatched_remove: Arc<HeldSet>,
 }
 
-/// Holds the next `set_item_raw` before it reaches the values, so a later
-/// one can be issued while it is in flight. For `get_item_raw` it holds
-/// the answer after the value was read, so the value can change meanwhile.
+/// A one-shot pause before a mutation or after a read has taken its
+/// snapshot. Dispatched mutations wait inside an independent task.
 #[derive(Default)]
 struct HeldSet {
+    exercise_runtime: bool,
     armed: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
+}
+
+impl HeldSet {
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    async fn pause_if_armed(&self) {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            if self.exercise_runtime {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                #[cfg(unix)]
+                {
+                    let (writer, reader) = tokio::net::UnixStream::pair().unwrap();
+                    writer.writable().await.unwrap();
+                    assert_eq!(writer.try_write(b"x").unwrap(), 1);
+                    reader.readable().await.unwrap();
+                    let mut byte = [0];
+                    assert_eq!(reader.try_read(&mut byte).unwrap(), 1);
+                    assert_eq!(byte, *b"x");
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,26 +77,35 @@ impl KeyValueStore for MemoryStore {
 
     async fn get_item_raw(&self, key: &str) -> Result<Option<Vec<u8>>, Self::Error> {
         let value = self.values.lock().expect("values lock").get(key).cloned();
-        if self
-            .held_get
-            .armed
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            self.held_get.entered.notify_one();
-            self.held_get.resume.notified().await;
-        }
+        self.held_get.pause_if_armed().await;
         Ok(value)
     }
 
     async fn set_item_raw(&self, key: &str, value: Vec<u8>) -> Result<(), Self::Error> {
+        let _permit = match &self.write_permit {
+            Some(permit) => Some(permit.acquire().await.unwrap()),
+            None => None,
+        };
         if self
-            .held_set
+            .dispatched_set
             .armed
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            self.held_set.entered.notify_one();
-            self.held_set.resume.notified().await;
+            // Like a provider callback, this task can commit even after the
+            // caller drops the future waiting for its answer.
+            let held = self.dispatched_set.clone();
+            let values = self.values.clone();
+            let key = key.to_owned();
+            tokio::spawn(async move {
+                held.entered.notify_one();
+                held.resume.notified().await;
+                values.lock().unwrap().insert(key, value);
+            })
+            .await
+            .unwrap();
+            return Ok(());
         }
+        self.held_set.pause_if_armed().await;
         let mut fail_next_set = self.fail_next_set.lock().expect("failure lock");
         if *fail_next_set {
             *fail_next_set = false;
@@ -79,6 +120,36 @@ impl KeyValueStore for MemoryStore {
     }
 
     async fn remove_item(&self, key: &str) -> Result<(), Self::Error> {
+        let _permit = match &self.write_permit {
+            Some(permit) => Some(permit.acquire().await.unwrap()),
+            None => None,
+        };
+        if self
+            .dispatched_remove
+            .armed
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            let held = self.dispatched_remove.clone();
+            let values = self.values.clone();
+            let metadata = self.metadata.clone();
+            let key = key.to_owned();
+            tokio::spawn(async move {
+                held.entered.notify_one();
+                held.resume.notified().await;
+                values.lock().unwrap().remove(&key);
+                metadata.lock().unwrap().remove(&key);
+            })
+            .await
+            .unwrap();
+            return Ok(());
+        }
+        self.held_remove.pause_if_armed().await;
+        if self
+            .fail_next_remove
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError);
+        }
         self.values.lock().expect("values lock").remove(key);
         self.metadata.lock().expect("metadata lock").remove(key);
         Ok(())
@@ -97,7 +168,7 @@ impl KeyValueStore for MemoryStore {
         }
         let separator = if prefix.is_empty() { "" } else { ":" };
         let prefix = format!("{prefix}{separator}");
-        Ok(self
+        let keys = self
             .values
             .lock()
             .expect("values lock")
@@ -108,7 +179,9 @@ impl KeyValueStore for MemoryStore {
                     || *key == &prefix[..prefix.len().saturating_sub(1)]
             })
             .cloned()
-            .collect())
+            .collect();
+        self.held_list.pause_if_armed().await;
+        Ok(keys)
     }
 
     async fn get_keys_bounded(
@@ -776,6 +849,146 @@ async fn assert_pending_once<F: Future>(mut future: std::pin::Pin<&mut F>) {
 }
 
 #[tokio::test]
+async fn directory_rename_protects_the_empty_destination_until_children_have_moved() {
+    let (store, fs) = setup();
+    fs.mkdir("/from", Default::default()).await.unwrap();
+    fs.mkdir("/to", Default::default()).await.unwrap();
+    store.put("from:child", b"original");
+
+    // Both directory names are local. The first listing is the check for
+    // children of /to. Pause after it has returned an empty snapshot.
+    store.held_list.arm();
+    let mut moving = std::pin::pin!(fs.rename("/from", "/to"));
+    assert_pending_once(moving.as_mut()).await;
+    store.held_list.entered.notified().await;
+    let mut create = std::pin::pin!(fs.open("/to/child", "wx", 0));
+    assert_pending_once(create.as_mut()).await;
+    store.held_list.resume.notify_one();
+    moving.await.unwrap();
+    let Err(error) = create.await else {
+        panic!("exclusive creation succeeded on a moved child");
+    };
+    assert_eq!(error.code, ErrorCode::Eexist);
+    assert_eq!(store.bytes("to:child").unwrap(), b"original");
+    assert_eq!(store.bytes("from:child"), None);
+}
+
+#[tokio::test]
+async fn cancelled_directory_rename_keeps_metadata_with_each_completed_child() {
+    let (store, fs) = setup();
+    for name in ["a", "b"] {
+        store.put(&format!("from:{name}"), name.as_bytes());
+        fs.chmod(&format!("/from/{name}"), 0o600).await.unwrap();
+    }
+    // Do not depend on enumeration order. Pause at the first removal,
+    // then cancel during the second copy, leaving one key on each side.
+    store.held_remove.arm();
+    {
+        let mut moving = std::pin::pin!(fs.rename("/from", "/to"));
+        assert_pending_once(moving.as_mut()).await;
+        store.held_remove.entered.notified().await;
+        store.held_set.arm();
+        store.held_remove.resume.notify_one();
+        assert_pending_once(moving.as_mut()).await;
+        store.held_set.entered.notified().await;
+    }
+    let mut moved = 0;
+    for name in ["a", "b"] {
+        let parent = if store.bytes(&format!("to:{name}")).is_some() {
+            moved += 1;
+            assert_eq!(store.bytes(&format!("from:{name}")), None);
+            "to"
+        } else {
+            "from"
+        };
+        let path = format!("/{parent}/{name}");
+        assert_eq!(fs.stat(&path).await.unwrap().mode & 0o777, 0o600);
+        assert_eq!(read(&fs, &path).await, name.as_bytes());
+    }
+    assert_eq!(moved, 1);
+}
+
+#[tokio::test]
+async fn metadata_update_cannot_land_on_a_recreated_source_name() {
+    let (store, fs) = setup();
+    store.put("source", b"original");
+    store.held_get.arm();
+    let mut chown = std::pin::pin!(fs.chown("/source", 1234, 5678));
+    assert_pending_once(chown.as_mut()).await;
+    store.held_get.entered.notified().await;
+    let mut moving = std::pin::pin!(fs.rename("/source", "/target"));
+    assert_pending_once(moving.as_mut()).await;
+    store.held_get.resume.notify_one();
+    chown.await.unwrap();
+    moving.await.unwrap();
+    let stats = fs.stat("/target").await.unwrap();
+    assert_eq!((stats.uid, stats.gid), (1234, 5678));
+    fs.write_file("/source", b"other").await.unwrap();
+    let replacement = fs.stat("/source").await.unwrap();
+    let defaults = UnstorageOptions::default();
+    assert_eq!(
+        (replacement.uid, replacement.gid),
+        (defaults.uid, defaults.gid)
+    );
+}
+
+#[tokio::test]
+async fn orphan_writes_and_truncates_leave_replacement_timestamps_untouched() {
+    for replace in [false, true] {
+        let (store, fs) = setup();
+        store.put("target", b"old");
+        let handle = fs.open("/target", "r+", 0).await.unwrap();
+        if replace {
+            store.put("source", b"replacement");
+            fs.rename("/source", "/target").await.unwrap();
+        } else {
+            fs.unlink("/target").await.unwrap();
+            fs.write_file("/target", b"replacement").await.unwrap();
+        }
+        fs.utimes("/target", 1000, 2000).await.unwrap();
+        let before = fs.stat("/target").await.unwrap();
+        handle.write(b"x", Some(0)).await.unwrap();
+        handle.truncate(1).await.unwrap();
+        handle.close().await.unwrap();
+        let after = fs.stat("/target").await.unwrap();
+        assert_eq!(
+            (after.mtime_ms, after.ctime_ms),
+            (before.mtime_ms, before.ctime_ms)
+        );
+        assert_eq!(store.bytes("target").unwrap(), b"replacement");
+    }
+}
+
+#[tokio::test]
+async fn rename_carries_unsaved_bytes_after_a_cancelled_last_close() {
+    let (store, fs) = setup();
+    store.put("source", b"old");
+    {
+        let handle = fs.open("/source", "r+", 0).await.unwrap();
+        handle.write(b"new", Some(0)).await.unwrap();
+        store.held_set.arm();
+        let mut close = std::pin::pin!(handle.close());
+        assert_pending_once(close.as_mut()).await;
+        store.held_set.entered.notified().await;
+    }
+    assert_eq!(store.bytes("source").unwrap(), b"old");
+    // The cancelled save eventually fails. Fail the first copy too:
+    // neither error may clear the only remaining dirty bit.
+    store.fail_next_set();
+    store.held_set.resume.notify_one();
+    store.held_get.arm();
+    let (first, ()) = tokio::join!(fs.rename("/source", "/target"), async {
+        store.held_get.entered.notified().await;
+        store.fail_next_set();
+        store.held_get.resume.notify_one();
+    });
+    first.unwrap_err();
+    fs.rename("/source", "/target").await.unwrap();
+    assert_eq!(store.bytes("source"), None);
+    assert_eq!(store.bytes("target").unwrap(), b"new");
+}
+
+#[tokio::test]
 async fn rename_invalidates_source_open_and_truncate_without_recreating_the_key() {
     let (store, fs) = setup();
     store.put("source", b"original");
@@ -890,7 +1103,10 @@ async fn cancelled_source_close_retries_after_rename_and_during_save() {
         assert_pending_once(close.as_mut()).await;
         store.held_set.entered.notified().await;
     }
-    source.close().await.unwrap();
+    let mut retry = std::pin::pin!(source.close());
+    assert_pending_once(retry.as_mut()).await;
+    store.held_set.resume.notify_one();
+    retry.await.unwrap();
     assert_eq!(store.bytes("target").unwrap(), b"new");
     assert_eq!(store.bytes("source"), None);
 }
@@ -1006,6 +1222,9 @@ async fn interrupted_rename_preserves_dirty_destination_until_copy_succeeds() {
                 _ = store.held_set.entered.notified() => {}
                 result = fs.rename("/source", "/target") => panic!("unexpected rename: {result:?}"),
             }
+            // The interrupted copy eventually rejects the write.
+            store.fail_next_set();
+            store.held_set.resume.notify_one();
         } else {
             store.fail_next_set();
             fs.rename("/source", "/target").await.unwrap_err();
@@ -1014,6 +1233,489 @@ async fn interrupted_rename_preserves_dirty_destination_until_copy_succeeds() {
         assert_eq!(store.bytes("target").unwrap(), b"new");
         assert_eq!(store.bytes("source").unwrap(), b"source");
         assert_eq!(fs.stat("/target").await.unwrap().ino, ino);
+    }
+}
+
+#[tokio::test]
+async fn directory_move_waits_for_a_dispatched_child_create_before_listing() {
+    let (store, fs) = setup();
+    fs.mkdir("/dir", Default::default()).await.unwrap();
+    store.dispatched_set.arm();
+    {
+        let mut create = std::pin::pin!(fs.open("/dir/child", "wx", 0));
+        assert_pending_once(create.as_mut()).await;
+        store.dispatched_set.entered.notified().await;
+    }
+    // Cancel a waiter that already owns both directory gates. Its drop
+    // must release the gates without dropping the child callback.
+    {
+        let mut first = std::pin::pin!(fs.rename("/dir", "/moved"));
+        assert_pending_once(first.as_mut()).await;
+    }
+    fs.write_file("/dir/sibling", b"independent").await.unwrap();
+    let mut moving = std::pin::pin!(fs.rename("/dir", "/moved"));
+    assert_pending_once(moving.as_mut()).await;
+    store.dispatched_set.resume.notify_one();
+    moving.await.unwrap();
+    assert_eq!(store.bytes("dir:child"), None);
+    assert_eq!(store.bytes("moved:child"), Some(Vec::new()));
+    assert_eq!(store.bytes("moved:sibling").unwrap(), b"independent");
+    assert_eq!(fs.stat("/dir").await.unwrap_err().code, ErrorCode::Enoent);
+}
+
+#[tokio::test]
+async fn interrupted_create_copy_and_remove_cannot_clobber_a_later_replacement() {
+    for operation in ["create", "copy", "unlink", "source removal"] {
+        let (store, fs) = setup();
+        store.put("winner", b"kept");
+        store.put("source", b"copy");
+        if operation != "create" {
+            store.put("target", b"old");
+        }
+        let callback = if matches!(operation, "create" | "copy") {
+            &store.dispatched_set
+        } else {
+            &store.dispatched_remove
+        };
+        callback.arm();
+        {
+            let mut first = std::pin::pin!(async {
+                match operation {
+                    "create" => fs.open("/target", "wx", 0).await.map(drop),
+                    "copy" => fs.rename("/source", "/target").await,
+                    "unlink" => fs.unlink("/target").await,
+                    _ => fs.rename("/target", "/elsewhere").await,
+                }
+            });
+            assert_pending_once(first.as_mut()).await;
+            callback.entered.notified().await;
+        }
+        // An unrelated name must not have to finish the interrupted call.
+        fs.write_file("/other", b"independent").await.unwrap();
+        let mut replacement = std::pin::pin!(fs.rename("/winner", "/target"));
+        assert_pending_once(replacement.as_mut()).await;
+        callback.resume.notify_one();
+        replacement.await.unwrap();
+        assert_eq!(store.bytes("target").unwrap(), b"kept");
+        assert_eq!(store.bytes("winner"), None);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_unlink_orphans_dirty_handle_before_rmdir_or_save() {
+    for directory_first in [true, false] {
+        let (store, fs) = setup();
+        fs.mkdir("/dir", Default::default()).await.unwrap();
+        store.put("dir:file", b"old");
+        let handle = fs.open("/dir/file", "r+", 0).await.unwrap();
+        let ino = fs.stat("/dir/file").await.unwrap().ino;
+        handle.write(b"new", Some(0)).await.unwrap();
+        store.dispatched_remove.arm();
+        {
+            let mut unlink = std::pin::pin!(fs.unlink("/dir/file"));
+            assert_pending_once(unlink.as_mut()).await;
+            store.dispatched_remove.entered.notified().await;
+        }
+        let mut first = std::pin::pin!(async {
+            if directory_first {
+                fs.rmdir("/dir").await
+            } else {
+                handle.sync().await
+            }
+        });
+        assert_pending_once(first.as_mut()).await;
+        let mut open = std::pin::pin!(fs.open("/dir/file", "r+", 0));
+        assert_pending_once(open.as_mut()).await;
+        store.dispatched_remove.resume.notify_one();
+        first.await.unwrap();
+        let Err(error) = open.await else {
+            panic!("opened the unlinked buffer");
+        };
+        assert_eq!(error.code, ErrorCode::Enoent);
+        if !directory_first {
+            fs.rmdir("/dir").await.unwrap();
+        }
+        assert_eq!(read_handle(&handle, 3).await, b"new");
+        handle.close().await.unwrap();
+        assert_eq!(store.bytes("dir:file"), None);
+        assert_eq!(fs.stat("/dir").await.unwrap_err().code, ErrorCode::Enoent);
+        fs.mkdir("/dir", Default::default()).await.unwrap();
+        fs.write_file("/dir/file", b"fresh").await.unwrap();
+        assert_ne!(fs.stat("/dir/file").await.unwrap().ino, ino);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_unlink_that_fails_keeps_dirty_bytes_and_metadata() {
+    let (store, fs) = setup();
+    store.put("file", b"old");
+    let handle = fs.open("/file", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    let ino = fs.stat("/file").await.unwrap().ino;
+    store.held_remove.arm();
+    {
+        let mut unlink = std::pin::pin!(fs.unlink("/file"));
+        assert_pending_once(unlink.as_mut()).await;
+        store.held_remove.entered.notified().await;
+    }
+    store
+        .fail_next_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    store.held_remove.resume.notify_one();
+    handle.close().await.unwrap();
+    assert_eq!(store.bytes("file").unwrap(), b"new");
+    assert_eq!(fs.stat("/file").await.unwrap().ino, ino);
+}
+
+#[tokio::test]
+async fn cancelled_rename_removal_moves_dirty_source_before_close_or_destination_open() {
+    let (store, fs) = setup();
+    store.put("from", b"old");
+    let handle = fs.open("/from", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    let ino = fs.stat("/from").await.unwrap().ino;
+    store.dispatched_remove.arm();
+    {
+        let mut moving = std::pin::pin!(fs.rename("/from", "/to"));
+        assert_pending_once(moving.as_mut()).await;
+        store.dispatched_remove.entered.notified().await;
+    }
+    let mut destination = std::pin::pin!(fs.open("/to", "r", 0));
+    assert_pending_once(destination.as_mut()).await;
+    let mut close = std::pin::pin!(handle.close());
+    assert_pending_once(close.as_mut()).await;
+    store.dispatched_remove.resume.notify_one();
+    let (destination, ()) = tokio::try_join!(destination, close).unwrap();
+    assert_eq!(read_handle(&destination, 3).await, b"new");
+    destination.close().await.unwrap();
+    assert_eq!(store.bytes("from"), None);
+    assert_eq!(store.bytes("to").unwrap(), b"new");
+    assert_eq!(fs.stat("/to").await.unwrap().ino, ino);
+}
+
+#[tokio::test]
+async fn failed_cancelled_source_removal_keeps_a_closed_dirty_source_retryable() {
+    let (store, fs) = setup();
+    store.put("from", b"old");
+    let handle = fs.open("/from", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    let ino = fs.stat("/from").await.unwrap().ino;
+    store.fail_next_set();
+    handle.close().await.unwrap_err();
+
+    store.held_remove.arm();
+    {
+        let mut moving = std::pin::pin!(fs.rename("/from", "/to"));
+        assert_pending_once(moving.as_mut()).await;
+        store.held_remove.entered.notified().await;
+    }
+    // Only the copy has committed. The source still owes a save.
+    assert_eq!(store.bytes("to").unwrap(), b"new");
+    assert_eq!(store.bytes("from").unwrap(), b"old");
+    store
+        .fail_next_remove
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    store.held_remove.resume.notify_one();
+    handle.close().await.unwrap();
+    assert_eq!(store.bytes("from").unwrap(), b"new");
+    assert_eq!(fs.stat("/from").await.unwrap().ino, ino);
+    assert_ne!(fs.stat("/to").await.unwrap().ino, ino);
+}
+
+#[tokio::test]
+async fn cancelled_rename_copy_orphans_old_destination_only_on_success() {
+    let (store, fs) = setup();
+    store.put("from", b"source");
+    store.put("to", b"old");
+    let handle = fs.open("/to", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    store.dispatched_set.arm();
+    {
+        let mut moving = std::pin::pin!(fs.rename("/from", "/to"));
+        assert_pending_once(moving.as_mut()).await;
+        store.dispatched_set.entered.notified().await;
+    }
+    let mut close = std::pin::pin!(handle.close());
+    assert_pending_once(close.as_mut()).await;
+    store.dispatched_set.resume.notify_one();
+    close.await.unwrap();
+    // The copy committed, but cancellation never dispatched source removal.
+    assert_eq!(store.bytes("from").unwrap(), b"source");
+    assert_eq!(store.bytes("to").unwrap(), b"source");
+}
+
+#[test]
+fn cancelled_save_drains_while_the_origin_runtime_is_alive_but_idle() {
+    check_idle_origin(DelayedMutation::InlineSave, false);
+}
+
+#[test]
+fn cancelled_dispatched_save_drains_while_the_origin_runtime_is_alive_but_idle() {
+    // Spawn both on the first poll and after an earlier suspension.
+    check_idle_origin(DelayedMutation::DispatchedSave, false);
+    check_idle_origin(DelayedMutation::DispatchedSave, true);
+}
+
+#[test]
+fn cancelled_dispatched_unlink_drains_while_the_origin_runtime_is_alive_but_idle() {
+    check_idle_origin(DelayedMutation::DispatchedUnlink, false);
+}
+
+enum DelayedMutation {
+    InlineSave,
+    DispatchedSave,
+    DispatchedUnlink,
+}
+
+fn check_idle_origin(mutation: DelayedMutation, wait_for_permit: bool) {
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let store = MemoryStore {
+        write_permit: Some(permit.clone()),
+        ..Default::default()
+    };
+    let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
+    store.put("file", b"old");
+    let unlink = matches!(mutation, DelayedMutation::DispatchedUnlink);
+    let callback = match mutation {
+        DelayedMutation::InlineSave => &store.held_set,
+        DelayedMutation::DispatchedSave => &store.dispatched_set,
+        DelayedMutation::DispatchedUnlink => &store.dispatched_remove,
+    };
+    let origin = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let handle = origin.block_on(async {
+        let handle = fs.open("/file", "r+", 0).await.unwrap();
+        handle.write(b"new", Some(0)).await.unwrap();
+        callback.arm();
+        {
+            let busy = wait_for_permit.then(|| permit.try_acquire().unwrap());
+            let mut operation = std::pin::pin!(async {
+                if unlink {
+                    fs.unlink("/file").await
+                } else {
+                    handle.sync().await
+                }
+            });
+            assert_pending_once(operation.as_mut()).await;
+            if let Some(busy) = busy {
+                drop(busy);
+                assert_pending_once(operation.as_mut()).await;
+            }
+            // The child itself signals entry. Cancellation must happen
+            // after dispatch and before its externally controlled release.
+            callback.entered.notified().await;
+        }
+        handle
+    });
+    assert_eq!(permit.available_permits(), 0);
+
+    // Do not enter, poll or shut down the originating runtime. Its queue
+    // cannot make progress while both operations run on this executor.
+    let other = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    other.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut retry = std::pin::pin!(handle.sync());
+            let mut sibling = std::pin::pin!(fs.write_file("/other", b"next"));
+            assert_pending_once(retry.as_mut()).await;
+            assert_pending_once(sibling.as_mut()).await;
+            callback.resume.notify_one();
+            tokio::try_join!(retry, sibling).unwrap();
+            handle.close().await.unwrap();
+        })
+        .await
+        .expect("cleanup depended on the idle origin runtime");
+    });
+    if unlink {
+        assert_eq!(store.bytes("file"), None);
+    } else {
+        assert_eq!(store.bytes("file").unwrap(), b"new");
+    }
+    assert_eq!(store.bytes("other").unwrap(), b"next");
+    assert_eq!(permit.available_permits(), 1);
+    drop(origin);
+}
+
+#[test]
+fn cancelled_provider_can_start_a_timer_and_io_after_handoff() {
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let store = MemoryStore {
+        write_permit: Some(permit.clone()),
+        held_set: Arc::new(HeldSet {
+            exercise_runtime: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
+    store.held_set.arm();
+    {
+        // Poll and abandon the caller with no runtime entered. All timer
+        // and socket operations must be created by the cleanup worker.
+        let mut create = std::pin::pin!(fs.open("/timed", "wx", 0o600));
+        assert!(
+            create
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(permit.available_permits(), 0);
+    store.held_set.resume.notify_one();
+    let observer = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    observer.block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let _released = permit.acquire().await.unwrap();
+            // A panicked provider could also release its permit. Verify
+            // that it committed the value and the driver applied the mode.
+            assert_eq!(store.bytes("timed"), Some(Vec::new()));
+            let handle = fs.open("/timed", "r", 0).await.unwrap();
+            assert_eq!(handle.stat().await.unwrap().mode & 0o777, 0o600);
+            handle.close().await.unwrap();
+        })
+        .await
+        .expect("cleanup retained the provider permit");
+    });
+    assert_eq!(permit.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_provider_call_releases_its_permit_even_with_a_parked_waiter() {
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let store = MemoryStore {
+        write_permit: Some(permit.clone()),
+        ..Default::default()
+    };
+    let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
+    store.put("file", b"old");
+    let handle = fs.open("/file", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    store.dispatched_set.arm();
+    {
+        let mut sync = std::pin::pin!(handle.sync());
+        assert_pending_once(sync.as_mut()).await;
+        store.dispatched_set.entered.notified().await;
+    }
+    assert_eq!(permit.available_permits(), 0);
+    // Park a matching waiter while the callback is suspended. Leave it
+    // unpolled until after an unrelated write completes.
+    let mut retry = std::pin::pin!(handle.datasync());
+    assert_pending_once(retry.as_mut()).await;
+    let mut sibling = std::pin::pin!(fs.write_file("/other", b"next"));
+    assert_pending_once(sibling.as_mut()).await;
+    store.dispatched_set.resume.notify_one();
+    sibling.await.unwrap();
+    assert_eq!(store.bytes("file").unwrap(), b"new");
+    assert_eq!(store.bytes("other").unwrap(), b"next");
+    assert_eq!(permit.available_permits(), 1);
+    retry.await.unwrap();
+    handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_cancelled_last_close_releases_its_buffer_without_a_retry() {
+    let (store, fs) = setup();
+    store.put("file", b"old");
+    let handle = fs.open("/file", "r+", 0).await.unwrap();
+    handle.write(b"new", Some(0)).await.unwrap();
+    store.held_set.arm();
+    {
+        let mut closing = std::pin::pin!(handle.close());
+        assert_pending_once(closing.as_mut()).await;
+        store.held_set.entered.notified().await;
+    }
+    store.held_set.resume.notify_one();
+    // A metadata operation fences the callback without opening the file.
+    fs.chmod("/file", 0o600).await.unwrap();
+    assert_eq!(store.bytes("file").unwrap(), b"new");
+    store.held_get.arm();
+    let mut reopening = std::pin::pin!(fs.open("/file", "r", 0));
+    assert_pending_once(reopening.as_mut()).await;
+    store.held_get.entered.notified().await;
+    store.held_get.resume.notify_one();
+    let again = reopening.await.unwrap();
+    assert_eq!(read_handle(&again, 3).await, b"new");
+    // An acknowledged write must not be submitted again by either close.
+    store.fail_next_set();
+    again.close().await.unwrap();
+    handle.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn dropping_the_driver_releases_an_unresolved_provider_call() {
+    let permit = Arc::new(tokio::sync::Semaphore::new(1));
+    let store = MemoryStore {
+        write_permit: Some(permit.clone()),
+        ..Default::default()
+    };
+    store.held_set.arm();
+    {
+        let fs = Loopback::new(create_unstorage_driver(store.clone(), Default::default()));
+        {
+            let mut create = std::pin::pin!(fs.open("/file", "wx", 0));
+            assert_pending_once(create.as_mut()).await;
+            store.held_set.entered.notified().await;
+        }
+        assert_eq!(permit.available_permits(), 0);
+    }
+    // The provider is never resumed. The driver must release its future.
+    let _released = permit.acquire().await.unwrap();
+    assert_eq!(store.bytes("file"), None);
+}
+
+#[tokio::test]
+async fn cancelled_dispatched_save_cannot_overtake_rename_unlink_or_a_newer_save() {
+    for operation in ["replace", "move", "unlink", "save"] {
+        let (store, fs) = setup();
+        store.put("file", b"init");
+        store.put("other", b"replacement");
+        let handle = fs.open("/file", "r+", 0).await.unwrap();
+        handle.write(b"late", Some(0)).await.unwrap();
+        store.dispatched_set.arm();
+        {
+            let mut sync = std::pin::pin!(handle.sync());
+            assert_pending_once(sync.as_mut()).await;
+            store.dispatched_set.entered.notified().await;
+        }
+        // Cancelling a second waiter must not drop the retained callback.
+        {
+            let mut retry = std::pin::pin!(handle.datasync());
+            assert_pending_once(retry.as_mut()).await;
+        }
+        if operation == "save" {
+            handle.write(b"last", Some(0)).await.unwrap();
+        }
+        let mut pending = std::pin::pin!(async {
+            match operation {
+                "replace" => fs.rename("/other", "/file").await,
+                "move" => fs.rename("/file", "/moved").await,
+                "unlink" => fs.unlink("/file").await,
+                _ => handle.sync().await,
+            }
+        });
+        assert_pending_once(pending.as_mut()).await;
+        assert_eq!(store.bytes("file").unwrap(), b"init");
+        store.dispatched_set.resume.notify_one();
+        pending.await.unwrap();
+        handle.close().await.unwrap();
+        match operation {
+            "replace" => {
+                assert_eq!(store.bytes("file").unwrap(), b"replacement");
+                assert_eq!(store.bytes("other"), None);
+            }
+            "move" => {
+                assert_eq!(store.bytes("file"), None);
+                assert_eq!(store.bytes("moved").unwrap(), b"late");
+            }
+            "unlink" => assert_eq!(store.bytes("file"), None),
+            _ => assert_eq!(store.bytes("file").unwrap(), b"last"),
+        }
     }
 }
 
@@ -1033,6 +1735,7 @@ async fn cancelled_save_keeps_the_current_buffer_for_sync_and_last_close() {
         pending.abort();
         assert!(pending.await.unwrap_err().is_cancelled());
         assert_eq!(store.bytes("f").unwrap(), b"old");
+        store.held_set.resume.notify_one();
         if sync_again {
             handle.sync().await.unwrap();
             assert_eq!(store.bytes("f").unwrap(), b"new");

@@ -795,6 +795,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guarded_setattr_rejects_opened_reply_without_replay() {
+        let transport = Arc::new(FakeTransport {
+            guards: true,
+            open_reply: Some(json!({"kind":"opened","handle":7,"identity":{"dev":1,"ino":2}})),
+            ..Default::default()
+        });
+        let connection = RemoteConnection::from_transport(transport.clone());
+        let driver = RemoteFsDriver::new(connection, "drive".into())
+            .await
+            .unwrap();
+        let request = GuardedMutation::Setattr {
+            target: mount_rs_core::PathGuard {
+                path: "/a".into(),
+                identity: PathIdentity { dev: 1, ino: 2 },
+            },
+            change: mount_rs_core::GuardedSetattr {
+                mode: Some(0o600),
+                ..Default::default()
+            },
+        };
+        let Err(error) = driver.guarded_mutation(request).await else {
+            panic!("accepted an opened reply for setattr")
+        };
+        assert_eq!(error.code, ErrorCode::Eproto);
+        assert_eq!(driver.stat("/a").await.unwrap_err().code, ErrorCode::Eio);
+        let seen = transport.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].name, OperationName::Capabilities);
+        assert_eq!(seen[1].name, OperationName::GuardedMutation);
+    }
+
+    #[tokio::test]
     async fn malformed_inline_replies_invalidate_the_session_without_fallback() {
         for reply in [
             json!({"complete":"!"}),

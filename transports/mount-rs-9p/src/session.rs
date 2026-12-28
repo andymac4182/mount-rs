@@ -12,6 +12,7 @@ use mount_rs_core::append_log::AppendLog;
 use mount_rs_core::drain_gate::DrainGate;
 use mount_rs_core::park_cell::ParkCell;
 use mount_rs_core::path::join_path;
+use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_core::{
     ErrorCode, FsDriver, FsError, Loopback, MkdirOptions, OpenFlags, Result as FsResult, S_IFMT,
     S_IFREG, Stats,
@@ -272,6 +273,11 @@ impl Inflight {
     }
 }
 
+// Own the actual close future, not just the list of handles. If a waiter
+// disappears mid-close, polling the same future preserves the provider's
+// progress without issuing a second close of uncertain outcome.
+type HandleDrain = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
 struct SessionInner {
     driver: Loopback,
     options: P9SessionOptions,
@@ -284,6 +290,8 @@ struct SessionInner {
     msize: AtomicU32,
     generation: AtomicU64,
     destroyed: AtomicBool,
+    destroy_complete: AtomicBool,
+    handle_drain: TurnLock<Option<HandleDrain>>,
     inflight: Inflight,
     path_lock: DrainGate,
     locks: P9LockClient,
@@ -339,6 +347,8 @@ impl P9Session {
                 msize: AtomicU32::new(0),
                 generation: AtomicU64::new(0),
                 destroyed: AtomicBool::new(false),
+                destroy_complete: AtomicBool::new(false),
+                handle_drain: TurnLock::new(None),
                 options,
                 inflight: Inflight::new(),
                 path_lock: DrainGate::new(),
@@ -660,34 +670,76 @@ impl P9Session {
     }
 
     pub async fn destroy(&self) {
-        let (handles, pending) = {
+        self.begin_destroy();
+        // A provider or error hook can re-enter destroy. Never wait on the
+        // drain it is currently running. Dropping a waiter releases its
+        // turn, so a later caller can resume the same provider invocation.
+        if let Some(mut drain) = self.inner.handle_drain.try_lock() {
+            self.drain_handles(&mut drain).await;
+        }
+    }
+
+    pub(crate) fn destroy_complete(&self) -> bool {
+        self.inner.destroy_complete.load(Ordering::Acquire)
+    }
+
+    // Transport waiters must observe completion even if a different owner
+    // is already closing the session.
+    pub(crate) async fn finish_destroy(&self) {
+        self.begin_destroy();
+        let mut drain = self.inner.handle_drain.lock().await;
+        self.drain_handles(&mut drain).await;
+    }
+
+    fn begin_destroy(&self) {
+        let (mut drain, handles, pending) = {
             let mut state = self.inner.state.lock().expect("9P session mutex poisoned");
-            // `destroyed` is only written here, inside the section, so
-            // this check and the store below are one step for destroyers.
-            if self.inner.destroyed.load(Ordering::SeqCst) {
+            if self.destroyed() {
                 return;
             }
-            // Set before the generation moves: a call that sees the new
-            // generation must also see why.
+            // Every caller passes through this section before taking a
+            // drain turn. Reserve the first turn before publishing destroyed
+            // so a racing caller cannot mistake an uninitialized queue for
+            // completed cleanup.
+            let drain = self
+                .inner
+                .handle_drain
+                .try_lock()
+                .expect("first destroy owns drain");
             self.inner.destroyed.store(true, Ordering::SeqCst);
             self.inner.generation.fetch_add(1, Ordering::SeqCst);
             let handles = state.fids.open_handles();
             state.fids.clear();
             state.users.clear();
             self.inner.msize.store(0, Ordering::SeqCst);
-            // Inside the section so the generation moves before the drain.
             let pending = self.inner.inflight.drain_except(None);
-            (handles, pending)
+            (drain, handles, pending)
         };
         for pending in pending {
             pending.cancel();
         }
         self.inner.locks.release_all();
-        for (_, handle) in handles {
-            if let Err(error) = handle.close().await {
-                self.report_error(error, None);
-            }
+        if !handles.is_empty() {
+            // Do not capture the session itself in its own stored future.
+            let on_error = self.inner.hooks.on_error.clone();
+            *drain = Some(Box::pin(async move {
+                for (_, handle) in handles {
+                    if let Err(error) = handle.close().await
+                        && let Some(hook) = &on_error
+                    {
+                        hook(error, None);
+                    }
+                }
+            }));
         }
+    }
+
+    async fn drain_handles(&self, drain: &mut Option<HandleDrain>) {
+        if let Some(pending) = drain.as_mut() {
+            pending.as_mut().await;
+            *drain = None;
+        }
+        self.inner.destroy_complete.store(true, Ordering::Release);
     }
 
     async fn run(&self, header: P9Header, body: P9Reader<'_>, generation: u64) -> Vec<u8> {
@@ -2543,13 +2595,23 @@ mod tests {
             CountedHandle {
                 inner: handle,
                 fail_sync: self.fail_temporary_sync,
+                pause_close: None,
                 closes: Arc::clone(&self.closes),
             }
         }
     }
 
+    #[derive(Default)]
+    struct ClosePause {
+        entered: Notify,
+        driver_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+        acquired: Notify,
+        resume: Notify,
+    }
+
     struct CountedHandle {
         fail_sync: bool,
+        pause_close: Option<Arc<ClosePause>>,
         inner: Arc<dyn mount_rs_core::FileHandle>,
         closes: Arc<AtomicU64>,
     }
@@ -2625,6 +2687,15 @@ mod tests {
         {
             Box::pin(async move {
                 self.closes.fetch_add(1, Ordering::SeqCst);
+                if let Some(pause) = &self.pause_close {
+                    pause.entered.notify_one();
+                    let _guard = match &pause.driver_lock {
+                        Some(lock) => Some(lock.lock().await),
+                        None => None,
+                    };
+                    pause.acquired.notify_one();
+                    pause.resume.notified().await;
+                }
                 self.inner.close().await
             })
         }
@@ -2784,6 +2855,192 @@ mod tests {
             Ok(())
         })
         .expect("fid request encodes")
+    }
+
+    fn poll_once<F: Future>(future: F) -> std::task::Poll<F::Output> {
+        use std::task::{Context, Waker};
+        std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    async fn install_counted_handle(
+        session: &P9Session,
+        fid: u32,
+        closes: &Arc<AtomicU64>,
+        pause_close: Option<Arc<ClosePause>>,
+    ) -> Arc<dyn mount_rs_core::FileHandle> {
+        let path = format!("/file-{fid}");
+        let inner = session.driver().open(&path, "w+", 0o644).await.unwrap();
+        session.fid_create(fid, &path).unwrap();
+        session
+            .set_open(
+                fid,
+                FidOpenState {
+                    flags: OpenFlags::parse("w+", &path).unwrap(),
+                    wire_flags: P9_O_RDWR,
+                    handle: Some(Arc::new(CountedHandle {
+                        inner: Arc::clone(&inner),
+                        fail_sync: false,
+                        closes: Arc::clone(closes),
+                        pause_close,
+                    })),
+                    directory: false,
+                    qid: None,
+                },
+            )
+            .unwrap();
+        inner
+    }
+
+    #[test]
+    fn dropped_runtime_mid_destroy_resumes_both_handles_once_from_server_close() {
+        use crate::server::{P9Server, P9ServerOptions};
+        use std::task::Poll;
+
+        // Cover EOF before server.close takes the registry as well as
+        // cancellation after server.close already owns the drain.
+        for close_early in [false, true] {
+            let server = P9Server::new(MemoryFs::empty(), P9ServerOptions::default());
+            let pause = Arc::new(ClosePause::default());
+            let calls = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+            let counts = || calls.each_ref().map(|count| count.load(Ordering::SeqCst));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let (connection, handles) = runtime.block_on(async {
+                let (peer, stream) = tokio::io::duplex(64);
+                let connection = server.attach(stream, Default::default()).unwrap();
+                let mut handles = Vec::new();
+                for (index, count) in calls.iter().enumerate() {
+                    handles.push(
+                        install_counted_handle(
+                            &connection.session,
+                            index as u32 + 1,
+                            count,
+                            (index == 0).then(|| Arc::clone(&pause)),
+                        )
+                        .await,
+                    );
+                }
+                if close_early {
+                    assert!(poll_once(server.close()).is_pending());
+                }
+                drop(peer);
+                timeout(Duration::from_secs(5), pause.entered.notified())
+                    .await
+                    .expect("the first provider close starts");
+                assert!(connection.session.destroyed());
+                assert_eq!(connection.session.fid_size(), 0);
+                assert_eq!(counts(), [1, 0]);
+                // Re-entry from a provider or callback must not wait on itself.
+                assert!(poll_once(connection.session.destroy()).is_ready());
+                assert_eq!(counts(), [1, 0]);
+                (connection, handles)
+            });
+            drop(runtime);
+            assert!(connection.is_closed());
+            assert_eq!(server.connection_count().unwrap(), 0);
+            let session = Arc::downgrade(&connection.session.inner);
+            drop(connection);
+
+            // No connection waiter participates. Even a cancelled retry
+            // must leave the first provider invocation intact.
+            let retry = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            retry.block_on(async {
+                assert!(poll_once(server.close()).is_pending());
+                assert_eq!(counts(), [1, 0]);
+                pause.resume.notify_one();
+                assert!(matches!(poll_once(server.close()), Poll::Ready(Ok(()))));
+                assert!(matches!(poll_once(server.close()), Poll::Ready(Ok(()))));
+                assert_eq!(counts(), [1, 1]);
+                for handle in handles {
+                    assert_eq!(handle.stat().await.unwrap_err().code, ErrorCode::Ebadf);
+                }
+                assert!(
+                    session.upgrade().is_none(),
+                    "finished session should be released"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn dropped_runtime_mid_destroy_drives_interdependent_connections() {
+        use crate::server::{P9Server, P9ServerOptions};
+        use std::task::Poll;
+
+        let server = P9Server::new(MemoryFs::empty(), P9ServerOptions::default());
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let pause = || {
+            Arc::new(ClosePause {
+                driver_lock: Some(Arc::clone(&lock)),
+                ..Default::default()
+            })
+        };
+        let (first, second) = (pause(), pause());
+        let calls = [Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))];
+        let counts = || calls.each_ref().map(|count| count.load(Ordering::SeqCst));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (first_handle, second_handle, second_session) = runtime.block_on(async {
+            let (peer_a, stream_a) = tokio::io::duplex(64);
+            let (peer_b, stream_b) = tokio::io::duplex(64);
+            let a = server.attach(stream_a, Default::default()).unwrap();
+            let b = server.attach(stream_b, Default::default()).unwrap();
+            assert!(a.id() < b.id());
+            let first_handle =
+                install_counted_handle(&a.session, 1, &calls[0], Some(first.clone())).await;
+            let second_handle =
+                install_counted_handle(&b.session, 2, &calls[1], Some(second.clone())).await;
+
+            // B owns the driver lock before A starts closing. On this
+            // single-thread runtime A blocks on it before we regain control.
+            drop(peer_b);
+            timeout(Duration::from_secs(5), second.acquired.notified())
+                .await
+                .expect("B holds the driver lock");
+            drop(peer_a);
+            timeout(Duration::from_secs(5), first.entered.notified())
+                .await
+                .expect("A starts its close");
+            assert!(poll_once(first.acquired.notified()).is_pending());
+            assert_eq!(counts(), [1, 1]);
+            (
+                first_handle,
+                second_handle,
+                Arc::downgrade(&b.session.inner),
+            )
+        });
+        drop(runtime);
+        assert_eq!(server.connection_count().unwrap(), 0);
+
+        let retry = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        retry.block_on(async {
+            // Only server.close can poll B to release the lock. A still has
+            // its own pause, so cancelling this poll must retain only A.
+            second.resume.notify_one();
+            assert!(poll_once(server.close()).is_pending());
+            assert_eq!(
+                second_handle.stat().await.unwrap_err().code,
+                ErrorCode::Ebadf
+            );
+            assert!(second_session.upgrade().is_none(), "B should be released");
+            first_handle.stat().await.unwrap();
+
+            first.resume.notify_one();
+            assert!(matches!(poll_once(server.close()), Poll::Ready(Ok(()))));
+            assert_eq!(
+                first_handle.stat().await.unwrap_err().code,
+                ErrorCode::Ebadf
+            );
+            assert_eq!(counts(), [1, 1]);
+        });
     }
 
     #[tokio::test]

@@ -49,12 +49,14 @@ impl Authenticator for TestAuthenticator {
 
 struct CommitThenWait {
     memory: MemoryFs,
+    writer_closes: tokio::sync::watch::Sender<usize>,
     commits: Arc<AtomicUsize>,
     committed: Arc<tokio::sync::Notify>,
 }
 
 struct CommitHandle {
     handle: Arc<dyn FileHandle>,
+    writer_closes: Option<tokio::sync::watch::Sender<usize>>,
     commits: Arc<AtomicUsize>,
     committed: Arc<tokio::sync::Notify>,
 }
@@ -70,7 +72,11 @@ impl FileHandle for CommitHandle {
         self.handle.truncate(length).await
     }
     async fn close(&self) -> FsResult<()> {
-        self.handle.close().await
+        self.handle.close().await?;
+        if let Some(closes) = &self.writer_closes {
+            closes.send_modify(|count| *count += 1);
+        }
+        Ok(())
     }
     async fn write(&self, data: &[u8], position: Option<u64>) -> FsResult<usize> {
         self.handle.write(data, position).await?;
@@ -97,6 +103,7 @@ impl FsDriver for CommitThenWait {
     async fn open(&self, path: &str, flags: &str, mode: u32) -> FsResult<Arc<dyn FileHandle>> {
         Ok(Arc::new(CommitHandle {
             handle: self.memory.open(path, flags, mode).await?,
+            writer_closes: (flags == "w+").then(|| self.writer_closes.clone()),
             commits: self.commits.clone(),
             committed: self.committed.clone(),
         }))
@@ -164,8 +171,10 @@ async fn uncertain_write(path: WritePath, cancel: bool) {
         },
     );
     catalog.compare_and_swap(0, snapshot).await.unwrap();
+    let (writer_closes, mut closed) = tokio::sync::watch::channel(0_usize);
     let backend = Arc::new(CommitThenWait {
         memory: MemoryFs::new(MemoryOptions::default()),
+        writer_closes,
         commits: Arc::new(AtomicUsize::new(0)),
         committed: Arc::new(tokio::sync::Notify::new()),
     });
@@ -192,9 +201,9 @@ async fn uncertain_write(path: WritePath, cancel: bool) {
     let connection = RemoteConnection::connect(
         server.local_addr(),
         "localhost",
-        roots,
+        roots.clone(),
         "red".into(),
-        CredentialSource::File(token_path),
+        CredentialSource::File(token_path.clone()),
     )
     .await
     .unwrap();
@@ -279,6 +288,53 @@ async fn uncertain_write(path: WritePath, cancel: bool) {
             .await,
         Err(ClientError::Transport)
     ));
-    assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
+    // Reconcile through a fresh session. Check an old handle before
+    // opening anything here, since ids are local to each session.
+    let fresh = RemoteConnection::connect(
+        server.local_addr(),
+        "localhost",
+        roots,
+        "red".into(),
+        CredentialSource::File(token_path),
+    )
+    .await
+    .unwrap();
+    if let Some(id) = handle {
+        assert_eq!(
+            fresh
+                .request(
+                    "data",
+                    Operation {
+                        name: OperationName::HandleStat,
+                        body: json!({"handle":id}),
+                    },
+                )
+                .await,
+            Err(ClientError::Remote("EBADF".into()))
+        );
+    }
+    let contents = fresh
+        .request(
+            "data",
+            Operation {
+                name: OperationName::OpenRead,
+                body: json!({"path":"/once"}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(contents, json!({"complete":"AQID"}));
+    // Observe the old writer's cleanup while the server and fresh session
+    // are still live. Shutdown would otherwise sweep a leaked handle.
+    if handle.is_some() {
+        let count = tokio::time::timeout(Duration::from_secs(3), closed.wait_for(|n| *n > 0))
+            .await
+            .expect("disconnect did not close the original writer")
+            .unwrap();
+        assert_eq!(*count, 1);
+    }
+    fresh.close();
     server.close().await;
+    assert_eq!(backend.commits.load(Ordering::SeqCst), 1);
+    assert_eq!(*closed.borrow(), usize::from(handle.is_some()));
 }

@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use mount_rs_core::FsDriver;
-#[cfg(target_os = "linux")]
+use mount_rs_core::park_cell::ParkCell;
 use mount_rs_core::turn_gate::TurnLock;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -160,10 +160,18 @@ impl Default for P9AttachOptions {
     }
 }
 
+struct InterruptedSession {
+    id: u64,
+    registry: std::sync::Weak<ConnectionRegistry>,
+    session: P9Session,
+}
+
 struct ConnectionControl {
     shutdown: Notify,
     closed: Notify,
     done: AtomicBool,
+    // Only interrupted connections need recovery state.
+    interrupted: OnceLock<Box<InterruptedSession>>,
 }
 
 impl ConnectionControl {
@@ -172,6 +180,7 @@ impl ConnectionControl {
             shutdown: Notify::new(),
             closed: Notify::new(),
             done: AtomicBool::new(false),
+            interrupted: OnceLock::new(),
         }
     }
 
@@ -190,10 +199,20 @@ impl ConnectionControl {
         // Create the waiter before reading the flag: `notify_waiters` keeps
         // no permit, but it does reach every `Notified` that already exists.
         let notified = self.closed.notified();
-        if self.done.load(Ordering::Acquire) {
-            return;
+        if !self.done.load(Ordering::Acquire) {
+            notified.await;
         }
-        notified.await;
+        // A dropped runtime cannot run async driver cleanup. A caller
+        // waiting on a live runtime can still close any abandoned fids.
+        if let Some(interrupted) = self.interrupted.get() {
+            interrupted.session.finish_destroy().await;
+            if let Some(registry) = interrupted.registry.upgrade() {
+                registry
+                    .interrupted
+                    .lock_recovered()
+                    .remove(&interrupted.id);
+            }
+        }
     }
 }
 
@@ -235,16 +254,24 @@ impl P9Connection {
 /// `None` means the server closed: `close` takes the map and leaves `None`
 /// in one swap, so there is no moment at which a connection can be added
 /// that close will not see.
-struct ConnectionRegistry(ArcSwapOption<HashMap<u64, P9Connection>>);
+struct ConnectionRegistry {
+    live: ArcSwapOption<HashMap<u64, P9Connection>>,
+    // Only failed tasks reach this map. They are no longer live clients,
+    // but a server close still owns their unfinished provider cleanup.
+    interrupted: ParkCell<HashMap<u64, P9Connection>>,
+}
 
 impl ConnectionRegistry {
     fn new() -> Self {
-        Self(ArcSwapOption::from_pointee(HashMap::new()))
+        Self {
+            live: ArcSwapOption::from_pointee(HashMap::new()),
+            interrupted: ParkCell::new(HashMap::new()),
+        }
     }
 
     /// Add a connection. `false` once the server has closed.
     fn insert(&self, connection: &P9Connection) -> bool {
-        self.0
+        self.live
             .rcu(|current| {
                 current.as_ref().map(|current| {
                     let mut next = HashMap::clone(current);
@@ -255,27 +282,43 @@ impl ConnectionRegistry {
             .is_some()
     }
 
-    fn remove(&self, id: u64) {
-        self.0.rcu(|current| match current {
-            Some(connections) if connections.contains_key(&id) => {
-                let mut next = HashMap::clone(connections);
-                next.remove(&id);
-                Some(Arc::new(next))
-            }
-            unchanged => unchanged.clone(),
-        });
+    fn remove(&self, id: u64) -> bool {
+        self.live
+            .rcu(|current| match current {
+                Some(connections) if connections.contains_key(&id) => {
+                    let mut next = HashMap::clone(connections);
+                    next.remove(&id);
+                    Some(Arc::new(next))
+                }
+                unchanged => unchanged.clone(),
+            })
+            .is_some_and(|previous| previous.contains_key(&id))
+    }
+
+    fn interrupt(&self, connection: &P9Connection) {
+        // Hold this section across removal. If close took the live map
+        // first, it already has the control. Otherwise its second step
+        // below cannot miss this handoff.
+        let mut interrupted = self.interrupted.lock_recovered();
+        if self.remove(connection.id) {
+            interrupted.insert(connection.id, connection.clone());
+        }
     }
 
     /// Close the registry and return the connections it held.
     fn close(&self) -> Vec<P9Connection> {
-        self.0
+        let mut clients: Vec<_> = self
+            .live
             .swap(None)
             .map(|connections| connections.values().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let interrupted = std::mem::take(&mut *self.interrupted.lock_recovered());
+        clients.extend(interrupted.into_values());
+        clients
     }
 
     fn snapshot(&self) -> Vec<P9Connection> {
-        self.0
+        self.live
             .load()
             .as_ref()
             .map(|connections| connections.values().cloned().collect())
@@ -283,7 +326,7 @@ impl ConnectionRegistry {
     }
 
     fn len(&self) -> usize {
-        self.0
+        self.live
             .load()
             .as_ref()
             .map_or(0, |connections| connections.len())
@@ -313,12 +356,18 @@ pub struct P9Server {
     locks: P9LockTable,
     shutdown: Arc<Notify>,
     shutdown_requested: Arc<AtomicBool>,
+    // Stopping admission and finishing cleanup are different transitions.
+    // Keep only the outstanding controls across cancelled close calls.
+    draining: TurnLock<Vec<Option<Arc<ConnectionControl>>>>,
     closed: AtomicBool,
     serving: AtomicBool,
     next_id: AtomicU64,
     connections: Arc<ConnectionRegistry>,
     /// Set once, by the constructor that binds the TCP listener.
     tcp_addr: OnceLock<SocketAddr>,
+    /// Filesystem identity of the socket this server actually bound.
+    #[cfg(unix)]
+    unix_socket: OnceLock<(u64, u64)>,
     #[cfg(target_os = "linux")]
     adoption: TurnLock<()>,
 }
@@ -378,11 +427,14 @@ impl P9Server {
             locks,
             shutdown: Arc::new(Notify::new()),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
+            draining: TurnLock::new(Vec::new()),
             closed: AtomicBool::new(false),
             serving: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             connections: Arc::new(ConnectionRegistry::new()),
             tcp_addr: OnceLock::new(),
+            #[cfg(unix)]
+            unix_socket: OnceLock::new(),
             #[cfg(target_os = "linux")]
             adoption: TurnLock::new(()),
         }
@@ -560,29 +612,57 @@ impl P9Server {
 
     /// Close every client and unlink a Unix listener path. The serve task, if
     /// one is running, observes the same shutdown notification and returns.
+    /// Concurrent callers wait for the same drain. If one is cancelled,
+    /// the next caller resumes all unfinished connections.
     pub async fn close(&self) -> io::Result<()> {
-        if !self.closed.swap(true, Ordering::AcqRel) {
-            self.shutdown();
-            // Taking the registry closes it in the same step: an attach
-            // either got its connection in before this, and is closed here,
-            // or finds the registry closed and is refused.
-            let mut clients = self.connections.close();
-            clients.sort_by_key(P9Connection::id);
-            for client in clients {
-                let _ = client.close().await;
-            }
-            // If serve() has not taken the listener yet, drop it here. If it
-            // has, its select loop drops it when the notification is seen.
-            drop(self.listener.swap(None));
-            #[cfg(unix)]
-            if let Some(path) = &self.options.path {
-                match std::fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
+        let mut draining = self.draining.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Ok(());
         }
+        self.shutdown();
+        // Taking the registry also fences a concurrent attach. On a retry
+        // the registry is empty and the previous drain remains in place.
+        let mut clients = self.connections.close();
+        clients.sort_by_key(P9Connection::id);
+        draining.extend(clients.into_iter().map(|client| Some(client.control)));
+        // Signal everyone before polling any waiter. A later interrupted
+        // close can hold a driver lock that an earlier one needs. Drive
+        // them together here, with at most one waiter per admitted client.
+        let mut waiters: Vec<_> = draining
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| {
+                let control = Arc::clone(slot.as_ref()?);
+                control.stop();
+                Some((index, Box::pin(async move { control.wait().await })))
+            })
+            .collect();
+        std::future::poll_fn(|cx| {
+            waiters.retain_mut(|(index, waiter)| {
+                if waiter.as_mut().poll(cx).is_pending() {
+                    return true;
+                }
+                // Drop finished clients immediately. Cancellation drops the
+                // local waiters, leaving unfinished controls and their original
+                // provider futures available to the next caller.
+                draining[*index] = None;
+                false
+            });
+            if waiters.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+        *draining = Vec::new();
+
+        // If serve() has not taken the listener yet, drop it here. If it
+        // has, its select loop drops it when the notification is seen.
+        drop(self.listener.swap(None));
+        #[cfg(unix)]
+        self.unlink_unix_socket()?;
+        self.closed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -672,11 +752,36 @@ impl P9Server {
     }
 
     #[cfg(unix)]
+    fn unlink_unix_socket(&self) -> io::Result<()> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let (Some(path), Some(&bound)) = (&self.options.path, self.unix_socket.get()) else {
+            return Ok(());
+        };
+        // A cancelled drain can be resumed after the name was rebound.
+        // Only unlink the socket we observed at bind time.
+        let result = std::fs::symlink_metadata(path).and_then(|metadata| {
+            if metadata.file_type().is_socket() && (metadata.dev(), metadata.ino()) == bound {
+                std::fs::remove_file(path)?;
+            }
+            Ok(())
+        });
+        match result {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
+    #[cfg(unix)]
     async fn bind_unix_listener(&self, path: PathBuf) -> io::Result<()> {
         if !self.options.allow_shared_directory {
             check_socket_directory(&path)?;
         }
+        use std::os::unix::fs::MetadataExt;
+
         let listener = UnixListener::bind(&path)?;
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let _ = self.unix_socket.set((metadata.dev(), metadata.ino()));
         let mode = std::os::unix::fs::PermissionsExt::from_mode(self.options.socket_mode);
         std::fs::set_permissions(&path, mode)?;
         self.listener
@@ -808,7 +913,6 @@ impl P9Server {
             ));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let control = Arc::new(ConnectionControl::new());
         let connection = P9Connection {
             session: P9Session::with_options_and_hooks(
                 Arc::clone(&self.driver),
@@ -817,7 +921,7 @@ impl P9Server {
             ),
             peer: attach.peer,
             id,
-            control: Arc::clone(&control),
+            control: Arc::new(ConnectionControl::new()),
         };
         // The registry itself refuses once close() has taken it, which
         // closes the race where close observes an empty client map just
@@ -831,41 +935,63 @@ impl P9Server {
                 "9P server is closed",
             ));
         }
-        let server_shutdown = Arc::clone(&self.shutdown);
-        let server_shutdown_requested = Arc::clone(&self.shutdown_requested);
-        let connections = Arc::clone(&self.connections);
-        let hooks = self.hooks.clone();
-        let reported = Arc::new(AtomicBool::new(false));
-        let max_frame = self.options.max_frame;
-        let max_in_flight = self.options.max_in_flight.max(1);
-        let runtime_connection = connection.clone();
-        tokio::spawn(async move {
-            run_connection(ConnectionRuntime {
-                stream,
-                connection: runtime_connection,
-                control,
-                server_shutdown,
-                server_shutdown_requested,
-                connections,
-                hooks,
-                reported,
-                own: attach.own,
-                max_frame,
-                max_in_flight,
-            })
-            .await;
-        });
+        // Construct the guard before spawn. Runtime shutdown can drop the
+        // future without ever polling its body.
+        let exit = ConnectionExit {
+            connection: connection.clone(),
+            registry: Arc::clone(&self.connections),
+        };
+        tokio::spawn(run_connection(ConnectionRuntime {
+            stream,
+            exit,
+            server_shutdown: Arc::clone(&self.shutdown),
+            server_shutdown_requested: Arc::clone(&self.shutdown_requested),
+            hooks: self.hooks.clone(),
+            reported: Arc::new(AtomicBool::new(false)),
+            own: attach.own,
+            max_frame: self.options.max_frame,
+            max_in_flight: self.options.max_in_flight.max(1),
+        }));
         Ok(connection)
+    }
+}
+
+struct ConnectionExit {
+    connection: P9Connection,
+    registry: Arc<ConnectionRegistry>,
+}
+
+impl Drop for ConnectionExit {
+    fn drop(&mut self) {
+        let connection = &self.connection;
+        if connection.session.destroy_complete() {
+            self.registry.remove(connection.id);
+        } else {
+            // A runtime can disappear before destroy starts or inside an
+            // asynchronous handle close. Publish recovery before waking
+            // waiters, without running a provider in the destructor.
+            if !connection.session.destroyed() {
+                connection.session.lock_client().release_all();
+            }
+            let _ = connection
+                .control
+                .interrupted
+                .set(Box::new(InterruptedSession {
+                    session: connection.session.clone(),
+                    id: connection.id,
+                    registry: Arc::downgrade(&self.registry),
+                }));
+            self.registry.interrupt(connection);
+        }
+        connection.control.finish();
     }
 }
 
 struct ConnectionRuntime {
     stream: BoxedP9Stream,
-    connection: P9Connection,
-    control: Arc<ConnectionControl>,
+    exit: ConnectionExit,
     server_shutdown: Arc<Notify>,
     server_shutdown_requested: Arc<AtomicBool>,
-    connections: Arc<ConnectionRegistry>,
     hooks: P9ServerHooks,
     reported: Arc<AtomicBool>,
     own: bool,
@@ -971,17 +1097,17 @@ fn discard_prior_calls_for_version(
 async fn run_connection(runtime: ConnectionRuntime) {
     let ConnectionRuntime {
         stream,
-        connection,
-        control,
+        exit,
         server_shutdown,
         server_shutdown_requested,
-        connections,
         hooks,
         reported,
         own,
         max_frame,
         max_in_flight,
     } = runtime;
+    let connection = &exit.connection;
+    let control = &connection.control;
     let session = connection.session.clone();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let permits = Arc::new(Semaphore::new(max_in_flight));
@@ -997,15 +1123,14 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     error.to_string(),
                 ),
             );
-            connections.remove(connection.id);
-            control.finish();
+            session.finish_destroy().await;
             return;
         }
     };
     let mut tasks = JoinSet::<FrameTaskOutcome>::new();
     let reply_epoch = Arc::new(AtomicU64::new(0));
     let (reply_sender, mut reply_receiver) = mpsc::channel::<ReplyWrite>(max_in_flight.max(1));
-    let write_control = Arc::clone(&control);
+    let write_control = Arc::clone(control);
     let write_hooks = hooks.clone();
     let write_reported = Arc::clone(&reported);
     let write_peer = connection.peer.clone();
@@ -1255,7 +1380,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                 let session = session.clone();
                 let reply_sender = reply_sender.clone();
                 let request_epoch = reply_epoch.load(Ordering::Acquire);
-                let control = Arc::clone(&control);
+                let control = Arc::clone(control);
                 tasks.spawn(async move {
                     let frame = match frame {
                         PendingFrame::Request(frame) | PendingFrame::Version(frame) => frame,
@@ -1408,9 +1533,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
     {
         let _ = writer.shutdown().await;
     }
-    let _ = session.destroy().await;
-    connections.remove(connection.id);
-    control.finish();
+    session.finish_destroy().await;
 }
 
 fn report_once(hooks: &P9ServerHooks, reported: &AtomicBool, error: P9TransportError) {
@@ -1569,6 +1692,217 @@ mod tests {
         assert_eq!(queue.len(), 12_000 - 4_096);
         assert_eq!(assembler.pending(), 0);
         assert_eq!(queued_bytes, queue.len() * frame.len());
+    }
+
+    fn poll_once<F: Future>(future: F) -> std::task::Poll<F::Output> {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        std::pin::pin!(future).poll(&mut cx)
+    }
+
+    #[test]
+    fn dropped_runtime_before_first_poll_retires_connection_and_locks() {
+        let server = P9Server::new(
+            mount_rs_memfs::MemoryFs::empty(),
+            P9ServerOptions::default(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (_peer, stream) = tokio::io::duplex(64);
+        let connection = {
+            // Entering permits spawn but never polls the connection task.
+            let _entered = runtime.enter();
+            server.attach(stream, Default::default()).unwrap()
+        };
+        connection.session.fid_create(1, "/file").unwrap();
+        let locks = connection.session.lock_client();
+        locks
+            .lock(&crate::locks::P9LockRequest {
+                path: "/file".to_owned(),
+                fid: 1,
+                type_: crate::constants::P9_LOCK_TYPE_WRLCK,
+                start: 0,
+                length: 1,
+                proc_id: 1,
+                client_id: "lost-runtime".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(locks.held(), 1);
+        assert_eq!(server.connection_count().unwrap(), 1);
+        drop(runtime);
+
+        assert!(connection.is_closed());
+        assert_eq!(locks.held(), 0);
+        assert_eq!(server.connection_count().unwrap(), 0);
+        assert!(poll_once(connection.wait_closed()).is_ready());
+        assert!(connection.session.destroyed());
+        assert_eq!(connection.session.fid_size(), 0);
+    }
+
+    #[test]
+    fn dropped_runtime_during_server_close_allows_retry_on_another_runtime() {
+        let server = P9Server::new(
+            mount_rs_memfs::MemoryFs::empty(),
+            P9ServerOptions::default(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (mut peer, stream) = tokio::io::duplex(1);
+        let connection = runtime.block_on(async {
+            let connection = server.attach(stream, Default::default()).unwrap();
+            // With one byte of capacity the second byte cannot be sent until
+            // the connection task has started reading the partial frame.
+            peer.write_all(&[11, 0]).await.unwrap();
+            assert!(poll_once(server.close()).is_pending());
+            assert_eq!(server.connection_count().unwrap(), 0);
+            assert!(!connection.is_closed());
+            connection
+        });
+        drop(runtime);
+
+        // One poll is enough: no task from the previous runtime can wake us.
+        let retry = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        retry.block_on(async {
+            assert!(matches!(
+                poll_once(server.close()),
+                std::task::Poll::Ready(Ok(()))
+            ));
+            assert!(connection.is_closed());
+            assert!(connection.session.destroyed());
+            assert!(matches!(
+                poll_once(connection.close()),
+                std::task::Poll::Ready(Ok(()))
+            ));
+        });
+    }
+
+    #[tokio::test]
+    async fn close_signals_siblings_before_waiting_for_first_connection() {
+        let server = P9Server::new(
+            mount_rs_memfs::MemoryFs::empty(),
+            P9ServerOptions::default(),
+        );
+        let (_first_peer, first) = tokio::io::duplex(64);
+        let (_second_peer, second) = tokio::io::duplex(64);
+        let first = server.attach(first, Default::default()).unwrap();
+        let second = server.attach(second, Default::default()).unwrap();
+
+        // Neither connection task has run yet. The first cannot have
+        // completed, but both must already have their own shutdown permit.
+        assert!(poll_once(server.close()).is_pending());
+        assert!(!first.is_closed());
+        assert!(poll_once(first.control.shutdown.notified()).is_ready());
+        assert!(poll_once(second.control.shutdown.notified()).is_ready());
+        server.close().await.unwrap();
+        assert!(first.is_closed() && second.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_close_resumes_client_drain_and_unlinks_socket_once() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::task::Poll;
+
+        let directory = std::env::temp_dir().join(format!("m9-close-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let socket = directory.join("9p.sock");
+        let server = P9Server::bind_unix(
+            mount_rs_memfs::MemoryFs::empty(),
+            &socket,
+            P9ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (_peer, stream) = tokio::io::duplex(64);
+        let connection = server.attach(stream, Default::default()).unwrap();
+
+        // The current-thread runtime cannot run the connection task during
+        // these single polls. Cancel after close takes the registry.
+        {
+            let mut first = std::pin::pin!(server.close());
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            assert_eq!(server.connection_count().unwrap(), 0);
+            assert!(!connection.is_closed());
+            assert!(socket.exists());
+        }
+        assert!(
+            server
+                .attach(tokio::io::duplex(64).0, Default::default())
+                .is_err()
+        );
+        let mut retry = std::pin::pin!(server.close());
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(retry.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        let (first, second) = tokio::join!(retry, server.close());
+        first.unwrap();
+        second.unwrap();
+        assert!(connection.is_closed());
+        assert!(connection.session.destroyed());
+        assert!(!socket.exists());
+
+        // A completed close must not unlink a later owner of this name.
+        std::fs::write(&socket, b"replacement").unwrap();
+        server.close().await.unwrap();
+        assert_eq!(std::fs::read(&socket).unwrap(), b"replacement");
+        std::fs::remove_file(&socket).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_close_does_not_unlink_a_rebound_socket() {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::task::Poll;
+
+        let directory = std::env::temp_dir().join(format!("m9-rebind-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let socket = directory.join("9p.sock");
+        let server = P9Server::bind_unix(
+            mount_rs_memfs::MemoryFs::empty(),
+            &socket,
+            P9ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let (_peer, stream) = tokio::io::duplex(64);
+        let connection = server.attach(stream, Default::default()).unwrap();
+        {
+            let mut first = std::pin::pin!(server.close());
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+        }
+        let previous = directory.join("old.sock");
+        std::fs::rename(&socket, &previous).unwrap();
+        let replacement = UnixListener::bind(&socket).unwrap();
+        server.close().await.unwrap();
+        assert!(connection.is_closed());
+        assert!(
+            socket.exists(),
+            "a retry cannot remove a replacement listener"
+        );
+        drop(replacement);
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_file(previous).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     /// Streams attached while the server closes: each is either refused or
