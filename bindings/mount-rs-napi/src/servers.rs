@@ -1821,18 +1821,31 @@ impl NfsSession {
         self.inner.destroyed() && self.v4_inner.destroyed()
     }
 
-    /// Destroy both versioned sessions and release their shared server state.
-    /// An incomplete v3 backend close rejects so the caller can retry destroy.
+    /// Close v4 handles before v3 clears the shared handle table. If either
+    /// step rejects, retry destroy even if both sessions have stopped serving.
     #[napi]
     pub async fn destroy(&self) -> napi::Result<()> {
+        destroy_nfs4_session(&self.v4_inner).await?;
         if !self.inner.destroy().await {
             return Err(transport_error(
                 "NFS session destroy",
-                "retained file handles did not finish closing; retry destroy",
+                "NFSv3 retained file handles did not finish closing; retry destroy",
             ));
         }
-        self.v4_inner.destroy().await;
         Ok(())
+    }
+}
+
+async fn destroy_nfs4_session(session: &TransportNfs4Session) -> napi::Result<()> {
+    // destroyed() reports that admission stopped. A failed or interrupted
+    // close can still own a pin, so every retry must drain the session.
+    if session.try_destroy().await {
+        Ok(())
+    } else {
+        Err(transport_error(
+            "NFSv4 session destroy",
+            "retained file handles did not finish closing; retry destroy",
+        ))
     }
 }
 
@@ -1906,10 +1919,11 @@ impl Nfs4Session {
         self.inner.destroyed()
     }
 
-    /// Destroy the NFSv4.1 session and release its process-local state.
+    /// Stop serving v4 without destroying v3. If a backend close rejects,
+    /// retry destroy even when `destroyed` is true.
     #[napi]
-    pub async fn destroy(&self) {
-        self.inner.destroy().await;
+    pub async fn destroy(&self) -> napi::Result<()> {
+        destroy_nfs4_session(&self.inner).await
     }
 }
 
@@ -5149,4 +5163,51 @@ pub fn create_webdav_server(
         transport_error: transport_error_callback,
         session_error: session_error_callback,
     })
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_nfs_destroy_retries_even_after_both_sessions_stop_serving() {
+    use mount_rs_nfs::{
+        NFS_PROGRAM, NFS_V3, NFS3_OK, NFSPROC3_LOOKUP, decode_reply, encode_call, read_lookup_res,
+        xdr::encode_xdr,
+    };
+    use std::task::Waker;
+
+    let fs = Filesystem::memory();
+    fs.driver.write_file("/reader", b"retained").await.unwrap();
+    let server = create_nfs_server(&fs, None).unwrap();
+    let session = server.session();
+    let handles = &session.inner.handles;
+    let args = encode_xdr(|writer| {
+        writer.var_opaque(&handles.encode(&handles.root()));
+        writer.string("reader");
+    });
+    let lookup = encode_call(1, NFS_PROGRAM, NFS_V3, NFSPROC3_LOOKUP, None, None, &args);
+    let reply = session
+        .inner
+        .handle_call(&lookup, Default::default())
+        .await
+        .unwrap();
+    let (_, mut results) = decode_reply(&reply).unwrap();
+    assert_eq!(read_lookup_res(&mut results).unwrap().status, NFS3_OK);
+    let id = handles.at("/reader").unwrap().id;
+
+    // On this runtime the scheduled v3 close cannot run until we yield.
+    // Cancel after the v4 drain but before v3 can clear the shared table.
+    let mut destroy = Box::pin(session.destroy());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(destroy.as_mut().poll(&mut cx).is_pending());
+    drop(destroy);
+    assert!(session.destroyed());
+    assert!(handles.entry(id).is_some());
+
+    tokio::time::timeout(Duration::from_secs(2), server.session().destroy())
+        .await
+        .expect("retry did not join the retained close")
+        .unwrap();
+    assert!(handles.entry(id).is_none());
+    session.destroy().await.unwrap();
+    server.close().await.unwrap();
+    fs.shutdown().await.unwrap();
 }

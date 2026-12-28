@@ -437,7 +437,10 @@ export declare class Nfs4Session {
   get stats(): NfsSessionStats
   get handles(): Array<NfsHandleEntry>
   get destroyed(): boolean
-  /** Destroy the NFSv4.1 session and release its process-local state. */
+  /**
+   * Stop serving v4 without destroying v3. If a backend close rejects,
+   * retry destroy even when `destroyed` is true.
+   */
   destroy(): Promise<void>
 }
 
@@ -506,8 +509,8 @@ export declare class NfsSession {
   get handles(): Array<NfsHandleEntry>
   get destroyed(): boolean
   /**
-   * Destroy both versioned sessions and release their shared server state.
-   * An incomplete v3 backend close rejects so the caller can retry destroy.
+   * Close v4 handles before v3 clears the shared handle table. If either
+   * step rejects, retry destroy even if both sessions have stopped serving.
    */
   destroy(): Promise<void>
 }

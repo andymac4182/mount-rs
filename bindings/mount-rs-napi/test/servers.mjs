@@ -403,6 +403,78 @@ function readNfsV4Sequence(reader, label) {
   reader.u32(`${label} status flags`);
 }
 
+async function nfsV4Client(session, xid, owner) {
+  const exchangeReply = await session.handleCall(
+    nfsV4Call(xid, "exchange", [[42, nfsV4Operation((writer) => {
+      writer.fixedOpaque(Buffer.from("nfs-vrfr"), 8);
+      writer.varOpaque(Buffer.from(owner));
+      writer.u32(0);
+      writer.u32(0);
+      writer.u32(0);
+    })]]),
+  );
+  const exchange = decodeNfsV4Compound(exchangeReply, "EXCHANGE_ID");
+  assert.equal(exchange.status, 0);
+  assert.equal(exchange.tag, "exchange");
+  assert.equal(exchange.count, 1);
+  assert.equal(exchange.reader.u32("EXCHANGE_ID operation"), 42);
+  assert.equal(exchange.reader.u32("EXCHANGE_ID status"), 0);
+  const clientId = exchange.reader.u64("EXCHANGE_ID clientid");
+  exchange.reader.u32("EXCHANGE_ID sequence");
+  exchange.reader.u32("EXCHANGE_ID flags");
+  exchange.reader.u32("EXCHANGE_ID state protection");
+  exchange.reader.u64("EXCHANGE_ID server owner minor");
+  exchange.reader.varOpaque(undefined, "EXCHANGE_ID server owner major");
+  exchange.reader.varOpaque(undefined, "EXCHANGE_ID server scope");
+  assert.equal(exchange.reader.u32("EXCHANGE_ID implementation count"), 0);
+  exchange.reader.end("EXCHANGE_ID reply");
+
+  const channelAttrs = (writer) => {
+    writer.u32(0);
+    writer.u32(1 << 20);
+    writer.u32(1 << 20);
+    writer.u32(1 << 20);
+    writer.u32(8);
+    writer.u32(1);
+    writer.u32(0);
+  };
+  const createSessionReply = await session.handleCall(
+    nfsV4Call(xid + 1, "create", [[43, nfsV4Operation((writer) => {
+      writer.u64(clientId);
+      writer.u32(1);
+      writer.u32(0);
+      channelAttrs(writer);
+      channelAttrs(writer);
+      writer.u32(0);
+      writer.u32(1);
+      writer.u32(nfs.AUTH_NONE);
+    })]]),
+  );
+  const createSession = decodeNfsV4Compound(createSessionReply, "CREATE_SESSION");
+  assert.equal(createSession.status, 0);
+  assert.equal(createSession.tag, "create");
+  assert.equal(createSession.count, 1);
+  assert.equal(createSession.reader.u32("CREATE_SESSION operation"), 43);
+  assert.equal(createSession.reader.u32("CREATE_SESSION status"), 0);
+  const sessionId = createSession.reader.fixedOpaque(16, "CREATE_SESSION session id");
+  createSession.reader.u32("CREATE_SESSION sequence");
+  createSession.reader.u32("CREATE_SESSION flags");
+  for (let channel = 0; channel < 2; channel += 1) {
+    for (let field = 0; field < 6; field += 1) createSession.reader.u32("channel attribute");
+    assert.equal(createSession.reader.u32("channel RDMA count"), 0);
+  }
+  createSession.reader.end("CREATE_SESSION reply");
+
+  const sequence = (sequenceNumber) => nfsV4Operation((writer) => {
+    writer.fixedOpaque(sessionId, 16);
+    writer.u32(sequenceNumber);
+    writer.u32(0);
+    writer.u32(0);
+    writer.bool(false);
+  });
+  return { clientId, sequence };
+}
+
 function nfsRecord(record) {
   const marker = Buffer.alloc(4);
   marker.writeUInt32BE((0x8000_0000 | record.length) >>> 0);
@@ -558,74 +630,7 @@ async function exerciseNfs() {
     // Exercise the callback-backed NFSv4 state path through the actual N-API
     // server. The synchronous JS callbacks are invoked from the Rust async
     // worker and their translated owner strings are returned on the wire.
-    const exchangeReply = await server.session.v4.handleCall(
-      nfsV4Call(46, "exchange", [[42, nfsV4Operation((writer) => {
-        writer.fixedOpaque(Buffer.from("nfs-vrfr"), 8);
-        writer.varOpaque(Buffer.from("nfs-napi-callback"));
-        writer.u32(0);
-        writer.u32(0);
-        writer.u32(0);
-      })]]),
-    );
-    const exchange = decodeNfsV4Compound(exchangeReply, "EXCHANGE_ID");
-    assert.equal(exchange.status, 0);
-    assert.equal(exchange.tag, "exchange");
-    assert.equal(exchange.count, 1);
-    assert.equal(exchange.reader.u32("EXCHANGE_ID operation"), 42);
-    assert.equal(exchange.reader.u32("EXCHANGE_ID status"), 0);
-    const clientId = exchange.reader.u64("EXCHANGE_ID clientid");
-    exchange.reader.u32("EXCHANGE_ID sequence");
-    exchange.reader.u32("EXCHANGE_ID flags");
-    exchange.reader.u32("EXCHANGE_ID state protection");
-    exchange.reader.u64("EXCHANGE_ID server owner minor");
-    exchange.reader.varOpaque(undefined, "EXCHANGE_ID server owner major");
-    exchange.reader.varOpaque(undefined, "EXCHANGE_ID server scope");
-    assert.equal(exchange.reader.u32("EXCHANGE_ID implementation count"), 0);
-    exchange.reader.end("EXCHANGE_ID reply");
-
-    const channelAttrs = (writer) => {
-      writer.u32(0);
-      writer.u32(1 << 20);
-      writer.u32(1 << 20);
-      writer.u32(1 << 20);
-      writer.u32(8);
-      writer.u32(1);
-      writer.u32(0);
-    };
-    const createSessionReply = await server.session.v4.handleCall(
-      nfsV4Call(47, "create", [[43, nfsV4Operation((writer) => {
-        writer.u64(clientId);
-        writer.u32(1);
-        writer.u32(0);
-        channelAttrs(writer);
-        channelAttrs(writer);
-        writer.u32(0);
-        writer.u32(1);
-        writer.u32(nfs.AUTH_NONE);
-      })]]),
-    );
-    const createSession = decodeNfsV4Compound(createSessionReply, "CREATE_SESSION");
-    assert.equal(createSession.status, 0);
-    assert.equal(createSession.tag, "create");
-    assert.equal(createSession.count, 1);
-    assert.equal(createSession.reader.u32("CREATE_SESSION operation"), 43);
-    assert.equal(createSession.reader.u32("CREATE_SESSION status"), 0);
-    const sessionId = createSession.reader.fixedOpaque(16, "CREATE_SESSION session id");
-    createSession.reader.u32("CREATE_SESSION sequence");
-    createSession.reader.u32("CREATE_SESSION flags");
-    for (let channel = 0; channel < 2; channel += 1) {
-      for (let field = 0; field < 6; field += 1) createSession.reader.u32("channel attribute");
-      assert.equal(createSession.reader.u32("channel RDMA count"), 0);
-    }
-    createSession.reader.end("CREATE_SESSION reply");
-
-    const sequence = (sequenceNumber) => nfsV4Operation((writer) => {
-      writer.fixedOpaque(sessionId, 16);
-      writer.u32(sequenceNumber);
-      writer.u32(0);
-      writer.u32(0);
-      writer.bool(false);
-    });
+    const { sequence } = await nfsV4Client(server.session.v4, 46, "nfs-napi-callback");
     const putRoot = nfsV4Operation(() => {});
     const requestedOwnerBitmap = nfsV4Operation((writer) => {
       writer.u32(2);
@@ -812,6 +817,152 @@ async function exerciseNfsSessionDestroy() {
   }
 }
 
+async function nfsHoldV4File(v4, xid, owner, remove) {
+  const { clientId, sequence } = await nfsV4Client(v4, xid, owner);
+  const putRoot = [24, nfsV4Operation(() => {})];
+  const operations = [
+    [53, sequence(1)],
+    [58, nfsV4Operation((writer) => writer.bool(false))], // RECLAIM_COMPLETE
+    putRoot,
+    [18, nfsV4Operation((writer) => {
+      writer.u32(0); // OPEN seqid
+      writer.u32(1); // SHARE_ACCESS_READ
+      writer.u32(0); // SHARE_DENY_NONE
+      writer.u64(clientId);
+      writer.varOpaque(Buffer.from(owner));
+      writer.u32(0); // NOCREATE
+      writer.u32(0); // CLAIM_NULL
+      writer.string("held");
+    })],
+  ];
+  if (remove) operations.push(putRoot, [28, nfsV4Operation((writer) => writer.string("held"))]);
+  const reply = await v4.handleCall(nfsV4Call(xid + 2, owner, operations));
+  const result = decodeNfsV4Compound(reply, owner);
+  assert.equal(result.status, 0, owner);
+  assert.equal(result.count, operations.length);
+}
+
+async function exerciseNfsDestroyRetriesV4Close() {
+  for (const standalone of [false, true]) {
+    const backing = Filesystem.memory();
+    const descriptors = [];
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    let failing;
+    const server = createNfsServer({
+      capabilities: { handles: true },
+      stat: backing.stat.bind(backing),
+      lstat: backing.lstat.bind(backing),
+      readdir: backing.readdir.bind(backing),
+      unlink: backing.unlink.bind(backing),
+      async open(path, flags, mode) {
+        const handle = await backing.open(path, flags, mode);
+        const record = { path, attempts: 0, closes: 0 };
+        descriptors.push(record);
+        return {
+          stat: handle.stat.bind(handle),
+          read(buffer, ...args) {
+            return handle.read(Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength), ...args);
+          },
+          write: handle.write.bind(handle),
+          truncate: handle.truncate.bind(handle),
+          async close() {
+            record.attempts++;
+            if (record === failing) {
+              entered.resolve();
+              await resume.promise;
+              throw Object.assign(new Error("temporary close failure"), { code: "EIO", syscall: "close" });
+            }
+            await handle.close();
+            record.closes++;
+          },
+        };
+      },
+    });
+    const { session } = server;
+    const { v3, v4 } = session;
+    const counts = () => descriptors.map(({ attempts, closes }) => [attempts, closes]);
+    try {
+      const data = Buffer.from("still readable");
+      await backing.writeFile("/reader", data);
+      await backing.writeFile("/held", Buffer.from("unlinked"));
+      const root = await nfsMountedRoot(v3, 90);
+      const file = await nfsLookupFile(v3, 91, root, "reader");
+      const read = async (xid) => {
+        const call = nfsV3Call(xid, 100_003, 6, (writer) => {
+          writer.varOpaque(file);
+          writer.u64(0n);
+          writer.u32(data.length);
+        });
+        const results = await nfsV3Results(v3, call, "READ retained file");
+        assert.equal(results.u32(), 0, "v3 READ status");
+        if (results.bool()) results.fixedOpaque(84); // post_op_attr fattr3
+        assert.equal(results.u32(), data.length);
+        assert.equal(results.bool(), true);
+        assert.deepEqual(Buffer.from(results.varOpaque()), data);
+        results.end("v3 READ reply");
+      };
+      await read(92);
+      await nfsHoldV4File(v4, 93, "first", false);
+      const held = v4.handles.find(({ path }) => path === "/held");
+      assert.ok(held, "OPEN published the shared handle");
+      await nfsHoldV4File(v4, 96, "second", true);
+      // Count by open order. The two v4 clients can close in either order.
+      assert.deepEqual(descriptors.map(({ path }) => path), ["/reader", "/held", "/held"]);
+      failing = descriptors[1];
+      const target = standalone ? v4 : session;
+      const first = assert.rejects(target.destroy(), /NFSv4.*retry destroy/);
+      await within(Promise.race([entered.promise, first]), "enter v4 provider close");
+      assert.equal(v3.destroyed, false, "v3 still serves while v4 close is pending");
+      assert.equal(descriptors[0].attempts, 0);
+      resume.resolve();
+      await first;
+      assert.equal(v4.destroyed, true, "v4 stopped admission");
+      const refused = nfs.decodeReply(await v4.handleCall(nfsV4NullCall(101)));
+      assert.equal(refused.reply.acceptStat, nfs.RPC_SYSTEM_ERR);
+      assert.equal(v3.destroyed, false);
+      assert.equal(session.destroyed, false);
+      assert.equal(v3.mounts.length, 1);
+      const hasOrphan = () => v3.handles.some(({ id, path }) => id === held.id && path === "");
+      assert.ok(hasOrphan(), "failed close kept the orphan pinned");
+      assert.deepEqual(counts(), [[0, 0], [1, 0], [1, 1]]);
+      await read(99);
+
+      // A fresh view must retry even though v4.destroyed is already true.
+      await assert.rejects(server.session.destroy(), /NFSv4.*retry destroy/);
+      assert.deepEqual(counts(), [[0, 0], [2, 0], [1, 1]]);
+      assert.ok(hasOrphan());
+      failing = descriptors[0];
+      if (standalone) {
+        await Promise.all([v4.destroy(), server.session.v4.destroy()]);
+        assert.deepEqual(counts(), [[0, 0], [3, 1], [1, 1]]);
+        assert.equal(hasOrphan(), false);
+        await read(100);
+      }
+      await assert.rejects(session.destroy(), /NFSv3.*retry destroy/);
+      assert.deepEqual(counts(), [[1, 0], [3, 1], [1, 1]]);
+      assert.ok(!v4.handles.some(({ id }) => id === held.id), "v4 released its last pin");
+      assert.equal(v3.mounts.length, 1);
+      failing = undefined;
+      await session.destroy();
+      await session.destroy();
+      assert.equal(session.destroyed, true);
+      assert.deepEqual(session.mounts, []);
+      assert.deepEqual(session.handles.map(({ path }) => path), ["/"]);
+      assert.deepEqual(counts(), [[2, 1], [3, 1], [1, 1]]);
+    } finally {
+      failing = undefined;
+      resume.resolve();
+      try {
+        await server.close();
+      } finally {
+        await backing.shutdown();
+      }
+    }
+    assert.deepEqual(counts(), [[2, 1], [3, 1], [1, 1]], "no duplicate closes at shutdown");
+  }
+}
+
 async function exerciseNfsV4DestroyKeepsV3FileHandle() {
   const source = memoryFilesystem();
   const seeded = await source.open("/retained-v4.txt", "w");
@@ -948,7 +1099,7 @@ async function exerciseNfsServerCloseRetriesFailedClose() {
     );
     assert.equal(closeAttempts(), 1, "first server close tried one backend close");
     assert.ok(server.session.v3.handles.length > 1, "failed close preserves file pin");
-    assert.equal(server.session.v4.destroyed, false, "v4 still shares the pinned table");
+    assert.equal(server.session.v4.destroyed, true, "v4 drained before the failed v3 close");
     await server.close();
     assert.equal(closeAttempts(), 2, "server close retry closed backend handle");
     assert.equal(server.session.v3.handles.length, 1, "retry released file pin");
@@ -3062,12 +3213,17 @@ const requestedServerPhase = process.env.MOUNT_RS_SERVER_PHASE
 
 await within(
   (async () => {
+    if (requestedServerPhase === "nfs-destroy-retry") {
+      await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
+      return;
+    }
     if (requestedServerPhase === "nfs-v4-pin") {
       await runPhase("NFS v4 destroy keeps v3 file pin", exerciseNfsV4DestroyKeepsV3FileHandle);
       return;
     }
     if (requestedServerPhase === "nfs-close-retry") {
       assert.ok(oracleMemoryDriver, "NFS close retry phase requires the pinned memory oracle");
+      await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
       await runPhase("NFS v3 destroy close retry", exerciseNfsV3DestroyRetriesFailedClose);
       await runPhase("NFS server close retry", exerciseNfsServerCloseRetriesFailedClose);
       return;
@@ -3075,6 +3231,7 @@ await within(
     if (requestedServerPhase === "nfs") {
       await runPhase("NFS exercise", exerciseNfs);
       await runPhase("NFS session destroy", exerciseNfsSessionDestroy);
+      await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
       await runPhase("NFS v4 destroy keeps v3 file pin", exerciseNfsV4DestroyKeepsV3FileHandle);
       if (oracleMemoryDriver) {
         await runPhase("NFS v3 destroy close retry", exerciseNfsV3DestroyRetriesFailedClose);
@@ -3113,6 +3270,7 @@ await within(
     }
     await runPhase("NFS exercise", exerciseNfs);
     await runPhase("NFS session destroy", exerciseNfsSessionDestroy);
+    await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
     await runPhase("NFS v4 destroy keeps v3 file pin", exerciseNfsV4DestroyKeepsV3FileHandle);
     if (oracleMemoryDriver) {
       await runPhase("NFS v3 destroy close retry", exerciseNfsV3DestroyRetriesFailedClose);
