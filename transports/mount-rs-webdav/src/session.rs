@@ -29,6 +29,9 @@ use crate::protocol::{
     submitted_tokens, supported_lock_node,
 };
 
+mod overwrite;
+use overwrite::{CopySource, Temporary};
+
 // Protect handles while preparing a GET. Normal early exits await close;
 // cancellation on the Tokio HTTP runtime schedules a best-effort close.
 struct ReadHandleGuard(Option<Arc<dyn FileHandle>>);
@@ -95,12 +98,16 @@ impl WebdavRequestBody for BytesRequestBody {
 /// needed here because a cancelled future cannot await its normal close path.
 struct MutationFileCloseGuard {
     handle: Option<Arc<dyn FileHandle>>,
+    // Some drivers reject unlink of an open file. Retain a staged COPY
+    // through the writer's close, including its cancellation fallback.
+    stage: Option<Arc<Temporary>>,
 }
 
 impl MutationFileCloseGuard {
     fn new(handle: Arc<dyn FileHandle>) -> Self {
         Self {
             handle: Some(handle),
+            stage: None,
         }
     }
 
@@ -132,8 +139,10 @@ impl Drop for MutationFileCloseGuard {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        let stage = self.stage.take();
         runtime.spawn(async move {
             let _ = handle.close().await;
+            drop(stage);
         });
     }
 }
@@ -884,7 +893,7 @@ impl WebdavSession {
             self.durability_barrier().await?;
             return Ok(WebdavResponse::empty(204));
         }
-        let (failures, mutated) = self.delete_tree(path).await;
+        let (failures, mutated) = Self::delete_tree(self.driver.as_ref(), path).await;
         self.discard_unmapped(path).await?;
         if mutated {
             self.durability_barrier().await?;
@@ -897,15 +906,11 @@ impl WebdavSession {
     }
 
     fn delete_tree<'a>(
-        &'a self,
+        driver: &'a dyn FsDriver,
         path: &'a str,
     ) -> Pin<Box<dyn Future<Output = (Vec<Failure>, bool)> + Send + 'a>> {
         Box::pin(async move {
-            let entries = match self
-                .driver
-                .readdir_bounded(path, MAX_DIRECTORY_ENTRIES)
-                .await
-            {
+            let entries = match driver.readdir_bounded(path, MAX_DIRECTORY_ENTRIES).await {
                 Ok(entries) => entries,
                 Err(error) if is_absent(&error) => return (Vec::new(), false),
                 Err(error) => {
@@ -924,11 +929,11 @@ impl WebdavSession {
             for entry in entries {
                 let child = join(path, &entry.name);
                 if entry.file_type == FileType::Directory {
-                    let (child_failures, child_mutated) = self.delete_tree(&child).await;
+                    let (child_failures, child_mutated) = Self::delete_tree(driver, &child).await;
                     failures.extend(child_failures);
                     mutated |= child_mutated;
                 } else {
-                    match self.driver.unlink(&child).await {
+                    match driver.unlink(&child).await {
                         Ok(()) => mutated = true,
                         Err(error) if is_absent(&error) => {}
                         Err(error) => failures.push(Failure {
@@ -940,7 +945,7 @@ impl WebdavSession {
                 }
             }
             if failures.is_empty() {
-                match self.driver.rmdir(path).await {
+                match driver.rmdir(path).await {
                     Ok(()) => mutated = true,
                     Err(error) if is_absent(&error) => {}
                     Err(error) => failures.push(Failure {
@@ -1047,9 +1052,7 @@ impl WebdavSession {
                 .with_message("the destination exists and Overwrite is F")
                 .into());
         }
-        // The overwrite below removes the destination *before* copying
-        // or renaming the source. Never let that remove a source ancestor,
-        // even for a file source or Depth: 0.
+        // Never replace a source ancestor, even for a file source or Depth: 0.
         if mount_rs_core::path::is_path_inside(path, &destination) {
             return Err(refuse(403)
                 .with_message("the destination contains the source")
@@ -1076,18 +1079,30 @@ impl WebdavSession {
         if stats.is_directory() {
             self.check_collection_overlap(&destination, &stats).await?;
         }
-        // For file-to-file MOVE let the driver replace the name in
-        // the rename itself. A separate unlink both publishes a gap
-        // and loses the previous destination if the rename fails.
-        let replace_on_move = moving
-            && stats.is_file()
-            && existing.as_ref().is_some_and(Stats::is_file)
-            && self.driver.capabilities().atomic_rename;
+        // Even a non-atomic driver may need to read the source before
+        // replacing a file. Never unlink the destination on its behalf.
+        let replace_on_move =
+            moving && stats.is_file() && existing.as_ref().is_some_and(Stats::is_file);
+        if !moving && !stats.is_file() && !stats.is_directory() {
+            return Ok(self.multistatus(&[Failure {
+                path: path.to_owned(),
+                collection: false,
+                status: 403,
+            }]));
+        }
+        if let Some(target) = &existing
+            && !replace_on_move
+            && self.driver.capabilities().atomic_rename
+        {
+            return self
+                .overwrite(path, &destination, &stats, target, moving, depth)
+                .await;
+        }
         // Open once before destructive overwrite. A successful stat does
         // not guarantee that the source can be opened for reading.
         let copy_source = if !moving && existing.is_some() && stats.is_file() {
-            match self.driver.open(path, "r", 0).await {
-                Ok(handle) => Some(MutationFileCloseGuard::new(handle)),
+            match CopySource::open(self.driver.clone(), path).await {
+                Ok(source) => Some(source),
                 Err(error) => {
                     return Ok(self.multistatus(&[Failure {
                         path: path.to_owned(),
@@ -1102,7 +1117,7 @@ impl WebdavSession {
         let mut mutated = false;
         if existing.is_some() && !replace_on_move {
             let (failures, deleted) = if existing.as_ref().is_some_and(Stats::is_directory) {
-                self.delete_tree(&destination).await
+                Self::delete_tree(self.driver.as_ref(), &destination).await
             } else {
                 match self.driver.unlink(&destination).await {
                     Ok(()) => (Vec::new(), true),
@@ -1122,8 +1137,8 @@ impl WebdavSession {
             };
             mutated |= deleted;
             if !failures.is_empty() {
-                if let Some(mut source) = copy_source {
-                    let _ = source.close().await;
+                if let Some(source) = copy_source {
+                    let _ = source.file.finish_copy().await;
                 }
                 if mutated {
                     self.durability_barrier().await?;
@@ -1144,6 +1159,7 @@ impl WebdavSession {
                     &stats,
                     depth == Depth::Infinity,
                     copy_source,
+                    None,
                 )
                 .await;
             mutated |= copied;
@@ -1192,7 +1208,8 @@ impl WebdavSession {
         destination: &'a str,
         stats: &'a Stats,
         deep: bool,
-        copy_source: Option<MutationFileCloseGuard>,
+        copy_source: Option<CopySource>,
+        stage: Option<&'a Arc<Temporary>>,
     ) -> Pin<Box<dyn Future<Output = (Vec<Failure>, bool)> + Send + 'a>> {
         Box::pin(async move {
             if !stats.is_directory() {
@@ -1207,7 +1224,7 @@ impl WebdavSession {
                     );
                 }
                 return match self
-                    .copy_file(source, destination, stats.size, copy_source)
+                    .copy_file(source, destination, copy_source, stage)
                     .await
                 {
                     Ok(()) => (Vec::new(), true),
@@ -1221,11 +1238,15 @@ impl WebdavSession {
                     ),
                 };
             }
-            if let Err(error) = self
-                .driver
-                .mkdir(destination, MkdirOptions::default())
-                .await
-            {
+            let created = match stage {
+                Some(stage) => stage.create_subdirectory(destination).await,
+                None => {
+                    self.driver
+                        .mkdir(destination, MkdirOptions::default())
+                        .await
+                }
+            };
+            if let Err(error) = created {
                 return (
                     vec![Failure {
                         path: source.to_owned(),
@@ -1235,80 +1256,115 @@ impl WebdavSession {
                     false,
                 );
             }
-            if !deep {
-                return (Vec::new(), true);
+            (
+                self.copy_children(source, destination, deep, stage).await,
+                true,
+            )
+        })
+    }
+
+    async fn copy_children(
+        &self,
+        source: &str,
+        destination: &str,
+        deep: bool,
+        stage: Option<&Arc<Temporary>>,
+    ) -> Vec<Failure> {
+        if !deep {
+            return Vec::new();
+        }
+        let entries = match self
+            .driver
+            .readdir_bounded(source, MAX_DIRECTORY_ENTRIES)
+            .await
+        {
+            Ok(entries) => entries,
+            Err(error) => {
+                return vec![Failure {
+                    path: source.to_owned(),
+                    collection: true,
+                    status: status_for_error(error.code),
+                }];
             }
-            let entries = match self
-                .driver
-                .readdir_bounded(source, MAX_DIRECTORY_ENTRIES)
-                .await
-            {
-                Ok(entries) => entries,
-                Err(error) => {
-                    return (
-                        vec![Failure {
-                            path: source.to_owned(),
-                            collection: true,
-                            status: status_for_error(error.code),
-                        }],
-                        true,
-                    );
-                }
-            };
-            let mut failures = Vec::new();
-            let mut mutated = true;
-            for entry in entries {
-                let child = join(source, &entry.name);
-                let target = join(destination, &entry.name);
-                let child_stats = match self.stat_or_absent(&child).await {
-                    Ok(Some(stats)) => stats,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        failures.push(Failure {
-                            path: child,
-                            collection: entry.file_type == FileType::Directory,
-                            status: status_of_error(&error),
-                        });
-                        continue;
-                    }
-                };
-                if entry.file_type == FileType::Symlink && child_stats.is_directory() {
+        };
+        let mut failures = Vec::new();
+        for entry in entries {
+            let child = join(source, &entry.name);
+            let target = join(destination, &entry.name);
+            let child_stats = match self.stat_or_absent(&child).await {
+                Ok(Some(stats)) => stats,
+                // Do not replace a complete tree with a staged tree that
+                // silently lost a listed source member.
+                Ok(None) if stage.is_some() => {
                     failures.push(Failure {
                         path: child,
-                        collection: true,
-                        status: 403,
+                        collection: entry.is_directory(),
+                        status: 404,
                     });
-                } else {
-                    let (child_failures, child_mutated) = self
-                        .copy_tree(&child, &target, &child_stats, true, None)
-                        .await;
-                    failures.extend(child_failures);
-                    mutated |= child_mutated;
+                    continue;
                 }
+                Ok(None) => continue,
+                Err(error) => {
+                    failures.push(Failure {
+                        path: child,
+                        collection: entry.file_type == FileType::Directory,
+                        status: status_of_error(&error),
+                    });
+                    continue;
+                }
+            };
+            if entry.file_type == FileType::Symlink && child_stats.is_directory() {
+                failures.push(Failure {
+                    path: child,
+                    collection: true,
+                    status: 403,
+                });
+            } else {
+                let (child_failures, _) = self
+                    .copy_tree(&child, &target, &child_stats, true, None, stage)
+                    .await;
+                failures.extend(child_failures);
             }
-            (failures, mutated)
-        })
+        }
+        failures
     }
 
     async fn copy_file(
         &self,
         source: &str,
         destination: &str,
-        size: u64,
-        copy_source: Option<MutationFileCloseGuard>,
+        copy_source: Option<CopySource>,
+        stage: Option<&Arc<Temporary>>,
     ) -> Result<(), WebdavError> {
-        let mut from = match copy_source {
+        let from = match copy_source {
             Some(handle) => handle,
-            None => MutationFileCloseGuard::new(self.driver.open(source, "r", 0).await?),
+            None => CopySource::open(self.driver.clone(), source).await?,
         };
-        let from_handle = from.handle();
-        let mut to = match self.driver.open(destination, "w", 0o666).await {
-            Ok(handle) => MutationFileCloseGuard::new(handle),
+        let opened = match stage {
+            Some(stage) => stage.create_child(destination).await,
+            None => self
+                .driver
+                .open(destination, "w", 0o666)
+                .await
+                .map(MutationFileCloseGuard::new),
+        };
+        let to = match opened {
+            Ok(handle) => handle,
             Err(error) => {
-                let _ = from.close().await;
+                let _ = from.file.finish_copy().await;
                 return Err(error.into());
             }
         };
+        self.copy_handles(from, to).await.map_err(WebdavError::from)
+    }
+
+    async fn copy_handles(
+        &self,
+        from: CopySource,
+        to: MutationFileCloseGuard,
+    ) -> Result<(), FsError> {
+        let size = from.size;
+        let from_handle = from.file.handle();
         let to_handle = to.handle();
         let result = async {
             let mut position = 0_u64;
@@ -1343,12 +1399,9 @@ impl WebdavSession {
             Ok::<(), FsError>(())
         }
         .await;
-        let close_to = to.close().await;
-        let close_from = from.close().await;
-        result
-            .and(close_to)
-            .and(close_from)
-            .map_err(WebdavError::from)
+        let close_to = to.finish_copy().await;
+        let close_from = from.file.finish_copy().await;
+        result.and(close_to).and(close_from)
     }
 
     async fn propfind<B>(

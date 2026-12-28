@@ -40,10 +40,26 @@ not a claim of linearizable ordering or durable locks.
 `COPY` and `MOVE` reject an overwrite that would remove the source
 or one of its parent collections. Collection checks reject ambiguous
 paths through directory links, including some otherwise disjoint paths.
-Use direct paths. When the driver supports atomic rename, moving
-a file over a file replaces the destination in a single rename.
-COPY, collection replacement and drivers without atomic rename
-can still fail after removing the destination.
+Use direct paths. File-to-file `MOVE` asks the driver to replace the name
+in one rename. On drivers with atomic rename, `COPY` over an existing
+resource builds an exclusive sibling first. It reads each source file using
+the opened handle's length and pins its version where supported. A read,
+write or close failure before publication leaves the destination in place.
+
+Replacing a nonempty collection or switching between file and collection
+requires two renames on these drivers. The session saves the destination
+under a temporary sibling, then publishes the incoming resource. The name
+can be absent between those steps. If publication fails, recovery attempts
+to restore the previous resource. Drivers with guarded mutations also check
+that the name is still absent at restore time. Temporary `.dav-<uuid>`
+siblings can be visible during transfer. Cancellation cleanup needs a live
+Tokio runtime. A crash, ambiguous provider result or refused cleanup can
+leave a sibling behind. Check its `old` entry for the previous resource
+before removing anything.
+
+Drivers without atomic rename can still lose the destination during
+`COPY` or collection replacement. A copy to a new path can leave partial
+content on failure. The in-place `PUT` contract above is independent.
 
 The HTTP integration tests bind an ephemeral loopback TCP socket and run as an
 ordinary user on both macOS and Linux. They are protocol tests; they do not
