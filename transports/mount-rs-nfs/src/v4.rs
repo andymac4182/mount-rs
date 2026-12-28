@@ -4137,6 +4137,7 @@ impl Nfs4Session {
             .apply_attrs_with_options(
                 &path,
                 attrs,
+                None,
                 ApplyAttrsOptions {
                     skip_size: true,
                     skip_mode: kind == NF4LNK,
@@ -4335,9 +4336,14 @@ impl Nfs4Session {
         }
     }
 
-    async fn apply_attrs(&self, path: &str, attrs: &Fattr4) -> Result<Vec<u32>, u32> {
+    async fn apply_attrs(
+        &self,
+        path: &str,
+        attrs: &Fattr4,
+        current: &Stats,
+    ) -> Result<Vec<u32>, u32> {
         let applied = self
-            .apply_attrs_with_options(path, attrs, ApplyAttrsOptions::default())
+            .apply_attrs_with_options(path, attrs, Some(current), ApplyAttrsOptions::default())
             .await;
         if applied.status == NFS4_OK {
             Ok(bitmap_of(applied.bits))
@@ -4350,6 +4356,7 @@ impl Nfs4Session {
         &self,
         path: &str,
         attrs: &Fattr4,
+        observed: Option<&Stats>,
         options: ApplyAttrsOptions,
     ) -> AppliedAttrs {
         if attrs.unsupported {
@@ -4363,9 +4370,16 @@ impl Nfs4Session {
                 return AppliedAttrs::failed(NFS4ERR_INVAL);
             }
         }
-        let current = match self.stat_of(path).await {
-            Ok(current) => current,
-            Err(error) => return AppliedAttrs::failed(error_status(&error)),
+        let fetched;
+        let current = match observed {
+            Some(stats) => stats,
+            None => {
+                fetched = match self.stat_of(path).await {
+                    Ok(stats) => stats,
+                    Err(error) => return AppliedAttrs::failed(error_status(&error)),
+                };
+                &fetched
+            }
         };
         let mut applied = Vec::new();
         if !options.skip_mode
@@ -4469,7 +4483,7 @@ impl Nfs4Session {
             }
         };
         let applied = self
-            .apply_attrs_with_options(&path, attrs, ApplyAttrsOptions::default())
+            .apply_attrs_with_options(&path, attrs, None, ApplyAttrsOptions::default())
             .await;
         if applied.status == NFS4_OK {
             self.forget_exclusive(&path);
@@ -4946,14 +4960,13 @@ impl Nfs4Session {
         Ok(())
     }
 
-    fn reserve_open(
+    fn check_open_claim(
         &self,
-        cursor: &Cursor,
-        intent: OpenIntent,
+        state: &V4State,
+        intent: &OpenIntent,
+        current: Option<&[u8; NFS4_OTHER_SIZE]>,
         allow_reuse: bool,
-    ) -> Result<OpenReservation<'_>, u32> {
-        let mut state = self.state.lock().expect("NFSv4 state lock");
-        self.open_client(&state, cursor, intent.clientid)?;
+    ) -> Result<Option<[u8; NFS4_OTHER_SIZE]>, u32> {
         let file_id = intent.file_id;
         let mut count = file_id
             .and_then(|id| state.closing.get(&id).copied())
@@ -4979,10 +4992,13 @@ impl Nfs4Session {
         }
         // A new inode need not be known yet. Reserve its name too, so an
         // interleaving OPEN cannot claim it after CREATE but before bind.
-        for pending in state.opening.values().filter(|pending| {
-            (file_id.is_some() && pending.file_id == file_id)
-                || pending.file.path == intent.file.path
-        }) {
+        for (id, pending) in &state.opening {
+            if Some(id) == current
+                || ((file_id.is_none() || pending.file_id != file_id)
+                    && pending.file.path != intent.file.path)
+            {
+                continue;
+            }
             if pending.creating || intent.creating {
                 return Err(NFS4ERR_DELAY);
             }
@@ -4993,12 +5009,54 @@ impl Nfs4Session {
             }
             count += 1;
         }
+        if !upgrade && count >= self.options.nfs4.max_opens_per_file.max(1) {
+            return Err(NFS4ERR_RESOURCE);
+        }
+        Ok(reuse)
+    }
+
+    // An exclusive create reserves the name before the inode is known.
+    // Another owner can acquire that inode through LINK while the provider
+    // is returning its handle. Check and publish the inode under the same
+    // state guard, before applying any create attributes.
+    fn confirm_open(
+        &self,
+        cursor: &Cursor,
+        clientid: u64,
+        permit: &mut OpenReservation<'_>,
+        observed: Option<u64>,
+    ) -> Result<(), u32> {
+        let mut state = self.state.lock().expect("NFSv4 state lock");
+        self.open_client(&state, cursor, clientid)?;
+        if permit.file_id == observed {
+            return Ok(());
+        }
+        if permit.file_id.is_some() {
+            // The name no longer identifies the admitted file.
+            return Err(NFS4ERR_DELAY);
+        }
+        let id = &permit.stateid.other;
+        permit.file_id = observed;
+        state.opening.get_mut(id).expect("admitted OPEN").file_id = observed;
+        self.check_open_claim(&state, &state.opening[id], Some(id), false)?;
+        Ok(())
+    }
+
+    fn reserve_open(
+        &self,
+        cursor: &Cursor,
+        intent: OpenIntent,
+        allow_reuse: bool,
+    ) -> Result<OpenReservation<'_>, u32> {
+        let mut state = self.state.lock().expect("NFSv4 state lock");
+        self.open_client(&state, cursor, intent.clientid)?;
+        let file_id = intent.file_id;
+        let reuse = self.check_open_claim(&state, &intent, None, allow_reuse)?;
         // Once failures accumulate, reserve the remaining recovery budget
         // before mutation. Later unrelated failures cannot revoke admission.
-        if (!upgrade && count >= self.options.nfs4.max_opens_per_file.max(1))
-            || (reuse.is_none()
-                && state.deferred != 0
-                && state.deferred + state.opening.len() >= self.deferred_limit())
+        if reuse.is_none()
+            && state.deferred != 0
+            && state.deferred + state.opening.len() >= self.deferred_limit()
         {
             return Err(NFS4ERR_RESOURCE);
         }
@@ -5162,14 +5220,17 @@ impl Nfs4Session {
                 Err(error) => return V4OpResult::new(OP_OPEN, error_status(&error)),
             }
         };
-        // Provider OPEN may have overlapped a replacement CREATE_SESSION.
-        // Fence any further mutations and retain a failed provisional close.
-        let client = self.open_client(
-            &self.state.lock().expect("NFSv4 state lock"),
-            cursor,
-            clientid,
-        );
-        if let Err(status) = client {
+        // Reuse the binding observation for create attributes. Binding
+        // only consumes dev and ino, which attribute changes preserve.
+        let stats = match self.stat_of(path).await {
+            Ok(stats) => stats,
+            Err(error) => {
+                permit.discard().await;
+                return V4OpResult::new(OP_OPEN, error_status(&error));
+            }
+        };
+        file_id = identify(&stats, path);
+        if let Err(status) = self.confirm_open(cursor, clientid, &mut permit, file_id) {
             permit.discard().await;
             return V4OpResult::new(OP_OPEN, status);
         }
@@ -5177,7 +5238,7 @@ impl Nfs4Session {
         if let Some(attrs) = args.create_attrs.as_ref()
             && should_create
         {
-            attrset = match self.apply_attrs(path, attrs).await {
+            attrset = match self.apply_attrs(path, attrs, &stats).await {
                 Ok(applied) => applied,
                 Err(status) => {
                     permit.discard().await;
@@ -5198,13 +5259,6 @@ impl Nfs4Session {
             }
             attrset = bitmap_of([FATTR4_SIZE]);
         }
-        let stats = match self.stat_of(path).await {
-            Ok(stats) => stats,
-            Err(error) => {
-                permit.discard().await;
-                return V4OpResult::new(OP_OPEN, error_status(&error));
-            }
-        };
         // Bind and pin in one step, before the state section: a concurrent
         // lookup may bind more names while this OPEN is checking share
         // conflicts, and a table at its handle limit would otherwise be free
@@ -5266,8 +5320,7 @@ impl Nfs4Session {
                     open.other_handles.push(entry.id);
                 }
                 (Some(open.stateid.clone()), None, already_pinned)
-            } else if !should_create
-                && file_id != Some(entry.fileid)
+            } else if file_id != Some(entry.fileid)
                 && state.open_count(entry.fileid) >= self.options.nfs4.max_opens_per_file.max(1)
             {
                 // A different object was bound while the provider was running.

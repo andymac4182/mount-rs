@@ -387,9 +387,12 @@ async fn v4_destroy_recovers_close_cancelled_while_waiting_for_readers() {
 }
 
 async fn cancel_during_provider_close(counts: &Counts, operation: impl Future) {
+    // Keep the future alive through the pre-cancellation assertions. Its
+    // destructor can start untouched closes on another worker immediately.
+    tokio::pin!(operation);
     tokio::select! {
         _ = counts.entered.notified() => {}
-        _ = operation => panic!("operation finished with a parked close"),
+        _ = &mut operation => panic!("operation finished with a parked close"),
     }
     assert_eq!(counts.attempts.load(SeqCst), 1);
     assert_eq!(counts.active.load(SeqCst), 1);
@@ -876,7 +879,7 @@ async fn v4_admission_collects_finished_save_at_automatic_expiry() {
 
 // A saw no file. B then created that name and committed a share before
 // A could reserve or truncate it. The stale lookup must grant no rights.
-async fn stale_create(deny: bool) {
+async fn stale_create(deny: bool, linked: bool) {
     timeout(LIMIT, async {
         let (d, v3, mut v4) = sessions(1);
         if !deny {
@@ -893,13 +896,17 @@ async fn stale_create(deny: bool) {
             },
             unsupported: false,
         });
-        d.counts.park_missing.store(true, SeqCst);
+        if linked {
+            d.counts.park_open.store(true, SeqCst);
+        } else {
+            d.counts.park_missing.store(true, SeqCst);
+        }
         let mut cursor = super::root_cursor(&v4);
         let delayed = v4.open(&a, &mut cursor);
         tokio::pin!(delayed);
         tokio::select! {
             _=d.counts.entered.notified()=>{}
-            _=&mut delayed=>panic!("expected negative lookup"),
+            _=&mut delayed=>panic!("expected CREATE barrier"),
         }
         let mut b = super::open_file_args(
             b"winner",
@@ -910,6 +917,12 @@ async fn stale_create(deny: bool) {
                 0
             },
         );
+        if linked {
+            // OPEN has created /file but has not yet received its descriptor.
+            // Another name can now acquire a share on the same inode.
+            d.fs.link("/file", "/alias").await.unwrap();
+            b.name = Some("alias".into());
+        }
         b.open_type = nfs4::OPEN4_CREATE;
         b.create_mode = Some(nfs4::UNCHECKED4);
         let mut winner = super::root_cursor(&v4);
@@ -925,10 +938,11 @@ async fn stale_create(deny: bool) {
             assert_eq!(status, nfs4::NFS4ERR_RESOURCE);
         }
         assert_eq!(d.fs.read_file("/file").await.unwrap(), b"protected");
-        assert_eq!(d.counts.opens.load(SeqCst), 1);
+        let expected = if linked { 2 } else { 1 };
+        assert_eq!(d.counts.opens.load(SeqCst), expected);
         assert_eq!(v4.state.lock().unwrap().opens.len(), 1);
         assert!(v4.try_destroy().await);
-        assert_eq!(d.counts.closes.load(SeqCst), 1);
+        assert_eq!(d.counts.closes.load(SeqCst), expected);
         assert!(v3.destroy().await);
     })
     .await
@@ -937,12 +951,22 @@ async fn stale_create(deny: bool) {
 
 #[tokio::test]
 async fn v4_admission_stale_create_does_not_truncate_denied_data() {
-    stale_create(true).await;
+    stale_create(true, false).await;
 }
 
 #[tokio::test]
 async fn v4_admission_stale_create_does_not_bypass_file_limit() {
-    stale_create(false).await;
+    stale_create(false, false).await;
+}
+
+#[tokio::test]
+async fn v4_admission_new_alias_does_not_truncate_denied_data() {
+    stale_create(true, true).await;
+}
+
+#[tokio::test]
+async fn v4_admission_new_alias_does_not_bypass_file_limit() {
+    stale_create(false, true).await;
 }
 
 #[tokio::test]
@@ -1051,6 +1075,70 @@ async fn collect_after_expiry(cancel_batch: bool) {
     })
     .await
     .expect("post-expiry cleanup");
+}
+
+#[tokio::test]
+async fn v4_admission_large_expiry_makes_progress_without_stalling_lookups() {
+    const OPENS: usize = 10;
+    timeout(LIMIT, async {
+        let (d, v3, mut v4) = sessions_with_cap(1, None);
+        d.fs.write_file("/file", b"old").await.unwrap();
+        for owner in 0..OPENS {
+            let _open = open_v4(&v4, &[owner as u8], nfs4::OPEN4_SHARE_ACCESS_READ).await;
+        }
+        let id = v4.handles.at("/file").unwrap().id;
+        remove(&v4, 0, "file").await;
+        let gate = d
+            .counts
+            .hold_closes
+            .get_or_init(|| tokio::sync::Semaphore::new(0));
+        let later = v4.now() + v4.lease_duration() + Duration::from_secs(1);
+        v4.options.nfs4.clock = crate::Nfs4Clock::from_fn(move || later);
+        cancel_during_provider_close(
+            &d.counts,
+            v4_root_name_call(&v4, 0, nfs4::OP_LOOKUP, "other"),
+        )
+        .await;
+        add_race_client(&v4);
+        add_wire_session(&v4, 2 * OPENS);
+        for slot in 0..OPENS as u32 {
+            assert_eq!(
+                v4_root_name_call(&v4, slot, nfs4::OP_LOOKUP, "unrelated").await,
+                nfs4::NFS4ERR_NOENT
+            );
+        }
+        while d.counts.active.load(SeqCst) < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(d.counts.active.load(SeqCst), 4);
+        assert_eq!(d.counts.attempts.load(SeqCst), 4);
+        gate.add_permits(OPENS);
+        for slot in OPENS as u32..2 * OPENS as u32 {
+            while !v4
+                .state
+                .lock()
+                .unwrap()
+                .unfinished
+                .iter()
+                .all(nfs4::RetiredOpen::ready_to_retry)
+            {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                v4_root_name_call(&v4, slot, nfs4::OP_LOOKUP, "unrelated").await,
+                nfs4::NFS4ERR_NOENT
+            );
+        }
+        assert_eq!(d.counts.closes.load(SeqCst), OPENS);
+        assert_eq!(d.counts.attempts.load(SeqCst), OPENS);
+        assert_eq!(d.counts.peak.load(SeqCst), 4);
+        assert!(v4.handles.entry(id).is_none());
+        assert!(v4.state.lock().unwrap().unfinished.is_empty());
+        assert!(v4.try_destroy().await);
+        assert!(v3.destroy().await);
+    })
+    .await
+    .expect("cancelled multi-open expiry stalled unrelated lookups");
 }
 
 #[tokio::test]
