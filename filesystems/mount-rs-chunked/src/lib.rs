@@ -3083,10 +3083,27 @@ where
             let state = self.lock_state()?;
             (state.closed, state.failure.is_some())
         };
-        if !already_closed && !failed {
-            self.drain_writeback().await?;
-            self.flush_pending_atime().await?;
+        let drain = if already_closed || failed {
+            Ok(())
+        } else {
+            match self.drain_writeback().await {
+                Ok(_) => self.flush_pending_atime().await,
+                Err(error) => Err(error),
+            }
+        };
+        // A block error before an atime publication can still be retried.
+        // Once the drain fails closed, never replay it or strand the lease.
+        if drain.is_err() && !self.failed() {
+            return drain;
         }
+        // Report the original drain error even if release also fails.
+        // The retained token still lets a later shutdown retry release.
+        let release = self.release_shutdown_lease(already_closed).await;
+        drain.and(release)
+    }
+
+    // Called with both the lifecycle and operation gates still held.
+    async fn release_shutdown_lease(&self, already_closed: bool) -> Result<()> {
         // Provider I/O can outlive the lease TTL (for example, a bounded
         // remote R2 write). Refresh our own lease before releasing it so a
         // graceful shutdown is not reported as ESTALE merely because the
@@ -14992,6 +15009,98 @@ mod tests {
             .unwrap();
         assert_eq!(inode.stats.size, 0);
         block_on(filesystem.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn shutdown_releases_the_lease_when_the_final_publication_fails() {
+        for (writeback, phase) in [
+            (true, "block-flush"),
+            (true, "metadata-publish"),
+            (true, "metadata-flush"),
+            (false, "metadata-publish"),
+        ] {
+            let clock = Arc::new(ManualClock::new(0));
+            let metadata = TestMetadataStore {
+                fault_code: ErrorCode::Enospc,
+                inner: MemoryMetadataStore::with_clock(clock.clone()),
+                loaded: None,
+                fail_publish: Arc::default(),
+                fail_flush: Arc::default(),
+                publish_includes_flush_barrier: false,
+            };
+            let blocks = FaultBlockStore {
+                fault_code: ErrorCode::Enospc,
+                ..FaultBlockStore::new()
+            };
+            let fs = block_on(ChunkedFs::open(
+                metadata.clone(),
+                blocks.clone(),
+                options("shutdown").with_writeback(writeback),
+            ))
+            .unwrap();
+            block_on(fs.write_file("/file", b"original")).unwrap();
+            block_on(fs.syncfs()).unwrap();
+            let before = block_on(metadata.load()).unwrap().revision;
+            if writeback {
+                block_on(fs.write_file("/file", b"new")).unwrap();
+            } else {
+                // A strict read leaves an access time to publish on shutdown.
+                assert_eq!(read_whole(&fs, "/file"), b"original");
+                assert!(fs.lock_state().unwrap().has_pending_atime());
+            }
+
+            let fault = match phase {
+                "block-flush" => &blocks.fail_flush,
+                "metadata-publish" => &metadata.fail_publish,
+                _ => &metadata.fail_flush,
+            };
+            fault.store(true, Ordering::SeqCst);
+            assert!(clock.advance_ms(1));
+            let error = block_on(fs.shutdown()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Enospc);
+            assert_eq!(error.syscall.as_deref(), Some(phase));
+            assert!(fs.failed());
+
+            // The clock cannot expire the old lease. Only the metadata
+            // flush fault occurs after this provider applied the replacement.
+            let applied = phase == "metadata-flush";
+            assert_eq!(
+                block_on(metadata.load()).unwrap().revision,
+                before + u64::from(applied)
+            );
+            let reopened = block_on(ChunkedFs::open(
+                metadata.inner,
+                blocks.inner,
+                options("reopened"),
+            ))
+            .expect("a failed final publication must not strand the writer lease");
+            block_on(fs.shutdown()).unwrap();
+            let expected: &[u8] = if applied { b"new" } else { b"original" };
+            assert_eq!(read_whole(&reopened, "/file"), expected);
+            block_on(reopened.shutdown()).unwrap();
+        }
+    }
+
+    #[test]
+    fn shutdown_can_retry_a_block_flush_before_publishing_atime() {
+        let metadata = MemoryMetadataStore::with_clock(Arc::new(ManualClock::new(0)));
+        let blocks = FaultBlockStore::new();
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            blocks.clone(),
+            options("shutdown-retry"),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/file", b"data")).unwrap();
+        let before = block_on(metadata.load()).unwrap().revision;
+        assert_eq!(read_whole(&fs, "/file"), b"data");
+        blocks.fail_flush.store(true, Ordering::SeqCst);
+        assert_eq!(block_on(fs.shutdown()).unwrap_err().code, ErrorCode::Eio);
+        fs.health().unwrap();
+        assert_eq!(block_on(metadata.load()).unwrap().revision, before);
+        blocks.fail_flush.store(false, Ordering::SeqCst);
+        block_on(fs.shutdown()).unwrap();
+        assert_eq!(block_on(metadata.load()).unwrap().revision, before + 1);
     }
 
     #[test]
