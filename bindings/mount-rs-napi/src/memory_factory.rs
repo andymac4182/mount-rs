@@ -76,6 +76,7 @@ pub fn create_memory_driver(
             umask,
             root_mode,
         }))),
+        js_driver: None,
         shutdown: None,
         reconcile: arc_swap::ArcSwapOption::empty(),
         delegation: arc_swap::ArcSwapOption::empty(),

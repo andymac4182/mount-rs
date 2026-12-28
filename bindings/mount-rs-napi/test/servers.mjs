@@ -817,7 +817,7 @@ async function exerciseNfsSessionDestroy() {
   }
 }
 
-async function nfsHoldV4File(v4, xid, owner, remove) {
+async function nfsV4OpenCall(v4, xid, owner, remove = false) {
   const { clientId, sequence } = await nfsV4Client(v4, xid, owner);
   const putRoot = [24, nfsV4Operation(() => {})];
   const operations = [
@@ -836,10 +836,125 @@ async function nfsHoldV4File(v4, xid, owner, remove) {
     })],
   ];
   if (remove) operations.push(putRoot, [28, nfsV4Operation((writer) => writer.string("held"))]);
-  const reply = await v4.handleCall(nfsV4Call(xid + 2, owner, operations));
+  return { call: nfsV4Call(xid + 2, owner, operations), count: operations.length };
+}
+
+async function nfsHoldV4File(v4, xid, owner, remove) {
+  const { call, count } = await nfsV4OpenCall(v4, xid, owner, remove);
+  const reply = await v4.handleCall(call);
   const result = decodeNfsV4Compound(reply, owner);
   assert.equal(result.status, 0, owner);
-  assert.equal(result.count, operations.length);
+  assert.equal(result.count, count);
+}
+
+async function exerciseCancelledJsOpen() {
+  for (const owner of ["server", "shared", "adapter"]) {
+    const backing = Filesystem.memory();
+    const acquired = Promise.withResolvers();
+    const rejecting = Promise.withResolvers();
+    const deliver = Promise.withResolvers();
+    const enteredClose = Promise.withResolvers();
+    const finishClose = Promise.withResolvers();
+    let fail = owner !== "server";
+    let attempts = 0;
+    let closes = 0;
+    const driver = {
+      capabilities: { handles: true },
+      stat: backing.stat.bind(backing),
+      lstat: backing.lstat.bind(backing),
+      readdir: backing.readdir.bind(backing),
+      async open(path, flags, mode) {
+        if (path === "/missing") {
+          rejecting.resolve();
+          await deliver.promise;
+          throw Object.assign(new Error("late rejection"), { code: "ENOENT", path });
+        }
+        const handle = await backing.open(path, flags, mode);
+        acquired.resolve();
+        await deliver.promise;
+        return {
+          stat: handle.stat.bind(handle),
+          read: handle.read.bind(handle),
+          write: handle.write.bind(handle),
+          truncate: handle.truncate.bind(handle),
+          async close() {
+            attempts++;
+            enteredClose.resolve();
+            await finishClose.promise;
+            if (fail) throw Object.assign(new Error("late close"), { code: "EIO", syscall: "close", path });
+            await handle.close();
+            closes++;
+          },
+        };
+      },
+    };
+    const fs = owner === "server" ? undefined : createDriver(driver);
+    const server = owner === "adapter" ? undefined : createNfsServer(fs ?? driver, { host: "127.0.0.1", port: 0 });
+    const close = () => server ? server.close() : fs.shutdown();
+    let socket;
+    try {
+      await backing.writeFile("/held", Buffer.from("open during shutdown"));
+      let cancelled;
+      if (server) {
+        await server.listen();
+        ({ socket } = await connectLoopback(server.port));
+        const { call } = await nfsV4OpenCall(server.session.v4, 110, owner);
+        await writeSocket(socket, nfsRecord(call), "NFS deferred OPEN");
+      } else {
+        cancelled = Promise.all(["/held", "/missing"].map((path) =>
+          assert.rejects(fs.open(path, "r"), { code: "EBADF" }),
+        ));
+        await within(rejecting.promise, "provider entered rejecting OPEN");
+      }
+      await within(acquired.promise, "provider acquired a descriptor");
+      if (server) {
+        const [client] = server.clients();
+        cancelled = client.closed;
+        if (owner === "shared") {
+          await within(client.close(), "disconnect client while OPEN is pending");
+          await within(cancelled, "worker dropped the pending OPEN");
+          deliver.resolve();
+          await within(enteredClose.promise, "start cleanup before server shutdown");
+        }
+      }
+      const first = close();
+      let settled = false;
+      first.then(() => { settled = true; }, () => { settled = true; });
+      await within(cancelled, "cancel the OPEN waiter");
+      if (owner === "shared") {
+        await within(createNfsServer(fs).close(), "independent server close");
+      } else if (owner === "adapter") {
+        await assert.rejects(within(fs.open("/held", "r"), "reject new opens"), { code: "EBADF" });
+      }
+      assert.equal(settled, false, "shutdown must wait for the provider result");
+      deliver.resolve();
+      await within(Promise.race([enteredClose.promise, first]), "close the late descriptor");
+      assert.equal(attempts, 1);
+      assert.equal(settled, false, "shutdown must wait for the provider close");
+      finishClose.resolve();
+      if (fail) {
+        await assert.rejects(within(first, "failed cleanup"), { code: "EIO", syscall: "close", path: "/held" });
+        assert.equal(closes, 0);
+        assert.equal(attempts, 1, "failed cleanup must wait for a retry");
+        fail = false;
+        await within(Promise.all([close(), close()]), "retry cleanup");
+      } else {
+        await within(first, "successful cleanup");
+      }
+      await close();
+      if (owner === "shared") await fs.stat("/held");
+    } finally {
+      fail = false;
+      deliver.resolve();
+      finishClose.resolve();
+      if (socket) await closeSocket(socket, "deferred OPEN socket");
+      await server?.close();
+      await fs?.shutdown();
+      await backing.shutdown();
+    }
+    assert.equal(attempts, owner === "server" ? 1 : 2);
+    assert.equal(closes, 1, "the acquired descriptor closed exactly once");
+  }
 }
 
 async function exerciseNfsDestroyRetriesV4Close() {
@@ -3213,6 +3328,10 @@ const requestedServerPhase = process.env.MOUNT_RS_SERVER_PHASE
 
 await within(
   (async () => {
+    if (requestedServerPhase === "nfs-cancelled-open") {
+      await runPhase("NFS cancelled JavaScript OPEN", exerciseCancelledJsOpen);
+      return;
+    }
     if (requestedServerPhase === "nfs-destroy-retry") {
       await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
       return;
@@ -3230,6 +3349,7 @@ await within(
     }
     if (requestedServerPhase === "nfs") {
       await runPhase("NFS exercise", exerciseNfs);
+      await runPhase("NFS cancelled JavaScript OPEN", exerciseCancelledJsOpen);
       await runPhase("NFS session destroy", exerciseNfsSessionDestroy);
       await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
       await runPhase("NFS v4 destroy keeps v3 file pin", exerciseNfsV4DestroyKeepsV3FileHandle);
@@ -3269,6 +3389,7 @@ await within(
       throw new Error(`unknown server phase: ${requestedServerPhase}`)
     }
     await runPhase("NFS exercise", exerciseNfs);
+    await runPhase("NFS cancelled JavaScript OPEN", exerciseCancelledJsOpen);
     await runPhase("NFS session destroy", exerciseNfsSessionDestroy);
     await runPhase("NFS v4 and combined destroy retry", exerciseNfsDestroyRetriesV4Close);
     await runPhase("NFS v4 destroy keeps v3 file pin", exerciseNfsV4DestroyKeepsV3FileHandle);

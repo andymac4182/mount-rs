@@ -42,6 +42,7 @@ export declare class Filesystem {
   /**
    * Complete provider shutdown and detach this filesystem's shared driver.
    * Concurrent callers share an attempt; a failed attempt can be retried.
+   * JS adapters wait for dispatched opens and close any unclaimed handles.
    * Close independent handles and servers, and finish in-flight operations,
    * before relying on shutdown to permit removal of backing files.
    */
@@ -468,6 +469,10 @@ export declare class NfsServer {
   get connections(): number
   clients(): Array<NfsConnection>
   listen(): Promise<NfsServer>
+  /**
+   * Wait for cancelled JavaScript opens and close any late handles.
+   * Retry close if the provider rejects cleanup.
+   */
   close(): Promise<void>
   [Symbol.asyncDispose](): Promise<void>
 }

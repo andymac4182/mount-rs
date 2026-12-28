@@ -3696,6 +3696,8 @@ async fn complete_inactive_delegation_mounts(state: &mut DelegatedNativeState) -
 #[napi]
 pub struct Filesystem {
     driver: Arc<dyn FsDriver>,
+    // A server borrows the callbacks but owns the drain for its own JS opens.
+    js_driver: Option<std::sync::Weak<js_driver::JsDriver>>,
     shutdown: Option<Arc<ShutdownCallback>>,
     reconcile: ArcSwapOption<Arc<ReconcileCallback>>,
     delegation: ArcSwapOption<ChunkedFs<DynMetadataStore, DynBlockStore>>,
@@ -3714,6 +3716,7 @@ impl Filesystem {
         let controller = ShutdownController::new(Arc::clone(&slot), shutdown);
         Self {
             driver: slot,
+            js_driver: None,
             shutdown: Some(ShutdownController::callback(controller)),
             reconcile: ArcSwapOption::new(reconcile.map(Arc::new)),
             delegation: ArcSwapOption::empty(),
@@ -3791,6 +3794,7 @@ impl Filesystem {
 
     /// Complete provider shutdown and detach this filesystem's shared driver.
     /// Concurrent callers share an attempt; a failed attempt can be retried.
+    /// JS adapters wait for dispatched opens and close any unclaimed handles.
     /// Close independent handles and servers, and finish in-flight operations,
     /// before relying on shutdown to permit removal of backing files.
     #[napi]

@@ -12,9 +12,10 @@ use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::task::Poll;
 
+use arc_swap::ArcSwap;
 use mount_rs_core::append_log::AppendLog;
+use mount_rs_core::drain_gate::{DrainGate, OwnedDrainShared};
 use mount_rs_core::take_cell::TakeCell;
 use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_core::{
@@ -281,24 +282,37 @@ struct Completion<T> {
 }
 
 type CompletionSender<T> = tokio::sync::oneshot::Sender<Result<T, JsDriverError>>;
-type CompletionReceiver<T> = tokio::sync::oneshot::Receiver<Result<T, JsDriverError>>;
 
 impl<T> Completion<T> {
-    fn new() -> (Self, CompletionReceiver<T>) {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        (
-            Self {
-                sender: TakeCell::new(sender),
-            },
-            receiver,
-        )
-    }
-
     fn finish(&self, result: Result<T, JsDriverError>) {
         if let Some(sender) = self.sender.take() {
             // The waiter may have been cancelled and gone.
             let _ = sender.send(result);
         }
+    }
+}
+
+struct Dispatched<T> {
+    // Keep the sender alive until a result or cancellation ends the wait.
+    completion: Arc<Completion<T>>,
+    receiver: tokio::sync::oneshot::Receiver<Result<T, JsDriverError>>,
+}
+
+impl<T> Dispatched<T> {
+    fn new() -> Self {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        Self {
+            completion: Arc::new(Completion {
+                sender: TakeCell::new(sender),
+            }),
+            receiver,
+        }
+    }
+
+    async fn receive(&mut self) -> Result<T, JsDriverError> {
+        (&mut self.receiver)
+            .await
+            .unwrap_or_else(|_| Err(JsDriverError::closed()))
     }
 }
 
@@ -333,6 +347,7 @@ struct Lifecycle {
     closed: AtomicBool,
     /// Only added to; read once, at shutdown.
     callbacks: AppendLog<Weak<dyn CallbackControl>>,
+    opens: ArcSwap<Vec<Arc<OpenDrain>>>,
     waiters: WaiterRegistry,
 }
 
@@ -341,6 +356,7 @@ impl Lifecycle {
         Arc::new(Self {
             closed: AtomicBool::new(false),
             callbacks: AppendLog::new(),
+            opens: ArcSwap::from_pointee(Vec::new()),
             waiters: WaiterRegistry::new(),
         })
     }
@@ -358,16 +374,51 @@ impl Lifecycle {
         self.callbacks.push(weak);
     }
 
-    fn shutdown(&self) {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    fn open_drain(&self) -> Arc<OpenDrain> {
+        let opens = Arc::new(OpenDrain {
+            active: Arc::new(DrainGate::new()),
+            failed: TurnLock::new(Vec::new()),
+        });
+        // The adapter can outlive a server whose last close failed. Retain
+        // its retry work, pruning unused, clean drains as servers are created.
+        self.opens.rcu(|current| {
+            let mut next = Vec::new();
+            for scope in current.iter() {
+                if Arc::strong_count(scope) > 1
+                    || scope
+                        .failed
+                        .try_lock()
+                        .is_none_or(|failed| !failed.is_empty())
+                {
+                    next.push(Arc::clone(scope));
+                }
+            }
+            next.push(Arc::clone(&opens));
+            Arc::new(next)
+        });
+        opens
+    }
+
+    async fn shutdown(&self) -> CoreResult<()> {
+        self.closed.store(true, Ordering::Release);
         self.waiters.cancel_all();
+        // A dispatched open can still register handle callbacks. Keep the
+        // adapter alive until every such result is claimed or closed.
+        let mut first_error = None;
+        for opens in self.opens.load_full().iter() {
+            if let Err(error) = opens.drain().await {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
         for callback in self.callbacks.snapshot() {
             if let Some(callback) = callback.upgrade() {
                 callback.abort();
             }
         }
+        Ok(())
     }
 }
 
@@ -438,31 +489,20 @@ where
     Ok(Some(callback))
 }
 
-async fn invoke<T, R>(
-    callback: Arc<CallbackSlot<T>>,
-    lifecycle: Arc<Lifecycle>,
-    owner: &WaiterRegistry,
+fn dispatch<T, R>(
+    callback: &CallbackSlot<T>,
     value: T,
     operation: &'static str,
-    parse: Arc<dyn Fn(Env, Unknown<'static>) -> Result<R, JsDriverError> + Send + Sync>,
-) -> Result<R, JsDriverError>
+    parse_for_callback: Arc<
+        dyn Fn(Env, Unknown<'static>) -> Result<R, JsDriverError> + Send + Sync,
+    >,
+) -> Dispatched<R>
 where
     T: 'static + JsValuesTupleIntoVec,
     R: Send + 'static,
 {
-    if lifecycle.is_closed() {
-        return Err(JsDriverError::closed());
-    }
-    let (completion, completed) = Completion::new();
-    let completion = Arc::new(completion);
-    let mut cancelled = owner.subscribe();
-    // A shutdown that fired between the check above and subscribing was
-    // missed by this subscription.
-    if lifecycle.is_closed() {
-        return Err(JsDriverError::closed());
-    }
-    let completion_for_callback = Arc::clone(&completion);
-    let parse_for_callback = Arc::clone(&parse);
+    let call = Dispatched::new();
+    let completion_for_callback = Arc::clone(&call.completion);
     let status = callback.callback.call_with_return_value(
         value,
         ThreadsafeFunctionCallMode::NonBlocking,
@@ -505,23 +545,34 @@ where
         },
     );
     if status != Status::Ok {
-        completion.finish(Err(JsDriverError::new(operation).with_code("EBADF")));
+        call.completion
+            .finish(Err(JsDriverError::new(operation).with_code("EBADF")));
     }
-    let mut completed = std::pin::pin!(completed);
-    let mut cancel = std::pin::pin!(cancelled.changed());
-    std::future::poll_fn(move |context| {
-        // Held so the sending side outlives the wait: only a result or a
-        // cancellation ends it.
-        let _sender = &completion;
-        if let Poll::Ready(result) = completed.as_mut().poll(context) {
-            return Poll::Ready(result.unwrap_or_else(|_| Err(JsDriverError::closed())));
-        }
-        if cancel.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Err(JsDriverError::closed()));
-        }
-        Poll::Pending
-    })
-    .await
+    call
+}
+
+async fn invoke<T, R>(
+    callback: Arc<CallbackSlot<T>>,
+    lifecycle: Arc<Lifecycle>,
+    owner: &WaiterRegistry,
+    value: T,
+    operation: &'static str,
+    parse: Arc<dyn Fn(Env, Unknown<'static>) -> Result<R, JsDriverError> + Send + Sync>,
+) -> Result<R, JsDriverError>
+where
+    T: 'static + JsValuesTupleIntoVec,
+    R: Send + 'static,
+{
+    let mut cancelled = owner.subscribe();
+    if lifecycle.is_closed() {
+        return Err(JsDriverError::closed());
+    }
+    let mut call = dispatch(&callback, value, operation, parse);
+    tokio::select! {
+        biased;
+        result = call.receive() => result,
+        _ = cancelled.changed() => Err(JsDriverError::closed()),
+    }
 }
 
 fn value_object<'env>(
@@ -1048,6 +1099,124 @@ fn parse_unit(_env: Env, _value: Unknown<'static>) -> Result<(), JsDriverError> 
     Ok(())
 }
 
+/// One drain per consumer so closing one NFS server never waits for opens
+/// issued by another server sharing the same JavaScript adapter.
+pub(super) struct OpenDrain {
+    active: Arc<DrainGate>,
+    failed: TurnLock<Vec<UnclaimedClose>>,
+}
+
+impl OpenDrain {
+    async fn admit(&self) -> CoreResult<OwnedDrainShared> {
+        let active = Arc::clone(&self.active).read_owned().await;
+        // A disconnected client can leave the server running. Recover a
+        // failed close before allowing another descriptor to be acquired.
+        self.recover(false).await?;
+        Ok(active)
+    }
+
+    pub(super) async fn drain(&self) -> CoreResult<()> {
+        let _exclusive = self.active.write().await;
+        self.recover(true).await
+    }
+
+    async fn recover(&self, report_first_failure: bool) -> CoreResult<()> {
+        let mut failed = self.failed.lock().await;
+        let mut first_error = None;
+        for index in (0..failed.len()).rev() {
+            let close = &mut failed[index];
+            // A shutdown which encountered a failure must report it before
+            // a subsequent shutdown can retry the same descriptor.
+            let result = match close.error.take() {
+                Some(error) if report_first_failure => Err(error),
+                _ => close.run().await,
+            };
+            match result {
+                Ok(()) => {
+                    failed.swap_remove(index);
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error.into_fs_error("close", None, None)),
+            None => Ok(()),
+        }
+    }
+
+    async fn close_cancelled(
+        self: Arc<Self>,
+        _active: OwnedDrainShared,
+        mut call: Dispatched<Arc<JsFileHandle>>,
+    ) {
+        let Ok(handle) = call.receive().await else {
+            return;
+        };
+        let mut close = UnclaimedClose {
+            callback: Arc::clone(&handle.callbacks.close),
+            error: None,
+            pending: None,
+        };
+        drop(handle);
+        if let Err(error) = close.run().await {
+            close.error = Some(error);
+            self.failed.lock().await.push(close);
+        }
+    }
+}
+
+/// Only the bound close method is needed for a descriptor no caller received.
+/// Retaining the whole handle here would also retain its parent lifecycle.
+struct UnclaimedClose {
+    callback: Arc<CallbackSlot<()>>,
+    error: Option<JsDriverError>,
+    pending: Option<Dispatched<()>>,
+}
+
+impl UnclaimedClose {
+    async fn run(&mut self) -> Result<(), JsDriverError> {
+        // Keep the receiver across cancellation of a retry. Dispatch directly
+        // because shutdown has already stopped ordinary adapter calls.
+        let pending = self
+            .pending
+            .get_or_insert_with(|| dispatch(&self.callback, (), "close", Arc::new(parse_unit)));
+        let result = pending.receive().await;
+        self.pending = None;
+        result
+    }
+}
+
+/// Transfer the receiver itself on cancellation. JS may already have put
+/// the descriptor in the channel when the request worker is aborted.
+struct PendingOpen<T, F: FnOnce(Dispatched<T>)> {
+    pending: Option<(Dispatched<T>, F)>,
+}
+
+impl<T, F: FnOnce(Dispatched<T>)> PendingOpen<T, F> {
+    fn new(call: Dispatched<T>, cleanup: F) -> Self {
+        Self {
+            pending: Some((call, cleanup)),
+        }
+    }
+
+    async fn claim(mut self) -> Result<T, JsDriverError> {
+        let (call, _) = self.pending.as_mut().expect("unclaimed open");
+        let result = call.receive().await;
+        self.pending = None;
+        result
+    }
+}
+
+impl<T, F: FnOnce(Dispatched<T>)> Drop for PendingOpen<T, F> {
+    fn drop(&mut self) {
+        if let Some((call, cleanup)) = self.pending.take() {
+            cleanup(call);
+        }
+    }
+}
+
 fn parse_handle(
     _env: Env,
     value: Unknown<'static>,
@@ -1391,9 +1560,10 @@ struct DriverCallbacks {
     mknod: Option<Arc<CallbackSlot<MknodArgs>>>,
 }
 
-struct JsDriver {
+pub(super) struct JsDriver {
     lifecycle: Arc<Lifecycle>,
-    callbacks: DriverCallbacks,
+    callbacks: Arc<DriverCallbacks>,
+    opens: Arc<OpenDrain>,
     capabilities: Capabilities,
 }
 
@@ -1603,6 +1773,17 @@ fn encode_open_flags(flags: OpenFlags, path: &str) -> CoreResult<f64> {
 }
 
 impl JsDriver {
+    pub(super) fn for_server(&self) -> (Arc<dyn FsDriver>, Arc<OpenDrain>) {
+        let opens = self.lifecycle.open_drain();
+        let driver = Self {
+            lifecycle: Arc::clone(&self.lifecycle),
+            callbacks: Arc::clone(&self.callbacks),
+            opens: Arc::clone(&opens),
+            capabilities: self.capabilities,
+        };
+        (super::instrument_driver(Arc::new(driver)), opens)
+    }
+
     fn open_with_flags(&self, path: &str, flags: Either<String, f64>, mode: u32) -> OpenFuture<'_> {
         let lifecycle = Arc::clone(&self.lifecycle);
         let callback = self.callbacks.open.clone();
@@ -1611,15 +1792,24 @@ impl JsDriver {
             Arc::new(move |env, value| parse_handle(env, value, Arc::clone(&parse_lifecycle)));
         let value = FnArgs::from((path.to_owned(), flags, mode));
         Box::pin(async move {
-            let handle = invoke(
-                callback,
-                lifecycle.clone(),
-                &lifecycle.waiters,
-                value,
-                "open",
-                parse,
-            )
-            .await
+            if lifecycle.is_closed() {
+                return Err(JsFileHandle::closed_error("open"));
+            }
+            let active = self.opens.admit().await?;
+            let mut cancelled = lifecycle.waiters.subscribe();
+            if lifecycle.is_closed() {
+                return Err(JsFileHandle::closed_error("open"));
+            }
+            let opens = Arc::clone(&self.opens);
+            let call = dispatch(&callback, value, "open", parse);
+            let open = PendingOpen::new(call, move |call| {
+                napi::bindgen_prelude::spawn(opens.close_cancelled(active, call));
+            });
+            let handle = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(JsFileHandle::closed_error("open")),
+                result = open.claim() => result,
+            }
             .map_err(|error| error.into_fs_error("open", None, None))?;
             Ok(handle as Arc<dyn CoreFileHandle>)
         })
@@ -2359,28 +2549,57 @@ pub fn create_driver(driver: Object<'_>) -> napi::Result<super::Filesystem> {
             .transpose()?
             .flatten(),
     };
-    let lifecycle_for_shutdown = Arc::clone(&lifecycle);
-    let shutdown: Arc<super::ShutdownCallback> = Arc::new(move || {
-        lifecycle_for_shutdown.shutdown();
-        Box::pin(async { Ok::<(), FsError>(()) })
+    let adapter = Arc::new(JsDriver {
+        opens: lifecycle.open_drain(),
+        lifecycle: Arc::clone(&lifecycle),
+        callbacks: Arc::new(callbacks),
+        capabilities,
     });
-    Ok(super::Filesystem {
-        driver: super::instrument_driver(Arc::new(JsDriver {
-            lifecycle,
-            callbacks,
-            capabilities,
-        })),
-        shutdown: Some(shutdown),
-        reconcile: arc_swap::ArcSwapOption::empty(),
-        delegation: arc_swap::ArcSwapOption::empty(),
-        delegated_ownership: false,
-        native_delegation_mounts: Arc::new(TurnLock::new(super::DelegatedNativeState::default())),
-    })
+    let shutdown: Arc<super::ShutdownCallback> = Arc::new(move || {
+        let lifecycle = Arc::clone(&lifecycle);
+        Box::pin(async move { lifecycle.shutdown().await })
+    });
+    let mut fs = super::Filesystem::from_driver(adapter.clone(), Some(shutdown), None);
+    fs.js_driver = Some(Arc::downgrade(&adapter));
+    Ok(fs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_open_transfers_a_queued_or_late_result_to_cleanup() {
+        use std::task::{Context, Poll, Waker};
+
+        let mut context = Context::from_waker(Waker::noop());
+        for queued in [false, true] {
+            let call = Dispatched::new();
+            let completion = Arc::clone(&call.completion);
+            let mut abandoned = None;
+            let open = PendingOpen::new(call, |call| abandoned = Some(call));
+            let mut claim = Box::pin(open.claim());
+            assert!(claim.as_mut().poll(&mut context).is_pending());
+            if queued {
+                completion.finish(Ok(17));
+            }
+            drop(claim);
+            if !queued {
+                completion.finish(Ok(17));
+            }
+            let mut cleanup = abandoned.expect("cleanup owns the receiver");
+            assert_eq!(cleanup.receiver.try_recv().unwrap().unwrap(), 17);
+        }
+
+        let call = Dispatched::new();
+        call.completion.finish(Ok(23));
+        let open = PendingOpen::new(call, |_| panic!("claimed descriptor was closed"));
+        let mut claim = Box::pin(open.claim());
+        assert!(matches!(
+            claim.as_mut().poll(&mut context),
+            Poll::Ready(Ok(23))
+        ));
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     #[test]

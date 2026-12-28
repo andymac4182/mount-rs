@@ -695,6 +695,7 @@ pub fn create_unstorage_driver(
 
     Ok(super::Filesystem {
         driver: super::instrument_driver(Arc::new(filesystem)),
+        js_driver: None,
         shutdown: Some(shutdown),
         reconcile: arc_swap::ArcSwapOption::empty(),
         delegation: arc_swap::ArcSwapOption::empty(),

@@ -1976,6 +1976,7 @@ impl NfsConnection {
 #[napi]
 pub struct NfsServer {
     inner: Arc<TransportNfsServer>,
+    js_opens: Option<Arc<super::js_driver::OpenDrain>>,
     host: String,
     requested_port: u16,
     closed: AtomicBool,
@@ -2034,6 +2035,8 @@ impl NfsServer {
             .map_err(|error| transport_error("NFS listen", error))
     }
 
+    /// Wait for cancelled JavaScript opens and close any late handles.
+    /// Retry close if the provider rejects cleanup.
     #[napi]
     pub async fn close(&self) -> napi::Result<()> {
         self.closed.store(true, Ordering::Release);
@@ -2041,6 +2044,9 @@ impl NfsServer {
             .close()
             .await
             .map_err(|error| transport_error("NFS close", error))?;
+        if let Some(opens) = &self.js_opens {
+            opens.drain().await.map_err(super::to_js_error)?;
+        }
         if let Some(callback) = &self.transport_error {
             callback.release();
         }
@@ -2067,13 +2073,21 @@ pub fn create_nfs_server(
         .map(TransportErrorCallback::new)
         .transpose()?;
     let session_error = on_error.map(NfsErrorCallback::new).transpose()?;
+    let (driver, js_opens) = match driver.js_driver.as_ref().and_then(std::sync::Weak::upgrade) {
+        Some(adapter) => {
+            let (driver, opens) = adapter.for_server();
+            (driver, Some(opens))
+        }
+        None => (Arc::clone(&driver.driver), None),
+    };
     let inner = TransportNfsServer::new_with_hooks(
-        MountDriver(Arc::clone(&driver.driver)),
+        MountDriver(driver),
         options,
         nfs_hooks(transport_error.as_ref(), session_error.as_ref()),
     );
     Ok(NfsServer {
         inner: Arc::new(inner),
+        js_opens,
         host,
         requested_port,
         closed: AtomicBool::new(false),

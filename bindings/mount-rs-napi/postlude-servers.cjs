@@ -671,7 +671,7 @@ function wrapServer(Server) {
     )
     state.close = closePromise.catch((error) => {
       state.close = undefined
-      throw error
+      throw structuredError(error)
     })
     return state.close
   }
