@@ -1413,6 +1413,7 @@ dependencies = [
  "im",
  "libc",
  "mount-rs-core",
+ "rusqlite",
  "sha2 0.11.3",
  "tempfile",
  "tokio",

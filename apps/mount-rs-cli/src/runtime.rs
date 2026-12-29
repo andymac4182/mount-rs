@@ -1523,6 +1523,10 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
         .disk_cache_budget
         .map(|limits| {
             let budget = mount_rs_sdk::DiskCacheBudget::new(limits.workers, limits.fill_copies)?
+                .with_open_files(limits.open_files)
+                .with_segment_bytes(limits.segment_bytes)
+                .with_hybrid(limits.hybrid)
+                .with_hot_bytes(limits.hot_bytes)
                 .with_background_read_fills(limits.background_read_fills);
             if limits.io_uring {
                 budget.with_io_uring()
@@ -1952,6 +1956,7 @@ async fn report_cache_stats(
                     "read_dispatch_nanoseconds": s.read_dispatch_nanoseconds,
                     "read_file_nanoseconds": s.read_file_nanoseconds,
                     "read_checksum_nanoseconds": s.read_checksum_nanoseconds,
+                    "hot_hits":s.hot_hits, "descriptor_hits": s.descriptor_hits, "compactions": s.compactions,
                     "coalesced_reads": s.coalesced_reads, "skipped_read_fills": s.skipped_read_fills,
                 })),
                 Err(error) => Some(serde_json::json!({"error": error.code.as_str()})),

@@ -9,6 +9,8 @@ type Entry = ([u8; HEADER], Vec<u8>);
 struct Request {
     file: File,
     size: usize,
+    offset: u64,
+    standalone: bool,
     reply: oneshot::Sender<io::Result<Entry>>,
 }
 
@@ -33,7 +35,8 @@ impl Ring {
                 runtime.block_on(async move {
                     while let Some(req) = requests.recv().await {
                         tokio_uring::spawn(async move {
-                            let result = read_entry(req.file, req.size).await;
+                            let result =
+                                read_entry(req.file, req.size, req.offset, req.standalone).await;
                             let _ = req.reply.send(result);
                         });
                     }
@@ -43,22 +46,37 @@ impl Ring {
         Ok(Self(send))
     }
 
-    pub(super) fn read(&self, file: File, size: usize) -> io::Result<Entry> {
+    pub(super) fn read(
+        &self,
+        file: File,
+        size: usize,
+        offset: u64,
+        standalone: bool,
+    ) -> io::Result<Entry> {
         let (reply, result) = oneshot::channel();
         self.0
-            .blocking_send(Request { file, size, reply })
+            .blocking_send(Request {
+                file,
+                size,
+                offset,
+                standalone,
+                reply,
+            })
             .map_err(|_| io::Error::other("cache ring stopped"))?;
         result.blocking_recv().map_err(io::Error::other)?
     }
 }
 
-async fn read_entry(file: File, size: usize) -> io::Result<Entry> {
+async fn read_entry(file: File, size: usize, offset: u64, standalone: bool) -> io::Result<Entry> {
     let file = tokio_uring::fs::File::from_std(file);
     // An extra byte detects growth between metadata and read, including empty blocks.
     let (result, mut parts) = file
         .readv_at(
-            vec![Vec::with_capacity(HEADER), Vec::with_capacity(size + 1)],
-            0,
+            vec![
+                Vec::with_capacity(HEADER),
+                Vec::with_capacity(size + usize::from(standalone)),
+            ],
+            offset,
         )
         .await;
     if result? != HEADER + size || parts[0].len() != HEADER || parts[1].len() != size {

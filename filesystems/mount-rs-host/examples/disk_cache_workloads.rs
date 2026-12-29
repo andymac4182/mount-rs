@@ -23,10 +23,17 @@ impl BlockStore for Backing {
     fn durable(&self) -> bool {
         false
     }
-    async fn get(&self, _: &BlockId) -> Result<Vec<u8>> {
+    async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
         self.gets.fetch_add(1, Ordering::Relaxed);
         tokio::task::yield_now().await;
-        Ok(self.data.clone())
+        let number =
+            id.0.strip_prefix("read-")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap();
+        let mut bytes = self.data.clone();
+        bytes[..8].copy_from_slice(&(number as u64).to_le_bytes());
+        Ok(bytes)
     }
     async fn put(&self, _: &[u8]) -> Result<BlockId> {
         Ok(BlockId(format!(
@@ -64,34 +71,63 @@ async fn main() {
     let budget = DiskCacheBudget::new(4, 4).unwrap();
     let budget = match backend.as_str() {
         "portable" => budget,
+        "hybrid" => budget.with_open_files(128).with_hybrid(true),
+        "tiered" => budget
+            .with_open_files(128)
+            .with_hybrid(true)
+            .with_hot_bytes(8 << 20),
+        "held" => budget.with_open_files(128),
+        "held-ring" => budget.with_open_files(128).with_io_uring().unwrap(),
+        "packed" => budget.with_open_files(128).with_segment_bytes(8 << 20),
+        "packed-ring" => budget
+            .with_open_files(128)
+            .with_segment_bytes(8 << 20)
+            .with_io_uring()
+            .unwrap(),
         "ring" => budget.with_io_uring().unwrap(),
         "background" => budget.with_background_read_fills(true),
-        _ => panic!("expected portable, background or ring"),
+        _ => panic!(
+            "expected hybrid, tiered, portable, held, packed, background, ring, held-ring or packed-ring"
+        ),
     };
     println!(
-        "backend,workload,bytes,clients,reads,reads_s,p50_ms,p99_ms,backing_gets,puts,evictions,admission_us,dispatch_us,file_us,checksum_us"
+        "backend,workload,bytes,clients,reads,reads_s,p50_ms,p99_ms,backing_gets,puts,evictions,admission_us,dispatch_us,file_us,checksum_us,descriptor_hits,compactions,hot_hits"
     );
+    let clients = std::env::var("CACHE_CLIENTS").map_or(25, |v| v.parse::<usize>().unwrap());
+    let repeat = std::env::var("CACHE_REPEAT").map_or(1, |v| v.parse::<usize>().unwrap());
+    let barrier_rounds = std::env::var_os("CACHE_STREAM").is_none();
+    assert!((1..=64).contains(&clients) && repeat > 0);
     for (case, size, rounds) in [
+        ("wide", 4096, 400),
         ("warm", 4096, 400),
         ("warm", 1048576, 40),
         ("mixed", 4096, 80),
         ("miss", 4096, 80),
         ("cold-advice", 1048576, 4),
     ] {
+        if std::env::args().nth(2).is_some_and(|only| only != case) {
+            continue;
+        }
         if backend == "background" && case != "miss" {
             continue;
         }
         if case == "cold-advice" && !cfg!(target_os = "linux") {
             continue;
         }
-        let clients = 25;
+        let rounds = rounds * repeat;
+        if std::env::var("CACHE_SIZE").is_ok_and(|s| s.parse::<usize>().unwrap() != size) {
+            continue;
+        }
+
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing {
             data: vec![0x5a; size],
             gets: AtomicUsize::new(0),
             puts: AtomicUsize::new(0),
         });
-        let capacity = if case == "cold-advice" {
+        let capacity = if case == "wide" {
+            std::env::var("CACHE_KEYS").map_or(1024, |v| v.parse::<usize>().unwrap())
+        } else if case == "cold-advice" {
             clients * rounds
         } else {
             64
@@ -108,6 +144,7 @@ async fn main() {
         .unwrap();
         let key = |i| BlockId(format!("read-{i}"));
         let preload = match case {
+            "wide" => capacity,
             "miss" => 0,
             "cold-advice" => clients * rounds,
             _ => clients,
@@ -128,17 +165,22 @@ async fn main() {
             tasks.spawn(async move {
                 let mut times = Vec::with_capacity(rounds);
                 for round in 0..rounds {
-                    let id = key(match case {
+                    let number = match case {
                         "miss" => round,
+                        "wide" => ((round * clients + client) * 619) % capacity,
                         "cold-advice" => round * clients + client,
                         _ => client,
-                    });
-                    barrier.wait().await;
+                    };
+                    let id = key(number);
+                    if barrier_rounds || round == 0 {
+                        barrier.wait().await;
+                    }
                     let read = async {
                         let now = Instant::now();
                         let bytes = cache.get(&id).await.unwrap();
                         times.push(now.elapsed().as_secs_f64() * 1000.);
-                        assert_eq!(bytes, backing.data);
+                        assert_eq!(&bytes[..8], &(number as u64).to_le_bytes());
+                        assert_eq!(bytes[8..], backing.data[8..]);
                     };
                     if case == "mixed" && client % 5 == 0 {
                         let ((), put) = tokio::join!(read, cache.put(&backing.data));
@@ -172,8 +214,11 @@ async fn main() {
         let gets = backing.gets.load(Ordering::Relaxed) - preload;
         assert_eq!(count, clients * rounds);
         assert!(!after.disabled && after.io_failures == 0 && after.corruptions == 0);
-        if matches!(case, "warm" | "cold-advice") {
+        if matches!(case, "wide" | "warm" | "cold-advice") {
             assert_eq!(gets, 0)
+        }
+        if backend.starts_with("packed") && case == "mixed" && clients == 25 && barrier_rounds {
+            assert!(after.compactions > 0);
         }
         let puts = backing.puts.load(Ordering::Relaxed);
         let evictions = after.evictions - before.evictions;
@@ -185,9 +230,15 @@ async fn main() {
         ];
         let [a, d, f, h] = timings.map(|n| n as f64 / count as f64 / 1000.);
         println!(
-            "{backend},{case},{size},{clients},{count},{rate:.1},{:.4},{:.4},{gets},{puts},{evictions},{a:.2},{d:.2},{f:.2},{h:.2}",
+            "{backend},{case},{size},{clients},{count},{rate:.1},{:.4},{:.4},{gets},{puts},{evictions},{a:.2},{d:.2},{f:.2},{h:.2},{},{},{}",
             times[count / 2],
-            times[(count * 99).div_ceil(100) - 1]
+            times[(count * 99).div_ceil(100) - 1],
+            after.descriptor_hits - before.descriptor_hits,
+            after.compactions - before.compactions,
+            after.hot_hits - before.hot_hits
         );
+        if backend.starts_with("packed") {
+            cache.clear().await.unwrap();
+        }
     }
 }

@@ -9,11 +9,20 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
+mod dispatch;
+mod hybrid;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 mod ring;
+mod storage;
+use storage::{Descriptors, Entry, Location, Segments, Writer};
 
 #[derive(Clone, Default)]
 struct Reader {
+    reads: Arc<dispatch::Reads>,
+    descriptors: Option<Arc<Descriptors>>,
+    segment_bytes: u64,
+    hybrid: bool,
+    hot: Option<Arc<tokio::sync::Semaphore>>,
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     ring: Option<ring::Ring>,
 }
@@ -46,6 +55,9 @@ pub struct DiskCacheStats {
     /// Metadata, open and read (including ring handoff when enabled).
     pub read_file_nanoseconds: u64,
     pub read_checksum_nanoseconds: u64,
+    pub hot_hits: u64,
+    pub descriptor_hits: u64,
+    pub compactions: u64,
     pub coalesced_reads: u64,
     pub skipped_read_fills: u64,
     /// Time inside the cache probe, including file I/O, checksums and LRU updates.
@@ -84,6 +96,10 @@ pub struct DiskCacheBudget {
     background_read_fills: bool,
 }
 impl DiskCacheBudget {
+    /// SQLite pager target for each drive opened in hybrid mode. This does
+    /// not include the optional hot tier or SQLite bookkeeping.
+    pub const HYBRID_PAGER_BYTES: u64 = 12 << 20;
+
     /// Allow a verified backing read to return after bounded fill admission.
     /// Clear and delete still wait for admitted fills before invalidating entries.
     pub fn with_background_read_fills(mut self, enabled: bool) -> Self {
@@ -103,6 +119,31 @@ impl DiskCacheBudget {
         Err(FsError::enotsup(
             "disk io_uring requires Linux and the io-uring feature",
         ))
+    }
+    /// Share at most this many retained read descriptors across all drives.
+    /// Passing zero disables retention. In-flight operations own separate leases.
+    pub fn with_open_files(mut self, limit: usize) -> Self {
+        self.reader.descriptors = (limit != 0).then(|| Arc::new(Descriptors::new(limit)));
+        self
+    }
+    /// Target segment size. Zero keeps the original one-file-per-block layout.
+    pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
+        self.reader.segment_bytes = bytes;
+        self
+    }
+    /// Store small records and segment locators in one WAL database per drive.
+    pub fn with_hybrid(mut self, enabled: bool) -> Self {
+        self.reader.hybrid = enabled;
+        self
+    }
+    /// Optional shared byte budget for verified inline records.
+    pub fn with_hot_bytes(mut self, bytes: usize) -> Self {
+        self.reader.hot = (bytes != 0).then(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                bytes.min(tokio::sync::Semaphore::MAX_PERMITS),
+            ))
+        });
+        self
     }
     pub fn new(workers: usize, fill_copies: usize) -> Result<Self> {
         if workers == 0
@@ -137,7 +178,12 @@ impl Default for DiskCacheBudget {
 // maintenance updates index membership, under the disk writer lock.
 #[derive(Default)]
 struct ReadIndex {
-    entries: arc_swap::ArcSwap<im::OrdMap<String, Arc<AtomicU64>>>,
+    entries: arc_swap::ArcSwap<im::OrdMap<String, Arc<Entry>>>,
+    segments: Option<Segments>,
+    db: Option<Arc<hybrid::Database>>,
+    hot_hits: AtomicU64,
+    reused: AtomicU64,
+    compactions: AtomicU64,
     sequence: AtomicU64,
     disabled: AtomicBool,
     hits: AtomicU64,
@@ -158,10 +204,19 @@ impl ReadIndex {
             .expect("disk cache sequence exhausted")
             + 1
     }
-    fn update(&self, key: &str, sequence: Option<u64>) {
+    fn update(&self, key: &str, sequence: Option<(u64, u64, Option<Arc<Location>>)>) {
         let mut entries = (**self.entries.load()).clone();
-        if let Some(sequence) = sequence {
-            entries.insert(key.to_owned(), Arc::new(AtomicU64::new(sequence)));
+        if let Some((sequence, size, location)) = sequence {
+            entries.insert(
+                key.to_owned(),
+                Arc::new(Entry {
+                    hot: Default::default(),
+                    touched: AtomicU64::new(sequence),
+                    size,
+                    slot: Default::default(),
+                    location: arc_swap::ArcSwapOption::from(location),
+                }),
+            );
         } else {
             entries.remove(key);
         }
@@ -192,6 +247,12 @@ fn error(message: impl ToString) -> FsError {
 }
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+fn valid_key(name: &str) -> bool {
+    name.len() == 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn regular_options() -> OpenOptions {
     let mut options = OpenOptions::new();
@@ -353,8 +414,14 @@ impl Shared {
             return Ok(());
         }
         let root = disk.root.clone();
+        let db = disk.index.db.clone();
         drop(disk);
-        if unlink(&root, &evicted).is_err() {
+        if match db {
+            Some(db) => db.remove(&evicted, false),
+            None => unlink(&root, &evicted),
+        }
+        .is_err()
+        {
             self.turn()?.disable();
         }
         Ok(())
@@ -445,7 +512,7 @@ impl Reader {
             if size > 4096
                 && let Some(ring) = &self.ring
             {
-                return ring.read(file, size);
+                return ring.read(file, size, 0, true);
             }
             let mut file = file;
             let mut header = [0; HEADER];
@@ -486,6 +553,15 @@ impl Reader {
         index
             .file_ns
             .fetch_add(elapsed_ns(started), Ordering::Relaxed);
+        Self::verify(key, index, header, bytes)
+    }
+    fn verify(
+        key: &str,
+        index: &ReadIndex,
+        header: [u8; HEADER],
+        bytes: Vec<u8>,
+    ) -> std::io::Result<Vec<u8>> {
+        let size = bytes.len();
         let checksum = std::time::Instant::now();
         let valid = &header[..8] == MAGIC
             && header[8..40] == Sha256::digest(key.as_bytes())[..]
@@ -495,13 +571,24 @@ impl Reader {
             .checksum_ns
             .fetch_add(elapsed_ns(checksum), Ordering::Relaxed);
         if !valid {
-            return Err(invalid());
+            return Err(std::io::ErrorKind::InvalidData.into());
         }
         Ok(bytes)
     }
 }
 impl Disk {
+    #[cfg(test)]
     fn open(root: &Path, scope: &str, max_bytes: u64, max_entries: usize) -> Result<Self> {
+        Self::open_layout(root, scope, max_bytes, max_entries, 0, false)
+    }
+    fn open_layout(
+        root: &Path,
+        scope: &str,
+        max_bytes: u64,
+        max_entries: usize,
+        segment_bytes: u64,
+        hybrid: bool,
+    ) -> Result<Self> {
         if !cfg!(unix) {
             return Err(FsError::enotsup("disk cache directory synchronization"));
         }
@@ -536,6 +623,18 @@ impl Disk {
         }
         lock.try_lock()
             .map_err(|_| error("disk cache directory is already owned or cannot be locked"))?;
+        if !hybrid && root.join(hybrid::NAME).try_exists().map_err(error)? {
+            return Err(error("hybrid cache needs hybrid mode or a fresh scope"));
+        }
+        let segment_bytes = if hybrid && segment_bytes == 0 {
+            8 << 20
+        } else {
+            segment_bytes
+        };
+        let writer = (segment_bytes != 0)
+            .then(|| Writer::recover(&root, segment_bytes, max_bytes))
+            .transpose()
+            .map_err(error)?;
         let mut disk = Self {
             root,
             _lock: lock,
@@ -558,19 +657,41 @@ impl Disk {
             if name == "lock" {
                 continue;
             }
+            if hybrid
+                && matches!(
+                    name.as_str(),
+                    "blocks.sqlite"
+                        | "blocks.sqlite-wal"
+                        | "blocks.sqlite-shm"
+                        | "blocks.sqlite-journal"
+                )
+                && fs::symlink_metadata(item.path()).map_err(error)?.is_file()
+            {
+                continue;
+            }
+            if storage::segment_id(&name).is_some() {
+                if writer.is_none() {
+                    fs::remove_file(item.path()).map_err(error)?;
+                }
+                continue;
+            }
             if name.starts_with(".cache-tmp-") {
                 fs::remove_file(item.path()).map_err(error)?;
                 continue;
             }
-            if name.len() != 64
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if hybrid || !valid_key(&name) {
                 return Err(error("unexpected file in private cache directory"));
             }
             let metadata = fs::symlink_metadata(item.path()).map_err(error)?;
-            let size = metadata.len();
+            let loc = if metadata.is_file()
+                && metadata.len() == 32
+                && let Some(writer) = &writer
+            {
+                writer.lookup(&item.path()).map_err(error)?
+            } else {
+                None
+            };
+            let size = loc.as_ref().map_or(metadata.len(), |loc| loc.len);
             if !metadata.is_file()
                 || size < HEADER as u64
                 || size > (HEADER + MAX_PAYLOAD) as u64
@@ -582,14 +703,30 @@ impl Disk {
             let fits = disk.make_room(size);
             unlink(&disk.root, &std::mem::take(&mut disk.evicted)).map_err(error)?;
             if fits {
-                disk.record(name, size);
+                disk.record(name, size, loc);
             }
+        }
+        if let Some(mut writer) = writer {
+            if hybrid {
+                let db = hybrid::Database::open(&mut disk, &writer).map_err(error)?;
+                Arc::get_mut(&mut disk.index).unwrap().db = Some(db.clone());
+                writer.db = Some(db);
+            }
+            if writer.needs_gc() {
+                writer
+                    .compact(&disk.root, &disk.index, false)
+                    .map_err(error)?;
+            }
+            Arc::get_mut(&mut disk.index).unwrap().segments = Some(Segments {
+                writer: mount_rs_core::park_cell::ParkCell::new(writer),
+                pending: AtomicBool::new(false),
+            });
         }
         Ok(disk)
     }
-    fn record(&mut self, key: String, size: u64) {
+    fn record(&mut self, key: String, size: u64, loc: Option<Arc<Location>>) {
         let generation = self.index.tick();
-        self.index.update(&key, Some(generation));
+        self.index.update(&key, Some((generation, size, loc)));
         self.entries.insert(key.clone(), (size, generation));
         self.recency.insert(generation, key);
         self.stats.resident_bytes += size;
@@ -637,7 +774,7 @@ impl Disk {
         self.index.disabled.store(true, Ordering::Release);
         self.stats.disabled = true;
     }
-    fn read_failed(&mut self, key: &str, entry: &Arc<AtomicU64>, error: std::io::Error) {
+    fn read_failed(&mut self, key: &str, entry: &Arc<Entry>, error: std::io::Error) {
         // The worker can outlive eviction or replacement of the opened entry.
         if !self
             .index
@@ -696,21 +833,37 @@ impl Disk {
     /// Second half of a fill: index the file `write_entry` put in place, or
     /// give the reserved space back.
     fn commit(&mut self, key: String, size: u64, written: std::io::Result<()>) {
+        self.commit_location(key, size, written.map(|_| None))
+    }
+    fn commit_location(
+        &mut self,
+        key: String,
+        size: u64,
+        written: std::io::Result<Option<Arc<Location>>>,
+    ) {
         self.reserved_bytes -= size;
         self.reserved_entries -= 1;
         if self.stats.disabled {
             return;
         }
         match written {
-            Ok(()) => {
+            Ok(loc) => {
                 // Another fill of the same block may have committed
                 // meanwhile; its file is the one just replaced.
                 self.forget(&key);
-                self.record(key, size);
+                self.record(key, size, loc);
             }
             Err(_) => self.disable(),
         }
     }
+}
+fn encode_header(key: &str, bytes: &[u8]) -> [u8; HEADER] {
+    let mut header = [0; HEADER];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..40].copy_from_slice(&Sha256::digest(key.as_bytes()));
+    header[40..48].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+    header[48..].copy_from_slice(&Sha256::digest(bytes));
+    header
 }
 /// Writes one cache entry and renames it into place under `key`. Needs no
 /// lock. The temporary name is unique, the rename is atomic, and nothing
@@ -723,11 +876,7 @@ fn write_entry(root: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
     let mut temp = tempfile::Builder::new()
         .prefix(".cache-tmp-")
         .tempfile_in(root)?;
-    let mut header = [0; HEADER];
-    header[..8].copy_from_slice(MAGIC);
-    header[8..40].copy_from_slice(&Sha256::digest(key.as_bytes()));
-    header[40..48].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-    header[48..].copy_from_slice(&Sha256::digest(bytes));
+    let header = encode_header(key, bytes);
     temp.write_all(&header)?;
     temp.write_all(bytes)?;
     temp.persist(root.join(key)).map_err(|e| e.error)?;
@@ -738,13 +887,20 @@ fn write_entry(root: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
 /// `finish` runs in the last critical section this takes.
 fn fill(
     disk: &Shared,
+    index: &ReadIndex,
     root: &Path,
     key: String,
     bytes: Option<&[u8]>,
     finish: impl FnOnce(&mut Disk) + Send + 'static,
 ) -> Result<()> {
+    let inline = index
+        .db
+        .as_ref()
+        .filter(|_| bytes.is_some_and(|b| b.len() <= hybrid::INLINE));
+    let mut writer = index.segments.as_ref().map(|s| s.writer.lock_recovered());
     let mut finish = Some(finish);
     let size = bytes.map(|bytes| (HEADER + bytes.len()) as u64);
+    let mut victims = Vec::new();
     let reserved = with_disk(disk, |disk| {
         let reserved = match size {
             Some(size) => disk.reserve(&key, size),
@@ -753,6 +909,9 @@ fn fill(
                 false
             }
         };
+        if reserved && inline.is_some() {
+            victims = std::mem::take(&mut disk.evicted);
+        }
         if !reserved && let Some(finish) = finish.take() {
             finish(disk);
         }
@@ -761,6 +920,25 @@ fn fill(
     let (Some(bytes), Some(size), Some(finish), true) = (bytes, size, finish, reserved) else {
         return Ok(());
     };
+    if let Some(db) = inline {
+        let mut data = Vec::with_capacity(size as usize);
+        data.extend_from_slice(&encode_header(&key, bytes));
+        data.extend_from_slice(bytes);
+        let wait = db.enqueue(&key, data, victims);
+        drop(writer);
+        let written = wait();
+        return with_disk(disk, |disk| {
+            disk.commit(key, size, written);
+            finish(disk);
+        });
+    }
+    if let Some(writer) = writer.as_mut() {
+        let result = writer.append(root, &key, &encode_header(&key, bytes), bytes);
+        return with_disk(disk, |disk| {
+            disk.commit_location(key, size, result.map(Some));
+            finish(disk);
+        });
+    }
     let written = write_entry(root, &key, bytes);
     // Never waits for the index: see `Shared`.
     disk.post(Box::new(move |disk| {
@@ -877,9 +1055,11 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
             .acquire_owned()
             .await
             .map_err(error)?;
+        let hybrid = budget.reader.hybrid;
+        let segment_bytes = budget.reader.segment_bytes;
         let disk = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Disk::open(&root, &scope, max_bytes, max_entries)
+            Disk::open_layout(&root, &scope, max_bytes, max_entries, segment_bytes, hybrid)
         })
         .await
         .map_err(error)??;
@@ -927,9 +1107,11 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
     async fn invalidate<G: Send + 'static>(
         &self,
         guard: G,
+        clear: bool,
         select: impl FnOnce(&Disk) -> Vec<String> + Send + 'static,
     ) -> Result<(G, Result<()>)> {
         let permit = self.workers.clone().acquire_owned().await.map_err(error)?;
+        let index = self.index.clone();
         let (disk, root) = (self.disk.clone(), self.root.clone());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -940,7 +1122,19 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 }
                 keys
             })?;
-            let synced = unlink(&root, &keys).and_then(|()| File::open(&*root)?.sync_all());
+            let synced = match &index.db {
+                Some(db) => db.invalidate(&keys, clear),
+                None => unlink(&root, &keys),
+            }
+            .and_then(|()| {
+                if clear && let Some(segments) = &index.segments {
+                    segments
+                        .writer
+                        .lock_recovered()
+                        .compact(&root, &index, true)?;
+                }
+                File::open(&*root)?.sync_all()
+            });
             if synced.is_err() {
                 with_disk(&disk, Disk::disable)?;
             }
@@ -960,72 +1154,143 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
         let queued = std::time::Instant::now();
         // A concurrent fill can turn this into a redundant authoritative read.
         // The caller retains the invalidation guard through the read and refill.
-        if !self.index.entries.load().contains_key(&key) {
+        let initial = self.index.entries.load().get(&key).cloned();
+        let Some(initial) = initial else {
             self.index.misses.fetch_add(1, Ordering::Relaxed);
             self.index.service_ns.fetch_add(
                 u64::try_from(queued.elapsed().as_nanos()).unwrap_or(u64::MAX),
                 Ordering::Relaxed,
             );
             return Ok((guard, None));
-        }
-        let permit = self.workers.clone().acquire_owned().await.map_err(error)?;
-        let disk = self.disk.clone();
-        let admitted = std::time::Instant::now();
-        let index = self.index.clone();
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let started = std::time::Instant::now();
-            index.admission_ns.fetch_add(
-                admitted.duration_since(queued).as_nanos() as u64,
-                Ordering::Relaxed,
-            );
-            index.dispatch_ns.fetch_add(
-                started.duration_since(admitted).as_nanos() as u64,
-                Ordering::Relaxed,
-            );
-            let entry = index.entries.load().get(&key).cloned();
-            let mut hit = None;
-            if let Some(entry) = entry
-                && !index.disabled.load(Ordering::Acquire)
-            {
-                let path = root.join(&key);
-                let result = (|| {
-                    if !fs::symlink_metadata(&path)?.is_file() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "cache entry is not regular",
-                        ));
-                    }
-                    read(regular_options().open(path)?, &key, &index, started)
-                })();
-                match result {
-                    Ok(bytes) if !index.disabled.load(Ordering::Acquire) => {
-                        entry.fetch_max(index.tick(), Ordering::Relaxed);
-                        hit = Some(bytes);
-                    }
-                    Err(error) => {
-                        with_disk(&disk, |disk| disk.read_failed(&key, &entry, error))?;
-                    }
-                    Ok(_) => {}
-                }
+        };
+        if let Some(db) = &self.index.db
+            && initial.location.load().is_none()
+            && !self.index.disabled.load(Ordering::Acquire)
+        {
+            let entry = initial;
+            let index = &self.index;
+            if let Some(hot) = entry.hot.get() {
+                entry.fetch_max(index.tick(), Ordering::Relaxed);
+                index.hot_hits.fetch_add(1, Ordering::Relaxed);
+                index.hits.fetch_add(1, Ordering::Relaxed);
+                let bytes = hot.bytes.clone();
+                index
+                    .service_ns
+                    .fetch_add(elapsed_ns(queued), Ordering::Relaxed);
+                return Ok((guard, Some(bytes)));
             }
-            let nanos = |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+            let permit = db.admit(self.workers.clone()).await?;
             index
-                .queue_ns
-                .fetch_add(nanos(started.duration_since(queued)), Ordering::Relaxed);
+                .admission_ns
+                .fetch_add(elapsed_ns(queued), Ordering::Relaxed);
+            let started = std::time::Instant::now();
+            let data = db.get(key.clone(), permit).await;
+            index
+                .file_ns
+                .fetch_add(elapsed_ns(started), Ordering::Relaxed);
+            let result = data.and_then(|(header, data)| {
+                if (data.len() + HEADER) as u64 != entry.size {
+                    return Err(std::io::ErrorKind::InvalidData.into());
+                }
+                Reader::verify(&key, index, header, data)
+            });
+            index.queue_ns.fetch_add(
+                started.duration_since(queued).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
             index
                 .service_ns
-                .fetch_add(nanos(started.elapsed()), Ordering::Relaxed);
-            if hit.is_some() {
-                index.hits.fetch_add(1, Ordering::Relaxed);
-            } else {
-                index.misses.fetch_add(1, Ordering::Relaxed);
+                .fetch_add(elapsed_ns(started), Ordering::Relaxed);
+            match result {
+                Ok(bytes) if !index.disabled.load(Ordering::Acquire) => {
+                    if let Some(hot) = &self.reader.hot
+                        && let Ok(permit) = hot.clone().try_acquire_many_owned(entry.size as u32)
+                    {
+                        let _ = entry.hot.set(hybrid::Hot {
+                            bytes: bytes.clone(),
+                            _permit: permit,
+                        });
+                    }
+                    entry.fetch_max(index.tick(), Ordering::Relaxed);
+                    index.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok((guard, Some(bytes)));
+                }
+                Err(e) => {
+                    let (guard, ()) = self
+                        .disk(guard, move |disk| disk.read_failed(&key, &entry, e))
+                        .await?;
+                    index.misses.fetch_add(1, Ordering::Relaxed);
+                    return Ok((guard, None));
+                }
+                _ => {
+                    index.misses.fetch_add(1, Ordering::Relaxed);
+                    return Ok((guard, None));
+                }
             }
-            Ok((guard, hit))
-        })
-        .await
-        .map_err(error)?
+        }
+        let small = initial.size <= (HEADER + hybrid::INLINE) as u64;
+        let disk = self.disk.clone();
+        let reader = self.reader.clone();
+        let index = self.index.clone();
+        let root = self.root.clone();
+        self.reader
+            .reads
+            .run(self.workers.clone(), small, move |admitted| {
+                let started = std::time::Instant::now();
+                index.admission_ns.fetch_add(
+                    admitted.duration_since(queued).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+                index.dispatch_ns.fetch_add(
+                    started.duration_since(admitted).as_nanos() as u64,
+                    Ordering::Relaxed,
+                );
+                let entry = index.entries.load().get(&key).cloned();
+                let mut hit = None;
+                if let Some(entry) = entry
+                    && !index.disabled.load(Ordering::Acquire)
+                {
+                    let path = root.join(&key);
+                    let result = (|| {
+                        #[cfg(unix)]
+                        if reader.descriptors.is_some() || entry.location.load().is_some() {
+                            return reader.positioned(&path, &entry, &key, &index, started);
+                        }
+                        if !fs::symlink_metadata(&path)?.is_file() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "cache entry is not regular",
+                            ));
+                        }
+                        read(regular_options().open(path)?, &key, &index, started)
+                    })();
+                    match result {
+                        Ok(bytes) if !index.disabled.load(Ordering::Acquire) => {
+                            entry.fetch_max(index.tick(), Ordering::Relaxed);
+                            hit = Some(bytes);
+                        }
+                        Err(error) => {
+                            with_disk(&disk, |disk| disk.read_failed(&key, &entry, error))?;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                let nanos =
+                    |d: std::time::Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                index
+                    .queue_ns
+                    .fetch_add(nanos(started.duration_since(queued)), Ordering::Relaxed);
+                index
+                    .service_ns
+                    .fetch_add(nanos(started.elapsed()), Ordering::Relaxed);
+                if hit.is_some() {
+                    index.hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    index.misses.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok((guard, hit))
+            })
+            .await
     }
     async fn cache_bytes<G: Send + 'static>(
         &self,
@@ -1087,21 +1352,39 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
         };
         let workers = self.workers.clone();
         let (disk, root) = (self.disk.clone(), self.root.clone());
+        let index = self.index.clone();
         let fill_workers = self.fill_workers.clone();
         let work = async move {
             let lane = fill_workers.acquire_owned().await.map_err(error)?;
             let worker = workers.acquire_owned().await.map_err(error)?;
             tokio::task::spawn_blocking(move || {
                 // Held until the worker is done with the cache files.
-                let _held = (guard, permit, worker, lane);
+                let held = (guard, permit, worker, lane);
                 let started = *started.get_or_init(std::time::Instant::now);
                 fill(
                     &disk,
+                    &index,
                     &root,
                     key,
                     bytes.as_deref().map(Vec::as_slice),
                     move |disk| finish(disk, started),
-                )
+                )?;
+                if let Some(segments) = &index.segments
+                    && segments.writer.lock_recovered().needs_gc()
+                    && !segments.pending.swap(true, Ordering::AcqRel)
+                {
+                    // Transfer the original admission and invalidation leases.
+                    tokio::task::spawn_blocking(move || {
+                        let _held = held;
+                        let segments = index.segments.as_ref().unwrap();
+                        let mut writer = segments.writer.lock_recovered();
+                        if writer.compact(&root, &index, false).is_err() {
+                            let _ = with_disk(&disk, Disk::disable);
+                        }
+                        segments.pending.store(false, Ordering::Release);
+                    });
+                }
+                Ok(())
             })
             .await
             .map_err(error)?
@@ -1125,6 +1408,9 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 stats.read_dispatch_nanoseconds = disk.index.dispatch_ns.load(Ordering::Relaxed);
                 stats.read_file_nanoseconds = disk.index.file_ns.load(Ordering::Relaxed);
                 stats.read_checksum_nanoseconds = disk.index.checksum_ns.load(Ordering::Relaxed);
+                stats.hot_hits = disk.index.hot_hits.load(Ordering::Relaxed);
+                stats.descriptor_hits = disk.index.reused.load(Ordering::Relaxed);
+                stats.compactions = disk.index.compactions.load(Ordering::Relaxed);
                 stats.coalesced_reads = disk.index.coalesced.load(Ordering::Relaxed);
                 stats.skipped_read_fills = disk.index.skipped.load(Ordering::Relaxed);
                 stats.read_service_nanoseconds = disk.index.service_ns.load(Ordering::Relaxed);
@@ -1136,7 +1422,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
     /// Clear only cached copies. A failure disables cache reads/admission.
     pub async fn clear(&self) -> Result<()> {
         let guard = self.io.clone().write_owned().await;
-        self.invalidate(guard, |disk| disk.entries.keys().cloned().collect())
+        self.invalidate(guard, true, |disk| disk.entries.keys().cloned().collect())
             .await?
             .1
     }
@@ -1229,7 +1515,7 @@ impl<B: BlockStore + ?Sized + 'static> BlockStore for DiskCachedBlockStore<B> {
         let guard = self.io.clone().write_owned().await;
         let key = digest(id.0.as_bytes());
         // The file is removed whether or not the index names it.
-        let (_guard, invalidation) = self.invalidate(guard, move |_| vec![key]).await?;
+        let (_guard, invalidation) = self.invalidate(guard, false, move |_| vec![key]).await?;
         // A restart must not resurrect a cached copy of an authoritative delete.
         // If durable invalidation fails, do not start the backing deletion.
         // The exclusive guard is kept until that deletion has answered, so no
@@ -1297,6 +1583,147 @@ mod tests {
             }
             Ok(())
         }
+    }
+    #[tokio::test]
+    async fn hybrid_recovers_both_layouts_and_never_resurrects_invalidations() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::new(4, 4)
+            .unwrap()
+            .with_hybrid(true)
+            .with_open_files(2)
+            .with_hot_bytes(HEADER + 4096);
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "hybrid",
+                1 << 20,
+                12,
+                budget.clone(),
+            )
+        };
+        let cache = open().await.unwrap();
+        let small = cache.put(&[5; 4096]).await.unwrap();
+        let boundary = cache.put(&[4; hybrid::INLINE]).await.unwrap();
+        let large = cache.put(&[7; hybrid::INLINE + 1]).await.unwrap();
+        let path = cache.root.clone();
+        for id in [&small, &boundary, &large] {
+            assert!(!path.join(digest(id.0.as_bytes())).exists());
+        }
+        drop(cache);
+        assert!(
+            DiskCachedBlockStore::open(backing.clone(), root.path(), "hybrid", 1 << 20, 12)
+                .await
+                .is_err()
+        );
+        let cache = open().await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(cache.get(&small).await.unwrap(), [5; 4096]);
+            assert_eq!(cache.get(&boundary).await.unwrap(), [4; hybrid::INLINE]);
+            assert_eq!(cache.get(&large).await.unwrap(), [7; hybrid::INLINE + 1]);
+        }
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 1);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        cache.delete(&small).await.unwrap();
+        cache.delete(&large).await.unwrap();
+        drop(cache);
+        let cache = open().await.unwrap();
+        assert!(cache.get(&small).await.is_err());
+        assert!(cache.get(&large).await.is_err());
+        assert_eq!(cache.stats().await.unwrap().resident_entries, 1);
+        cache.clear().await.unwrap();
+        drop(cache);
+        assert_eq!(
+            open()
+                .await
+                .unwrap()
+                .stats()
+                .await
+                .unwrap()
+                .resident_entries,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_corrupt_row_refills_and_eviction_survives_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::new(2, 2).unwrap().with_hybrid(true);
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "sql",
+                500,
+                1,
+                budget.clone(),
+            )
+        };
+        let cache = open().await.unwrap();
+        let id = cache.put(b"hello").await.unwrap();
+        let key = digest(id.0.as_bytes());
+        let db = cache.index.db.clone().unwrap();
+        tokio::task::spawn_blocking(move || db.put(&key, vec![0; HEADER + 5]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cache.get(&id).await.unwrap(), b"hello");
+        assert_eq!(cache.stats().await.unwrap().corruptions, 1);
+        let other = cache.put(b"replacement").await.unwrap();
+        drop(cache);
+        let cache = open().await.unwrap();
+        assert_eq!(cache.get(&other).await.unwrap(), b"replacement");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+        assert_eq!(cache.get(&id).await.unwrap(), b"hello");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hybrid_concurrent_fills_and_segment_compaction_recover() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::new(4, 4)
+            .unwrap()
+            .with_hybrid(true)
+            .with_segment_bytes(42000);
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "churn",
+                85000,
+                5,
+                budget.clone(),
+            )
+        };
+        let cache = open().await.unwrap();
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..40u8 {
+            let cache = cache.clone();
+            tasks.spawn(async move {
+                let data = vec![i; if i % 3 == 0 { 128 } else { 20000 }];
+                cache.put(&data).await.unwrap();
+            });
+        }
+        while let Some(r) = tasks.join_next().await {
+            r.unwrap();
+        }
+        drop(cache.io.clone().write_owned().await);
+        let stats = cache.stats().await.unwrap();
+        assert!(!stats.disabled && stats.compactions > 0);
+        let keys = cache.index.entries.load_full();
+        drop(cache);
+        let cache = open().await.unwrap();
+        assert_eq!(cache.stats().await.unwrap().resident_entries, keys.len());
+        let data = backing.data.lock().unwrap().clone();
+        for (id, bytes) in data {
+            if keys.contains_key(&digest(id.as_bytes())) {
+                assert_eq!(cache.get(&BlockId(id)).await.unwrap(), bytes);
+            }
+        }
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
     }
     #[tokio::test]
     async fn abandoned_index_bypasses_the_cache_but_still_refuses_delete() {
@@ -1433,6 +1860,165 @@ mod tests {
             (2, 2, 0)
         );
         assert_eq!(backing.gets.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    #[tokio::test]
+    #[ignore = "requires a Linux runner permitting io_uring_setup"]
+    async fn ring_verifies_packed_offsets_and_neighbors() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::default()
+            .with_open_files(1)
+            .with_segment_bytes(1 << 20)
+            .with_io_uring()
+            .unwrap();
+        let cache = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "offsets",
+            1 << 20,
+            8,
+            budget,
+        )
+        .await
+        .unwrap();
+        let a = cache.put(&[1; 8192]).await.unwrap();
+        let b = cache.put(&[2; 8192]).await.unwrap();
+        let (x, y) = tokio::join!(cache.get(&a), cache.get(&b));
+        assert_eq!(x.unwrap(), [1; 8192]);
+        assert_eq!(y.unwrap(), [2; 8192]);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn descriptor_lru_is_shared_and_never_reuses_a_deleted_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::default().with_open_files(2);
+        let one = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "one",
+            4096,
+            16,
+            budget.clone(),
+        )
+        .await
+        .unwrap();
+        let two = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "two",
+            4096,
+            16,
+            budget,
+        )
+        .await
+        .unwrap();
+        let a = one.put(b"a").await.unwrap();
+        let b = one.put(b"b").await.unwrap();
+        let c = two.put(b"c").await.unwrap();
+        for id in [&a, &b, &a] {
+            one.get(id).await.unwrap();
+        }
+        two.get(&c).await.unwrap();
+        one.get(&a).await.unwrap();
+        one.get(&b).await.unwrap();
+        assert_eq!(one.stats().await.unwrap().descriptor_hits, 2);
+        one.delete(&a).await.unwrap();
+        assert!(one.get(&a).await.is_err());
+        let again = one.put(b"a").await.unwrap();
+        assert_eq!(one.get(&again).await.unwrap(), b"a");
+        assert_eq!(one.stats().await.unwrap().descriptor_hits, 2);
+    }
+
+    #[tokio::test]
+    async fn packed_compaction_restart_corruption_and_durable_invalidation() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::new(3, 2)
+            .unwrap()
+            .with_open_files(2)
+            .with_segment_bytes(4 * 81);
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "packed",
+                4 * 81,
+                4,
+                budget.clone(),
+            )
+        };
+        let cache = open().await.unwrap();
+        let hot = cache.put(b"h").await.unwrap();
+        for i in 0..20u8 {
+            cache.put(&[i]).await.unwrap();
+            assert_eq!(cache.get(&hot).await.unwrap(), b"h");
+        }
+        // Wait for the maintenance lease without assuming when a task ran.
+        drop(cache.io.clone().write_owned().await);
+        let stats = cache.stats().await.unwrap();
+        assert!(stats.compactions > 0 && stats.resident_entries <= 4 && !stats.disabled);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        drop(cache);
+        let cache = open().await.unwrap();
+        assert_eq!(cache.get(&hot).await.unwrap(), b"h");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        let loc = cache.index.entries.load()[&digest(hot.0.as_bytes())]
+            .location
+            .load_full()
+            .unwrap();
+        use std::os::unix::fs::FileExt;
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&loc.segment.path)
+            .unwrap();
+        file.write_all_at(b"X", loc.offset + HEADER as u64).unwrap();
+        assert_eq!(cache.get(&hot).await.unwrap(), b"h");
+        assert_eq!(cache.stats().await.unwrap().corruptions, 1);
+        cache.delete(&hot).await.unwrap();
+        drop(cache);
+        let cache = open().await.unwrap();
+        assert!(cache.get(&hot).await.is_err());
+        cache.clear().await.unwrap();
+        assert_eq!(fs::read_dir(&*cache.root).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn truncated_segment_drops_only_incomplete_records() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::default().with_segment_bytes(4096);
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "partial",
+                4096,
+                8,
+                budget.clone(),
+            )
+        };
+        let cache = open().await.unwrap();
+        let a = cache.put(b"a").await.unwrap();
+        let b = cache.put(b"b").await.unwrap();
+        let loc = cache.index.entries.load()[&digest(b.0.as_bytes())]
+            .location
+            .load_full()
+            .unwrap();
+        drop(cache);
+        OpenOptions::new()
+            .write(true)
+            .open(&loc.segment.path)
+            .unwrap()
+            .set_len(loc.offset + 1)
+            .unwrap();
+        let cache = open().await.unwrap();
+        assert_eq!(cache.get(&a).await.unwrap(), b"a");
+        assert_eq!(cache.get(&b).await.unwrap(), b"b");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -1891,6 +2477,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_read_fill_clear_and_delete_preserve_bytes_and_bounds() {
+        exercise_churn(DiskCacheBudget::default()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_packed_reads_survive_compaction_and_delete() {
+        exercise_churn(
+            DiskCacheBudget::default()
+                .with_open_files(1)
+                .with_segment_bytes(16384),
+        )
+        .await;
+    }
+
+    async fn exercise_churn(budget: DiskCacheBudget) {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
         let max_bytes = (2 * (HEADER + 4096)) as u64;
@@ -1900,7 +2500,7 @@ mod tests {
             "churn",
             max_bytes,
             2,
-            DiskCacheBudget::new(4, 4).unwrap(),
+            budget.clone(),
         )
         .await
         .unwrap();
@@ -1953,10 +2553,18 @@ mod tests {
         assert!(stats.evictions > 0);
         assert!(stats.read_probes >= 1200);
         assert_eq!(stats.io_failures, 0);
+        drop(cache.io.clone().write_owned().await);
         drop(cache);
-        let reopened = DiskCachedBlockStore::open(backing, root.path(), "churn", max_bytes, 2)
-            .await
-            .unwrap();
+        let reopened = DiskCachedBlockStore::open_with_budget(
+            backing,
+            root.path(),
+            "churn",
+            max_bytes,
+            2,
+            budget,
+        )
+        .await
+        .unwrap();
         for (id, bytes) in fixtures.iter() {
             assert_eq!(reopened.get(id).await.unwrap(), *bytes);
         }

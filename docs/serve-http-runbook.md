@@ -142,8 +142,8 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `tcp_nodelay` | boolean | `true` | | Disables Nagle on accepted connections. |
 | `http2_prior_knowledge` | boolean | `false` | | `true` makes the listener cleartext HTTP/2 only (no HTTP/1.1). Leave `false` at launch; the reference proxy configs below speak HTTP/1.1 upstream. With HTTP/2 a stalled download releases its file handle but its connection is not dropped. |
 | `drives` | array | required | at least one drive; `[]` only with `forwarding` | See below. |
-| `cache_capacity` | object | none | `{"ram_bytes": n, "disk_bytes": n}`, both required, >= 0 | Validation only: startup is refused when the sum of the drives' configured block-cache and disk-cache sizes exceeds these numbers. |
-| `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives. Optional booleans `background_read_fills` (default false) and `io_uring` (default false) control [disk cache scheduling](#disk-cache-scheduling). |
+| `cache_capacity` | object | none | `{"ram_bytes": n, "disk_bytes": n}`, both required, >= 0 | Validation only: startup is refused when the sum of the drives' configured cache reservations exceeds these numbers. RAM includes block caches, one shared hot allowance, and a 12 MiB SQLite page cache target per hybrid disk drive. |
+| `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives. Optional `hybrid`, `hot_bytes`, `open_files`, `segment_bytes`, `background_read_fills` and `io_uring` control [disk cache scheduling](#disk-cache-scheduling). All default to off. |
 | `tidb_metadata_pool_limit` | integer | none | >= 1 | Shares one TiDB connection pool of this size between drives that use the same TiDB connection variable. Only for TiDB metadata. |
 | `require_distinct_tidb_keys` | boolean | `false` | | Require unique TiDB metadata keys and unique TiDB block keys across drives, regardless of connection variable. The two tables can use the same key. |
 | `tidb_block_pool_limit` | integer | none | >= 1 | Shares a separate TiDB block pool of this size per connection variable. Omit to retain private block pools. |
@@ -161,6 +161,47 @@ Without this object each drive keeps its own four workers and four fill slots,
 with synchronous read fills. These settings apply to the host disk cache.
 The distributed blob cache has separate limits.
 
+- For an opt-in hybrid cache on a **fresh, private local scope**, try
+  `{"workers":4,"fill_copies":4,"hybrid":true,"open_files":128,"hot_bytes":8388608}`.
+  One dedicated worker owns an exclusive SQLite WAL connection per drive.
+  Blocks up to 16 KiB are inline. Larger blocks use segments (8 MiB target
+  by default) with their locators in SQLite. Use a fresh scope to switch
+  layouts. Stop the old cache first and retire its scope permanently before
+  deleting backing data. Reusing an inactive cache across deletions can
+  resurrect invalid blocks. Never copy the database without its WAL.
+- Optional `hot_bytes` requires hybrid mode. This shared RAM allowance holds
+  verified small records after their first disk read. It charges payload
+  plus 80 header bytes, excluding index overhead. Entries keep that space
+  until replacement or eviction. Leave it out when a separate RAM cache
+  already covers the working set. `hot_hits` is a subset of `hits`.
+- Hybrid mode batches queued writes. WAL NORMAL synchronization allows
+  recent cache fills to be lost on power failure. Explicit delete and clear
+  checkpoint the WAL before reporting success. Budget extra disk space for
+  SQLite pages, free pages, WAL and segment garbage. SQLite targets a
+  12 MiB page cache per drive in addition to any configured RAM tier. Use a local filesystem
+  with working file locks. A damaged database can prevent opening a scope.
+- `open_files` is a positive shared limit on retained read descriptors.
+  For example, add `"open_files":128` for a small hot set. Positional reads
+  share descriptors without changing a cursor. Check `descriptor_hits` in
+  `mount_cache_stats`. Budget separately for active readers, the scope lock,
+  segment writers, temporary files and Linux ring descriptor duplicates.
+- `segment_bytes` is a positive target size for append-only segment files
+  in each drive. For example, set `"segment_bytes":8388608` with
+  `"open_files":128` to share descriptors across many small blocks.
+  A larger record occupies its own segment. Outside hybrid mode each key still has a 32-byte
+  locator file for restart and durable deletion. Segment data is never
+  recovered by scanning for old block contents. Existing ordinary blocks
+  remain readable. Turning segments off discards packed cache entries on
+  reopen. Before downgrading to an older binary, use a fresh cache scope.
+- Allow disk headroom with segments enabled. The configured byte and entry
+  limits apply to live records and reservations. They exclude locator files,
+  filesystem allocation overhead, garbage and compaction scratch space.
+  After segment data exceeds 1.5 times the drive byte limit, a background
+  worker rewrites sparse segments and removes unused ones. This threshold
+  is a trigger, not a hard physical limit. Compaction serializes with appends,
+  consumes one fill slot and can delay delete or clear. Monitor free space and
+  the `compactions` counter. Leave segments disabled on tightly provisioned drives.
+  See [layout measurements](benchmarks/cache-layout/README.md).
 - With two or more workers, fills can occupy at most `workers - 1` places.
   Foreground reads and invalidations can use all workers. One worker serializes disk work.
 - A background read fill returns the backing result without waiting for the
