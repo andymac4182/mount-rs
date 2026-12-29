@@ -437,6 +437,8 @@ pub(crate) struct FailoverConfig {
 pub(crate) struct DiskCacheBudgetConfig {
     pub workers: usize,
     pub fill_copies: usize,
+    pub background_read_fills: bool,
+    pub io_uring: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -698,7 +700,16 @@ fn parse_driver(
 fn parse_disk_budget(value: &Value) -> Result<DiskCacheBudgetConfig, ConfigError> {
     let path = "config.http.disk_cache_budget";
     let fields = object(value, path)?;
-    reject_unknown(fields, &["workers", "fill_copies"], path)?;
+    reject_unknown(
+        fields,
+        &[
+            "workers",
+            "fill_copies",
+            "background_read_fills",
+            "io_uring",
+        ],
+        path,
+    )?;
     let limit = |name: &str| -> Result<usize, ConfigError> {
         let field = format!("{path}.{name}");
         let value = fields
@@ -713,6 +724,9 @@ fn parse_disk_budget(value: &Value) -> Result<DiskCacheBudgetConfig, ConfigError
     Ok(DiskCacheBudgetConfig {
         workers: limit("workers")?,
         fill_copies: limit("fill_copies")?,
+        background_read_fills: optional_bool(fields, "background_read_fills", path)?
+            .unwrap_or(false),
+        io_uring: optional_bool(fields, "io_uring", path)?.unwrap_or(false),
     })
 }
 
@@ -5218,7 +5232,14 @@ mod tests {
             .disk_cache_budget
             .unwrap();
         assert_eq!((budget.workers, budget.fill_copies), (8, 4));
+        assert!(!budget.background_read_fills && !budget.io_uring);
+        let explicit = parse_disk_budget(&serde_json::json!({
+            "workers":4, "fill_copies":2, "background_read_fills":true, "io_uring":true
+        }))
+        .unwrap();
+        assert!(explicit.background_read_fills && explicit.io_uring);
         for invalid in [
+            serde_json::json!({"workers":8,"fill_copies":4,"io_uring":"yes"}),
             serde_json::json!({"workers":0,"fill_copies":4}),
             serde_json::json!({"workers":513,"fill_copies":4}),
             serde_json::json!({"workers":8}),

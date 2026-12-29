@@ -143,7 +143,7 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `http2_prior_knowledge` | boolean | `false` | | `true` makes the listener cleartext HTTP/2 only (no HTTP/1.1). Leave `false` at launch; the reference proxy configs below speak HTTP/1.1 upstream. With HTTP/2 a stalled download releases its file handle but its connection is not dropped. |
 | `drives` | array | required | at least one drive; `[]` only with `forwarding` | See below. |
 | `cache_capacity` | object | none | `{"ram_bytes": n, "disk_bytes": n}`, both required, >= 0 | Validation only: startup is refused when the sum of the drives' configured block-cache and disk-cache sizes exceeds these numbers. |
-| `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives that configure a disk cache. |
+| `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives. Optional booleans `background_read_fills` (default false) and `io_uring` (default false) control [disk cache scheduling](#disk-cache-scheduling). |
 | `tidb_metadata_pool_limit` | integer | none | >= 1 | Shares one TiDB connection pool of this size between drives that use the same TiDB connection variable. Only for TiDB metadata. |
 | `require_distinct_tidb_keys` | boolean | `false` | | Require unique TiDB metadata keys and unique TiDB block keys across drives, regardless of connection variable. The two tables can use the same key. |
 | `tidb_block_pool_limit` | integer | none | >= 1 | Shares a separate TiDB block pool of this size per connection variable. Omit to retain private block pools. |
@@ -152,6 +152,34 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `remote_sessions` | boolean | `false` | | Serves the session and handle routes. See [Cluster configuration reference](#cluster-configuration-reference). |
 | `sessions` | object | defaults | | Session limits; only with `remote_sessions`. Same reference. |
 | `forwarding` | object | none | | Makes the server part of a cluster. Same reference. |
+
+### Disk cache scheduling
+
+Set `http.disk_cache_budget` to share one admission budget across split-store
+drives. For example, use `{"workers":4,"fill_copies":4,"background_read_fills":true}`.
+Without this object each drive keeps its own four workers and four fill slots,
+with synchronous read fills. These settings apply to the host disk cache.
+The distributed blob cache has separate limits.
+
+- With two or more workers, fills can occupy at most `workers - 1` places.
+  Foreground reads and invalidations can use all workers. One worker serializes disk work.
+- A background read fill returns the backing result without waiting for the
+  cache file. If all fill slots are busy the cache skips the copy. Each admitted
+  payload is at most 16 MiB. Set `background_read_fills` to false to wait for
+  admission and insertion. Puts still wait for their cache attempt. Clear and
+  delete drain admitted work before invalidating files.
+- Concurrent misses for the same block share one backing request per cache.
+  Monitor `coalesced_reads` and `skipped_read_fills` in `mount_cache_stats`.
+  The cumulative `read_admission_nanoseconds`, `read_dispatch_nanoseconds`,
+  `read_file_nanoseconds` and `read_checksum_nanoseconds` separate worker
+  contention, Tokio dispatch, file access and verification. File time includes
+  the ring handoff when enabled.
+- The experimental Linux read backend requires a CLI built with
+  `--features io-uring` and `"io_uring":true` in the budget. Startup fails
+  if the build or system cannot create the requested ring. Leave it off
+  on restricted hosts. One thread per shared budget runs the ring. Opens,
+  checksums, fills and directory sync still use blocking workers.
+  See the [component measurements](disk-cache-performance.md) before enabling it.
 
 ### `http.drives[]` keys
 

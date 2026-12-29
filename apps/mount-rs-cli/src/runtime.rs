@@ -1521,7 +1521,15 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let mut sessions = crate::http_sessions::Sessions::new(http.max_request_bytes, http.sessions)?;
     let disk_budget = http
         .disk_cache_budget
-        .map(|limits| mount_rs_sdk::DiskCacheBudget::new(limits.workers, limits.fill_copies))
+        .map(|limits| {
+            let budget = mount_rs_sdk::DiskCacheBudget::new(limits.workers, limits.fill_copies)?
+                .with_background_read_fills(limits.background_read_fills);
+            if limits.io_uring {
+                budget.with_io_uring()
+            } else {
+                Ok(budget)
+            }
+        })
         .transpose()?;
     let databases: usize = http
         .drives
@@ -1940,6 +1948,11 @@ async fn report_cache_stats(
                     "hits": s.hits, "misses": s.misses, "evictions": s.evictions,
                     "resident_bytes": s.resident_bytes, "resident_entries": s.resident_entries,
                     "io_failures": s.io_failures, "corruptions": s.corruptions, "disabled": s.disabled,
+                    "read_admission_nanoseconds": s.read_admission_nanoseconds,
+                    "read_dispatch_nanoseconds": s.read_dispatch_nanoseconds,
+                    "read_file_nanoseconds": s.read_file_nanoseconds,
+                    "read_checksum_nanoseconds": s.read_checksum_nanoseconds,
+                    "coalesced_reads": s.coalesced_reads, "skipped_read_fills": s.skipped_read_fills,
                 })),
                 Err(error) => Some(serde_json::json!({"error": error.code.as_str()})),
             };

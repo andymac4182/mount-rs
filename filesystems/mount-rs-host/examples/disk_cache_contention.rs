@@ -21,7 +21,8 @@ impl BlockStore for Backing {
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
         assert_eq!(bytes, self.bytes);
         self.puts.fetch_add(1, Ordering::Relaxed);
-        Ok(BlockId("fixture".to_owned()))
+        // Keep the warmed read key resident while replacing a separate key.
+        Ok(BlockId("writer".to_owned()))
     }
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
         assert_eq!(id.0, "fixture");
@@ -67,8 +68,8 @@ async fn main() {
                         backing.clone(),
                         root.path(),
                         "diagnostic",
-                        (size * 2 + 160) as u64,
-                        2,
+                        (size * 5 + 400) as u64,
+                        5,
                         DiskCacheBudget::new(workers, 4).unwrap(),
                     )
                     .await
@@ -99,7 +100,7 @@ async fn main() {
                             let (bytes, elapsed) = if mixed {
                                 let write = async {
                                     let start = Instant::now();
-                                    assert_eq!(cache.put(&payload).await.unwrap(), id);
+                                    assert_eq!(cache.put(&payload).await.unwrap().0, "writer");
                                     start.elapsed().as_secs_f64() * 1000.0
                                 };
                                 let (read, elapsed) = tokio::join!(read, write);

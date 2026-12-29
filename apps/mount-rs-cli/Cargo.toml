@@ -7,6 +7,7 @@ description = "The mount-rs command-line mount and transport probe tool"
 license = "Apache-2.0"
 
 [features]
+io-uring = ["mount-rs-sdk/io-uring"]
 audit-forward-timing = ["mount-rs-cluster/peer-stream-timing"]
 default = []
 observability = [

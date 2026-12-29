@@ -9,6 +9,7 @@ repository = "https://github.com/andymac4182/mount-rs"
 readme = "README.md"
 
 [features]
+io-uring = ["mount-rs-host/io-uring"]
 default = []
 observability = ["dep:mount-rs-observability"]
 foundationdb = ["dep:mount-rs-foundationdb", "mount-rs-foundationdb/foundationdb"]
