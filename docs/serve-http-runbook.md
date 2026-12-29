@@ -177,7 +177,8 @@ The distributed blob cache has separate limits.
 - The experimental Linux read backend requires a CLI built with
   `--features io-uring` and `"io_uring":true` in the budget. Startup fails
   if the build or system cannot create the requested ring. Leave it off
-  on restricted hosts. One thread per shared budget runs the ring. Opens,
+  on restricted hosts. One thread per shared budget runs the ring for payloads above 4 KiB.
+  Smaller reads stay on the opening worker. Opens,
   checksums, fills and directory sync still use blocking workers.
   See the [component measurements](disk-cache-performance.md) before enabling it.
 

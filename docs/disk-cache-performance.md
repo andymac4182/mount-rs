@@ -2,11 +2,38 @@
 
 Keep portable reads as the default. They use a vectored read into the header
 and final payload, then verify both hashes. The optional Linux path sends an
-opened file to one Tokio Uring runtime per shared budget. It uses READV with
+opened file to one Tokio Uring runtime per shared budget for payloads above 4 KiB. It uses READV with
 owned buffers. A blocking worker retains the permit and invalidation guard,
 waits for completion and verifies the result. The extra handoff is expensive
 for small hits. This experiment measures that design, not a ceiling for Linux
 asynchronous I/O. Fills still use temporary files and atomic rename.
+
+## Small reads on the Linux backend
+
+The original ring measurements below predate the small-read bypass. A follow-up
+on the same VM isolated warm 4 KiB hits with 25 clients and four permits.
+Each pass ran 10,000 reads in ring, portable, portable, ring order. Temporary
+timestamps around the channel send, ring task start, READV future and reply
+showed the following mean times in the two instrumented ring passes.
+
+| Stage | First pass (µs) | Last pass (µs) |
+|---|---:|---:|
+| Dispatch to ring task | 51.8 | 35.3 |
+| READV future including scheduling and allocation | 121.9 | 92.5 |
+| Reply to resumed worker | 54.9 | 41.7 |
+
+The two portable passes spent 12.7 and 15.1 µs on the whole file stage.
+A worker holds its permit while waiting for the ring, so the delay also
+increases queueing for other readers. The READV interval includes runtime
+scheduling and cannot be attributed entirely to the device.
+
+The Linux backend now uses the portable read on the current worker for payloads
+up to 4 KiB. In a second pass sequence without instrumentation, file time fell
+to 10.2 and 11.3 µs with the ring configured, versus 11.2 µs in both portable
+passes. Ring-configured throughput was 35,681 and 29,801 reads/s versus
+32,986 and 31,208 portable. No timed read reached backing storage. Host load
+varied between sequences, so compare the two paths within each sequence.
+The threshold covers the measured small size. Intermediate sizes remain untested.
 
 ## Linux component measurements, 2026-12-29
 

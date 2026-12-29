@@ -439,8 +439,12 @@ impl Reader {
         }
         let size = metadata.len() as usize - HEADER;
         let load = || -> std::io::Result<_> {
+            // A warm 4 KiB readv costs less than either thread handoff.
+            // Keep these reads on the worker that already owns the file.
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
-            if let Some(ring) = &self.ring {
+            if size > 4096
+                && let Some(ring) = &self.ring
+            {
                 return ring.read(file, size);
             }
             let mut file = file;
