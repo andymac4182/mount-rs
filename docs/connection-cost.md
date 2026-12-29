@@ -82,3 +82,40 @@ at 128 links with 250 echoes per link and a one-second idle interval.
 Each version won three throughput comparisons. The median paired change
 was −5.8% in throughput and +3.6% in CPU per echo. These are memory
 savings with an unresolved speed tradeoff.
+
+## Throughput follow-up on 29 December 2026
+
+The [six rounds](mount-throughput.csv) cover all orders of three release
+builds. Each process idled for one second after warmup and completed
+32,000 byte-checked 1 KiB echoes over 128 connections. Use Agent Uplink's
+sampler with `--three-way --links 128 --rounds 250 --idle 1` followed by
+the three binaries below. Use a fresh target for the older checkout and
+copy the same test fixture into it before building. The two newer builds
+used the same checkout in sequence, with a rebuild of Quinn for the last.
+
+| Variant | Revision | Median echoes/s | Median CPU µs/echo |
+| --- | --- | ---: | ---: |
+| pre | `b74ff395` with the fixture from `d00e83c8` | 15,147 | 99.29 |
+| old | `d00e83c8` with on-demand stream slots | 6,894 | 109.32 |
+| new | `c5d08bad` with Agent Uplink `e03a7b3d` | 15,053 | 72.24 |
+
+The new build batches stream credit announcements when spare IDs are
+plentiful, shares immutable TLS identity metadata and uses the shared H3
+buffer and header changes. It won five of six throughput comparisons
+against each control and used less CPU in all twelve. Against `old`,
+the median of the six within-round changes was +37.0% throughput and
+−28.4% CPU per echo. Median paired process footprint stayed within
+0.2% of `old` in each phase and fell 18.0% idle and 33.4% active against
+`pre`. The CSV shows whole-process KiB, without a one-link subtraction.
+
+The shared Mac ran other workloads. The original control ranged from
+1,699 to 17,663 echoes/s. Its median rate and the new median were within
+1%, despite the paired wins. A ratio of medians differs from the median
+of ratios. Treat the CPU result as the stronger signal and repeat on a
+dedicated host before forecasting capacity.
+
+The locked HTTP/3 transport, 9P, blob cache, cluster, remote and service
+checks at `c5d08bad` passed 613 tests with 49 ignored. Strict Clippy passed
+for those targets with `mount-rs-cluster/http3`. The standalone Quinn
+suite passed 331 tests including doctests, with one ignored. Formatting
+and `sh scripts/check-lockfiles.sh` passed.
