@@ -4,22 +4,22 @@ This directory is a complete copy of the crates.io `quinn-proto` 0.11.18
 package, which `quinn` 0.11.12 requires. The version is unchanged. The
 upstream license remains `MIT OR Apache-2.0`.
 
-The first source change is in
-`src/connection/streams/state.rs::StreamsState::queue_max_stream_id`: the
-announcement threshold changes from `diff > max_concurrent / 8` to `diff > 0`.
-It carries forward the patch previously applied to 0.11.17 in the
-agentuplink revision `626ba9365b5d3e1faf8265f0b6ff50cc9111b749`; upstream
-0.11.18 still has the old threshold.
+## Batch stream ID announcements while the peer has headroom
 
-When a peer has consumed its previously announced stream IDs, a completed
-stream can therefore advertise one newly available ID immediately. The old
-hysteresis is unsafe for the tunnel's fixed stream ceiling: seven completions
-at a configured limit of 128 leave `diff == 7`, below the old threshold of 16,
-so the next H3 open can remain blocked indefinitely.
+`StreamsState::queue_max_stream_id` in `src/connection/streams/state.rs`
+uses the rule from [Agent Uplink at bae41616](https://github.com/andymac4182/agentuplink/blob/bae41616134883d27f65d36d1927e459fd74876a/vendor/quinn-proto/src/connection/streams/state.rs).
+While more than half the configured limit remains available, queue a
+`MAX_STREAMS` update after more than one eighth of the limit has been
+returned. At or below half, queue every newly available slot. This avoids
+sending a control frame per short-lived request on lightly occupied links.
 
-The tradeoff is more frequent `MAX_STREAMS` control frames when streams are
-short-lived. The patch does not raise a QUIC or application cap, add a
-connection, or change a timeout.
+The original 0.11.18 threshold alone could strand a peer that consumed all
+128 announced IDs and had only one stream finish. The previous mount patch
+queued every completion. The new rule still returns one slot at exhaustion,
+and the packet receive path rechecks pending credit as the peer opens more
+streams. It changes no stream cap or timeout. Run
+`stream_ids_are_announced_when_the_peer_needs_them` and
+`exhausted_peer_gets_one_replacement_id_in_either_direction` when updating.
 
 ## Second change: no `std::sync::Mutex`
 

@@ -126,11 +126,18 @@ impl SanName {
 /// crate creates it only from the peer certificate chain returned by rustls.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TlsIdentity {
-    role: CertificateRole,
     spki_sha256: SpkiSha256,
-    certificate_serial: String,
     certificate_not_before: i64,
     certificate_expires_at: i64,
+    observed: Arc<Observed>,
+}
+
+// One immutable copy per handshake. Requests clone only the handle and
+// the small fields that the public const accessors read directly.
+#[derive(Debug, Eq, PartialEq)]
+struct Observed {
+    role: CertificateRole,
+    certificate_serial: String,
     subject: String,
     subject_alt_names: Vec<SanName>,
 }
@@ -139,7 +146,7 @@ impl TlsIdentity {
     /// Return the role parsed from the URI SAN.
     #[must_use]
     pub fn role(&self) -> &CertificateRole {
-        &self.role
+        &self.observed.role
     }
 
     /// Return the SPKI SHA-256 public-key pin.
@@ -156,7 +163,7 @@ impl TlsIdentity {
     /// record by the caller.
     #[must_use]
     pub fn certificate_serial(&self) -> &str {
-        &self.certificate_serial
+        &self.observed.certificate_serial
     }
 
     /// Return the leaf certificate's `notBefore` value as Unix seconds.
@@ -178,19 +185,19 @@ impl TlsIdentity {
     /// Return the RFC 4514-like subject rendering supplied by x509-parser.
     #[must_use]
     pub fn subject(&self) -> &str {
-        &self.subject
+        &self.observed.subject
     }
 
     /// Return the parsed SAN values.
     #[must_use]
     pub fn subject_alt_names(&self) -> &[SanName] {
-        &self.subject_alt_names
+        &self.observed.subject_alt_names
     }
 
     /// Return the role identifier from the authoritative SAN marker.
     #[must_use]
     pub fn role_id(&self) -> &str {
-        self.role.id()
+        self.observed.role.id()
     }
 }
 
@@ -277,13 +284,15 @@ pub(crate) fn parse_leaf_identity(
     let spki_sha256 = spki_sha256_from_der(leaf.as_ref())?;
 
     Ok(TlsIdentity {
-        role,
         spki_sha256,
-        certificate_serial: certificate.raw_serial_as_string(),
         certificate_not_before: certificate.validity().not_before.timestamp(),
         certificate_expires_at: certificate.validity().not_after.timestamp(),
-        subject,
-        subject_alt_names,
+        observed: Arc::new(Observed {
+            role,
+            certificate_serial: certificate.raw_serial_as_string(),
+            subject,
+            subject_alt_names,
+        }),
     })
 }
 
@@ -728,17 +737,37 @@ mod tests {
     }
 
     #[test]
+    fn requests_share_the_handshake_metadata_after_the_connection_drops() {
+        let mut params = rcgen::CertificateParams::new(vec!["relay.test".into()]).unwrap();
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            "urn:agent-tunnel:peer:relay-01".try_into().unwrap(),
+        ));
+        let cert = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+        let identity = leaf_identity_from_der(cert.der()).unwrap();
+        let request = identity.clone();
+        assert!(Arc::ptr_eq(&request.observed, &identity.observed));
+        assert_eq!(request, identity);
+        drop(identity);
+        assert_eq!(request.role_id(), "relay-01");
+        assert_eq!(request.subject_alt_names().len(), 2);
+    }
+
+    #[test]
     fn identity_exposes_observed_certificate_validity_and_serial() {
         let identity = TlsIdentity {
-            role: CertificateRole::Peer {
-                id: "relay-01".into(),
-            },
             spki_sha256: SpkiSha256::from_bytes([0x42; 32]),
-            certificate_serial: "01:02:ff".into(),
             certificate_not_before: 1_700_000_000,
             certificate_expires_at: 1_700_100_000,
-            subject: "CN=relay-01".into(),
-            subject_alt_names: vec![SanName::Uri("urn:agent-tunnel:peer:relay-01".into())],
+            observed: Arc::new(Observed {
+                role: CertificateRole::Peer {
+                    id: "relay-01".into(),
+                },
+                certificate_serial: "01:02:ff".into(),
+                subject: "CN=relay-01".into(),
+                subject_alt_names: vec![SanName::Uri("urn:agent-tunnel:peer:relay-01".into())],
+            }),
         };
 
         assert_eq!(identity.certificate_serial(), "01:02:ff");

@@ -350,7 +350,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-cache"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=a2f68f414b491e7919e6006403da67189987691a#a2f68f414b491e7919e6006403da67189987691a"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=e03a7b3d0008bdcdba5e95c4021e83b81850c54e#e03a7b3d0008bdcdba5e95c4021e83b81850c54e"
 dependencies = [
  "arc-swap",
  "crossbeam-queue",

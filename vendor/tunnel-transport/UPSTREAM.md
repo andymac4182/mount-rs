@@ -29,3 +29,8 @@ together on shutdown, adapting mount's take-once ownership to preserve
 cleanup when the first caller is cancelled.
 
 See the [connection cost measurements](../../docs/connection-cost.md).
+
+At [e03a7b3d](https://github.com/andymac4182/agentuplink/commit/e03a7b3d0008bdcdba5e95c4021e83b81850c54e)
+H3 keeps the first receive chunk inline and reuses decoded URI parts.
+This fork also shares certificate metadata across requests and adopts
+Agent Uplink's stream credit batching in the local Quinn 0.11.18 patch.
