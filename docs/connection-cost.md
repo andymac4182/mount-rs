@@ -119,3 +119,28 @@ checks at `c5d08bad` passed 613 tests with 49 ignored. Strict Clippy passed
 for those targets with `mount-rs-cluster/http3`. The standalone Quinn
 suite passed 331 tests including doctests, with one ignored. Formatting
 and `sh scripts/check-lockfiles.sh` passed.
+
+## Static HTTP 200 response on 30 December 2026
+
+[Four alternating pairs](mount-static-response.csv) compare `39419043`
+and `7ff27992` with the same echo fixture, Rust 1.95.0 and the Agent
+Uplink sampler at `--repeats 4 --idle 3 --links 128 --rounds 250`. The
+shared dependencies advanced from `3b5ce422` to `7812c36e`, which reuses
+a static QPACK block on bare 200 responses. This is a combined comparison.
+Each row uses medians. Memory subtracts the corresponding one-link
+control and divides by 127. The short idle sample excludes long timer cycles.
+
+| Median | Before | After |
+| --- | ---: | ---: |
+| Idle KiB per pair | 102.99 | 103.75 |
+| Active KiB per pair | 126.24 | 126.87 |
+| CPU µs per echo at 128 links | 67.33 | 63.50 |
+| Echoes/s at 128 links | 18,101 | 23,619 |
+
+Median within-pair changes were +4.9% throughput and −6.2% CPU per echo.
+Each version won two throughput pairs. The shared Mac and small sample
+make the rate difference inconclusive. Memory moved less than 1%.
+
+These measurements predate the AWS-LC provider change. After integrating
+that change, the locked workspace run at `60f78cb8` passed 3,149 tests
+across all targets, with 229 ignored. The doctest run also succeeded.
