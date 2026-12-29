@@ -184,6 +184,3 @@ check-cfg = ["cfg(fuzzing)"]
 
 # Keep the vendored unit tests independent of the product feature graph.
 [workspace]
-
-[patch.crates-io]
-rustls-webpki = { path = "../rustls-webpki" }

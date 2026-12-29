@@ -16,4 +16,3 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 
 [patch.crates-io]
 quinn-proto = { path = "../../vendor/quinn-proto" }
-rustls-webpki = { path = "../../vendor/rustls-webpki" }

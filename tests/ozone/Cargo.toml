@@ -20,4 +20,3 @@ tokio-postgres = { version = "0.7", default-features = false, features = ["runti
 
 [patch.crates-io]
 quinn-proto = { path = "../../vendor/quinn-proto" }
-rustls-webpki = { path = "../../vendor/rustls-webpki" }
