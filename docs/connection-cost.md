@@ -228,6 +228,11 @@ TOKIO_WORKER_THREADS=2 ./scripts/cargo-shared test --release --locked -p mount-r
 ```
 
 For a smaller rehearsal set `P9_CAPACITY_LINKS=512 P9_CAPACITY_SECONDS=5`.
+For the same gate on Linux, run the **Native 9P** workflow with the
+`capacity` input selected. The Ubuntu job runs the release test with
+four Tokio workers and raises only its own descriptor limit. The log
+includes the counts for all 60 seconds and the measured worker count.
+
 The test accepts 64 to 20,000 clients, 2 to 300 measured seconds and
 `P9_CAPACITY_IDLE_SECONDS` from 1 to 300. The throughput threshold stays
 the same. Only the default scale and duration qualify for the full gate.
