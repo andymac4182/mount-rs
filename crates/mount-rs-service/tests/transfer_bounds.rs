@@ -101,7 +101,7 @@ impl Fixture {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
         let mut tls =
-            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_root_certificates(roots)

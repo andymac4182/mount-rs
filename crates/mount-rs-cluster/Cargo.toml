@@ -50,8 +50,8 @@ tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 bytes = "1"
 http = "1"
-quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = { version = "0.14.12", features = ["x509-parser"] }
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-std", "io-util", "net", "test-util"] }
 
 [[example]]

@@ -9,7 +9,7 @@ license = "Apache-2.0"
 [features]
 # Plain MySQL-protocol URLs are the smallest local/CI build. Enable `rustls`
 # for TiDB Cloud or another TLS-required endpoint.
-rustls = ["mysql_async/rustls-tls", "mysql_async/tls12", "mysql_async/ring"]
+rustls = ["mysql_async/rustls-tls", "mysql_async/tls12", "mysql_async/aws-lc-rs"]
 
 [dependencies]
 async-trait = "0.1"

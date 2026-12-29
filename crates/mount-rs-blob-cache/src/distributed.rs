@@ -989,7 +989,7 @@ async fn connect(config: &RedisConfig) -> WireResult<Connection> {
     tcp.set_nodelay(true).map_err(|_| WireError)?;
     let stream: Box<dyn RedisStream> = if let Some(tls) = &config.tls {
         let client =
-            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
                 .map_err(|_| WireError)?
                 .with_root_certificates(tls.roots.clone())
@@ -4295,7 +4295,7 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der())
                 .into();
         let server =
-            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()

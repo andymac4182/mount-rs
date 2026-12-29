@@ -28,9 +28,9 @@ use rustls::{
 };
 
 use crate::tls::{
-    SanName, SpkiSha256, TlsConfigError, TlsIdentity, disable_server_resumption,
+    SanName, SpkiSha256, TlsConfigError, TlsIdentity, aws_lc_provider, disable_server_resumption,
     load_quinn_client_config, load_quinn_server_config, parse_certificates, parse_leaf_identity,
-    parse_private_key, require_client_ca_with_provider, require_root_certificates, ring_provider,
+    parse_private_key, require_client_ca_with_provider, require_root_certificates,
 };
 
 /// Why a candidate peer identity was refused before it could be staged.
@@ -104,7 +104,7 @@ impl StagedPeerIdentity {
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
         let key = parse_private_key(private_key_pem)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let provider = ring_provider();
+        let provider = aws_lc_provider();
         let signing_key = provider
             .key_provider
             .load_private_key(key)
@@ -222,7 +222,7 @@ impl RotatingPeerIdentity {
         // The startup diagnostic keeps the wording `with_single_cert` produced
         // ("rustls configuration error: ...KeyMismatch..."), which operators
         // and the M7 deployment failure gate already match on.
-        let certified = CertifiedKey::from_der(chain.clone(), key, &ring_provider())
+        let certified = CertifiedKey::from_der(chain.clone(), key, &aws_lc_provider())
             .map_err(|error| PeerIdentityError::StartupConfiguration(format!("{error:?}")))?;
         let leaf = chain
             .first()
@@ -335,7 +335,7 @@ impl RotatingPeerIdentity {
         self: &Arc<Self>,
         peer_ca_pem: &[u8],
     ) -> Result<quinn::ServerConfig, TlsConfigError> {
-        let provider = ring_provider();
+        let provider = aws_lc_provider();
         let mut config = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(TlsConfigError::Rustls)?
@@ -353,7 +353,7 @@ impl RotatingPeerIdentity {
         server_ca_pem: &[u8],
     ) -> Result<quinn::ClientConfig, TlsConfigError> {
         let roots = require_root_certificates(server_ca_pem)?;
-        let mut config = rustls::ClientConfig::builder_with_provider(ring_provider())
+        let mut config = rustls::ClientConfig::builder_with_provider(aws_lc_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(TlsConfigError::Rustls)?
             .with_root_certificates(roots)

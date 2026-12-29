@@ -858,7 +858,7 @@ mod tests {
 
     fn test_server_config() -> Arc<rustls::ServerConfig> {
         let builder =
-            rustls::ServerConfig::builder_with_provider(mount_rs_core::ring_provider().into())
+            rustls::ServerConfig::builder_with_provider(mount_rs_core::aws_lc_provider().into())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .expect("TLS 1.3 is supported by the test provider")
                 .with_no_client_auth();
@@ -1236,7 +1236,7 @@ mod accept_error_tests {
         .expect("mTLS server config");
         let roots = crate::require_root_certificates(server_cert.pem().as_bytes()).expect("roots");
         let client_config =
-            rustls::ClientConfig::builder_with_provider(mount_rs_core::ring_provider().into())
+            rustls::ClientConfig::builder_with_provider(mount_rs_core::aws_lc_provider().into())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .expect("TLS 1.3")
                 .with_root_certificates(roots)

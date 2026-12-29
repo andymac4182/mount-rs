@@ -373,7 +373,7 @@ pub fn require_root_certificates(pem: &[u8]) -> Result<RootCertStore, TlsConfigE
 pub fn require_client_ca(
     ca_pem: &[u8],
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>, TlsConfigError> {
-    let provider = ring_provider();
+    let provider = aws_lc_provider();
     require_client_ca_with_provider(ca_pem, provider)
 }
 
@@ -418,7 +418,7 @@ pub fn load_consumer_server_config_from_pem(
         return Ok(config);
     }
     let mut config = Arc::unwrap_or_clone(config);
-    config.ticketer = rustls::crypto::ring::Ticketer::new().map_err(TlsConfigError::Rustls)?;
+    config.ticketer = rustls::crypto::aws_lc_rs::Ticketer::new().map_err(TlsConfigError::Rustls)?;
     config.send_tls13_tickets = CONSUMER_TLS13_TICKETS;
     // 0-RTT stays off: a resumed connection must not replay a request.
     config.max_early_data_size = 0;
@@ -440,7 +440,7 @@ pub fn load_server_config_from_pem_with_alpn(
 ) -> Result<Arc<ServerConfig>, TlsConfigError> {
     let certificate_chain = parse_certificates(certificate_pem, "server certificate")?;
     let private_key = parse_private_key(private_key_pem)?;
-    let provider = ring_provider();
+    let provider = aws_lc_provider();
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(TLS13)
         .map_err(TlsConfigError::Rustls)?;
@@ -487,7 +487,7 @@ pub fn load_client_config_from_pem_with_alpn(
     let certificate_chain = parse_certificates(certificate_pem, "client certificate")?;
     let private_key = parse_private_key(private_key_pem)?;
     let roots = require_root_certificates(server_ca_pem)?;
-    let provider = ring_provider();
+    let provider = aws_lc_provider();
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(TLS13)
         .map_err(TlsConfigError::Rustls)?
@@ -555,8 +555,8 @@ pub fn load_quinn_client_config(
     Ok(quinn::ClientConfig::new(Arc::new(crypto)))
 }
 
-pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(mount_rs_core::ring_provider())
+pub(crate) fn aws_lc_provider() -> Arc<CryptoProvider> {
+    Arc::new(mount_rs_core::aws_lc_provider())
 }
 
 /// A process that already had a `rustls` crypto provider before this one was
@@ -578,24 +578,8 @@ impl core::fmt::Display for ProviderAlreadyInstalled {
 
 impl std::error::Error for ProviderAlreadyInstalled {}
 
-/// Install `ring` as this process's default `rustls` crypto provider.
-///
-/// **Every binary in this workspace must call this before any TLS work.**
-/// `rustls` will only infer a process default when exactly one provider
-/// feature is enabled in the build, and a workspace does not control that: a
-/// single dependency anywhere in the graph that asks for `aws-lc-rs` turns the
-/// inference into a panic — "Could not automatically determine the
-/// process-level CryptoProvider" — in binaries that never named that
-/// dependency. That is not hypothetical; it is what happened when M8 chunk 3
-/// added the pinned ACP HTTP client, whose `reqwest` feature set pulls
-/// `rustls/aws-lc-rs` (task row M8-C09).
-///
-/// Every `rustls` configuration this crate builds already passes
-/// [`ring_provider`] explicitly, so nothing here depends on the inference for
-/// its *choice*. What this fixes is the sites that build a `rustls` config
-/// **without** naming a provider, which are not all in this workspace: the
-/// nearest one is `redis-rs`'s own `ClientConfig::builder()` on a `rediss://`
-/// URL, reached through `tunnel-catalog`.
+/// Install AWS-LC before any TLS work, including implicit Rustls builders
+/// used by dependencies such as Redis. Transport configs also select it explicitly.
 ///
 /// # Errors
 /// [`ProviderAlreadyInstalled`] when a provider was installed before this
@@ -604,38 +588,17 @@ impl std::error::Error for ProviderAlreadyInstalled {}
 /// which this function used to invite by returning a `bool` nobody read — makes
 /// the one observable symptom of that invisible.
 pub fn install_process_crypto_provider() -> Result<(), ProviderAlreadyInstalled> {
-    mount_rs_core::ring_provider()
+    mount_rs_core::aws_lc_provider()
         .install_default()
         .map_err(|_| ProviderAlreadyInstalled)
 }
 
-/// Whether the process's default provider is the `ring` one this workspace
-/// installs.
-///
-/// Compared by cipher suite list, which is what a `CryptoProvider` exposes;
-/// there is no identity to compare. **Be exact about what that distinguishes:**
-/// it catches a provider with a different suite set, and it would not catch a
-/// hypothetical other provider offering exactly `ring`'s suites in exactly
-/// `ring`'s order. The stronger statement is the `Ok` from
-/// [`install_process_crypto_provider`], which says *this* call installed it.
+/// Diagnostic check for the AWS-LC secure random implementation. Only a
+/// successful installation establishes who selected the process provider.
 #[must_use]
-pub fn process_provider_is_ring() -> bool {
-    let Some(installed) = CryptoProvider::get_default() else {
-        return false;
-    };
-    // Discriminate on the secure-random implementation's own type name, not on
-    // the cipher-suite list.
-    //
-    // An earlier version of this compared `cipher_suites` against ring's, which
-    // could not fail for the reason it claimed: rustls 0.23's `ring` and
-    // `aws_lc_rs` default providers offer the same suites in the same order
-    // (non-FIPS, tls12), so this returned `true` for *precisely* the provider
-    // M8-C09 exists to exclude.  Review caught it.
-    //
-    // `SecureRandom` is `Debug` and each provider's implementing type is a
-    // distinct named struct -- ring's is `Ring` -- so the rendered type name
-    // separates them where the suite list cannot.
-    format!("{:?}", installed.secure_random).starts_with("Ring")
+pub fn process_provider_is_aws_lc() -> bool {
+    CryptoProvider::get_default()
+        .is_some_and(|provider| format!("{:?}", provider.secure_random) == "AwsLcRs")
 }
 
 pub(crate) fn require_client_ca_with_provider(

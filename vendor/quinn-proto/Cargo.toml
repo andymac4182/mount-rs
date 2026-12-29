@@ -33,7 +33,6 @@ repository = "https://github.com/quinn-rs/quinn"
 [package.metadata.docs.rs]
 features = [
     "rustls-aws-lc-rs",
-    "rustls-ring",
     "platform-verifier",
     "log",
     "rustls-log",
@@ -52,15 +51,14 @@ aws-lc-rs-fips = [
 ]
 bloom = ["dep:fastbloom"]
 default = [
-    "rustls-ring",
+    "rustls-aws-lc-rs",
     "log",
     "bloom",
 ]
 log = ["tracing/log"]
 platform-verifier = ["dep:rustls-platform-verifier"]
 qlog = ["dep:qlog"]
-ring = ["dep:ring"]
-rustls = ["rustls-ring"]
+rustls = ["rustls-aws-lc-rs"]
 rustls-aws-lc-rs = [
     "dep:rustls",
     "rustls?/aws-lc-rs",
@@ -71,11 +69,6 @@ rustls-aws-lc-rs-fips = [
     "aws-lc-rs-fips",
 ]
 rustls-log = ["rustls?/logging"]
-rustls-ring = [
-    "dep:rustls",
-    "rustls?/ring",
-    "ring",
-]
 
 [lib]
 name = "quinn_proto"
@@ -111,10 +104,6 @@ version = "0.10.1"
 
 [dependencies.rand_pcg]
 version = "0.10"
-
-[dependencies.ring]
-version = "0.17"
-optional = true
 
 [dependencies.rustc-hash]
 version = "2"
@@ -157,6 +146,8 @@ version = "1"
 version = "1"
 
 [dev-dependencies.rcgen]
+default-features = false
+features = ["aws_lc_rs", "pem"]
 version = "0.14"
 
 [dev-dependencies.tracing-subscriber]
@@ -178,9 +169,6 @@ version = "0.4"
 features = ["wasm_js"]
 default-features = false
 
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.ring]
-version = "0.17"
-features = ["wasm32_unknown_unknown_js"]
 
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies.rustls-pki-types]
 version = "1.7"
@@ -196,3 +184,6 @@ check-cfg = ["cfg(fuzzing)"]
 
 # Keep the vendored unit tests independent of the product feature graph.
 [workspace]
+
+[patch.crates-io]
+rustls-webpki = { path = "../rustls-webpki" }

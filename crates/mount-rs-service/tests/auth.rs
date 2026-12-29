@@ -21,6 +21,44 @@ fn signed_token_with_header(claims: serde_json::Value, header: serde_json::Value
 }
 
 #[test]
+fn oidc_verifies_openssl_rs256_token() {
+    // Independent fixture signed with OpenSSL dgst -sha256 -sign and a
+    // disposable 2048-bit RSA key. Only the public key and token are kept.
+    let key = Jwk::Rsa {
+        kid: "rsa".into(),
+        e: "AQAB".into(),
+        n: concat!(
+            "ut8hzzDdT58MWrre57Hcx8RPZBOZKf0gmuRKy9bHXZk8ilmzQAH_FUYdmqUePL29z5zwD17KETKW",
+            "U8GNLop0CZSvYDQ3fbA42Ik3CsGsyuVtLNVmffer5jxp8zpnr4YahT-JHV20WSIdp0QP8sNywC6w",
+            "zL5FNq4GMY7Jr95dxXZSCZqP7RhL7cWiX2Mn9jSqjRH5ZU-iS88pgV8SG6U0UmhJI1il-3UgnIME",
+            "6ZNIG3NtEyhw2lLVNqkKEaRMENmzTcSDYL5BIpuJviNBhYxarhCrm5HqeGVDvD7BkHtkzZLxcgpD",
+            "rFMJwnA3jM6dS4w5a1JsDMHv_pXSEa4SPhX1_w",
+        )
+        .into(),
+    };
+    let token = concat!(
+        "eyJhbGciOiJSUzI1NiIsImtpZCI6InJzYSJ9.eyJpc3MiOiJodHRwczovL2lzc3Vlci5leGFtcGx",
+        "lLmNvbSIsImF1ZCI6Im1vdW50LXJzIiwic3ViIjoid29ya2xvYWQtMSIsImlhdCI6MTgwMDAwMDA",
+        "wMCwiZXhwIjoxODAwMDAwMzAwfQ.rjvpheC5344XBP-BYk0Vcw-FVzm0Em6N9vpXTMJoKiYckyUB",
+        "PmxAzgOtrw1KPG4EVrvEJg-cjlu7_LNqxLI5X0HisjE8NcPTc7wYOcA3bZ8Z3wQzk0C30dYJVjLn",
+        "Drt28cbanCkrI3Dkcg8MiVAGyaftBluqXzhswMvh0cVFgUwxYCJQjjAmdq-ZeLXSOKVhYyQ2RnwQ",
+        "ktkPwTpDbTt7X0VSBsyqJytRwqmYdKv9vTO3Q9iQhFp-T9_RjPaaAKVg0M0bnbNmBnalTZNuTDFM",
+        "oeNdMezw8XlZNen6R7NlgVgcBtOtU3oq6vCsuuM9mSfIO1HtcF0yKbTdnUpsS5Ukjg",
+    );
+    let verifier = OidcVerifier::new(
+        "https://issuer.example.com",
+        &["mount-rs".into()],
+        vec![key],
+    )
+    .unwrap();
+    let now = 1_800_000_000;
+    assert_eq!(verifier.verify(token, now).unwrap().subject, "workload-1");
+    let (message, signature) = token.rsplit_once('.').unwrap();
+    let altered = format!("{message}.A{}", &signature[1..]);
+    assert!(verifier.verify(&altered, now).is_err());
+}
+
+#[test]
 fn oidc_verifier_accepts_signed_claims_and_rejects_wrong_audience() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

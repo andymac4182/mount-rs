@@ -17,7 +17,7 @@ arc-swap = "1.9"
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite", optional = true }
 async-trait = "0.1"
 bytes = "1"
-mount-rs-core = { path = "../..", features = ["ring-provider"] }
+mount-rs-core = { path = "../..", features = ["aws-lc-provider"] }
 mount-rs-remote-protocol = { path = "../mount-rs-remote-protocol" }
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,11 +25,11 @@ serde_json = "1"
 socket2 = "0.6"
 tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
 base64 = "0.23"
-ring = "0.17"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 url = "2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
-quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
@@ -40,7 +40,7 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }
 mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }
-rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

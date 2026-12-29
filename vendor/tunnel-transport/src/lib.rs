@@ -56,6 +56,6 @@ pub use tls::{
     leaf_identity_from_der, load_client_config_from_pem, load_client_config_from_pem_with_alpn,
     load_consumer_server_config_from_pem, load_peer_client_config_from_pem,
     load_peer_server_config_from_pem, load_quinn_client_config, load_quinn_server_config,
-    load_server_config_from_pem, load_server_config_from_pem_with_alpn, process_provider_is_ring,
+    load_server_config_from_pem, load_server_config_from_pem_with_alpn, process_provider_is_aws_lc,
     require_client_ca, require_root_certificates, spki_sha256_from_der,
 };
