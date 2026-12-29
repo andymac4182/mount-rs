@@ -1018,7 +1018,8 @@ struct ReplyWrite {
 }
 
 const MAX_FRAMES_PER_PARSE: usize = 4_096;
-const INITIAL_READ: usize = 4 * 1024;
+const INITIAL_READ: usize = 1024;
+const PAGE_READ: usize = 4 * 1024;
 const MAX_READ: usize = 64 * 1024;
 
 impl PendingFrame {
@@ -1102,7 +1103,14 @@ async fn read_chunk(
 ) -> io::Result<usize> {
     let count = reader.read(buffer).await?;
     if count == buffer.len() && count < MAX_READ {
-        buffer.resize(MAX_READ, 0);
+        // A full metadata packet should not commit a bulk buffer for the
+        // lifetime of the connection. Grow again if a page also fills.
+        let next = if count == INITIAL_READ {
+            PAGE_READ
+        } else {
+            MAX_READ
+        };
+        buffer.resize(next, 0);
     }
     Ok(count)
 }
@@ -1624,18 +1632,23 @@ mod tests {
     use crate::constants::P9_TCLUNK;
 
     #[tokio::test]
-    async fn full_read_grows_buffer_without_losing_the_first_chunk() {
+    async fn read_buffer_grows_in_stages_and_preserves_each_chunk() {
         let mut buffer = vec![0; INITIAL_READ];
-        let mut small = b"small".as_slice();
-        assert_eq!(read_chunk(&mut small, &mut buffer).await.unwrap(), 5);
-        assert_eq!(buffer.len(), 4096);
-        let bulk = vec![7; INITIAL_READ + MAX_READ];
-        let mut input = bulk.as_slice();
-        let count = read_chunk(&mut input, &mut buffer).await.unwrap();
-        assert_eq!(count, INITIAL_READ);
-        assert_eq!(&buffer[..count], &bulk[..count]);
-        assert_eq!(read_chunk(&mut input, &mut buffer).await.unwrap(), MAX_READ);
-        assert_eq!(buffer, bulk[count..]);
+        let data: Vec<_> = (0..INITIAL_READ + PAGE_READ + MAX_READ)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut input = data.as_slice();
+        for (size, next) in [(1024, 4096), (4096, MAX_READ), (MAX_READ, MAX_READ)] {
+            let mut small = b"small".as_slice();
+            assert_eq!(read_chunk(&mut small, &mut buffer).await.unwrap(), 5);
+            assert_eq!(buffer.len(), size);
+            let expected = &input[..size];
+            let count = read_chunk(&mut input, &mut buffer).await.unwrap();
+            assert_eq!(count, size);
+            assert_eq!(&buffer[..count], expected);
+            assert_eq!(buffer.len(), next);
+        }
+        assert!(input.is_empty());
     }
 
     #[test]

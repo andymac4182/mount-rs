@@ -362,6 +362,61 @@ async fn tcp_server_accepts_rootless_loopback_protocol_on_any_host_os() {
     assert_type(&response, P9_RATTACH);
     decode_message_as(&response, read_rattach).expect("TCP Rattach decodes");
 
+    // The write is larger than the first two receive buffers combined.
+    // Verify the reconstructed frame through the filesystem, not just its count.
+    let create = frame(P9_TLCREATE, 3, |writer| {
+        write_tlcreate(
+            writer,
+            &Tlcreate {
+                fid: 1,
+                name: "large".to_owned(),
+                flags: P9_O_RDWR | P9_O_CREAT,
+                mode: 0o600,
+                gid: u32::MAX,
+            },
+        )
+    });
+    stream.write_all(&create).await.unwrap();
+    assert_type(&read_frame(&mut stream).await, P9_RLCREATE);
+    let data: Vec<_> = (0..6144).map(|i| (i % 251) as u8).collect();
+    let write = encode_message(P9_TWRITE, 4, 8192, |writer| {
+        write_twrite(
+            writer,
+            &Twrite {
+                fid: 1,
+                offset: 0,
+                data: data.clone(),
+            },
+        );
+        Ok(())
+    })
+    .unwrap();
+    stream.write_all(&write).await.unwrap();
+    let response = read_frame(&mut stream).await;
+    assert_type(&response, P9_RWRITE);
+    assert_eq!(
+        decode_message_as(&response, read_rwrite).unwrap().1.count as usize,
+        data.len()
+    );
+    let read = frame(P9_TREAD, 5, |writer| {
+        write_tread(
+            writer,
+            Tread {
+                fid: 1,
+                offset: 0,
+                count: data.len() as u32,
+            },
+        );
+        Ok(())
+    });
+    stream.write_all(&read).await.unwrap();
+    let response = read_frame(&mut stream).await;
+    assert_type(&response, P9_RREAD);
+    assert_eq!(
+        decode_message_as(&response, read_rread).unwrap().1.data,
+        data
+    );
+
     server.shutdown();
     timeout(Duration::from_secs(2), task)
         .await

@@ -144,3 +144,60 @@ make the rate difference inconclusive. Memory moved less than 1%.
 These measurements predate the AWS-LC provider change. After integrating
 that change, the locked workspace run at `60f78cb8` passed 3,149 tests
 across all targets, with 229 ignored. The doctest run also succeeded.
+
+## AWS-LC and the static response in isolation
+
+[Six alternating pairs](aws-paired.jsonl) used mount-rs `28e7e7ee`, Rust
+1.95.0 and the same AWS-LC provider on a shared Apple Silicon Mac. For the
+control, replace the Agent Uplink revision `7812c36e` in the root lockfile
+with its parent `c5eb7539`. Those revisions differ only in the H3 static
+response change. Restore the published lockfile for the second build.
+Use the release test above and the [Agent Uplink sampler](https://github.com/andymac4182/agentuplink/blob/1d5b701f/scripts/peer-connection-cost.py)
+with `--repeats 6 --idle 12 --links 128 --rounds 500`. Each pair includes
+one-link controls with 10,000 echoes and 128-link processes with 64,000.
+Feed the JSON lines to the [paired summary](https://github.com/andymac4182/agentuplink/blob/1d5b701f/scripts/peer_cost_summary.py)
+on standard input. It calculates percentage differences within each pair
+before taking their median.
+
+| Metric | Control median | Static median | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle KiB/link | 104.57 | 103.56 | −1.20% |
+| Active KiB/link | 127.94 | 127.24 | −0.39% |
+| CPU µs/echo | 51.59 | 49.54 | −5.15% |
+| Echoes/s | 38,355 | 39,839 | +4.94% |
+
+Four pairs favored static responses on throughput and four on CPU.
+These are local results. The twelve-second idle phase yielded incremental
+CPU estimates close to zero, sometimes negative after control subtraction.
+This transport leaves Quinn keepalives disabled. Agent Uplink configures
+a five-second peer keepalive, so its idle workload differs.
+
+## Smaller read buffers for 9P metadata sessions
+
+The server now starts with a 1 KiB read buffer. A full read grows it to
+4 KiB. A second full read at that size grows it to the existing 64 KiB
+maximum. Queue limits, message limits and flow control are unchanged.
+A first large write may take one extra read. Once the buffer reaches
+64 KiB it stays at that size until disconnect.
+
+[Six alternating pairs](p9-paired.jsonl) compared the 4 KiB initial buffer
+at `28e7e7ee` with staged growth. Use the 9P release test and the same
+sampler as above with `--repeats 6 --idle 3 --links 128 --rounds 200`.
+One-link processes each performed 10,000 GETATTR operations. Processes
+with 128 links each completed 25,600.
+
+| Metric | Control median | Staged median | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle KiB/link | 25.07 | 22.30 | −11.06% |
+| Active KiB/link | 28.16 | 25.13 | −10.44% |
+| CPU µs/GETATTR | 23.04 | 25.24 | +8.85% |
+| GETATTR/s | 84,364 | 77,127 | −8.31% |
+
+Memory fell in all six pairs for both phases. Four short trials had lower
+throughput. To check that result, [eight more alternating pairs](p9-sustained.jsonl)
+used the same two executables and the sampler's `measure(binary, 128, 2000, 1)`
+for 256,000 operations per process. Each build won four throughput pairs.
+Median paired throughput changed by −1.41% and CPU per operation by −0.23%.
+Throughput changes ranged from −57% to +70% on the shared Mac. These trials
+support a memory saving. They cannot establish throughput parity or a
+speedup. They do not measure sustained bulk writes.
