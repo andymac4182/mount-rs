@@ -412,7 +412,7 @@ fn unlink(root: &Path, keys: &[String]) -> std::io::Result<()> {
     Ok(())
 }
 // Own the opened file while reading, independent of index eviction/unlink.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn read_file(file: File, key: &str) -> std::io::Result<Vec<u8>> {
     Reader::default().read(file, key, &ReadIndex::default(), std::time::Instant::now())
 }

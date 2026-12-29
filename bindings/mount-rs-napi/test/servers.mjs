@@ -942,17 +942,20 @@ async function exerciseNfsServerCloseRetriesFailedClose() {
   const { server, closeAttempts } = fixture;
   try {
     await server.listen();
+    const pinned = server.session.v3.handles;
     await assert.rejects(
       () => server.close(),
       (error) => /retained file handles|retry server\.close/i.test(error.message),
     );
     assert.equal(closeAttempts(), 1, "first server close tried one backend close");
     assert.ok(server.session.v3.handles.length > 1, "failed close preserves file pin");
-    assert.equal(server.session.v4.destroyed, false, "v4 still shares the pinned table");
+    assert.equal(server.session.v4.destroyed, true, "v4 drains before v3 closes");
+    assert.deepEqual(server.session.v4.handles, pinned, "v4 drain preserves the shared pins");
     await server.close();
     assert.equal(closeAttempts(), 2, "server close retry closed backend handle");
     assert.equal(server.session.v3.handles.length, 1, "retry released file pin");
     assert.equal(server.session.v4.destroyed, true);
+    assert.deepEqual(server.session.v4.handles, server.session.v3.handles);
   } finally {
     await cleanupNfsCloseRetry(fixture);
   }
