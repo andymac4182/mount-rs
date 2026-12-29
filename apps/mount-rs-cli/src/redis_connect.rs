@@ -326,7 +326,7 @@ async fn connect_sentinel(
     ));
     if policy.tls {
         // See `connect`: one TLS provider has to be chosen for the client.
-        let _ = mount_rs_core::ring_provider().install_default();
+        let _ = mount_rs_core::aws_lc_provider().install_default();
     }
     let sentinels = sentinel
         .sentinels
@@ -416,7 +416,7 @@ async fn connect(checked: &CheckedRedisUrl, ca: Option<Vec<u8>>) -> Result<redis
         // The Redis client builds its TLS configuration from the process
         // default provider, and this binary links more than one, so one has
         // to be chosen. An error only means one is already installed.
-        let _ = mount_rs_core::ring_provider().install_default();
+        let _ = mount_rs_core::aws_lc_provider().install_default();
     }
     let client = build_client(checked.info.clone(), ca).map_err(|error| {
         format!(

@@ -206,8 +206,9 @@ Rustls adapter uses `read_hs_in_space` to check that a TLS message never
 crosses encryption levels. The legacy callback continues in the last
 reported space, initially Initial.
 
-Use `configured_provider()` for both Quinn and its tests. The explicit
-`rustls-ring` feature retains Ring, including when both providers are
-linked. Rustls 0.23.49 deprecates the Ring constructor because Ring has
-no post-quantum key exchange. Scope the lint expectation to that one
-constructor and keep the AWS-LC-only path separate.
+## AWS-LC provider
+
+Use AWS-LC for both QUIC packet protection and Rustls. The default and
+legacy `rustls` features select `rustls-aws-lc-rs`. Certificate generation
+in tests uses the same backend. Keep the single-Initial fixtures limited
+to tests that require a small ClientHello.

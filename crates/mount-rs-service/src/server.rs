@@ -132,7 +132,7 @@ impl RemoteServer {
         let budgets = Arc::new(budgets);
         options.validate()?;
         let mut tls =
-            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()?
                 .with_no_client_auth()
                 .with_single_cert(certs, key)?;
@@ -619,9 +619,12 @@ fn denied() -> Message {
 }
 
 fn session_id() -> String {
-    use ring::rand::SecureRandom;
+    use aws_lc_rs::rand::SecureRandom;
     let mut bytes = [0_u8; 16];
-    if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+    if aws_lc_rs::rand::SystemRandom::new()
+        .fill(&mut bytes)
+        .is_err()
+    {
         return String::new();
     }
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

@@ -31,12 +31,12 @@ arc-swap = "1.9"
 tokio-util = { version = "0.7", features = ["rt"] }
 getrandom = "0.4"
 redis = { version = "1.7", default-features = false, features = ["tokio-rustls-comp", "connection-manager"] }
-quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 http = "1"
 mount-rs-cluster = { path = "../../crates/mount-rs-cluster", features = ["http3"] }
 async-trait = "0.1"
 mount-rs-auto = { path = "../../transports/mount-rs-auto" }
-mount-rs-core = { path = "../..", features = ["ring-provider"] }
+mount-rs-core = { path = "../..", features = ["aws-lc-provider"] }
 mount-rs-blob-cache = { path = "../../crates/mount-rs-blob-cache" }
 mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", optional = true }
 mount-rs-http = { path = "../../transports/mount-rs-http" }
@@ -47,7 +47,7 @@ mount-rs-service = { path = "../../crates/mount-rs-service" }
 mount-rs-remote-client = { path = "../../crates/mount-rs-remote-client" }
 mount-rs-remote = { path = "../../crates/mount-rs-remote" }
 serde = { version = "1", features = ["derive"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pemfile = "2"
 webpki-roots = "1"
 serde_json = "1"
@@ -60,7 +60,7 @@ rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 [dev-dependencies]
 mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
-rcgen = { version = "0.14.12", features = ["x509-parser"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 tempfile = "3"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }

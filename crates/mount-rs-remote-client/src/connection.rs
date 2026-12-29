@@ -311,7 +311,7 @@ impl RemoteConnection {
         credentials: CredentialSource,
     ) -> Result<Arc<Self>, ClientError> {
         let mut tls =
-            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
                 .map_err(|_| ClientError::Transport)?
                 .with_root_certificates(roots)

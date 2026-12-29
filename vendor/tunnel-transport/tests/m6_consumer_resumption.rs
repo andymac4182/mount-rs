@@ -77,7 +77,7 @@ fn pki() -> TestResult<Pki> {
 fn resuming_client(pki: &Pki, with_certificate: bool) -> TestResult<Arc<rustls::ClientConfig>> {
     let roots = require_root_certificates(pki.ca_pem.as_bytes())?;
     let builder =
-        rustls::ClientConfig::builder_with_provider(mount_rs_core::ring_provider().into())
+        rustls::ClientConfig::builder_with_provider(mount_rs_core::aws_lc_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots);
     let mut config = if with_certificate {

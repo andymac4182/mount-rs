@@ -145,12 +145,12 @@ impl QuicPeerTransport {
         }
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(config.roots.clone()),
-            Arc::new(mount_rs_core::ring_provider()),
+            Arc::new(mount_rs_core::aws_lc_provider()),
         )
         .build()
         .map_err(|_| error())?;
         let mut server =
-            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
                 .map_err(|_| error())?
                 .with_client_cert_verifier(verifier)
@@ -176,7 +176,7 @@ impl QuicPeerTransport {
         server.transport_config(limits);
         let mut endpoint = quinn::Endpoint::server(server, config.bind).map_err(|_| error())?;
         let mut client =
-            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
                 .map_err(|_| error())?
                 .with_root_certificates(config.roots.clone())

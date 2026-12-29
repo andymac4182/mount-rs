@@ -49,7 +49,7 @@ async fn descriptor_exhaustion_at_accept_does_not_end_the_listener() -> TestResu
         None,
     )?;
     let mut client_config =
-        rustls::ClientConfig::builder_with_provider(mount_rs_core::ring_provider().into())
+        rustls::ClientConfig::builder_with_provider(mount_rs_core::aws_lc_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(require_root_certificates(certificate.pem().as_bytes())?)
             .with_no_client_auth();

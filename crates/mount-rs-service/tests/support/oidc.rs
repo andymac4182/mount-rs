@@ -1,11 +1,11 @@
 //! Test issuer. Generate a fresh signing key for each fixture and serve
 //! only its public JWK to the real token verifier, without network discovery.
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use mount_rs_service::auth::{AuthError, Jwk, OidcKeySource, OidcVerifier};
-use ring::{
+use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use mount_rs_service::auth::{AuthError, Jwk, OidcKeySource, OidcVerifier};
 
 pub struct TestIssuer(EcdsaKeyPair);
 
@@ -14,7 +14,7 @@ impl TestIssuer {
         let random = SystemRandom::new();
         let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(algorithm, &random).unwrap();
-        Self(EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref(), &random).unwrap())
+        Self(EcdsaKeyPair::from_pkcs8(algorithm, pkcs8.as_ref()).unwrap())
     }
 
     pub fn public_key(&self) -> Jwk {

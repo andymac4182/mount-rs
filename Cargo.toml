@@ -63,10 +63,10 @@ keywords = ["filesystem", "mount", "driver", "storage"]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
-ring-provider = ["dep:rustls"]
+aws-lc-provider = ["dep:rustls"]
 
 [dependencies]
-rustls = { version = "0.23.49", optional = true, default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["aws_lc_rs", "std"] }
 async-trait = "0.1"
 atomic-waker = "1.1"
 crossbeam-queue = "0.3"
@@ -105,6 +105,7 @@ tempfile = "3"
 # vendored at 0.11.19 with the same MAX_STREAMS
 # fix; see vendor/quinn-proto/UPSTREAM_PATCH.md.
 [patch.crates-io]
+rustls-webpki = { path = "vendor/rustls-webpki" }
 h3 = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
 h3-quinn = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
 quinn-proto = { path = "vendor/quinn-proto" }

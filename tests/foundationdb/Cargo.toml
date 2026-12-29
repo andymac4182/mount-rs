@@ -16,3 +16,7 @@ mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", featur
 mount-rs-rustfs = { path = "../../providers/mount-rs-rustfs" }
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[patch.crates-io]
+quinn-proto = { path = "../../vendor/quinn-proto" }
+rustls-webpki = { path = "../../vendor/rustls-webpki" }

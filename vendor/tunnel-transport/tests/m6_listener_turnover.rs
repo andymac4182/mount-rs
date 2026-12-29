@@ -131,11 +131,12 @@ impl Fixture {
         )?;
         let client = |alpn: &[u8]| -> TestResult<Arc<rustls::ClientConfig>> {
             let roots = require_root_certificates(certificate_pem.as_bytes())?;
-            let mut config =
-                rustls::ClientConfig::builder_with_provider(mount_rs_core::ring_provider().into())
-                    .with_protocol_versions(&[&rustls::version::TLS13])?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+            let mut config = rustls::ClientConfig::builder_with_provider(
+                mount_rs_core::aws_lc_provider().into(),
+            )
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             config.alpn_protocols = vec![alpn.to_vec()];
             Ok(Arc::new(config))
         };

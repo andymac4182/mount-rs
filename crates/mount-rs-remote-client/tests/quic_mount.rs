@@ -1,3 +1,7 @@
+use aws_lc_rs::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use mount_rs_core::{FsDriver, Loopback};
 use mount_rs_remote_client::{
@@ -12,10 +16,6 @@ use mount_rs_service::{
     dispatch::DriveDispatcher,
     server::RemoteServer,
 };
-use ring::{
-    rand::SystemRandom,
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
-};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -29,8 +29,7 @@ impl OidcKeySource for Keys {
 fn token() -> (String, String, Jwk) {
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-    let key =
-        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
     let point = key.public_key().as_ref();
     let jwk = Jwk::EcP256 {
         kid: "fixture".into(),

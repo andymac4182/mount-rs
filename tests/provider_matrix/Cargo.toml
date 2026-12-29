@@ -21,3 +21,7 @@ mount-rs-sdk = { path = "../../crates/mount-rs-sdk" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[patch.crates-io]
+quinn-proto = { path = "../../vendor/quinn-proto" }
+rustls-webpki = { path = "../../vendor/rustls-webpki" }
