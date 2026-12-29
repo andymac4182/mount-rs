@@ -264,7 +264,9 @@ counts running requests and unsent replies together against the
 in-flight limit. It keeps the write offset across partial writes, so
 a slow reader can still send a version reset or close. The connection
 needs no second writer task, reply channel or per-reply acknowledgement
-channel.
+channel. A version reset can run while one partial response finishes.
+Only a flush that overlaps its target needs a completion signal to keep
+the two replies in order.
 
 The server allocates groups of tag slots and message counters on first
 use. With 64-bit pointers and 16-byte `OnceLock<Box<_>>` entries, the tag

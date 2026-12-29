@@ -20,12 +20,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::Notify;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::{Id, JoinHandle, JoinSet};
 
-use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_HDRSZ, P9_TVERSION};
+use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_HDRSZ, P9_TFLUSH, P9_TVERSION};
 use crate::locks::P9LockTable;
-use crate::protocol::{P9FrameAssembler, P9VersionScan, decode_message_as, read_tversion};
+use crate::protocol::{
+    P9FrameAssembler, P9VersionScan, decode_message_as, read_tflush, read_tversion,
+};
 use crate::session::{P9Session, P9SessionHooks, P9SessionOptions};
 use crate::wire::P9Error;
 
@@ -1016,20 +1018,50 @@ struct Reply {
 #[derive(Default)]
 struct Replies {
     queue: VecDeque<Reply>,
-    started: bool,
     offset: usize,
+    running: Vec<(Id, u16)>,
+    flush_waiters: Vec<(Id, oneshot::Sender<()>)>,
 }
 
 impl Replies {
     fn discard_unsent(&mut self) {
-        // An old write already in progress must finish before Rversion.
-        self.queue.truncate(usize::from(self.started));
+        // Preserve only a reply whose prefix is already on the wire.
+        self.queue.truncate(usize::from(self.offset != 0));
+        self.running.clear();
+        self.flush_waiters.clear();
+    }
+
+    // Tflush may run before the request task registers its tag, or wake
+    // before we join that task. In both cases the original reply must
+    // enter the FIFO first. Only a flush that overlaps an earlier task
+    // needs a channel. Use the task identity so later tag reuse is safe.
+    fn flush_fence(&mut self, frame: &[u8]) -> Option<oneshot::Receiver<()>> {
+        if frame[4] != P9_TFLUSH {
+            return None;
+        }
+        let (_, flush) = decode_message_as(frame, read_tflush).ok()?;
+        let &(id, _) = self.running.iter().find(|(_, tag)| *tag == flush.oldtag)?;
+        let (ordered, wait) = oneshot::channel();
+        self.flush_waiters.push((id, ordered));
+        Some(wait)
+    }
+
+    fn publish(&mut self, id: Id, reply: Reply) {
+        self.queue.push_back(reply);
+        let index = self
+            .running
+            .iter()
+            .position(|(task, _)| *task == id)
+            .expect("completed an admitted request");
+        self.running.swap_remove(index);
+        for (_, signal) in self.flush_waiters.extract_if(.., |(task, _)| *task == id) {
+            let _ = signal.send(());
+        }
     }
 
     async fn write_next(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<bool> {
         let reply = self.queue.front().expect("write requires a queued reply");
         if let Some(bytes) = &reply.bytes {
-            self.started = true;
             while self.offset < bytes.len() {
                 let n = writer.write(&bytes[self.offset..]).await?;
                 if n == 0 {
@@ -1041,7 +1073,6 @@ impl Replies {
         }
         let version = reply.version;
         self.queue.pop_front();
-        self.started = false;
         self.offset = 0;
         Ok(version)
     }
@@ -1123,8 +1154,8 @@ fn discard_prior_calls_for_version(
             *pending_bytes = pending_bytes.saturating_sub(frame.len());
         }
     }
-    replies.discard_unsent();
     tasks.abort_all();
+    replies.discard_unsent();
 }
 
 async fn read_chunk(
@@ -1359,12 +1390,12 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     }
                 }
             }
-            completed = tasks.join_next(), if !tasks.is_empty() => {
+            completed = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 match completed {
                     // An old task may already have completed when abort_all
                     // ran. Join every old task before starting Tversion.
                     Some(Ok(_)) if version_aborting && !version_running => {}
-                    Some(Ok(reply)) => replies.queue.push_back(reply),
+                    Some(Ok((id, reply))) => replies.publish(id, reply),
                     None => {}
                     Some(Err(error)) if error.is_cancelled() && version_aborting && !version_running => {}
                     Some(Err(error)) => {
@@ -1399,12 +1430,17 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     version_running = true;
                 }
                 let session = session.clone();
-                tasks.spawn(async move {
-                    let frame = match frame {
-                        PendingFrame::Request(frame) | PendingFrame::Version(frame) => frame,
-                    };
-                    Reply { bytes: session.handle_call(&frame).await, version: is_version }
+                let (PendingFrame::Request(frame) | PendingFrame::Version(frame)) = frame;
+                let tag = u16::from_le_bytes([frame[5], frame[6]]);
+                let fence = replies.flush_fence(&frame);
+                let task = tasks.spawn(async move {
+                    let bytes = session.handle_call(&frame).await;
+                    if let Some(ordered) = fence {
+                        let _ = ordered.await;
+                    }
+                    Reply { bytes, version: is_version }
                 });
+                replies.running.push((task.id(), tag));
             }
             read = read_chunk(&mut reader, &mut buffer) => {
                 let count = match read {
@@ -1602,6 +1638,57 @@ fn bind_address(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
     use crate::constants::P9_TCLUNK;
+
+    #[tokio::test]
+    async fn version_can_discard_a_write_that_accepted_no_bytes() {
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        tx.write_all(b"a").await.unwrap();
+        let mut replies = Replies::default();
+        replies.queue.push_back(Reply {
+            bytes: Some(b"b".to_vec()),
+            version: false,
+        });
+        tokio::select! {
+            biased;
+            written = replies.write_next(&mut tx) => panic!("unexpected completion: {written:?}"),
+            () = std::future::ready(()) => {}
+        }
+        replies.discard_unsent();
+        assert!(replies.queue.is_empty());
+        assert_eq!(rx.read_u8().await.unwrap(), b'a');
+    }
+
+    #[tokio::test]
+    async fn flush_waits_only_for_the_target_to_enter_the_fifo() {
+        use crate::protocol::{Tflush, encode_message, write_tflush};
+        let mut replies = Replies::default();
+        let old = tokio::spawn(async {});
+        let other = tokio::spawn(async {});
+        replies.running.extend([(old.id(), 7), (other.id(), 8)]);
+        let flush = encode_message(P9_TFLUSH, 9, 32, |w| {
+            write_tflush(w, Tflush { oldtag: 7 });
+            Ok(())
+        })
+        .unwrap();
+        let mut wait = replies.flush_fence(&flush).unwrap();
+        assert_eq!(wait.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        replies.publish(
+            old.id(),
+            Reply {
+                bytes: Some(vec![7]),
+                version: false,
+            },
+        );
+        assert_eq!(wait.try_recv(), Ok(()));
+        assert_eq!(
+            replies.queue.front().unwrap().bytes.as_deref(),
+            Some(&[7][..])
+        );
+        assert_eq!(replies.running, [(other.id(), 8)]);
+        assert!(replies.flush_fence(&flush).is_none());
+        old.await.unwrap();
+        other.await.unwrap();
+    }
 
     #[tokio::test]
     async fn cancelled_write_resumes_at_prefix_and_version_discards_only_unsent_replies() {
