@@ -196,3 +196,18 @@ The optional qlog integration uses the QUIC event schema and JSON-SEQ
 stream header from qlog 0.18. Packet loss events now use
 `quic:packet_lost`. Keep the shared stream protected by `Turn` and run
 the concurrent trace test with `--features qlog,bloom` on upgrades.
+
+## Rustls handshake packet spaces
+
+Quinn passes the packet number space of each reassembled CRYPTO chunk
+through `Session::read_handshake_in_space`. The default implementation
+preserves the original callback for other session implementations. The
+Rustls adapter uses `read_hs_in_space` to check that a TLS message never
+crosses encryption levels. The legacy callback continues in the last
+reported space, initially Initial.
+
+Use `configured_provider()` for both Quinn and its tests. The explicit
+`rustls-ring` feature retains Ring, including when both providers are
+linked. Rustls 0.23.49 deprecates the Ring constructor because Ring has
+no post-quantum key exchange. Scope the lint expectation to that one
+constructor and keep the AWS-LC-only path separate.

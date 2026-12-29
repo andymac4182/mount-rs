@@ -624,6 +624,28 @@ pub(super) fn client_config() -> ClientConfig {
     ClientConfig::new(Arc::new(client_crypto()))
 }
 
+/// Packet-count, padding and Retry tests require a single Initial datagram.
+/// AWS-LC's default hybrid key share splits the ClientHello across datagrams.
+/// Use the provider's classical groups in their normal order for these
+/// fixtures. Other handshake tests exercise the unmodified defaults.
+pub(super) fn single_initial_client(cert: Option<CertificateDer<'static>>) -> ClientConfig {
+    let mut provider = configured_provider();
+    Arc::make_mut(&mut provider)
+        .kx_groups
+        .retain(|group| !group.name().post_quantum_secure());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(cert.unwrap_or_else(|| CERTIFIED_KEY.cert.der().clone()))
+        .unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.enable_early_data = true;
+    ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()))
+}
+
 pub(super) fn client_config_with_deterministic_pns() -> ClientConfig {
     let mut cfg = ClientConfig::new(Arc::new(client_crypto()));
     let mut transport = TransportConfig::default();
