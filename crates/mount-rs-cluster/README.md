@@ -58,8 +58,8 @@ Cluster and a replicated pair failing over are not tested.
 Enable `http3` to use `mount_rs_cluster::transport`, the local copy of agentuplink
 `tunnel-transport` based on `626ba9365b5d3e1faf8265f0b6ff50cc9111b749`.
 Healthy checkout reads the peer’s atomically published connection slot. A missing or superseded connection enters per-destination dial coordination.
-The root Cargo patches pin h3 0.0.9 and h3-quinn 0.0.12 to Agent Uplink
-`8c80680b` and select the local quinn-proto 0.11.18. The peer adapter
+The root Cargo patches track h3 0.0.9 and h3-quinn 0.0.12 on Agent Uplink
+`main` and select the local quinn-proto 0.11.19. The peer adapter
 requires its shared receive window extension. Downstream workspaces must
 carry all three root patches because Cargo ignores patches inside dependencies.
 

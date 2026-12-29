@@ -33,7 +33,7 @@ fn the_process_provider_is_installed_by_this_workspace_and_is_ring() {
     // M8-C09's own build-level fix, and pulling it back in to test this would
     // undo the fix.  So this is a positive control only, and that limit is
     // stated rather than papered over.
-    let ring = rustls::crypto::ring::default_provider();
+    let ring = mount_rs_core::ring_provider();
     assert_eq!(
         format!("{:?}", ring.secure_random),
         "Ring",

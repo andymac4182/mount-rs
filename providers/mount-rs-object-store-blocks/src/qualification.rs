@@ -7,6 +7,7 @@ use std::time::Duration;
 use mount_rs_core::storage::ConcurrentBackingId;
 use mount_rs_core::{ErrorCode, FsError, Result};
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{PutMode, PutOptions, PutPayload, PutResult};
 use tokio::sync::Barrier;
@@ -367,6 +368,7 @@ mod tests {
     #[test]
     fn race_requires_one_accepted_create_and_one_observed_conflict() {
         let accepted = PutResult {
+            extensions: Default::default(),
             e_tag: None,
             version: None,
         };

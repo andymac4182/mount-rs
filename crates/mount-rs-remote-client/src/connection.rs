@@ -310,13 +310,12 @@ impl RemoteConnection {
         partition_id: String,
         credentials: CredentialSource,
     ) -> Result<Arc<Self>, ClientError> {
-        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| ClientError::Transport)?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut tls =
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| ClientError::Transport)?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         tls.alpn_protocols = vec![b"mount-rs/2".to_vec()];
         let mut config = quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(tls).map_err(|_| ClientError::Transport)?,

@@ -53,7 +53,7 @@ fn endpoints(
         .push(DnType::CommonName, "stall test CA");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let ca = params.self_signed(&key)?;
+    let ca = rcgen::CertifiedIssuer::self_signed(params, key)?;
     let roots = ca.pem();
     let issue = |node: &str| -> TestResult<_> {
         let leaf = KeyPair::generate()?;
@@ -67,7 +67,7 @@ fn endpoints(
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let cert = params.signed_by(&leaf, &ca, &key)?;
+        let cert = params.signed_by(&leaf, &ca)?;
         let pins = ApprovedPeerPins::new([spki_sha256_from_der(cert.der())?])?;
         Ok((cert.pem() + &roots, leaf.serialize_pem(), pins))
     };

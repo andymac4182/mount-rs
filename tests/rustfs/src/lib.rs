@@ -19,6 +19,7 @@ use mount_rs_pglite::PgliteMetadataStore;
 use mount_rs_rustfs::{RustFsBlockStore, RustFsConfig};
 use mount_rs_sdk::{Filesystem, FilesystemKind, SplitOptions, StoreConfig};
 use mount_rs_sqlite::SqliteMetadataStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use tokio::sync::Barrier;

@@ -13,6 +13,7 @@ use mount_rs_core::{
 use mount_rs_memory::{MemoryBlockStore, MemoryMetadataStore};
 use mount_rs_r2::{R2BlockStore, R2Config};
 use mount_rs_sqlite::{SqliteBlockStore, SqliteMetadataStore};
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 

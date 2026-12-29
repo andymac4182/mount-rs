@@ -24,6 +24,7 @@ use mount_rs_core::storage::{
 };
 use mount_rs_core::turn_cell::TurnCell;
 use mount_rs_core::{ErrorCode, FsError, Result, backend_error};
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use sha2::{Digest, Sha256};
@@ -1076,7 +1077,7 @@ fn classify_error(error: &object_store::Error) -> ObjectStoreBlockStoreErrorClas
         }
         object_store::Error::InvalidPath { .. }
         | object_store::Error::NotSupported { .. }
-        | object_store::Error::NotImplemented
+        | object_store::Error::NotImplemented { .. }
         | object_store::Error::UnknownConfigurationKey { .. } => {
             ObjectStoreBlockStoreErrorClass::Client
         }
@@ -1622,7 +1623,7 @@ fn map_get_error(error: object_store::Error) -> FsError {
 }
 
 fn block_id(bytes: &[u8]) -> String {
-    format!("{BLOCK_ID_PREFIX}{:x}", Sha256::digest(bytes))
+    format!("{BLOCK_ID_PREFIX}{}", hex::encode(Sha256::digest(bytes)))
 }
 
 #[cfg(test)]
@@ -1694,8 +1695,11 @@ mod tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -1721,16 +1725,13 @@ mod tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             from: &ObjectPath,
             to: &ObjectPath,
+            options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+            self.inner.copy_opts(from, to, options).await
         }
     }
 
@@ -1899,8 +1900,11 @@ mod tests {
             result
         }
 
-        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -1917,16 +1921,13 @@ mod tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             from: &ObjectPath,
             to: &ObjectPath,
+            options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+            self.inner.copy_opts(from, to, options).await
         }
     }
 

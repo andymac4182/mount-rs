@@ -62,7 +62,11 @@ keywords = ["filesystem", "mount", "driver", "storage"]
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
+[features]
+ring-provider = ["dep:rustls"]
+
 [dependencies]
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["ring", "std"] }
 async-trait = "0.1"
 atomic-waker = "1.1"
 crossbeam-queue = "0.3"
@@ -71,7 +75,7 @@ serde_json = "1"
 
 [dev-dependencies]
 mount-rs-memfs = { path = "filesystems/mount-rs-memfs" }
-rusqlite = { version = "=0.39.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 mount-rs-9p = { path = "transports/mount-rs-9p" }
 mount-rs-s3 = { path = "transports/mount-rs-s3" }
 mount-rs-webdav = { path = "transports/mount-rs-webdav" }
@@ -93,14 +97,14 @@ mount-rs-tidb = { path = "providers/mount-rs-tidb" }
 mount-rs-persist = { path = "filesystems/mount-rs-persist" }
 mount-rs-sqlite = { path = "providers/mount-rs-sqlite" }
 mount-rs-sqlite-fs = { path = "filesystems/mount-rs-sqlite-fs" }
-object_store = { version = "0.12", features = ["aws"] }
+object_store = { version = "0.14", features = ["aws"] }
 tempfile = "3"
 
 # Agentuplink's HTTP/3 transport uses these lifecycle/cancellation fixes.
-# h3 and h3-quinn are pinned to one reviewed source revision. quinn-proto is
-# vendored at 0.11.18 (required by quinn 0.11.12) with the same MAX_STREAMS
+# h3 and h3-quinn are locked together from Agent Uplink main. quinn-proto is
+# vendored at 0.11.19 with the same MAX_STREAMS
 # fix; see vendor/quinn-proto/UPSTREAM_PATCH.md.
 [patch.crates-io]
-h3 = { git = "https://github.com/andymac4182/agentuplink.git", rev = "e03a7b3d0008bdcdba5e95c4021e83b81850c54e" }
-h3-quinn = { git = "https://github.com/andymac4182/agentuplink.git", rev = "e03a7b3d0008bdcdba5e95c4021e83b81850c54e" }
+h3 = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
+h3-quinn = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
 quinn-proto = { path = "vendor/quinn-proto" }

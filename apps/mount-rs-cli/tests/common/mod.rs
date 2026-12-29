@@ -56,7 +56,12 @@ pub fn peer(ca: &Identity, node: &str) -> Identity {
         ExtendedKeyUsagePurpose::ServerAuth,
     ];
     Identity {
-        cert: params.signed_by(&key, &ca.cert, &ca.key).unwrap(),
+        cert: params
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(ca.cert.der(), &ca.key).unwrap(),
+            )
+            .unwrap(),
         key,
     }
 }

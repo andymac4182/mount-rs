@@ -15,6 +15,7 @@ use std::time::Duration;
 use mount_rs_core::ErrorCode;
 use mount_rs_core::storage::{BlockId, BlockStore};
 use mount_rs_r2::{R2BlockStore, R2Config};
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 

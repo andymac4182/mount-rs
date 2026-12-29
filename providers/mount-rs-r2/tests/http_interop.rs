@@ -9,6 +9,7 @@ use mount_rs_object_store_blocks::probe_configured_concurrent_prefix;
 use mount_rs_persist::PersistedFs;
 use mount_rs_r2::{R2BlockStore, R2Config, R2Store};
 use mount_rs_s3::{Credentials, S3Server, S3ServerOptions, S3Session, S3SessionOptions};
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use std::sync::Arc;

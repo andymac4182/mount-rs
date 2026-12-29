@@ -681,7 +681,7 @@ pub fn resource_etag(stats: &Stats) -> String {
         "{}:{}:{}:{}",
         stats.dev, stats.ino, stats.size, stats.mtime_ms
     ));
-    let hex = format!("{:x}", digest.finalize());
+    let hex = hex::encode(digest.finalize());
     format_etag(&hex[..32])
 }
 
@@ -872,19 +872,9 @@ fn xml_fault(message: impl Into<String>) -> DavFault {
     refuse(400).with_message(format!("the XML body is not usable: {}", message.into()))
 }
 
-fn qname_name(raw: &[u8]) -> Result<(String, String), DavFault> {
-    let raw = std::str::from_utf8(raw).map_err(|_| xml_fault("invalid element name"))?;
-    if let Some((prefix, local)) = raw.split_once(':') {
-        Ok((prefix.to_owned(), local.to_owned()))
-    } else {
-        Ok((String::new(), raw.to_owned()))
-    }
-}
-
 fn start_node(
     start: &BytesStart<'_>,
     inherited: &HashMap<String, String>,
-    reader: &Reader<&[u8]>,
 ) -> Result<(String, HashMap<String, String>, XmlNode), DavFault> {
     let mut namespaces = inherited.clone();
     // The cap is applied while iterating, so neither the duplicate-name check
@@ -894,24 +884,23 @@ fn start_node(
             return Err(xml_fault("too many attributes on one XML element"));
         }
         let attribute = attribute.map_err(|error| xml_fault(error.to_string()))?;
-        let key = std::str::from_utf8(attribute.key.as_ref())
-            .map_err(|_| xml_fault("invalid attribute name"))?;
+        let key = attribute.key.as_ref();
         if key == "xmlns" {
             let value = attribute
-                .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|error| xml_fault(error.to_string()))?;
             namespaces.insert(String::new(), value.into_owned());
         } else if let Some(prefix) = key.strip_prefix("xmlns:") {
             let value = attribute
-                .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+                .normalized_value(XmlVersion::Implicit1_0)
                 .map_err(|error| xml_fault(error.to_string()))?;
             namespaces.insert(prefix.to_owned(), value.into_owned());
         }
     }
-    let qname = String::from_utf8(start.name().as_ref().to_vec())
-        .map_err(|_| xml_fault("invalid element name"))?;
-    let (prefix, local) = qname_name(qname.as_bytes())?;
-    let ns = namespaces.get(&prefix).cloned().unwrap_or_default();
+    let qname = start.name().as_ref().to_owned();
+    let (prefix, local) = qname.split_once(':').unwrap_or(("", &qname));
+    let local = local.to_owned();
+    let ns = namespaces.get(prefix).cloned().unwrap_or_default();
     Ok((
         qname,
         namespaces,
@@ -937,9 +926,7 @@ fn is_xml_character(code: u32) -> bool {
     (code & 0xfffe) != 0xfffe
 }
 
-fn decode_xml_reference(reference: &[u8]) -> Result<String, DavFault> {
-    let reference = std::str::from_utf8(reference)
-        .map_err(|_| xml_fault("XML entity reference is not valid UTF-8"))?;
+fn decode_xml_reference(reference: &str) -> Result<String, DavFault> {
     let character = match reference {
         "amp" => '&',
         "lt" => '<',
@@ -1013,7 +1000,7 @@ pub fn parse_xml(body: &[u8], max_bytes: usize) -> Result<XmlNode, DavFault> {
                     .map(|frame| &frame.namespaces)
                     .cloned()
                     .unwrap_or_default();
-                let (qname, namespaces, node) = start_node(&start, &inherited, &reader)?;
+                let (qname, namespaces, node) = start_node(&start, &inherited)?;
                 stack.push(XmlFrame {
                     qname,
                     namespaces,
@@ -1033,7 +1020,7 @@ pub fn parse_xml(body: &[u8], max_bytes: usize) -> Result<XmlNode, DavFault> {
                     .map(|frame| &frame.namespaces)
                     .cloned()
                     .unwrap_or_default();
-                let (_, _, node) = start_node(&start, &inherited, &reader)?;
+                let (_, _, node) = start_node(&start, &inherited)?;
                 if let Some(parent) = stack.last_mut() {
                     parent.node.children.push(node);
                 } else if root.is_none() {
@@ -1044,8 +1031,7 @@ pub fn parse_xml(body: &[u8], max_bytes: usize) -> Result<XmlNode, DavFault> {
             }
             Event::End(end) => {
                 let frame = stack.pop().ok_or_else(|| xml_fault("unexpected XML end"))?;
-                let actual = String::from_utf8(end.name().as_ref().to_vec())
-                    .map_err(|_| xml_fault("invalid XML end name"))?;
+                let actual = end.name().as_ref().to_owned();
                 if frame.qname != actual {
                     return Err(xml_fault("mismatched XML element"));
                 }
@@ -1058,10 +1044,7 @@ pub fn parse_xml(body: &[u8], max_bytes: usize) -> Result<XmlNode, DavFault> {
                 }
             }
             Event::Text(text) => {
-                let text = text
-                    .decode()
-                    .map_err(|error| xml_fault(error.to_string()))?;
-                let text = quick_xml::escape::unescape(&text)
+                let text = quick_xml::escape::unescape(text.as_ref())
                     .map_err(|error| xml_fault(error.to_string()))?;
                 if let Some(frame) = stack.last_mut() {
                     frame.node.text.push_str(&text);
@@ -1070,8 +1053,7 @@ pub fn parse_xml(body: &[u8], max_bytes: usize) -> Result<XmlNode, DavFault> {
                 }
             }
             Event::CData(text) => {
-                let text = std::str::from_utf8(text.as_ref())
-                    .map_err(|_| xml_fault("invalid XML CDATA"))?;
+                let text = text.as_ref();
                 if let Some(frame) = stack.last_mut() {
                     frame.node.text.push_str(text);
                 }

@@ -15,5 +15,5 @@ mount-rs-pglite = { path = "../../providers/mount-rs-pglite" }
 mount-rs-rustfs = { path = "../../providers/mount-rs-rustfs" }
 mount-rs-sdk = { path = "../../crates/mount-rs-sdk" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

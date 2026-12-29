@@ -2,7 +2,7 @@
 /// trust store or routing these requests through a configured proxy.
 pub fn client() -> reqwest::Client {
     reqwest::Client::builder()
-        .tls_built_in_root_certs(false)
+        .tls_certs_only([])
         .no_proxy()
         .build()
         .expect("build loopback HTTP client")

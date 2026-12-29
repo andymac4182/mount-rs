@@ -14,8 +14,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
 };
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 use tokio_util::sync::CancellationToken;
@@ -37,8 +37,7 @@ struct Leaf {
 }
 
 struct Pki {
-    ca: Certificate,
-    ca_key: KeyPair,
+    ca: rcgen::CertifiedIssuer<'static, KeyPair>,
     ca_pem: String,
 }
 
@@ -49,13 +48,11 @@ impl Pki {
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca = params
-            .self_signed(&ca_key)
-            .expect("rotation CA certificate");
+        let ca =
+            rcgen::CertifiedIssuer::self_signed(params, ca_key).expect("rotation CA certificate");
         Self {
             ca_pem: ca.pem(),
             ca,
-            ca_key,
         }
     }
 
@@ -79,7 +76,7 @@ impl Pki {
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
         let certificate = params
-            .signed_by(&key, &self.ca, &self.ca_key)
+            .signed_by(&key, &self.ca)
             .expect("rotation leaf certificate");
         Leaf {
             chain_pem: format!("{}{}", certificate.pem(), self.ca_pem),

@@ -3,6 +3,15 @@
 //! Providers and filesystem implementations live in separate workspace crates.
 //! This crate defines the path/error/types, driver, and storage contracts.
 
+/// Use the same explicit TLS provider even when dependencies enable AWS-LC.
+/// Ring lacks post-quantum key exchange. Changing providers also requires
+/// revisiting the transport's provider contract and interoperability tests.
+#[cfg(feature = "ring-provider")]
+#[expect(deprecated, reason = "preserve the explicit Ring transport policy")]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub mod append_log;
 pub mod chunking;
 pub mod delegation;

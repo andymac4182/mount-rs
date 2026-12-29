@@ -1,5 +1,6 @@
 //! Isolated RustFS read diagnostic; no TiDB, mount cache, sessions or forwarding.
 use mount_rs_r2::R2Config;
+use object_store::ObjectStoreExt;
 use object_store::{ObjectStore, path::Path};
 use std::{
     env,

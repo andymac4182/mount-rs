@@ -237,7 +237,10 @@ fn tls_redis_with_a_private_ca_and_password_serves_the_cluster() {
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let server = params
-        .signed_by(&server_key, &redis_ca.cert, &redis_ca.key)
+        .signed_by(
+            &server_key,
+            &rcgen::Issuer::from_ca_cert_der(redis_ca.cert.der(), &redis_ca.key).unwrap(),
+        )
         .unwrap();
     let tls = tempfile::tempdir().unwrap();
     for (name, content) in [

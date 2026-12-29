@@ -91,9 +91,8 @@ impl KeyValueStore for SlateDbStore {
 const METADATA_KEY: &[u8] = b"mount-rs/metadata/v1";
 
 /// Build SlateDB's object-store client for the same validated RustFS service
-/// used by the mount-rs immutable block provider. SlateDB and that provider
-/// currently depend on different object_store versions, so they need separate
-/// clients and non-overlapping key prefixes.
+/// used by the mount-rs immutable block provider. Keep the metadata and
+/// immutable blocks in non-overlapping key prefixes.
 pub fn rustfs_object_store(config: &RustFsConfig) -> FsResult<Arc<dyn ObjectStore>> {
     config.validate()?;
     let mut builder = AmazonS3Builder::new()

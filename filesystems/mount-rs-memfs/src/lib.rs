@@ -114,7 +114,7 @@ impl FileData {
 
     fn content_tag(&self) -> String {
         self.tag
-            .get_or_init(|| format!("sha256-{:x}", Sha256::digest(&self.bytes)))
+            .get_or_init(|| format!("sha256-{}", hex::encode(Sha256::digest(&self.bytes))))
             .clone()
     }
 }

@@ -160,7 +160,12 @@ impl Deployment {
                 // Replicas and sentinels are clients of the other servers.
                 ExtendedKeyUsagePurpose::ClientAuth,
             ];
-            let server = params.signed_by(&key, &ca.cert, &ca.key).unwrap();
+            let server = params
+                .signed_by(
+                    &key,
+                    &rcgen::Issuer::from_ca_cert_der(ca.cert.der(), &ca.key).unwrap(),
+                )
+                .unwrap();
             for (name, content) in [
                 ("ca.pem", ca.cert.pem()),
                 ("server.pem", server.pem()),

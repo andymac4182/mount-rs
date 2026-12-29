@@ -1825,7 +1825,7 @@ fn configurations(
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let ca = params.self_signed(&ca_key)?;
+    let ca = rcgen::CertifiedIssuer::self_signed(params, ca_key)?;
     let mut leaves = Vec::new();
     for i in 0..servers {
         let key = KeyPair::generate()?;
@@ -1838,10 +1838,7 @@ fn configurations(
             ExtendedKeyUsagePurpose::ClientAuth,
             ExtendedKeyUsagePurpose::ServerAuth,
         ];
-        leaves.push((
-            params.signed_by(&key, &ca, &ca_key)?.pem(),
-            key.serialize_pem(),
-        ));
+        leaves.push((params.signed_by(&key, &ca)?.pem(), key.serialize_pem()));
     }
     let certificates: Vec<String> = leaves.iter().map(|(cert, _)| cert.clone()).collect();
     let mut paths = Vec::new();

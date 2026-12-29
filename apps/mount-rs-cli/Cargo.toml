@@ -29,14 +29,14 @@ path = "src/main.rs"
 [dependencies]
 arc-swap = "1.9"
 tokio-util = { version = "0.7", features = ["rt"] }
-getrandom = "0.3"
+getrandom = "0.4"
 redis = { version = "1.7", default-features = false, features = ["tokio-rustls-comp", "connection-manager"] }
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 http = "1"
 mount-rs-cluster = { path = "../../crates/mount-rs-cluster", features = ["http3"] }
 async-trait = "0.1"
 mount-rs-auto = { path = "../../transports/mount-rs-auto" }
-mount-rs-core = { path = "../.." }
+mount-rs-core = { path = "../..", features = ["ring-provider"] }
 mount-rs-blob-cache = { path = "../../crates/mount-rs-blob-cache" }
 mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", optional = true }
 mount-rs-http = { path = "../../transports/mount-rs-http" }
@@ -60,8 +60,8 @@ rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 [dev-dependencies]
 mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
-rcgen = "0.13"
-rusqlite = { version = "=0.39.0", features = ["bundled", "fallible_uint"] }
+rcgen = { version = "0.14.12", features = ["x509-parser"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 tempfile = "3"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 # The contract tests check a real serve-http process, with and without
@@ -69,5 +69,5 @@ mysql_async = { version = "0.37", default-features = false, features = ["minimal
 # the transport's own test support.
 flate2 = "1"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde_yaml = "0.9"

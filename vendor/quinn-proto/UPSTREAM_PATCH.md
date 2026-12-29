@@ -1,7 +1,7 @@
-# Vendored `quinn-proto` 0.11.18 patch
+# Vendored `quinn-proto` 0.11.19 patch
 
-This directory is a complete copy of the crates.io `quinn-proto` 0.11.18
-package, which `quinn` 0.11.12 requires. The version is unchanged. The
+This directory is a complete copy of the crates.io `quinn-proto` 0.11.19
+package, compatible with `quinn` 0.11.12. The version is unchanged. The
 upstream license remains `MIT OR Apache-2.0`.
 
 ## Batch stream ID announcements while the peer has headroom
@@ -189,3 +189,10 @@ without reporting a stream opening, including after 0-RTT rejection.
 The first use of a high stream ID can still allocate the full negotiated
 window. Map capacity and recycled receive state can remain after a burst.
 Run the stream tests, idle layout reports and peer stall checks when updating.
+
+## qlog 0.18
+
+The optional qlog integration uses the QUIC event schema and JSON-SEQ
+stream header from qlog 0.18. Packet loss events now use
+`quic:packet_lost`. Keep the shared stream protected by `Turn` and run
+the concurrent trace test with `--features qlog,bloom` on upgrades.

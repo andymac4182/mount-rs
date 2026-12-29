@@ -960,7 +960,7 @@ mod tests {
             }
         }
         async fn put(&self, b: &[u8]) -> Result<BlockId> {
-            let id = BlockId(format!("b{:x}", Sha256::digest(b)));
+            let id = BlockId(format!("b{}", hex::encode(Sha256::digest(b))));
             self.bytes.lock().unwrap().insert(id.clone(), b.to_vec());
             Ok(id)
         }
@@ -1402,7 +1402,7 @@ mod tests {
         store.prepare_concurrent_backing().await.unwrap();
         let scope = store.current().unwrap();
         let block = |writer: u8, n: u16| [writer, n as u8, (n >> 8) as u8, 7];
-        let id_of = |bytes: &[u8]| BlockId(format!("b{:x}", Sha256::digest(bytes)));
+        let id_of = |bytes: &[u8]| BlockId(format!("b{}", hex::encode(Sha256::digest(bytes))));
         let stop = Arc::new(AtomicBool::new(false));
         let cached = Arc::new(AtomicU64::new(0));
         // The block each writer is putting now, for the readers to chase.
@@ -2304,7 +2304,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .get(&BlockId(format!("b{:x}", Sha256::digest(b"bytes"))))
+                .get(&BlockId(format!(
+                    "b{}",
+                    hex::encode(Sha256::digest(b"bytes"))
+                )))
                 .await
                 .unwrap(),
             b"bytes"

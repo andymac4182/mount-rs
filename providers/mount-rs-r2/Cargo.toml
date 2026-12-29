@@ -11,7 +11,7 @@ async-trait = "0.1"
 mount-rs-core = { path = "../.." }
 mount-rs-object-store-blocks = { path = "../mount-rs-object-store-blocks" }
 mount-rs-persist = { path = "../../filesystems/mount-rs-persist" }
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", default-features = false, features = ["macros", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 

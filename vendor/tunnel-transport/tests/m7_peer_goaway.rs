@@ -10,8 +10,8 @@ use std::{
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, SanType,
 };
 use tokio::{
     sync::{Notify, watch},
@@ -41,8 +41,7 @@ struct Leaf {
 }
 
 struct FixturePki {
-    ca: Certificate,
-    ca_key: KeyPair,
+    ca: rcgen::CertifiedIssuer<'static, KeyPair>,
     ca_pem: String,
 }
 
@@ -55,11 +54,11 @@ impl FixturePki {
             .push(DnType::CommonName, "M7 GOAWAY CA");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca = params.self_signed(&ca_key).expect("GOAWAY CA certificate");
+        let ca =
+            rcgen::CertifiedIssuer::self_signed(params, ca_key).expect("GOAWAY CA certificate");
         Self {
             ca_pem: ca.pem(),
             ca,
-            ca_key,
         }
     }
 
@@ -81,7 +80,7 @@ impl FixturePki {
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
         let certificate = params
-            .signed_by(&key, &self.ca, &self.ca_key)
+            .signed_by(&key, &self.ca)
             .expect("GOAWAY peer certificate");
         Leaf {
             certificate_pem: certificate.pem(),

@@ -9,6 +9,7 @@ use mount_rs_core::{FsError, Loopback, MkdirOptions};
 use mount_rs_r2::R2Config;
 use mount_rs_sdk::{Filesystem, MemoryOptions, SplitOptions, StoreConfig};
 use object_store::ObjectStore;
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use std::collections::BTreeSet;
 use std::env;

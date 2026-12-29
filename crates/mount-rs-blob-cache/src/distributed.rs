@@ -988,13 +988,12 @@ async fn connect(config: &RedisConfig) -> WireResult<Connection> {
         .map_err(|_| WireError)?;
     tcp.set_nodelay(true).map_err(|_| WireError)?;
     let stream: Box<dyn RedisStream> = if let Some(tls) = &config.tls {
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| WireError)?
-        .with_root_certificates(tls.roots.clone())
-        .with_no_client_auth();
+        let client =
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| WireError)?
+                .with_root_certificates(tls.roots.clone())
+                .with_no_client_auth();
         let name = rustls::pki_types::ServerName::try_from(tls.server_name.clone())
             .map_err(|_| WireError)?;
         Box::new(
@@ -1163,9 +1162,11 @@ impl RedisDiscovery {
     fn key(&self, scope: &CacheScope, id: &BlockId, peer: &PeerId) -> String {
         let (scope_hash, block_hash) = hint_key(scope, id);
         format!(
-            "{}:blob:{scope_hash:x}:{block_hash:x}:{:x}",
+            "{}:blob:{}:{}:{}",
             self.config.namespace,
-            raw_digest(&[peer.0.as_bytes()])
+            hex::encode(scope_hash),
+            hex::encode(block_hash),
+            hex::encode(raw_digest(&[peer.0.as_bytes()]))
         )
     }
     fn hint_request(&self, hints: &[(Arc<CacheScope>, BlockId)], peer: &PeerId) -> Result<Request> {
@@ -4293,14 +4294,13 @@ mod tests {
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der())
                 .into();
-        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert.clone()], key)
-        .unwrap();
+        let server =
+            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.clone()], key)
+                .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();

@@ -13,11 +13,11 @@ peer-stream-timing = ["http3", "tunnel-transport/peer-stream-timing"]
 http3 = ["dep:mesh-cache", "dep:mesh-http", "dep:tunnel-transport", "dep:quinn-proto", "dep:mount-rs-http", "dep:http", "dep:http-body-util", "dep:hyper", "dep:futures-util"]
 
 [dependencies]
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", rev = "e03a7b3d0008bdcdba5e95c4021e83b81850c54e", default-features = false, features = ["tables"], optional = true }
-mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", rev = "e03a7b3d0008bdcdba5e95c4021e83b81850c54e", optional = true }
+mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables"], optional = true }
+mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", optional = true }
 arc-swap = "1.9"
 subtle = "2.6"
-getrandom = "0.3"
+getrandom = "0.4"
 mount-rs-core = { path = "../.." }
 mount-rs-http = { path = "../../transports/mount-rs-http", optional = true }
 http = { version = "1", optional = true }
@@ -26,7 +26,7 @@ hyper = { version = "1", optional = true }
 futures-util = { version = "0.3", optional = true }
 mount-rs-sdk = { path = "../mount-rs-sdk" }
 # Keep the stream-credit fix selected even when newer registry versions exist.
-quinn-proto = { version = "=0.11.18", optional = true, default-features = false }
+quinn-proto = { version = "=0.11.19", optional = true, default-features = false }
 tunnel-transport = { path = "../../vendor/tunnel-transport", optional = true }
 
 redis = { version = "1.7", default-features = false, features = ["tokio-rustls-comp", "connection-manager"] }
@@ -36,8 +36,8 @@ tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", rev = "e03a7b3d0008bdcdba5e95c4021e83b81850c54e", default-features = false, features = ["tables"] }
-mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", rev = "e03a7b3d0008bdcdba5e95c4021e83b81850c54e" }
+mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables"] }
+mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
 mount-rs-remote = { path = "../mount-rs-remote", features = ["body-timing"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
@@ -45,13 +45,13 @@ mount-rs-r2 = { path = "../../providers/mount-rs-r2" }
 flate2 = "1"
 libc = "0.2"
 socket2 = "0.6"
-base64 = "0.22"
+base64 = "0.23"
 tempfile = "3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 bytes = "1"
 http = "1"
 quinn = { version = "0.11.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = "0.13"
+rcgen = { version = "0.14.12", features = ["x509-parser"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-std", "io-util", "net", "test-util"] }
 
 [[example]]

@@ -130,13 +130,12 @@ async fn bind_dispatcher(
     roots
         .add(cert_der.clone())
         .map_err(|_| "wire setup failed (redacted)")?;
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| "wire setup failed (redacted)")?
-    .with_root_certificates(roots.clone())
-    .with_no_client_auth();
+    let mut tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "wire setup failed (redacted)")?
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
     tls.alpn_protocols = vec![b"mount-rs/2".to_vec()];
     let config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)

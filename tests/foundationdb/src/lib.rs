@@ -17,6 +17,7 @@ use mount_rs_foundationdb::{
     FoundationDbStorage, FoundationDbStorageOptions, LeaseOracle,
 };
 use mount_rs_rustfs::{RustFsBlockStore, RustFsConfig};
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use std::collections::BTreeSet;

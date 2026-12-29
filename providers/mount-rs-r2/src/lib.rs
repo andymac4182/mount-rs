@@ -21,6 +21,7 @@ use mount_rs_core::{
     FsError, LoadedSnapshot, Result, StateStore, backend_error, snapshot_conflict,
 };
 use mount_rs_persist::PersistedFs;
+use object_store::ObjectStoreExt;
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::client::ClientOptions;
 use object_store::path::Path as ObjectPath;

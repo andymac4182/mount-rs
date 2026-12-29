@@ -9,10 +9,10 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
-foundationdb = { version = "0.11.0", default-features = false, features = ["embedded-fdb-include", "fdb-7_4"] }
+foundationdb = { version = "0.12", default-features = false, features = ["embedded-fdb-include", "fdb-7_4"] }
 mount-rs-chunked = { path = "../../filesystems/mount-rs-chunked" }
 mount-rs-core = { path = "../.." }
 mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", features = ["foundationdb"] }
 mount-rs-rustfs = { path = "../../providers/mount-rs-rustfs" }
-object_store = { version = "0.12", default-features = false, features = ["aws"] }
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

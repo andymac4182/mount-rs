@@ -26,7 +26,7 @@ use mount_rs_core::{
     FileType, FsDriver, MkdirOptions, Stats,
     path::{dirname, normalize_path},
 };
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;

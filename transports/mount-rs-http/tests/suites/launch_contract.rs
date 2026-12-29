@@ -1813,7 +1813,10 @@ async fn a_safe_client_request_id_is_echoed_and_any_other_is_replaced() {
     let send = |values: Vec<String>| {
         let mut request = client.get(format!("{}/v1/drives/d/fs/missing", server.url()));
         for value in values {
-            request = request.header("x-request-id", value);
+            request = request.header(
+                "x-request-id",
+                reqwest::header::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            );
         }
         async move {
             let response = request.send().await.unwrap();

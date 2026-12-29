@@ -16,6 +16,7 @@ use mount_rs_aws_s3::{AwsS3BlockStore, AwsS3Config};
 use mount_rs_core::storage::{BlockId, BlockStore};
 use mount_rs_core::{Loopback, MkdirOptions};
 use mount_rs_sdk::{Filesystem, SplitOptions, StoreConfig};
+use object_store::ObjectStoreExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 

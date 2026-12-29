@@ -202,7 +202,7 @@ async fn sdk_cache_and_reopen(normalized: bool) {
                             let mut copied = 0;
                             for object in listing.objects {
                                 let bytes = objects
-                                    .get(&object.location)
+                                    .get_opts(&object.location, Default::default())
                                     .await
                                     .unwrap()
                                     .bytes()
@@ -211,7 +211,14 @@ async fn sdk_cache_and_reopen(normalized: bool) {
                                 if bytes.as_ref() == &payload[..4096] {
                                     let id = object.location.filename().unwrap();
                                     let destination = format!("{prefix}/{id}").into();
-                                    objects.copy(&object.location, &destination).await.unwrap();
+                                    objects
+                                        .copy_opts(
+                                            &object.location,
+                                            &destination,
+                                            Default::default(),
+                                        )
+                                        .await
+                                        .unwrap();
                                     copied += 1;
                                 }
                             }

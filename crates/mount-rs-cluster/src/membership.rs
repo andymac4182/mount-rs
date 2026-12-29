@@ -367,7 +367,12 @@ mod tests {
             ExtendedKeyUsagePurpose::ClientAuth,
             ExtendedKeyUsagePurpose::ServerAuth,
         ];
-        let certificate = params.signed_by(&key, &ca.certificate, &ca.key).unwrap();
+        let certificate = params
+            .signed_by(
+                &key,
+                &rcgen::Issuer::from_ca_cert_der(ca.certificate.der(), &ca.key).unwrap(),
+            )
+            .unwrap();
         StagedPeerIdentity::from_pem(
             certificate.pem().as_bytes(),
             key.serialize_pem().as_bytes(),

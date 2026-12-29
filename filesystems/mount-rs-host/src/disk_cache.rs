@@ -191,7 +191,7 @@ fn error(message: impl ToString) -> FsError {
     FsError::new(ErrorCode::Eio).with_message(message.to_string())
 }
 fn digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn regular_options() -> OpenOptions {
     let mut options = OpenOptions::new();

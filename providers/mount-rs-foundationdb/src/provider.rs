@@ -1243,9 +1243,9 @@ impl Inner {
 fn configure_transaction(trx: &Transaction, limits: FoundationDbLimits) -> TxnResult<()> {
     let timeout_ms = i32::try_from(limits.transaction_timeout.as_millis())
         .map_err(|_| TxnError::Fs(FsError::new(ErrorCode::Einval)))?;
-    trx.set_option(TransactionOption::Timeout(timeout_ms))?;
+    trx.set_option(TransactionOption::Timeout(timeout_ms.into()))?;
     trx.set_option(TransactionOption::RetryLimit(
-        limits.transaction_retry_limit,
+        limits.transaction_retry_limit.into(),
     ))?;
     Ok(())
 }
@@ -1321,10 +1321,10 @@ fn client_network() -> Result<Arc<ClientNetworkLease>> {
                 .build()
                 .map_err(|error| format!("FoundationDB client API initialization failed: {error}"))
                 .and_then(|builder| {
-                    // SAFETY: the gate runs this at most once per process and
+                    // The gate runs this at most once per process and
                     // `shutdown_client_network` stops and joins the network
                     // it returns before the process exits.
-                    unsafe { builder.boot() }.map_err(|error| {
+                    builder.boot().map_err(|error| {
                         format!("FoundationDB client network initialization failed: {error}")
                     })
                 })

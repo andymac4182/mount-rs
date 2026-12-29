@@ -145,18 +145,17 @@ impl QuicPeerTransport {
         }
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(config.roots.clone()),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(mount_rs_core::ring_provider()),
         )
         .build()
         .map_err(|_| error())?;
-        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| error())?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(config.certificates.clone(), config.private_key.clone_key())
-        .map_err(|_| error())?;
+        let mut server =
+            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| error())?
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(config.certificates.clone(), config.private_key.clone_key())
+                .map_err(|_| error())?;
         server.alpn_protocols = vec![b"mount-rs-blob-cache/1".to_vec()];
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(server).map_err(|_| error())?,
@@ -176,14 +175,13 @@ impl QuicPeerTransport {
         let outbound_limits = limits.clone();
         server.transport_config(limits);
         let mut endpoint = quinn::Endpoint::server(server, config.bind).map_err(|_| error())?;
-        let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| error())?
-        .with_root_certificates(config.roots.clone())
-        .with_client_auth_cert(config.certificates.clone(), config.private_key.clone_key())
-        .map_err(|_| error())?;
+        let mut client =
+            rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| error())?
+                .with_root_certificates(config.roots.clone())
+                .with_client_auth_cert(config.certificates.clone(), config.private_key.clone_key())
+                .map_err(|_| error())?;
         client.alpn_protocols = vec![b"mount-rs-blob-cache/1".to_vec()];
         let mut client_config = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(client).map_err(|_| error())?,

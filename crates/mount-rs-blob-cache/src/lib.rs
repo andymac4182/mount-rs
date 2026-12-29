@@ -28,7 +28,7 @@ pub struct CacheScope {
 }
 impl CacheScope {
     pub fn digest(&self) -> String {
-        format!("{:x}", self.raw_digest())
+        hex::encode(self.raw_digest())
     }
 
     fn raw_digest(&self) -> sha2::digest::Output<Sha256> {
@@ -42,7 +42,7 @@ impl CacheScope {
 }
 #[cfg(test)]
 pub(crate) fn digest(parts: &[&[u8]]) -> String {
-    format!("{:x}", raw_digest(parts))
+    hex::encode(raw_digest(parts))
 }
 fn raw_digest(parts: &[&[u8]]) -> sha2::digest::Output<Sha256> {
     let mut h = Sha256::new();
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn integrity_is_provider_specific() {
         let bytes = b"hello";
-        let sha = format!("{:x}", Sha256::digest(bytes));
+        let sha = hex::encode(Sha256::digest(bytes));
         assert!(
             IntegrityPolicy::Sha256Prefixed
                 .verify(&BlockId(format!("b{sha}")), bytes)
@@ -153,7 +153,7 @@ mod tests {
                 .is_ok()
         );
         use md5::Md5;
-        let md5 = format!("{:x}", Md5::digest(b"68656c6c6f"));
+        let md5 = hex::encode(Md5::digest(b"68656c6c6f"));
         assert!(
             IntegrityPolicy::PgliteMd5
                 .verify(&BlockId(md5), bytes)
@@ -167,7 +167,10 @@ mod tests {
                 .verify(&BlockId("invalid".into()), b"bytes")
                 .is_err()
         );
-        let id = BlockId(format!("sha256:{:X}", Sha256::digest(b"bytes")));
+        let id = BlockId(format!(
+            "sha256:{}",
+            hex::encode_upper(Sha256::digest(b"bytes"))
+        ));
         assert!(IntegrityPolicy::Sha256Colon.verify(&id, b"bytes").is_ok());
     }
 }

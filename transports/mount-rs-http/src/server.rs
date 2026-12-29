@@ -6856,7 +6856,7 @@ mod tests {
         // Each iteration must connect to the newly bound listener, even if
         // the OS just handed out the same port again.
         let client = reqwest::Client::builder()
-            .tls_built_in_root_certs(false)
+            .tls_certs_only([])
             .no_proxy()
             .pool_max_idle_per_host(0)
             .build()
@@ -7245,7 +7245,7 @@ mod tests {
         );
         server.listen().await.unwrap();
         let client = reqwest::Client::builder()
-            .tls_built_in_root_certs(false)
+            .tls_certs_only([])
             .no_proxy()
             .http2_prior_knowledge()
             .build()

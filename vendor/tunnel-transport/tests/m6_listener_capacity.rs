@@ -68,12 +68,11 @@ impl Fixture {
             None,
         )?;
         let roots = require_root_certificates(certificate_pem.as_bytes())?;
-        let mut client_config = rustls::ClientConfig::builder_with_provider(
-            rustls::crypto::ring::default_provider().into(),
-        )
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut client_config =
+            rustls::ClientConfig::builder_with_provider(mount_rs_core::ring_provider().into())
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
         let router = Router::new().route("/quick", get(|| async { QUICK_BODY }));

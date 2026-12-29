@@ -95,7 +95,7 @@ fn io_error(error: std::io::Error, syscall: &'static str) -> FsError {
     FsError::new(super::error_code(&error)).with_syscall(syscall)
 }
 fn identity(bytes: &[u8]) -> BlockId {
-    BlockId(format!("b{:x}", Sha256::digest(bytes)))
+    BlockId(format!("b{}", hex::encode(Sha256::digest(bytes))))
 }
 fn validate(id: &BlockId) -> Result<()> {
     if id.0.len() != 65

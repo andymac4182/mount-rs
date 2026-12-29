@@ -45,7 +45,7 @@ fn endpoints_with_client_limits(
     let mut ca_params = CertificateParams::default();
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-    let ca = ca_params.self_signed(&ca_key)?;
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key)?;
     let issue = |node: &str| -> TestResult<(String, String, crate::SpkiSha256)> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(vec!["localhost".into()])?;
@@ -57,7 +57,7 @@ fn endpoints_with_client_limits(
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        let cert = params.signed_by(&key, &ca, &ca_key)?;
+        let cert = params.signed_by(&key, &ca)?;
         Ok((
             format!("{}{}", cert.pem(), ca.pem()),
             key.serialize_pem(),

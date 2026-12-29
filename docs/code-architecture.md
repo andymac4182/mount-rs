@@ -256,7 +256,7 @@ mapping and shutdown coverage.
   DELETE and WAL backing smoke checks passed with bundled SQLite 3.46.0;
   WAL was diagnostic at those checkpoints. The current bundled SQLite 3.51.3
   includes the [WAL-reset fix](https://www.sqlite.org/releaselog/3_51_3.html).
-  Direct `rusqlite =0.39.0` dependencies consistently enable `fallible_uint`
+  Direct `rusqlite =0.44.0` dependencies consistently enable `fallible_uint`
   alongside `bundled`. This retains the checked `u64` `FromSql` conversions
   used by revision, fence and expiry reads; negative SQLite integers still
   fail range conversion.

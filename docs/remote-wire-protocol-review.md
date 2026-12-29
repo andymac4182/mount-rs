@@ -196,7 +196,7 @@ control/setup work, and saves much less bandwidth than the client binary codec.
 ## Transport tuning for 10,000 clients
 
 Neither transport explicitly sets stream/connection receive or send windows.
-The locked `quinn-proto` 0.11.18 defaults are a 1,250,000-byte stream receive
+The locked `quinn-proto` 0.11.19 defaults are a 1,250,000-byte stream receive
 window, `VarInt::MAX` connection receive window and a 10,000,000-byte send window.
 Those limits are not preallocated RSS, but a 10 MB send allowance for each of
 1,000 clients on a server exposes up to 10 GB of retained application send

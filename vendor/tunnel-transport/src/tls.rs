@@ -4,7 +4,7 @@ use std::{fmt, io::Cursor, sync::Arc};
 
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
-    crypto::{self, CryptoProvider},
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::{NoServerSessionStorage, WebPkiClientVerifier},
     version,
@@ -556,7 +556,7 @@ pub fn load_quinn_client_config(
 }
 
 pub(crate) fn ring_provider() -> Arc<CryptoProvider> {
-    Arc::new(crypto::ring::default_provider())
+    Arc::new(mount_rs_core::ring_provider())
 }
 
 /// A process that already had a `rustls` crypto provider before this one was
@@ -604,7 +604,7 @@ impl std::error::Error for ProviderAlreadyInstalled {}
 /// which this function used to invite by returning a `bool` nobody read — makes
 /// the one observable symptom of that invisible.
 pub fn install_process_crypto_provider() -> Result<(), ProviderAlreadyInstalled> {
-    crypto::ring::default_provider()
+    mount_rs_core::ring_provider()
         .install_default()
         .map_err(|_| ProviderAlreadyInstalled)
 }

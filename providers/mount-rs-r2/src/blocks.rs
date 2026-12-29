@@ -18,6 +18,8 @@ use mount_rs_object_store_blocks::{
     probe_configured_concurrent_prefix, prove_two_configured_clients, verify_configured_backing_id,
 };
 use object_store::ObjectStore;
+#[cfg(test)]
+use object_store::ObjectStoreExt;
 
 pub use mount_rs_object_store_blocks::{
     ObjectStoreBlockStoreErrorClass as R2BlockStoreErrorClass,
@@ -293,8 +295,11 @@ mod qualification_tests {
             self.inner.get_opts(location, options).await
         }
 
-        async fn delete(&self, location: &ObjectPath) -> object_store::Result<()> {
-            self.inner.delete(location).await
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<ObjectPath>>,
+        ) -> BoxStream<'static, object_store::Result<ObjectPath>> {
+            self.inner.delete_stream(locations)
         }
 
         fn list(
@@ -311,16 +316,13 @@ mod qualification_tests {
             self.inner.list_with_delimiter(prefix).await
         }
 
-        async fn copy(&self, from: &ObjectPath, to: &ObjectPath) -> object_store::Result<()> {
-            self.inner.copy(from, to).await
-        }
-
-        async fn copy_if_not_exists(
+        async fn copy_opts(
             &self,
             from: &ObjectPath,
             to: &ObjectPath,
+            options: object_store::CopyOptions,
         ) -> object_store::Result<()> {
-            self.inner.copy_if_not_exists(from, to).await
+            self.inner.copy_opts(from, to, options).await
         }
     }
 

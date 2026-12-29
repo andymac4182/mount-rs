@@ -131,12 +131,11 @@ impl RemoteServer {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let budgets = Arc::new(budgets);
         options.validate()?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(Arc::new(mount_rs_core::ring_provider()))
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?;
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let mut server_config =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
