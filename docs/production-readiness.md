@@ -498,6 +498,8 @@ caller wait or excludes one. Outside it, and not in the table below:
 | filesystems/mount-rs-chunked | cache `Fill.turn` | D | 21 concurrent misses on one block make 21 backing reads; a test asserts 1 |
 | filesystems/mount-rs-chunked | `StreamedWrites.active` | C | Uploads add extents to the map while reconciliation reads it. A read that interleaves with an insert misses blocks an unpublished upload has stored; reconciliation reclaims them and the upload's single publication then names missing blocks |
 | filesystems/mount-rs-chunked | `StateCell.downloads` | C | A replacement removes the old layout from the live namespace. Reconciliation between two frames must still see the blocks of every open download. The map owns the layouts until close or drop and readers hold their own reference during I/O. |
+| filesystems/mount-rs-host | `Database.fills` | A | Compaction republishes locators from a snapshot. A concurrent inline reservation could evict a row while its locator is being copied back. |
+| filesystems/mount-rs-host | `HotCache.queue` | S | Concurrent promotions could exceed the shared byte limit or evict the same record twice. A busy queue skips promotion. Hits do not take this lock. |
 | filesystems/mount-rs-host | `Reads.pending` | S | Retiring a worker must remove its unconsumed queue slots before a reader can join it. No file access or callbacks under the lock. |
 | filesystems/mount-rs-host | `Database.batch` | S | Readers share a weak worker permit and a bounded admission count. No waiting for permits or disk work while held. |
 | filesystems/mount-rs-host | `Descriptors.lru` | S | Two concurrent hits could reorder or evict the same retained descriptor and exceed the shared capacity. Open and read happen outside this section. |

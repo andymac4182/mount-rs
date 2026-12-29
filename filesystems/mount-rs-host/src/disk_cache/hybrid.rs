@@ -1,5 +1,6 @@
 //! One SQLite owner per scope. Only metadata and small records enter the WAL.
-//! Jobs arrive under worker admission. Never wait for the index on this thread.
+//! Inline fills use the same queue as reads. No separate blocking worker
+//! waits for a transaction to commit.
 use super::*;
 use mount_rs_core::park_cell::ParkCell;
 use rusqlite::{Connection, OpenFlags, params};
@@ -8,25 +9,89 @@ use tokio::sync::oneshot;
 
 pub(super) const INLINE: usize = 16384;
 pub(super) const NAME: &str = "blocks.sqlite";
-pub(super) struct Hot {
-    pub bytes: Vec<u8>,
-    pub _permit: tokio::sync::OwnedSemaphorePermit,
+// The last SQLite connection may still be closing on its worker after
+// the previous scope owner was dropped. SQLite serializes reconnects, but
+// may unlink its own sidecars between readdir and our metadata check.
+pub(super) fn database_file(name: &str, path: &Path) -> io::Result<bool> {
+    let sidecar = matches!(
+        name,
+        "blocks.sqlite-wal" | "blocks.sqlite-shm" | "blocks.sqlite-journal"
+    );
+    if name != NAME && !sidecar {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(e) if sidecar && e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e),
+    }
 }
+
 type Record = ([u8; HEADER], Vec<u8>);
+type ReadReply = (OwnedDrainShared, io::Result<Record>);
+type Complete = Box<dyn FnOnce(io::Result<i64>) + Send>;
 enum Job {
-    Get(
-        String,
-        oneshot::Sender<io::Result<Record>>,
-        Arc<tokio::sync::OwnedSemaphorePermit>,
-    ),
-    Change(Change, mpsc::Sender<io::Result<()>>),
+    Fill(InlineFill),
+    Get {
+        row: i64,
+        reply: oneshot::Sender<ReadReply>,
+        guard: OwnedDrainShared,
+        scope: Arc<Shared>,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    },
+    Change(Change, Complete),
 }
 enum Change {
-    Barrier,
+    Invalidate { keys: Vec<String>, clear: bool },
+    Relocate(Vec<(String, [u8; 32])>),
     Put(String, Vec<u8>, Vec<String>),
-    Remove(Vec<String>, bool),
+    Remove(Vec<String>),
+}
+struct InlineFill {
+    disk: Arc<Shared>,
+    key: String,
+    data: Vec<u8>,
+    finish: Commit,
+    reply: oneshot::Sender<Result<()>>,
+}
+impl InlineFill {
+    // Drain evictions even on admission failure. Shared::finish must never
+    // synchronously submit removal work to its own SQL thread.
+    fn prepare(self) -> Result<(Change, Complete)> {
+        let Self {
+            disk,
+            key,
+            data,
+            finish,
+            reply,
+        } = self;
+        let size = data.len() as u64;
+        let (reserved, victims) = with_disk(&disk, |state| {
+            let reserved = state.reserve(&key, size);
+            (reserved, std::mem::take(&mut state.evicted))
+        })?;
+        let op = if reserved {
+            Change::Put(key.clone(), data, victims)
+        } else {
+            Change::Remove(victims)
+        };
+        let complete = Box::new(move |written: io::Result<i64>| {
+            let result = with_disk(&disk, |state| {
+                if reserved {
+                    state.commit_location(key, size, written.map(Source::inline));
+                } else if written.is_err() {
+                    state.disable();
+                }
+                finish(state);
+            });
+            drop(disk);
+            let _ = reply.send(result);
+        });
+        Ok((op, complete))
+    }
 }
 pub(super) struct Database {
+    pub fills: Arc<DrainGate>,
     sender: mpsc::Sender<Job>,
     batch: ParkCell<(Weak<tokio::sync::OwnedSemaphorePermit>, usize)>,
 }
@@ -40,8 +105,25 @@ fn closed<T>(_: T) -> io::Error {
 
 impl Database {
     pub fn open(disk: &mut Disk, writer: &Writer) -> io::Result<Arc<Self>> {
+        let path = disk.root.join(NAME);
+        #[cfg(unix)]
+        {
+            // SQLite derives sidecar permissions from the database. Match
+            // the private files used by other layouts, even under umask 022.
+            use std::os::unix::fs::OpenOptionsExt;
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
         let mut db = Connection::open_with_flags(
-            disk.root.join(NAME),
+            path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(sql)?;
@@ -51,6 +133,14 @@ impl Database {
             CREATE TABLE IF NOT EXISTS blocks(k TEXT PRIMARY KEY, v BLOB NOT NULL);",
         )
         .map_err(sql)?;
+        // SQLite may leave the previous journal mode in place when WAL
+        // cannot be enabled. The invalidation protocol relies on checkpoints.
+        let mode: String = db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(sql)?;
+        if mode != "wal" {
+            return Err(io::Error::other("hybrid cache requires SQLite WAL"));
+        }
         db.pragma_update(
             None,
             "cache_size",
@@ -81,7 +171,11 @@ impl Database {
                 {
                     drop_ids.push(row.get::<_, i64>(0).map_err(sql)?);
                 } else {
-                    disk.record(key, size, loc);
+                    let source = match loc {
+                        Some(loc) => Source::from_file(Some(loc)),
+                        None => Source::inline(row.get(0).map_err(sql)?),
+                    };
+                    disk.record(key, size, source);
                 }
             }
             drop(rows);
@@ -100,44 +194,58 @@ impl Database {
             .name("mount-cache-sql".into())
             .spawn(move || run(db, recv))?;
         Ok(Arc::new(Self {
+            fills: Arc::default(),
             sender: send,
             batch: Default::default(),
         }))
     }
     fn change(&self, op: Change) -> io::Result<()> {
         let (send, recv) = mpsc::channel();
-        self.sender.send(Job::Change(op, send)).map_err(closed)?;
-        recv.recv().map_err(closed)?
+        self.sender
+            .send(Job::Change(
+                op,
+                Box::new(move |result| {
+                    let _ = send.send(result);
+                }),
+            ))
+            .map_err(closed)?;
+        recv.recv().map_err(closed)?.map(drop)
+    }
+    pub fn relocate(&self, moved: Vec<(String, [u8; 32])>) -> io::Result<()> {
+        self.change(Change::Relocate(moved))
     }
     pub fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
         self.change(Change::Put(key.into(), data, vec![]))
     }
-    // Enqueue before releasing the segment writer so a later refill of an
-    // evicted key cannot reach the database ahead of its eviction.
-    pub fn enqueue(
+    pub async fn fill(
         &self,
-        key: &str,
-        data: Vec<u8>,
-        evictions: Vec<String>,
-    ) -> impl FnOnce() -> io::Result<()> + use<> {
-        let (reply, recv) = mpsc::channel();
-        let result = self
-            .sender
-            .send(Job::Change(Change::Put(key.into(), data, evictions), reply))
-            .map_err(closed);
-        move || {
-            result?;
-            recv.recv().map_err(closed)?
-        }
+        disk: Arc<Shared>,
+        key: String,
+        bytes: &[u8],
+        finish: Commit,
+    ) -> Result<()> {
+        let mut data = Vec::with_capacity(HEADER + bytes.len());
+        data.extend_from_slice(&encode_header(&key, bytes));
+        data.extend_from_slice(bytes);
+        let (reply, recv) = oneshot::channel();
+        self.sender
+            .send(Job::Fill(InlineFill {
+                disk,
+                key,
+                data,
+                finish,
+                reply,
+            }))
+            .map_err(|_| error("disk cache database stopped"))?;
+        recv.await.map_err(error)?
     }
-    pub fn remove(&self, keys: &[String], clear: bool) -> io::Result<()> {
-        self.change(Change::Remove(keys.to_vec(), clear))
+    pub fn remove(&self, keys: Vec<String>) -> io::Result<()> {
+        self.change(Change::Remove(keys))
     }
     // Even a missing row may have an eviction pending in the WAL. Force
     // the log through a synced checkpoint before the backing delete.
-    pub fn invalidate(&self, keys: &[String], clear: bool) -> io::Result<()> {
-        self.remove(keys, clear)?;
-        self.change(Change::Barrier)
+    pub fn invalidate(&self, keys: Vec<String>, clear: bool) -> io::Result<()> {
+        self.change(Change::Invalidate { keys, clear })
     }
     // The database is serial. Up to 32 reads can share one admission
     // while that permit is still in the queue. Never retain an idle permit
@@ -161,33 +269,76 @@ impl Database {
     }
     pub async fn get(
         &self,
-        key: String,
+        row: i64,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
-    ) -> io::Result<Record> {
-        let (send, recv) = oneshot::channel();
+        guard: OwnedDrainShared,
+        scope: Arc<Shared>,
+    ) -> Result<ReadReply> {
+        // Transfer the scope lock and I/O lease to the queued read. Even
+        // cancellation of the last client cannot permit early invalidation.
+        let (reply, recv) = oneshot::channel();
         self.sender
-            .send(Job::Get(key, send, permit))
-            .map_err(closed)?;
-        recv.await.map_err(closed)?
+            .send(Job::Get {
+                row,
+                reply,
+                guard,
+                scope,
+                permit,
+            })
+            .map_err(|_| error("cache database stopped"))?;
+        recv.await.map_err(error)
+    }
+    #[cfg(all(test, unix))]
+    pub async fn pause(&self) -> mpsc::Sender<()> {
+        let (started, wait) = oneshot::channel();
+        let (resume, release) = mpsc::channel();
+        self.sender
+            .send(Job::Change(
+                Change::Remove(vec![]),
+                Box::new(move |status| {
+                    status.unwrap();
+                    started.send(()).unwrap();
+                    let _ = release.recv();
+                }),
+            ))
+            .unwrap();
+        wait.await.unwrap();
+        resume
     }
 }
-fn apply(db: &Connection, changes: &[Change]) -> rusqlite::Result<()> {
+struct Pending {
+    change: Change,
+    complete: Complete,
+    row: i64,
+}
+
+fn apply(db: &Connection, changes: &mut [Pending]) -> rusqlite::Result<()> {
     let tx = db.unchecked_transaction()?;
-    for op in changes {
-        match op {
-            Change::Barrier => {}
+    for op in changes.iter_mut() {
+        match &op.change {
+            Change::Relocate(moved) => {
+                // A concurrent corrupt read may already have removed its row.
+                // Update only rows that still exist.
+                let mut update = tx.prepare_cached("UPDATE blocks SET v=? WHERE k=?")?;
+                for (key, pointer) in moved {
+                    update.execute(params![pointer.as_slice(), key])?;
+                }
+            }
             Change::Put(key, data, evictions) => {
-                for victim in evictions {
-                    tx.prepare_cached("DELETE FROM blocks WHERE k=?")?
-                        .execute([victim])?;
+                if !evictions.is_empty() {
+                    let mut delete = tx.prepare_cached("DELETE FROM blocks WHERE k=?")?;
+                    for victim in evictions {
+                        delete.execute([victim])?;
+                    }
                 }
                 tx.prepare_cached("INSERT OR REPLACE INTO blocks VALUES(?,?)")?
                     .execute(params![key, data])?;
+                op.row = tx.last_insert_rowid();
             }
-            Change::Remove(_, true) => {
+            Change::Invalidate { clear: true, .. } => {
                 tx.execute("DELETE FROM blocks", [])?;
             }
-            Change::Remove(keys, false) => {
+            Change::Remove(keys) | Change::Invalidate { keys, .. } => {
                 let mut delete = tx.prepare_cached("DELETE FROM blocks WHERE k=?")?;
                 for key in keys {
                     delete.execute([key])?;
@@ -196,57 +347,138 @@ fn apply(db: &Connection, changes: &[Change]) -> rusqlite::Result<()> {
         }
     }
     tx.commit()?;
-    if changes.iter().any(|op| matches!(op, Change::Barrier)) {
-        let busy: i32 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if busy != 0 {
-            return Err(rusqlite::Error::ExecuteReturnedResults);
+    if changes
+        .iter()
+        .any(|op| matches!(op.change, Change::Invalidate { .. }))
+    {
+        let (busy, log, flushed): (i32, i32, i32) =
+            db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        if busy != 0 || log < 0 || log != flushed {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("incomplete cache invalidation checkpoint".into()),
+            ));
         }
     }
     Ok(())
 }
+// The one worker owns this read-only cursor. Drop it before any change
+// or checkpoint and after failed seeks. No transaction spans a write.
+fn read_blob<'a>(
+    db: &'a Connection,
+    cursor: &mut Option<rusqlite::blob::Blob<'a>>,
+    row: i64,
+) -> io::Result<Record> {
+    let seek = if let Some(blob) = cursor {
+        blob.reopen(row)
+    } else {
+        db.blob_open(c"main", c"blocks", c"v", row, true)
+            .map(|b| *cursor = Some(b))
+    };
+    seek.map_err(|e| match e.sqlite_error_code() {
+        // A replacement may already have retired this row.
+        Some(rusqlite::ErrorCode::Unknown | rusqlite::ErrorCode::OperationAborted) => {
+            io::Error::from(io::ErrorKind::InvalidData)
+        }
+        _ => sql(e),
+    })?;
+    let blob = cursor.as_ref().unwrap();
+    let len = blob.len();
+    if !(HEADER..=HEADER + INLINE).contains(&len) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut header = [0; HEADER];
+    let mut payload = vec![0; len - HEADER];
+    blob.read_at_exact(&mut header, 0).map_err(sql)?;
+    if !payload.is_empty() {
+        blob.read_at_exact(&mut payload, HEADER).map_err(sql)?;
+    }
+    Ok((header, payload))
+}
+fn read_row(read: &mut rusqlite::Statement<'_>, row: i64) -> io::Result<Record> {
+    read.query_row([row], |r| {
+        let blob = r.get_ref(0)?.as_blob()?;
+        let (header, payload) = blob
+            .split_at_checked(HEADER)
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        Ok((header.try_into().unwrap(), payload.to_vec()))
+    })
+    .map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => io::ErrorKind::InvalidData.into(),
+        e => sql(e),
+    })
+}
+
 fn run(db: Connection, recv: mpsc::Receiver<Job>) {
-    let Ok(mut read) = db.prepare("SELECT v FROM blocks WHERE k=? AND length(v) BETWEEN ? AND ?")
-    else {
+    // Opening a cursor for a short burst costs more than reusing a prepared
+    // statement. Switch only when we finish a full read group without writes.
+    const READ_GROUP: u8 = 32;
+    let Ok(mut read) = db.prepare(&format!(
+        "SELECT v FROM blocks WHERE rowid=? AND length(v) BETWEEN {HEADER} AND {}",
+        HEADER + INLINE
+    )) else {
         return;
     };
+    let mut reads = 0;
+    let mut cursor = None;
     let mut changes = Vec::new();
-    let mut replies = Vec::new();
     while let Ok(first) = recv.recv() {
         // No timer on a lone write. Concurrent reads can see the prior committed
         // generation until publication. Deletion holds the exclusive I/O gate.
         for job in std::iter::once(first).chain(recv.try_iter().take(63)) {
             match job {
-                Job::Get(key, reply, _permit) => {
-                    let result = read
-                        .query_row(params![key, HEADER, HEADER + INLINE], |r| {
-                            let blob = r.get_ref(0)?.as_blob()?;
-                            let (header, payload) = blob
-                                .split_at_checked(HEADER)
-                                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-                            Ok((header.try_into().unwrap(), payload.to_vec()))
-                        })
-                        .map_err(|e| match e {
-                            rusqlite::Error::QueryReturnedNoRows => {
-                                io::ErrorKind::InvalidData.into()
-                            }
-                            e => sql(e),
+                Job::Get {
+                    row,
+                    reply,
+                    guard,
+                    scope,
+                    permit,
+                } => {
+                    if reply.is_closed() {
+                        continue;
+                    }
+                    let result = if reads < READ_GROUP {
+                        reads += 1;
+                        read_row(&mut read, row)
+                    } else {
+                        read_blob(&db, &mut cursor, row)
+                    };
+                    if result.is_err() {
+                        cursor = None;
+                    }
+                    drop((scope, permit));
+                    let _ = reply.send((guard, result));
+                }
+                Job::Fill(fill) => {
+                    if let Ok((change, reply)) = fill.prepare() {
+                        changes.push(Pending {
+                            change,
+                            complete: reply,
+                            row: 0,
                         });
-                    let _ = reply.send(result);
+                    }
                 }
                 Job::Change(change, reply) => {
-                    changes.push(change);
-                    replies.push(reply);
+                    changes.push(Pending {
+                        change,
+                        complete: reply,
+                        row: 0,
+                    });
                 }
             }
         }
         if !changes.is_empty() {
-            let result = apply(&db, &changes);
-            changes.clear();
-            for reply in replies.drain(..) {
-                let _ = reply.send(
+            reads = 0;
+            cursor = None;
+            let result = apply(&db, &mut changes);
+            for job in changes.drain(..) {
+                drop(job.change);
+                (job.complete)(
                     result
                         .as_ref()
-                        .map(|_| ())
+                        .map(|_| job.row)
                         .map_err(|e| io::Error::other(e.to_string())),
                 );
             }

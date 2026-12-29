@@ -16,17 +16,50 @@ let disk = DiskCachedBlockStore::open(
 ).await?;
 ```
 
-Place the optional RAM cache above this wrapper. Share one instance through
-clones/Arc; a second independent owner of the same scope is rejected by a file
-lock. Different volumes or backing generations require distinct scopes. A scope
-must not be reused for a backing store that can return different bytes under an
-old block ID. SDK `split_with_disk_cache` and CLI structured-storage `disk_cache` configuration
-now expose this layer. Production cluster lifecycle and aggregate resource
-budgeting still require qualification.
+Share one instance through clones or `Arc`. A file lock rejects a second
+owner of a scope. Use a different scope for every volume and backing
+generation. Never reuse a scope if an old block ID can return different bytes.
+The SDK exposes `split_with_disk_cache` and `split_with_disk_cache_budget`.
+See the [HTTP runbook](../../docs/serve-http-runbook.md#disk-cache-scheduling)
+for configuration and sizing.
+
+### Storage choices
+
+The default stores one file per block. For a small working set,
+`with_open_files(128)` retains up to 128 read descriptors across all clones
+of a budget. For a large working set, `with_segment_bytes(8 << 20)` packs
+blocks into append-only files and keeps one small locator file per key.
+Both options can be used together.
+
+Use a **fresh, private local scope** for the hybrid layout. Retire the previous
+scope before deleting backing data. An inactive scope misses invalidations.
+One dedicated worker per drive owns a SQLite WAL database. Payloads up to
+16 KiB live in the database. Larger payloads live in segments with locators
+in that database. The default segment target in hybrid mode is 8 MiB.
+
+```rust,ignore
+let budget = DiskCacheBudget::new(4, 4)?
+    .with_hybrid(true)
+    .with_open_files(128)
+    .with_hot_bytes(8 << 20);
+let disk = DiskCachedBlockStore::open_with_budget(
+    backing, cache_root, "volume-42-generation-8", 1 << 30, 16_384, budget.clone(),
+).await?;
+```
+
+Omit `with_hot_bytes` to verify every inline hit from SQLite or when a RAM
+cache already sits above the wrapper. This option caps verified inline records
+across scopes, charging the payload plus its 80-byte header. It uses a
+second-chance queue. A busy queue skips promotion. SQLite separately targets
+12 MiB of pager memory per hybrid drive.
+
+### Persistence and limits
 
 Successful puts reach the authoritative provider before entering the cache.
-Flush reaches that provider and propagates failure. Cache entry writes use an
-atomic rename without fsync: losing a cached copy after a crash is harmless.
+Flush reaches that provider and propagates failure. The file layout uses
+atomic rename. The hybrid layout uses WAL with NORMAL synchronization.
+A crash can lose recent fills. Hybrid invalidation also requires a successful
+WAL checkpoint before backing deletion.
 Reopened entries verify format, key, length and SHA-256 payload checksum before
 use. Corrupt entries are removed and fetched again. Cache I/O failures disable
 cache reads/admission until reopen; they do not turn a failed backing write into
@@ -38,23 +71,19 @@ use the wrapper's `delete()`, which invalidates and syncs the cache directory
 deletion, and cancelled backing deletion cannot leave a cache hit. Reclamation
 outside the wrapper requires an equivalent invalidation/generation policy.
 
-Indexed encoded bytes and entries are bounded. Oversized blocks bypass cache
-admission. Reopen prunes excess entries and removes interrupted temporary files;
-LRU order is rebuilt, not preserved. Four blocking workers and four bounded
-admission copies are allowed per cache by default. Cache probes open an entry
-under short index admission, then read and verify it concurrently outside the
-index mutex. Completion checks publication identity before updating recency or
-removing corrupt data. Insertions and evictions still serialize; backing cache
-misses can overlap. Default limits are per-cache, not a server-wide
-memory or I/O budget. `stats()` reports hits, misses, corruption, I/O failures,
-eviction, admission rejection, residency, disabled state and aggregate timing.
+Indexed bytes include headers. Entry and byte limits cover reservations
+and live data. Oversized blocks bypass admission. Reopen prunes excess
+entries, removes interrupted temporary files and rebuilds the eviction
+order. Default admission allows four workers and four fill copies per cache.
+Hits use an index snapshot and publish recency to that entry alone. Under
+pressure an admitted worker can take up to seven additional small file
+reads. The SQLite worker groups up to 32 inline reads per admission. A
+queued read or write keeps its invalidation guard after caller cancellation.
 
-An opened Unix file remains allocated after eviction unlinks it until its read
-worker closes it. Reserve temporary disk headroom beyond indexed residency for
-up to one maximum encoded entry per admitted worker, plus insertion temporary
-files. This storage is worker-bounded; indexed residency is not a strict bound
-on instantaneous physical disk use. Worker and invalidation guards remain owned
-by blocking reads after caller cancellation, so delete/clear cannot race them.
+Allow extra disk space for temporary files, unlinked files with outstanding
+readers, locators, SQLite free pages, WAL and compaction. Once segment bytes
+exceed 1.5 times the live byte budget, maintenance rewrites sparse segments.
+This threshold triggers cleanup. It does not cap physical disk usage.
 
 This implementation currently requires Unix directory synchronization. It is
 not a sandbox against a hostile process modifying the application-owned cache
@@ -63,17 +92,20 @@ local RustFS tier measurements are recorded in the
 [read audit](../../benchmarks/read-audit/AUDIT_STATUS.md). They do not meet the
 all-reads-under-10ms target or qualify AWS performance.
 
-Disk read diagnostics expose `read_probes`, `read_queue_nanoseconds` and
-`read_service_nanoseconds`. Queue time covers worker admission, blocking dispatch
-and initial index-mutex admission, after acquiring the invalidation guard. Service time
-covers the cache lookup, file read, checksum validation and LRU update, including
-completion-mutex waiting and miss handling. Neither includes authoritative
-backing reads or cache fills. Lock wait/hold counters measure only index critical
-sections; each probe now has separate opening and completion sections.
-Completed blocking probes count even if their async caller was cancelled after
-dispatch. Stats snapshots do not count as probes. These are cumulative elapsed
-times, not CPU times or latency percentiles; overlapping work must not be added
-as end-to-end latency. The cluster audit exports per-phase counter deltas.
+### Diagnostics
+
+`stats()` reports hits, misses, corruptions, I/O failures, evictions,
+admission rejections, residency and the disabled state. `descriptor_hits`
+counts descriptor reuse. `hot_hits` counts reads served by the optional
+RAM tier and is included in `hits`. `compactions` counts segment cleanups.
+
+`read_queue_nanoseconds` includes admission and blocking dispatch. File time
+includes the SQLite or ring round trip when used. Service time includes
+verification. A hot hit bypasses worker admission and disk I/O. Stats
+requests, backing reads and fills do not count as read probes. These
+cumulative elapsed times overlap across callers. Use the
+[workload diagnostic](examples/disk_cache_workloads.rs) to measure latency
+percentiles and throughput together.
 
 Fill diagnostics expose `fill_attempts`, `fill_wait_and_copy_nanoseconds` and
 `fill_service_nanoseconds`. Attempts include puts and miss fills, even when

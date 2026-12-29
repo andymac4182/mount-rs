@@ -171,15 +171,17 @@ The distributed blob cache has separate limits.
   resurrect invalid blocks. Never copy the database without its WAL.
 - Optional `hot_bytes` requires hybrid mode. This shared RAM allowance holds
   verified small records after their first disk read. It charges payload
-  plus 80 header bytes, excluding index overhead. Entries keep that space
-  until replacement or eviction. Leave it out when a separate RAM cache
-  already covers the working set. `hot_hits` is a subset of `hits`.
+  plus 80 header bytes, excluding index overhead. When full, the tier
+  normally waits for a second read before admitting another key. Recently
+  used keys get a second chance during eviction. Under contention, cache
+  promotion can be skipped. Leave it out when a separate RAM cache already
+  covers the working set. `hot_hits` is a subset of `hits`.
 - Hybrid mode batches queued writes. WAL NORMAL synchronization allows
   recent cache fills to be lost on power failure. Explicit delete and clear
   checkpoint the WAL before reporting success. Budget extra disk space for
   SQLite pages, free pages, WAL and segment garbage. SQLite targets a
-  12 MiB page cache per drive in addition to any configured RAM tier. Use a local filesystem
-  with working file locks. A damaged database can prevent opening a scope.
+  12 MiB page cache per drive in addition to any configured RAM tier.
+  Use a local filesystem with working file locks. A damaged database can prevent opening a scope.
 - `open_files` is a positive shared limit on retained read descriptors.
   For example, add `"open_files":128` for a small hot set. Positional reads
   share descriptors without changing a cursor. Check `descriptor_hits` in
@@ -204,6 +206,12 @@ The distributed blob cache has separate limits.
   See [layout measurements](benchmarks/cache-layout/README.md).
 - With two or more workers, fills can occupy at most `workers - 1` places.
   Foreground reads and invalidations can use all workers. One worker serializes disk work.
+- A worker can take up to seven more queued file reads of at most 64 KiB
+  each when all permits are busy. Larger reads get their own admission.
+  The SQLite worker can share a permit across up to 32 inline reads. Neither
+  path waits for a batch to fill. Small SQLite writes go straight to that
+  worker, with the usual limits on fills and copies. Segment compaction
+  excludes writes to the same database while it moves live records.
 - A background read fill returns the backing result without waiting for the
   cache file. If all fill slots are busy the cache skips the copy. Each admitted
   payload is at most 16 MiB. Set `background_read_fills` to false to wait for
@@ -214,7 +222,8 @@ The distributed blob cache has separate limits.
   The cumulative `read_admission_nanoseconds`, `read_dispatch_nanoseconds`,
   `read_file_nanoseconds` and `read_checksum_nanoseconds` separate worker
   contention, Tokio dispatch, file access and verification. File time includes
-  the ring handoff when enabled.
+  the ring or SQLite round trip when enabled. Dispatch time includes
+  waiting behind other file reads in the same batch.
 - The experimental Linux read backend requires a CLI built with
   `--features io-uring` and `"io_uring":true` in the budget. Startup fails
   if the build or system cannot create the requested ring. Leave it off

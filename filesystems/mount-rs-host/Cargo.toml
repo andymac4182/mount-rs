@@ -11,7 +11,7 @@ arc-swap = "1.9"
 im = "15.1"
 async-trait = "0.1"
 hex = "0.4"
-rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint", "blob", "blob"] }
 sha2 = "0.11"
 tempfile = "3"
 mount-rs-core = { path = "../.." }
@@ -19,6 +19,9 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

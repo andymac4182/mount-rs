@@ -1,4 +1,8 @@
 //! Component diagnostic. Run in release mode on an otherwise idle test volume.
+//! CACHE_CLIENTS and CACHE_REPEAT control concurrency and duration. Set
+//! CACHE_STREAM to synchronize just the start. CACHE_SIZE filters cases,
+//! CACHE_KEYS sets the wide working set and CACHE_BLOCK_BYTES overrides
+//! the 4 KiB case size for threshold and compaction experiments.
 use async_trait::async_trait;
 use mount_rs_core::{
     Result,
@@ -95,16 +99,22 @@ async fn main() {
     );
     let clients = std::env::var("CACHE_CLIENTS").map_or(25, |v| v.parse::<usize>().unwrap());
     let repeat = std::env::var("CACHE_REPEAT").map_or(1, |v| v.parse::<usize>().unwrap());
+    let block_bytes =
+        std::env::var("CACHE_BLOCK_BYTES").map_or(4096, |v| v.parse::<usize>().unwrap());
+    assert!((8..=16 << 20).contains(&block_bytes));
     let barrier_rounds = std::env::var_os("CACHE_STREAM").is_none();
     assert!((1..=64).contains(&clients) && repeat > 0);
     for (case, size, rounds) in [
-        ("wide", 4096, 400),
-        ("warm", 4096, 400),
+        ("wide", block_bytes, 400),
+        ("warm", block_bytes, 400),
         ("warm", 1048576, 40),
-        ("mixed", 4096, 80),
-        ("miss", 4096, 80),
+        ("mixed", block_bytes, 80),
+        ("miss", block_bytes, 80),
         ("cold-advice", 1048576, 4),
     ] {
+        if case == "warm" && block_bytes == 1048576 && rounds == 400 {
+            continue;
+        }
         if std::env::args().nth(2).is_some_and(|only| only != case) {
             continue;
         }
@@ -132,6 +142,7 @@ async fn main() {
         } else {
             64
         };
+        assert!(capacity > 0);
         let cache = DiskCachedBlockStore::open_with_budget(
             backing.clone(),
             root.path(),

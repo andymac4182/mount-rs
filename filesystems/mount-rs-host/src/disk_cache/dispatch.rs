@@ -7,6 +7,9 @@ use std::{collections::VecDeque, time::Instant};
 use tokio::sync::{Semaphore, oneshot};
 
 type Job = Box<dyn FnOnce() + Send>;
+// 64 KiB still benefits from sharing a dispatch at the default queue
+// depth. Give larger reads their own permit to bound time spent in a burst.
+pub(super) const MAX_BATCH_PAYLOAD: usize = 64 << 10;
 const FOLLOWERS: usize = 7;
 #[derive(Default)]
 struct Pending {
@@ -121,5 +124,92 @@ impl Reads {
                 job();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Waker};
+
+    #[tokio::test]
+    async fn a_busy_worker_has_bounded_followers_and_skips_cancelled_reads() {
+        let reads = Arc::new(Reads::default());
+        let workers = Arc::new(Semaphore::new(1));
+        let (entered, started) = oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let driver = {
+            let reads = reads.clone();
+            let workers = workers.clone();
+            tokio::spawn(async move {
+                reads
+                    .run(workers, true, move |_| {
+                        entered.send(()).unwrap();
+                        wait.recv().unwrap();
+                        Ok(())
+                    })
+                    .await
+            })
+        };
+        started.await.unwrap();
+        let mut followers = Vec::new();
+        let hits = Arc::new(AtomicU64::new(0));
+        for _ in 0..=FOLLOWERS {
+            let hits = hits.clone();
+            let mut job = Box::pin(reads.run(workers.clone(), true, move |_| {
+                hits.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }));
+            assert!(
+                job.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            followers.push(job);
+        }
+        assert_eq!(reads.pending.lock_recovered().jobs.len(), FOLLOWERS);
+        drop(followers.remove(0));
+        resume.send(()).unwrap();
+        driver.await.unwrap().unwrap();
+        for f in followers {
+            f.await.unwrap();
+        }
+        let permit = workers.acquire().await.unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), FOLLOWERS as u64);
+        assert_eq!(reads.pending.lock_recovered().slots, 0);
+        drop(permit);
+    }
+
+    #[test]
+    fn abandoned_worker_releases_only_unserviceable_jobs() {
+        let reads = Arc::new(Reads::default());
+        let mut receivers = Vec::new();
+        reads.pending.lock_recovered().slots = 4;
+        for _ in 0..4 {
+            let (send, recv) = oneshot::channel();
+            assert!(
+                reads
+                    .enqueue(move |_| {
+                        let _ = send.send(());
+                    })
+                    .is_ok()
+            );
+            receivers.push(recv);
+        }
+        drop(Batch {
+            reads: reads.clone(),
+            remaining: 2,
+        });
+        let mut survivor = Batch {
+            reads: reads.clone(),
+            remaining: 2,
+        };
+        while let Some(job) = survivor.next() {
+            job();
+        }
+        for (i, mut r) in receivers.into_iter().enumerate() {
+            assert_eq!(r.try_recv().is_ok(), i < 2);
+        }
+        assert_eq!(reads.pending.lock_recovered().slots, 0);
     }
 }

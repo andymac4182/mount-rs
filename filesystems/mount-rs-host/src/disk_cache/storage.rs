@@ -1,5 +1,5 @@
-//! Immutable records. A small atomically replaced locator at the original key
-//! is the only restart authority. Orphan segment bytes never become hits.
+//! Immutable records. Only published locators (files or SQLite rows) are
+//! restart authority. Orphan segment bytes never become hits.
 use super::*;
 use mount_rs_core::park_cell::ParkCell;
 use std::io;
@@ -29,7 +29,12 @@ impl Descriptors {
             lru: ParkCell::default(),
         }
     }
-    pub fn get(&self, slot: &Arc<Slot>, path: &Path, index: &ReadIndex) -> io::Result<Arc<File>> {
+    fn get(
+        &self,
+        slot: &Arc<Slot>,
+        index: &ReadIndex,
+        open: impl FnOnce() -> io::Result<File>,
+    ) -> io::Result<Arc<File>> {
         // Like the block index, hits update only their recency cell. Repair
         // the stale order lazily when an insertion reaches the eviction front.
         let tick = || self.clock.fetch_add(1, Ordering::Relaxed) + 1;
@@ -38,10 +43,7 @@ impl Descriptors {
             index.reused.fetch_add(1, Ordering::Relaxed);
             return Ok(file);
         }
-        let file = Arc::new(regular_options().open(path)?);
-        if !file.metadata()?.is_file() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let file = Arc::new(open()?);
         let mut lru = self.lru.lock_recovered();
         if let Some(existing) = slot.file.load_full() {
             slot.stamp.fetch_max(tick(), Ordering::Relaxed);
@@ -81,20 +83,55 @@ pub(super) struct Location {
     pub offset: u64,
     pub len: u64,
 }
-pub(super) struct Entry {
-    pub hot: std::sync::OnceLock<hybrid::Hot>,
-    pub touched: AtomicU64,
-    pub size: u64,
-    pub slot: std::sync::OnceLock<Arc<Slot>>,
-    pub location: arc_swap::ArcSwapOption<Location>,
-}
-impl std::ops::Deref for Entry {
-    type Target = AtomicU64;
-    fn deref(&self) -> &AtomicU64 {
-        &self.touched
+impl Location {
+    fn encode(&self) -> [u8; 32] {
+        let mut pointer = [0; 32];
+        pointer[..8].copy_from_slice(POINTER);
+        for (chunk, n) in
+            pointer[8..]
+                .chunks_exact_mut(8)
+                .zip([self.segment.id, self.offset, self.len])
+        {
+            chunk.copy_from_slice(&n.to_le_bytes());
+        }
+        pointer
     }
 }
-
+pub(super) enum Source {
+    File(std::sync::OnceLock<Arc<Slot>>),
+    Segment(arc_swap::ArcSwap<Location>),
+    // Row IDs are process-local hints, rebuilt on open. A verified header
+    // still has to match the requested key and indexed length.
+    Inline { row: i64, hot: hot::Slot },
+}
+impl Source {
+    pub fn from_file(loc: Option<Arc<Location>>) -> Self {
+        match loc {
+            Some(loc) => Self::Segment(arc_swap::ArcSwap::new(loc)),
+            None => Self::File(Default::default()),
+        }
+    }
+    pub fn inline(row: i64) -> Self {
+        Self::Inline {
+            row,
+            hot: Default::default(),
+        }
+    }
+}
+pub(super) struct Entry {
+    pub touched: AtomicU64,
+    pub size: u64,
+    pub source: Source,
+}
+impl Entry {
+    #[cfg(all(test, unix))]
+    pub fn segment(&self) -> Arc<Location> {
+        let Source::Segment(loc) = &self.source else {
+            panic!("expected a segment")
+        };
+        loc.load_full()
+    }
+}
 pub(super) struct Writer {
     pub db: Option<Arc<hybrid::Database>>,
     limit: u64,
@@ -162,10 +199,9 @@ impl Writer {
             len,
         }))
     }
-    pub fn append(
+    fn write_data(
         &mut self,
         root: &Path,
-        key: &str,
         header: &[u8],
         bytes: &[u8],
     ) -> io::Result<Arc<Location>> {
@@ -194,16 +230,25 @@ impl Writer {
         }
         let (seg, file, used) = self.active.as_mut().unwrap();
         let offset = *used;
-        file.write_all(header)?;
-        file.write_all(bytes)?;
+        write_record(file, header, bytes)?;
         *used += len;
         self.physical += len;
         self.files.get_mut(&seg.id).unwrap().1 = *used;
-        let mut pointer = [0; 32];
-        pointer[..8].copy_from_slice(POINTER);
-        for (chunk, n) in pointer[8..].chunks_exact_mut(8).zip([seg.id, offset, len]) {
-            chunk.copy_from_slice(&n.to_le_bytes());
-        }
+        Ok(Arc::new(Location {
+            segment: seg.clone(),
+            offset,
+            len,
+        }))
+    }
+    pub fn append(
+        &mut self,
+        root: &Path,
+        key: &str,
+        header: &[u8],
+        bytes: &[u8],
+    ) -> io::Result<Arc<Location>> {
+        let loc = self.write_data(root, header, bytes)?;
+        let pointer = loc.encode();
         if let Some(db) = &self.db {
             db.put(key, pointer.to_vec())?;
         } else {
@@ -213,11 +258,7 @@ impl Writer {
             tmp.write_all(&pointer)?;
             tmp.persist(root.join(key)).map_err(|e| e.error)?;
         }
-        Ok(Arc::new(Location {
-            segment: seg.clone(),
-            offset,
-            len,
-        }))
+        Ok(loc)
     }
     pub fn needs_gc(&self) -> bool {
         self.physical > self.budget.saturating_add(self.budget / 2)
@@ -229,29 +270,55 @@ impl Writer {
         let mut live = BTreeMap::<u64, Vec<_>>::new();
         let snapshot = index.entries.load_full();
         for (key, entry) in snapshot.iter() {
-            if let Some(loc) = entry.location.load_full() {
+            if let Source::Segment(pointer) = &entry.source {
+                let loc = pointer.load_full();
                 live.entry(loc.segment.id)
                     .or_default()
-                    .push((key, entry, loc));
+                    .push((key, pointer, loc));
             }
         }
         let old = self.files.keys().copied().collect::<Vec<_>>();
         for id in old {
             let (seg, length) = self.files[&id].clone();
-            let records = live.remove(&id).unwrap_or_default();
+            let mut records = live.remove(&id).unwrap_or_default();
             let retained = records.iter().map(|(_, _, l)| l.len).sum::<u64>();
             if !clear && retained > 0 && retained >= length - length / 4 {
                 continue;
             }
             if !records.is_empty() {
-                let mut file = regular_options().open(&seg.path)?;
-                for (key, entry, loc) in records {
-                    use std::io::{Seek, SeekFrom};
-                    file.seek(SeekFrom::Start(loc.offset))?;
-                    let mut data = vec![0; loc.len as usize];
-                    file.read_exact(&mut data)?;
-                    let new = self.append(root, key, &data[..HEADER], &data[HEADER..])?;
-                    entry.location.store(Some(new));
+                // Walk the source segment in offset order and reuse one buffer.
+                records.sort_unstable_by_key(|(_, _, loc)| loc.offset);
+                let file = regular_options().open(&seg.path)?;
+                let db = self.db.clone();
+                let mut moved = Vec::new();
+                let mut data = Vec::new();
+                for (key, pointer, loc) in records {
+                    data.resize(loc.len as usize, 0);
+                    #[cfg(unix)]
+                    std::os::unix::fs::FileExt::read_exact_at(&file, &mut data, loc.offset)?;
+                    #[cfg(not(unix))]
+                    {
+                        use std::io::{Seek, SeekFrom};
+                        (&file).seek(SeekFrom::Start(loc.offset))?;
+                        (&file).read_exact(&mut data)?;
+                    }
+                    let new = if let Some(db) = &db {
+                        let new = self.write_data(root, &data[..HEADER], &data[HEADER..])?;
+                        moved.push((key.clone(), new.encode()));
+                        if moved.len() == 64 {
+                            db.relocate(std::mem::take(&mut moved))?;
+                        }
+                        new
+                    } else {
+                        self.append(root, key, &data[..HEADER], &data[HEADER..])?
+                    };
+                    // Both files stay readable until all locator updates commit.
+                    pointer.store(new);
+                }
+                if let Some(db) = db
+                    && !moved.is_empty()
+                {
+                    db.relocate(moved)?;
                 }
             }
             fs::remove_file(&seg.path)?;
@@ -271,38 +338,53 @@ pub(super) fn segment_id(name: &str) -> Option<u64> {
     u64::from_str_radix(suffix, 16).ok()
 }
 
-#[cfg(unix)]
 impl Reader {
+    fn open_at_slot(
+        &self,
+        slot: &Arc<Slot>,
+        index: &ReadIndex,
+        open: impl FnOnce() -> io::Result<File>,
+    ) -> io::Result<Arc<File>> {
+        let checked = || {
+            let file = open()?;
+            if !file.metadata()?.is_file() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(file)
+        };
+        match &self.descriptors {
+            Some(cache) => cache.get(slot, index, checked),
+            None => checked().map(Arc::new),
+        }
+    }
+
     pub(super) fn positioned(
         &self,
-        path: &Path,
+        root: &Path,
         entry: &Entry,
         key: &str,
         index: &ReadIndex,
         started: std::time::Instant,
     ) -> io::Result<Vec<u8>> {
-        use std::os::unix::fs::FileExt;
-        let (file, offset, standalone) = loop {
-            let location = entry.location.load_full();
-            let (path, slot, offset) = match &location {
-                Some(loc) => (&*loc.segment.path, &loc.segment.slot, loc.offset),
-                None => (path, entry.slot.get_or_init(Arc::default), 0),
-            };
-            let opened = match &self.descriptors {
-                Some(cache) => cache.get(slot, path, index),
-                None => regular_options().open(path).map(Arc::new),
-            };
-            if opened.is_err()
-                && let Some(loc) = &location
-                && entry
-                    .location
-                    .load()
-                    .as_ref()
-                    .is_some_and(|current| !Arc::ptr_eq(current, loc))
-            {
-                continue;
-            }
-            break (opened?, offset, location.is_none());
+        let (file, offset, standalone) = match &entry.source {
+            Source::Segment(pointer) => loop {
+                let loc = pointer.load_full();
+                let opened = self.open_at_slot(&loc.segment.slot, index, || {
+                    regular_options().open(&loc.segment.path)
+                });
+                if opened.is_err() && !Arc::ptr_eq(&pointer.load(), &loc) {
+                    continue;
+                }
+                break (opened?, loc.offset, false);
+            },
+            Source::File(slot) => (
+                self.open_at_slot(slot.get_or_init(Arc::default), index, || {
+                    regular_options().open(root.join(key))
+                })?,
+                0,
+                true,
+            ),
+            Source::Inline { .. } => return Err(io::ErrorKind::InvalidData.into()),
         };
         let size = entry.size as usize - HEADER;
         let load = || -> io::Result<_> {
@@ -312,14 +394,30 @@ impl Reader {
             {
                 return ring.read(file.try_clone()?, size, offset, standalone);
             }
-            let mut header = [0; HEADER];
-            let mut bytes = vec![0; size];
-            file.read_exact_at(&mut header, offset)?;
-            file.read_exact_at(&mut bytes, offset + HEADER as u64)?;
-            if standalone && file.read_at(&mut [0], entry.size)? != 0 {
-                return Err(io::ErrorKind::InvalidData.into());
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                read_record(size, standalone, |done, bufs| {
+                    rustix::io::preadv(&*file, bufs, offset + done as u64).map_err(Into::into)
+                })
             }
-            Ok((header, bytes))
+            #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+            {
+                use std::os::unix::fs::FileExt;
+                let mut header = [0; HEADER];
+                let mut bytes = vec![0; size];
+                file.read_exact_at(&mut header, offset)?;
+                file.read_exact_at(&mut bytes, offset + HEADER as u64)?;
+                if standalone && file.read_at(&mut [0], entry.size)? != 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok((header, bytes))
+            }
+            #[cfg(not(unix))]
+            {
+                // Scope creation already requires Unix directory sync.
+                let _ = (&file, offset, standalone, size);
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
         };
         let (header, bytes) = load().map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -333,4 +431,52 @@ impl Reader {
             .fetch_add(elapsed_ns(started), Ordering::Relaxed);
         Self::verify(key, index, header, bytes)
     }
+}
+
+// Scatter straight into the final payload. Standalone files must end at
+// the expected byte. A packed read must not consume its neighbor's header.
+pub(super) fn read_record(
+    size: usize,
+    standalone: bool,
+    mut read: impl FnMut(usize, &mut [io::IoSliceMut<'_>]) -> io::Result<usize>,
+) -> io::Result<([u8; HEADER], Vec<u8>)> {
+    let mut header = [0; HEADER];
+    let mut data = vec![0; size];
+    let mut extra = [0];
+    let mut slices = [
+        io::IoSliceMut::new(&mut header),
+        io::IoSliceMut::new(&mut data),
+        io::IoSliceMut::new(&mut extra),
+    ];
+    let mut remaining = &mut slices[..2 + usize::from(standalone)];
+    let mut total = 0;
+    while total < HEADER + size {
+        match read(total, remaining) {
+            Ok(0) => return Err(io::ErrorKind::InvalidData.into()),
+            Ok(n) => {
+                total += n;
+                io::IoSliceMut::advance_slices(&mut remaining, n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if total != HEADER + size {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((header, data))
+}
+
+pub(super) fn write_record(file: &mut File, header: &[u8], data: &[u8]) -> io::Result<()> {
+    let mut parts = [io::IoSlice::new(header), io::IoSlice::new(data)];
+    let mut remaining = &mut parts[..1 + usize::from(!data.is_empty())];
+    while !remaining.is_empty() {
+        match file.write_vectored(remaining) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => io::IoSlice::advance_slices(&mut remaining, n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
