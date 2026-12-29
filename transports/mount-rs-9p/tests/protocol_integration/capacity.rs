@@ -68,7 +68,7 @@ impl Client {
 }
 
 /// Run this release test in isolation. See docs/connection-cost.md.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "manual sustained 20,000-client TCP capacity gate"]
 async fn tcp_capacity() {
     let setting = |name: &str, default: usize| {
@@ -107,8 +107,9 @@ async fn tcp_capacity() {
     .expect("all clients negotiated, attached and warmed within two minutes");
     assert_eq!(server.connection_count().unwrap(), count);
     println!(
-        "capacity links={count} setup_s={:.3}",
-        setup.elapsed().as_secs_f64()
+        "capacity links={count} setup_s={:.3} workers={}",
+        setup.elapsed().as_secs_f64(),
+        tokio::runtime::Handle::current().metrics().num_workers()
     );
 
     // Stagger 64 round-robin groups, each at 200 requests/s. Keep the

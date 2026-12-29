@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_HDRSZ, P9_TVERSION};
@@ -1005,17 +1005,46 @@ enum PendingFrame {
     Version(Vec<u8>),
 }
 
-enum FrameTaskOutcome {
-    Request,
-    Version,
-    WriteFailed,
+struct Reply {
+    bytes: Option<Vec<u8>>,
+    version: bool,
 }
 
-struct ReplyWrite {
-    bytes: Vec<u8>,
-    epoch: u64,
-    version: bool,
-    done: oneshot::Sender<bool>,
+/// The connection owns the only writer. Completed replies still consume an
+/// in-flight slot until flushed. A blocked write must not prevent reading
+/// EOF or a Tversion, so keep the progress outside the select future.
+#[derive(Default)]
+struct Replies {
+    queue: VecDeque<Reply>,
+    started: bool,
+    offset: usize,
+}
+
+impl Replies {
+    fn discard_unsent(&mut self) {
+        // An old write already in progress must finish before Rversion.
+        self.queue.truncate(usize::from(self.started));
+    }
+
+    async fn write_next(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<bool> {
+        let reply = self.queue.front().expect("write requires a queued reply");
+        if let Some(bytes) = &reply.bytes {
+            self.started = true;
+            while self.offset < bytes.len() {
+                let n = writer.write(&bytes[self.offset..]).await?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                self.offset += n;
+            }
+            writer.flush().await?;
+        }
+        let version = reply.version;
+        self.queue.pop_front();
+        self.started = false;
+        self.offset = 0;
+        Ok(version)
+    }
 }
 
 const MAX_FRAMES_PER_PARSE: usize = 4_096;
@@ -1084,8 +1113,8 @@ fn enqueue_frames(
 fn discard_prior_calls_for_version(
     pending_frames: &mut VecDeque<PendingFrame>,
     pending_bytes: &mut usize,
-    tasks: &mut JoinSet<FrameTaskOutcome>,
-    reply_epoch: &AtomicU64,
+    tasks: &mut JoinSet<Reply>,
+    replies: &mut Replies,
 ) {
     // Tversion aborts outstanding I/O and releases fids. Earlier requests
     // still in the queue must not start in the new session generation.
@@ -1094,7 +1123,7 @@ fn discard_prior_calls_for_version(
             *pending_bytes = pending_bytes.saturating_sub(frame.len());
         }
     }
-    reply_epoch.fetch_add(1, Ordering::AcqRel);
+    replies.discard_unsent();
     tasks.abort_all();
 }
 
@@ -1148,63 +1177,8 @@ async fn run_connection(runtime: ConnectionRuntime) {
             return;
         }
     };
-    let mut tasks = JoinSet::<FrameTaskOutcome>::new();
-    let reply_epoch = Arc::new(AtomicU64::new(0));
-    let (reply_sender, mut reply_receiver) = mpsc::channel::<ReplyWrite>(max_in_flight.max(1));
-    let write_control = Arc::clone(control);
-    let write_hooks = hooks.clone();
-    let write_reported = Arc::clone(&reported);
-    let write_peer = connection.peer.clone();
-    let write_epoch = Arc::clone(&reply_epoch);
-    // The writer task owns the write half and is its only user. It hands the
-    // half back when told to stop, so the connection can shut it down.
-    let (stop_writer, writer_stopped) = oneshot::channel::<()>();
-    let writer_task = tokio::spawn(async move {
-        let replies_writer = &mut writer;
-        let write_replies = async move {
-            let writer = replies_writer;
-            while let Some(reply) = reply_receiver.recv().await {
-                // Requests completed before renegotiation may be queued here.
-                // A write already in progress finishes before the new Rversion.
-                if !reply.version && reply.epoch != write_epoch.load(Ordering::Acquire) {
-                    let _ = reply.done.send(true);
-                    continue;
-                }
-                let result = match writer.write_all(&reply.bytes).await {
-                    Ok(()) => writer.flush().await,
-                    Err(error) => Err(error),
-                };
-                let failed = if let Err(error) = result {
-                    if !is_expected_disconnect(&error) {
-                        report_once(
-                            &write_hooks,
-                            &write_reported,
-                            P9TransportError::from_io(
-                                P9TransportErrorKind::Write,
-                                write_peer.clone(),
-                                &error,
-                            ),
-                        );
-                    }
-                    write_control.stop();
-                    true
-                } else {
-                    false
-                };
-                let _ = reply.done.send(!failed);
-                if failed {
-                    break;
-                }
-            }
-        };
-        // Stopping abandons a write in progress, as a blocked peer would
-        // otherwise hold the connection open.
-        tokio::select! {
-            () = write_replies => {}
-            _ = writer_stopped => {}
-        }
-        writer
-    });
+    let mut tasks = JoinSet::<Reply>::new();
+    let mut replies = Replies::default();
     // Keep metadata-only connections small. Queue bounds still allow a
     // full bulk read, independent of when the first large request arrives.
     let mut buffer = vec![0_u8; INITIAL_READ];
@@ -1251,7 +1225,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                             &mut pending_frames,
                             &mut pending_bytes,
                             &mut tasks,
-                            &reply_epoch,
+                            &mut replies,
                         );
                         version_aborting = true;
                     }
@@ -1282,7 +1256,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                         &mut pending_frames,
                         &mut pending_bytes,
                         &mut tasks,
-                        &reply_epoch,
+                        &mut replies,
                     );
                     version_aborting = true;
                     match enqueue_frames(
@@ -1346,9 +1320,10 @@ async fn run_connection(runtime: ConnectionRuntime) {
             _ = control.shutdown.notified() => break,
             _ = server_shutdown_notified => break,
             _ = tokio::task::yield_now(), if scan_again => {},
-            completed = tasks.join_next(), if !tasks.is_empty() => {
-                match completed {
-                    Some(Ok(FrameTaskOutcome::Version)) => {
+            written = replies.write_next(&mut writer), if !replies.queue.is_empty() => {
+                match written {
+                    Ok(false) => {}
+                    Ok(true) => {
                         version_running = false;
                         version_fenced = false;
                         version_aborting = false;
@@ -1367,8 +1342,30 @@ async fn run_connection(runtime: ConnectionRuntime) {
                         }
                         resume_frames = true;
                     }
-                    Some(Ok(FrameTaskOutcome::Request)) | None => {}
-                    Some(Ok(FrameTaskOutcome::WriteFailed)) => break,
+                    Err(error) => {
+                        if !is_expected_disconnect(&error) {
+                            report_once(
+                                &hooks,
+                                &reported,
+                                P9TransportError::from_io(
+                                    P9TransportErrorKind::Write,
+                                    connection.peer.clone(),
+                                    &error,
+                                ),
+                            );
+                        }
+                        control.stop();
+                        break;
+                    }
+                }
+            }
+            completed = tasks.join_next(), if !tasks.is_empty() => {
+                match completed {
+                    // An old task may already have completed when abort_all
+                    // ran. Join every old task before starting Tversion.
+                    Some(Ok(_)) if version_aborting && !version_running => {}
+                    Some(Ok(reply)) => replies.queue.push_back(reply),
+                    None => {}
                     Some(Err(error)) if error.is_cancelled() && version_aborting && !version_running => {}
                     Some(Err(error)) => {
                         report_once(
@@ -1384,11 +1381,15 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     }
                 }
             }
-            // Only this loop admits requests. Count tasks through the write
-            // acknowledgement, including finished tasks until we reap them.
-            () = std::future::ready(()), if !scan_again && !pending_frames.is_empty()
-                && tasks.len() < max_in_flight && !version_running
-                && (!matches!(pending_frames.front(), Some(PendingFrame::Version(_))) || tasks.is_empty()) => {
+            // A valid Tversion can reset fids while one old reply is
+            // finishing. Its own response queues behind that write.
+            () = std::future::ready(()), if !scan_again && !version_running
+                && match pending_frames.front() {
+                    Some(PendingFrame::Version(_)) => tasks.is_empty()
+                        && (version_aborting || replies.queue.is_empty()),
+                    Some(PendingFrame::Request(_)) => tasks.len() + replies.queue.len() < max_in_flight,
+                    None => false,
+                } => {
                 let Some(frame) = pending_frames.pop_front() else {
                     continue;
                 };
@@ -1398,34 +1399,11 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     version_running = true;
                 }
                 let session = session.clone();
-                let reply_sender = reply_sender.clone();
-                let request_epoch = reply_epoch.load(Ordering::Acquire);
-                let control = Arc::clone(control);
                 tasks.spawn(async move {
                     let frame = match frame {
                         PendingFrame::Request(frame) | PendingFrame::Version(frame) => frame,
                     };
-                    let reply = session.handle_call(&frame).await;
-                    if let Some(reply) = reply {
-                        let (done, written) = oneshot::channel();
-                        let queued = reply_sender
-                            .send(ReplyWrite {
-                                bytes: reply,
-                                epoch: request_epoch,
-                                version: is_version,
-                                done,
-                            })
-                            .await;
-                        if queued.is_err() || !written.await.unwrap_or(false) {
-                            control.stop();
-                            return FrameTaskOutcome::WriteFailed;
-                        }
-                    }
-                    if is_version {
-                        FrameTaskOutcome::Version
-                    } else {
-                        FrameTaskOutcome::Request
-                    }
+                    Reply { bytes: session.handle_call(&frame).await, version: is_version }
                 });
             }
             read = read_chunk(&mut reader, &mut buffer) => {
@@ -1509,7 +1487,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                                 &mut pending_frames,
                                 &mut pending_bytes,
                                 &mut tasks,
-                                &reply_epoch,
+                                &mut replies,
                             );
                             version_aborting = true;
                         }
@@ -1546,10 +1524,8 @@ async fn run_connection(runtime: ConnectionRuntime) {
             );
         }
     }
-    drop(stop_writer);
-    if let Ok(mut writer) = writer_task.await
-        && own
-    {
+    drop(replies);
+    if own {
         let _ = writer.shutdown().await;
     }
     session.finish_destroy().await;
@@ -1626,6 +1602,41 @@ fn bind_address(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
     use crate::constants::P9_TCLUNK;
+
+    #[tokio::test]
+    async fn cancelled_write_resumes_at_prefix_and_version_discards_only_unsent_replies() {
+        let (mut tx, mut rx) = tokio::io::duplex(2);
+        let mut replies = Replies::default();
+        for bytes in [b"abcd", b"skip"] {
+            replies.queue.push_back(Reply {
+                bytes: Some(bytes.to_vec()),
+                version: false,
+            });
+        }
+        // The read arm of the connection loop can win after a short write.
+        tokio::select! {
+            biased;
+            written = replies.write_next(&mut tx) => panic!("unexpected completion: {written:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(replies.offset, 2);
+        replies.discard_unsent();
+        assert_eq!(replies.queue.len(), 1);
+        replies.queue.push_back(Reply {
+            bytes: Some(b"ok".to_vec()),
+            version: true,
+        });
+        let mut pair = [0; 2];
+        rx.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"ab");
+        assert!(!replies.write_next(&mut tx).await.unwrap());
+        rx.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"cd");
+        assert!(replies.write_next(&mut tx).await.unwrap());
+        rx.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"ok");
+        assert!(replies.queue.is_empty());
+    }
 
     #[tokio::test]
     async fn read_buffer_grows_in_stages_and_preserves_each_chunk() {

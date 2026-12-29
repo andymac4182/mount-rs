@@ -207,7 +207,9 @@ speedup. They do not measure sustained bulk writes.
 The manual capacity test holds 20,000 independent TCP sessions on one
 listener. It requires at least 10,000 verified root GETATTR replies in
 **each of 60 consecutive one-second windows**. The client and the server
-share one process, a two-worker Tokio runtime and a loopback interface.
+share one process, one Tokio runtime and a loopback interface. Set
+`TOKIO_WORKER_THREADS` to control the runtime size. The setup line records
+the number of workers.
 The server uses the regular 9P2000.L protocol path and an empty MemoryFs.
 This measures metadata traffic. Results for a kernel mount, a remote
 backend or real network links will depend on those systems.
@@ -221,7 +223,7 @@ range without changing system settings.
 
 ```sh
 ulimit -n
-./scripts/cargo-shared test --release --locked -p mount-rs-9p \
+TOKIO_WORKER_THREADS=2 ./scripts/cargo-shared test --release --locked -p mount-rs-9p \
   --test protocol_integration -- --ignored --exact capacity::tcp_capacity --nocapture
 ```
 
@@ -257,9 +259,12 @@ socket buffers are outside the process.
 
 The live registry uses a persistent map. A connection or disconnect
 copies the affected path and shares other client records. Closing still
-takes the entire registry in one atomic operation. Each connection's
-existing task set also bounds in-flight requests through the write
-acknowledgement, removing a separate semaphore.
+takes the entire registry in one atomic operation. The connection loop
+counts running requests and unsent replies together against the
+in-flight limit. It keeps the write offset across partial writes, so
+a slow reader can still send a version reset or close. The connection
+needs no second writer task, reply channel or per-reply acknowledgement
+channel.
 
 The server allocates groups of tag slots and message counters on first
 use. With 64-bit pointers and 16-byte `OnceLock<Box<_>>` entries, the tag
