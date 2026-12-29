@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_HDRSZ, P9_TVERSION};
@@ -249,13 +249,17 @@ impl P9Connection {
     }
 }
 
-/// The live connections of one server, replaced whole on each change.
+// Updating a persistent map copies just the affected path. Share the entries
+// too, so connecting one client need not clone other clients' peer strings.
+type LiveConnections = im::HashMap<u64, Arc<P9Connection>>;
+
+/// The live connections of one server, published as atomic snapshots.
 ///
 /// `None` means the server closed: `close` takes the map and leaves `None`
 /// in one swap, so there is no moment at which a connection can be added
 /// that close will not see.
 struct ConnectionRegistry {
-    live: ArcSwapOption<HashMap<u64, P9Connection>>,
+    live: ArcSwapOption<LiveConnections>,
     // Only failed tasks reach this map. They are no longer live clients,
     // but a server close still owns their unfinished provider cleanup.
     interrupted: ParkCell<HashMap<u64, P9Connection>>,
@@ -264,20 +268,19 @@ struct ConnectionRegistry {
 impl ConnectionRegistry {
     fn new() -> Self {
         Self {
-            live: ArcSwapOption::from_pointee(HashMap::new()),
+            live: ArcSwapOption::from_pointee(LiveConnections::new()),
             interrupted: ParkCell::new(HashMap::new()),
         }
     }
 
     /// Add a connection. `false` once the server has closed.
     fn insert(&self, connection: &P9Connection) -> bool {
+        let connection = Arc::new(connection.clone());
         self.live
             .rcu(|current| {
-                current.as_ref().map(|current| {
-                    let mut next = HashMap::clone(current);
-                    next.insert(connection.id, connection.clone());
-                    Arc::new(next)
-                })
+                current
+                    .as_ref()
+                    .map(|map| Arc::new(map.update(connection.id, Arc::clone(&connection))))
             })
             .is_some()
     }
@@ -286,9 +289,7 @@ impl ConnectionRegistry {
         self.live
             .rcu(|current| match current {
                 Some(connections) if connections.contains_key(&id) => {
-                    let mut next = HashMap::clone(connections);
-                    next.remove(&id);
-                    Some(Arc::new(next))
+                    Some(Arc::new(connections.without(&id)))
                 }
                 unchanged => unchanged.clone(),
             })
@@ -310,7 +311,7 @@ impl ConnectionRegistry {
         let mut clients: Vec<_> = self
             .live
             .swap(None)
-            .map(|connections| connections.values().cloned().collect())
+            .map(|connections| connections.values().map(Arc::as_ref).cloned().collect())
             .unwrap_or_default();
         let interrupted = std::mem::take(&mut *self.interrupted.lock_recovered());
         clients.extend(interrupted.into_values());
@@ -321,7 +322,7 @@ impl ConnectionRegistry {
         self.live
             .load()
             .as_ref()
-            .map(|connections| connections.values().cloned().collect())
+            .map(|connections| connections.values().map(Arc::as_ref).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -1131,7 +1132,6 @@ async fn run_connection(runtime: ConnectionRuntime) {
     let control = &connection.control;
     let session = connection.session.clone();
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let permits = Arc::new(Semaphore::new(max_in_flight));
     let mut assembler = match P9FrameAssembler::new(max_frame.max(P9_HDRSZ)) {
         Ok(assembler) => assembler,
         Err(error) => {
@@ -1384,15 +1384,12 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     }
                 }
             }
-            permit = permits.clone().acquire_owned(), if !scan_again && !pending_frames.is_empty()
-                && !version_running
+            // Only this loop admits requests. Count tasks through the write
+            // acknowledgement, including finished tasks until we reap them.
+            () = std::future::ready(()), if !scan_again && !pending_frames.is_empty()
+                && tasks.len() < max_in_flight && !version_running
                 && (!matches!(pending_frames.front(), Some(PendingFrame::Version(_))) || tasks.is_empty()) => {
-                let permit = match permit {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
                 let Some(frame) = pending_frames.pop_front() else {
-                    drop(permit);
                     continue;
                 };
                 pending_bytes = pending_bytes.saturating_sub(frame.len());
@@ -1424,7 +1421,6 @@ async fn run_connection(runtime: ConnectionRuntime) {
                             return FrameTaskOutcome::WriteFailed;
                         }
                     }
-                    drop(permit);
                     if is_version {
                         FrameTaskOutcome::Version
                     } else {

@@ -118,8 +118,9 @@ struct StatCounters {
     dropped: AtomicU64,
     flushed: AtomicU64,
     assertions: AtomicU64,
-    /// Indexed by the message type byte; named when a snapshot is built.
-    messages: [AtomicU64; 256],
+    /// A session usually sees only a few of the 256 message types. Allocate
+    /// a counter page on its first use, indexed by the high four bits.
+    messages: [OnceLock<Box<[AtomicU64; 16]>>; 16],
 }
 
 impl StatCounters {
@@ -131,8 +132,13 @@ impl StatCounters {
             dropped: AtomicU64::new(0),
             flushed: AtomicU64::new(0),
             assertions: AtomicU64::new(0),
-            messages: std::array::from_fn(|_| AtomicU64::new(0)),
+            messages: std::array::from_fn(|_| OnceLock::new()),
         }
+    }
+
+    fn count_message(&self, type_: u8) {
+        let page = self.messages[usize::from(type_ >> 4)].get_or_init(Box::default);
+        page[usize::from(type_ & 0xf)].fetch_add(1, Ordering::Relaxed);
     }
 
     fn snapshot(&self) -> P9SessionStats {
@@ -146,7 +152,8 @@ impl StatCounters {
             // A message type appears once it has been received.
             messages: (0..=u8::MAX)
                 .filter_map(|type_| {
-                    let count = self.messages[usize::from(type_)].load(Ordering::Relaxed);
+                    let page = self.messages[usize::from(type_ >> 4)].get()?;
+                    let count = page[usize::from(type_ & 0xf)].load(Ordering::Relaxed);
                     (count > 0).then(|| (message_name(type_), count))
                 })
                 .collect(),
@@ -180,43 +187,68 @@ impl Pending {
     }
 }
 
-const INFLIGHT_PAGE: usize = 256;
+const TAGS_PER_PAGE: usize = 64;
+const PAGES_PER_GROUP: usize = 16;
+const TAG_GROUPS: usize = (u16::MAX as usize + 1) / TAGS_PER_PAGE / PAGES_PER_GROUP;
 
-type InflightPage = [ArcSwapOption<Pending>; INFLIGHT_PAGE];
+type InflightPage = [ArcSwapOption<Pending>; TAGS_PER_PAGE];
+type InflightGroup = [OnceLock<Box<InflightPage>>; PAGES_PER_GROUP];
 
 /// The calls in flight, one slot per tag.
 ///
-/// A tag is 16 bits, so the table is a fixed two-level array rather than a
-/// map: claiming a tag is one compare-and-swap on its slot, which is what
-/// makes "a tag is in flight at most once" hold without a lock and without
-/// allocating per request. A page of slots is created the first time a tag
-/// in its range is used and then lives as long as the session; a client
-/// that numbers its tags from zero touches one or two pages.
+/// Split the 16-bit tag into a group, page and slot. Groups and pages are
+/// created on first use and live as long as the session. A client using
+/// NOTAG and low tags only needs two small pages and their two groups.
+/// Claiming a tag is still one compare-and-swap on its slot, so at most
+/// one call holds it without a lock or a per-request table allocation.
 ///
 /// Clearing the table visits one slot at a time, so it is not one step: a
 /// call that claims a slot behind the sweep stays, exactly as if it had
 /// claimed it after the sweep finished.
 struct Inflight {
-    pages: [OnceLock<Box<InflightPage>>; 256],
+    groups: [OnceLock<Box<InflightGroup>>; TAG_GROUPS],
 }
 
 impl Inflight {
     fn new() -> Self {
         Self {
-            pages: std::array::from_fn(|_| OnceLock::new()),
+            groups: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 
+    fn indices(tag: u16) -> (usize, usize, usize) {
+        let tag = usize::from(tag);
+        let page = tag / TAGS_PER_PAGE;
+        (
+            page / PAGES_PER_GROUP,
+            page % PAGES_PER_GROUP,
+            tag % TAGS_PER_PAGE,
+        )
+    }
+
     fn slot(&self, tag: u16) -> Option<&ArcSwapOption<Pending>> {
-        self.pages[usize::from(tag >> 8)]
-            .get()
-            .map(|page| &page[usize::from(tag & 0xff)])
+        let (group, page, slot) = Self::indices(tag);
+        Some(&self.groups[group].get()?[page].get()?[slot])
     }
 
     fn slot_or_create(&self, tag: u16) -> &ArcSwapOption<Pending> {
-        let page = self.pages[usize::from(tag >> 8)]
-            .get_or_init(|| Box::new(std::array::from_fn(|_| ArcSwapOption::empty())));
-        &page[usize::from(tag & 0xff)]
+        let (group, page, slot) = Self::indices(tag);
+        let group = self.groups[group].get_or_init(Box::default);
+        let page =
+            group[page].get_or_init(|| Box::new(std::array::from_fn(|_| ArcSwapOption::empty())));
+        &page[slot]
+    }
+
+    fn pages(&self) -> impl Iterator<Item = (usize, &InflightPage)> {
+        self.groups
+            .iter()
+            .enumerate()
+            .filter_map(|(i, group)| Some((i, group.get()?)))
+            .flat_map(|(i, group)| {
+                group.iter().enumerate().filter_map(move |(j, page)| {
+                    Some((i * PAGES_PER_GROUP + j, page.get()?.as_ref()))
+                })
+            })
     }
 
     /// Claim `tag` for `pending`. `false` if a call already holds it.
@@ -246,12 +278,9 @@ impl Inflight {
     /// Empty every slot but `keep`'s, returning the calls that held them.
     fn drain_except(&self, keep: Option<u16>) -> Vec<Arc<Pending>> {
         let mut drained = Vec::new();
-        for (high, page) in self.pages.iter().enumerate() {
-            let Some(page) = page.get() else {
-                continue;
-            };
-            for (low, slot) in page.iter().enumerate() {
-                if keep.is_some_and(|tag| usize::from(tag) == (high << 8 | low)) {
+        for (index, page) in self.pages() {
+            for (offset, slot) in page.iter().enumerate() {
+                if keep.is_some_and(|tag| usize::from(tag) == index * TAGS_PER_PAGE + offset) {
                     continue;
                 }
                 // Most slots are empty; only swap the ones that are not.
@@ -264,10 +293,8 @@ impl Inflight {
     }
 
     fn len(&self) -> usize {
-        self.pages
-            .iter()
-            .filter_map(OnceLock::get)
-            .flat_map(|page| page.iter())
+        self.pages()
+            .flat_map(|(_, page)| page.iter())
             .filter(|slot| slot.load().is_some())
             .count()
     }
@@ -946,7 +973,7 @@ impl P9Session {
         self.inner.stats.dropped.fetch_add(1, Ordering::Relaxed);
     }
     fn count_message(&self, type_: u8) {
-        self.inner.stats.messages[usize::from(type_)].fetch_add(1, Ordering::Relaxed);
+        self.inner.stats.count_message(type_);
     }
     fn count_reply(&self, error: bool) {
         self.inner.stats.replies.fetch_add(1, Ordering::Relaxed);
@@ -2343,6 +2370,43 @@ mod tests {
             .expect("first call receives a reply");
         assert_eq!(decode_message(&first_reply).unwrap().0.type_, P9_RLERROR);
         assert_eq!(session.inflight(), 0);
+    }
+
+    #[test]
+    fn sparse_tag_pages_keep_boundary_slots_distinct() {
+        let inflight = Inflight::new();
+        assert!(inflight.get(P9_NOTAG).is_none());
+        assert_eq!(inflight.pages().count(), 0);
+        let tags = [0, 63, 64, 1023, 1024, 65534, P9_NOTAG];
+        let holders = tags.map(|tag| {
+            let pending = Pending::new();
+            assert!(inflight.register(tag, &pending));
+            pending
+        });
+        assert_eq!(inflight.pages().count(), 5);
+        for (tag, holder) in tags.into_iter().zip(&holders) {
+            assert!(Arc::ptr_eq(&inflight.get(tag).unwrap(), holder));
+        }
+        assert_eq!(inflight.drain_except(Some(1024)).len(), tags.len() - 1);
+        assert_eq!(inflight.len(), 1);
+        assert!(Arc::ptr_eq(&inflight.get(1024).unwrap(), &holders[4]));
+    }
+
+    #[test]
+    fn message_counts_cover_all_type_bytes_and_start_empty() {
+        let stats = StatCounters::new();
+        assert!(stats.snapshot().messages.is_empty());
+        for type_ in 0..=u8::MAX {
+            stats.count_message(type_);
+        }
+        stats.count_message(P9_TGETATTR);
+        let messages = stats.snapshot().messages;
+        for type_ in 0..=u8::MAX {
+            assert_eq!(
+                messages[&message_name(type_)],
+                1 + u64::from(type_ == P9_TGETATTR)
+            );
+        }
     }
 
     /// However many calls claim one tag at once, one of them gets it, and

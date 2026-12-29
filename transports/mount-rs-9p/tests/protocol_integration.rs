@@ -425,6 +425,37 @@ async fn tcp_server_accepts_rootless_loopback_protocol_on_any_host_os() {
         .expect("server exits cleanly");
 }
 
+#[path = "protocol_integration/capacity.rs"]
+mod capacity;
+
+fn root_attach_request() -> Vec<u8> {
+    frame(P9_TATTACH, 2, |writer| {
+        write_tattach(
+            writer,
+            &Tattach {
+                fid: 1,
+                afid: P9_NOFID,
+                uname: "cost".to_owned(),
+                aname: String::new(),
+                n_uname: u32::MAX,
+            },
+        )
+    })
+}
+
+fn root_getattr_request(tag: u16) -> Vec<u8> {
+    frame(P9_TGETATTR, tag, |writer| {
+        write_tgetattr(
+            writer,
+            Tgetattr {
+                fid: 1,
+                request_mask: P9_GETATTR_ALL,
+            },
+        );
+        Ok(())
+    })
+}
+
 /// Companion to tunnel-transport's connection_cost. Run in its own process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual TCP connection cost measurement"]
@@ -450,28 +481,8 @@ async fn connection_cost() {
     );
     let serving = server.clone();
     let task = tokio::spawn(async move { serving.serve().await });
-    let attach = frame(P9_TATTACH, 2, |writer| {
-        write_tattach(
-            writer,
-            &Tattach {
-                fid: 1,
-                afid: P9_NOFID,
-                uname: "cost".to_owned(),
-                aname: String::new(),
-                n_uname: u32::MAX,
-            },
-        )
-    });
-    let request = frame(P9_TGETATTR, 3, |writer| {
-        write_tgetattr(
-            writer,
-            Tgetattr {
-                fid: 1,
-                request_mask: P9_GETATTR_ALL,
-            },
-        );
-        Ok(())
-    });
+    let attach = root_attach_request();
+    let request = root_getattr_request(3);
     let mut links = Vec::with_capacity(count);
     for _ in 0..count {
         let mut link = TcpStream::connect(server.local_addr().unwrap())
