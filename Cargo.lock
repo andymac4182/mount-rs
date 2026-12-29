@@ -1109,7 +1109,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.9"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1122,7 +1122,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.12"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1708,7 +1708,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 [[package]]
 name = "mesh-cache"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1719,7 +1719,7 @@ dependencies = [
 [[package]]
 name = "mesh-cache-distributed"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "bytes",
  "mesh-cache",
@@ -1729,7 +1729,7 @@ dependencies = [
 [[package]]
 name = "mesh-http"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "bytes",
  "http",
@@ -1739,7 +1739,7 @@ dependencies = [
 [[package]]
 name = "mesh-redis"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "tokio",
 ]
@@ -1747,7 +1747,7 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "quinn",
  "socket2 0.6.7",
@@ -1757,7 +1757,7 @@ dependencies = [
 [[package]]
 name = "mesh-transport"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 dependencies = [
  "bytes",
  "h3",
@@ -2676,7 +2676,7 @@ dependencies = [
 [[package]]
 name = "ninep-wire"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#3b5ce42272b28931ad6cd02597e454f201c74144"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#7812c36eadb242b2e40ace1990462f6e9b821908"
 
 [[package]]
 name = "nix"
