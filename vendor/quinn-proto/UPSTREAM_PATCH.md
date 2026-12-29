@@ -174,3 +174,18 @@ removing the receive stream from the map. A rejected attempt to switch back
 to ordered reads must leave the stream, its unread bytes and flow credit
 available to a subsequent unordered read. The three regression tests cover
 overlap, a gap below the count, and retry after an invalid switch.
+
+## Allocate remote stream entries on first use
+
+The advertised stream counts are credit. They no longer prepopulate the
+send and receive maps at connection setup or when a stream closes. A
+STREAM, RESET_STREAM, MAX_STREAM_DATA or STOP_SENDING that opens a remote
+stream prepares its entries and any lower IDs implicitly opened in the
+same direction. Validate the limit before filling the gap. Keep the
+allocation cursor after a stream closes so delayed frames cannot recreate it.
+Explicit access to a permitted ID can prepare slots before the first frame
+without reporting a stream opening, including after 0-RTT rejection.
+
+The first use of a high stream ID can still allocate the full negotiated
+window. Map capacity and recycled receive state can remain after a burst.
+Run the stream tests, idle layout reports and peer stall checks when updating.

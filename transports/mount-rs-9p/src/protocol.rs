@@ -1257,10 +1257,17 @@ impl P9FrameAssembler {
                 "frame stream is unusable after a framing error",
             ));
         }
-        if !chunk.is_empty() {
-            self.hold_unparsed(chunk);
-        }
         let result = (|| {
+            // A single complete request needs only the queued frame's copy.
+            // Leave split and coalesced input on the negotiation-aware path.
+            if self.buffer.is_empty() && chunk.len() >= P9_HDRSZ {
+                let size = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+                if size == chunk.len() {
+                    self.check_size(size, 0)?;
+                    return Ok(Some(chunk.to_vec()));
+                }
+            }
+            self.hold_unparsed(chunk);
             if self.pending() < P9_HDRSZ {
                 Ok(None)
             } else {
@@ -1274,10 +1281,23 @@ impl P9FrameAssembler {
                 match classify_frame_size(size, self.pending(), self.limit) {
                     P9FrameSizeStatus::Incomplete => Ok(None),
                     P9FrameSizeStatus::Complete => {
+                        // Hand off large standalone frames without keeping a
+                        // second large allocation on the idle connection.
+                        // Do not charge a queued frame for excess capacity.
+                        const KEEP: usize = 64 * 1024;
+                        if size > KEEP && size == self.buffer.len() {
+                            self.scan_offset = 0;
+                            let frame = std::mem::take(&mut self.buffer);
+                            return Ok(Some(frame.into_boxed_slice().into_vec()));
+                        }
                         let frame = self.buffer[self.offset..self.offset + size].to_vec();
                         self.offset += size;
                         if self.offset == self.buffer.len() {
-                            self.buffer.clear();
+                            if self.buffer.capacity() > KEEP {
+                                self.buffer = Vec::new();
+                            } else {
+                                self.buffer.clear();
+                            }
                             self.offset = 0;
                             self.scan_offset = 0;
                         } else {
@@ -1545,6 +1565,36 @@ mod tests {
             .push(&[&first[3..], &second[..]].concat())
             .unwrap();
         assert_eq!(frames, vec![first, second]);
+    }
+
+    #[test]
+    fn standalone_frame_skips_staging_but_still_obeys_the_limit() {
+        let frame = encode_message(P9_RCLUNK, 1, 8, |_| Ok(())).unwrap();
+        let mut assembler = P9FrameAssembler::new(P9_HDRSZ).unwrap();
+        assert_eq!(assembler.push_one(&frame).unwrap(), Some(frame));
+        assert_eq!(assembler.buffer.capacity(), 0);
+        let oversized = [8, 0, 0, 0, P9_RCLUNK, 1, 0, 0];
+        assert!(assembler.push_one(&oversized).is_err());
+        assert!(assembler.failed());
+        assert_eq!(assembler.buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn split_bulk_frame_releases_staging_before_next_request() {
+        let len = 128 * 1024;
+        let mut frame = vec![7; len];
+        frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        for split in [len / 2, len - 1] {
+            let mut assembler = P9FrameAssembler::new(len).unwrap();
+            assert!(assembler.push_one(&frame[..split]).unwrap().is_none());
+            let got = assembler.push_one(&frame[split..]).unwrap().unwrap();
+            assert_eq!(got, frame);
+            assert_eq!(got.capacity(), len);
+            assert_eq!(assembler.buffer.capacity(), 0);
+            assert_eq!(assembler.pending(), 0);
+            let next = encode_message(P9_RCLUNK, 1, 8, |_| Ok(())).unwrap();
+            assert_eq!(assembler.push_one(&next).unwrap(), Some(next));
+        }
     }
 
     #[test]

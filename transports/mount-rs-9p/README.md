@@ -4,7 +4,7 @@ This crate implements the mountx-compatible 9P2000.L wire codec, per-connection
 fid/session state, byte-range locks, and a rootless Tokio TCP server for the
 `mount-rs-core` driver contract.
 
-The pinned [ninep-wire](https://github.com/andymac4182/agentuplink/tree/befa5855679f4a466b5b73989b91dfb96e38038f/crates/ninep-wire)
+The pinned [ninep-wire](https://github.com/andymac4182/agentuplink/tree/a2f68f414b491e7919e6006403da67189987691a/crates/ninep-wire)
 crate handles borrowed reads and field encoding. This adapter keeps mountx
 name decoding, error offsets, payload ownership, limits and session rules.
 Strings borrow their input during decoding and allocate only for the final

@@ -369,3 +369,100 @@ async fn tcp_server_accepts_rootless_loopback_protocol_on_any_host_os() {
         .expect("server task joins")
         .expect("server exits cleanly");
 }
+
+/// Companion to tunnel-transport's connection_cost. Run in its own process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual TCP connection cost measurement"]
+async fn connection_cost() {
+    let setting = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |v| v.parse().expect("unsigned integer"))
+    };
+    let count = setting("PEER_LINKS", 128);
+    let rounds = setting("PEER_ROUNDS", 500);
+    let idle = setting("PEER_IDLE_SECONDS", 12);
+    assert!((1..=512).contains(&count) && rounds > 0);
+    let server = Arc::new(
+        P9Server::bind(
+            MemoryFs::empty(),
+            P9ServerOptions {
+                host: "127.0.0.1".to_owned(),
+                port: 0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let serving = server.clone();
+    let task = tokio::spawn(async move { serving.serve().await });
+    let attach = frame(P9_TATTACH, 2, |writer| {
+        write_tattach(
+            writer,
+            &Tattach {
+                fid: 1,
+                afid: P9_NOFID,
+                uname: "cost".to_owned(),
+                aname: String::new(),
+                n_uname: u32::MAX,
+            },
+        )
+    });
+    let request = frame(P9_TGETATTR, 3, |writer| {
+        write_tgetattr(
+            writer,
+            Tgetattr {
+                fid: 1,
+                request_mask: P9_GETATTR_ALL,
+            },
+        );
+        Ok(())
+    });
+    let mut links = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut link = TcpStream::connect(server.local_addr().unwrap())
+            .await
+            .unwrap();
+        link.set_nodelay(true).unwrap();
+        link.write_all(&version_request(P9_NOTAG)).await.unwrap();
+        assert_type(&read_frame(&mut link).await, P9_RVERSION);
+        link.write_all(&attach).await.unwrap();
+        assert_type(&read_frame(&mut link).await, P9_RATTACH);
+        link.write_all(&request).await.unwrap();
+        assert_type(&read_frame(&mut link).await, P9_RGETATTR);
+        links.push(link);
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    println!("cost idle links={count}");
+    tokio::time::sleep(Duration::from_secs(idle as u64)).await;
+    let mut workers = tokio::task::JoinSet::new();
+    println!("cost active");
+    let start = std::time::Instant::now();
+    for mut link in links {
+        let request = request.clone();
+        workers.spawn(async move {
+            for _ in 0..rounds {
+                link.write_all(&request).await.unwrap();
+                let response = read_frame(&mut link).await;
+                assert_type(&response, P9_RGETATTR);
+                decode_message_as(&response, read_rgetattr).unwrap();
+            }
+            link
+        });
+    }
+    let mut links = Vec::with_capacity(count);
+    while let Some(result) = workers.join_next().await {
+        links.push(result.unwrap());
+    }
+    println!(
+        "cost done requests={} seconds={:.6}",
+        count * rounds,
+        start.elapsed().as_secs_f64()
+    );
+    drop(links);
+    server.shutdown();
+    timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}

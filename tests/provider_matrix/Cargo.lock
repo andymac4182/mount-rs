@@ -1360,7 +1360,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "mesh-cache"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=a2f68f414b491e7919e6006403da67189987691a#a2f68f414b491e7919e6006403da67189987691a"
 dependencies = [
  "arc-swap",
  "crossbeam-queue",
@@ -1744,7 +1744,7 @@ dependencies = [
 [[package]]
 name = "ninep-wire"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?rev=befa5855679f4a466b5b73989b91dfb96e38038f#befa5855679f4a466b5b73989b91dfb96e38038f"
+source = "git+https://github.com/andymac4182/agentuplink.git?rev=a2f68f414b491e7919e6006403da67189987691a#a2f68f414b491e7919e6006403da67189987691a"
 
 [[package]]
 name = "nix"

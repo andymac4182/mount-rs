@@ -1018,6 +1018,8 @@ struct ReplyWrite {
 }
 
 const MAX_FRAMES_PER_PARSE: usize = 4_096;
+const INITIAL_READ: usize = 4 * 1024;
+const MAX_READ: usize = 64 * 1024;
 
 impl PendingFrame {
     fn len(&self) -> usize {
@@ -1092,6 +1094,17 @@ fn discard_prior_calls_for_version(
     }
     reply_epoch.fetch_add(1, Ordering::AcqRel);
     tasks.abort_all();
+}
+
+async fn read_chunk(
+    reader: &mut (impl AsyncRead + Unpin),
+    buffer: &mut Vec<u8>,
+) -> io::Result<usize> {
+    let count = reader.read(buffer).await?;
+    if count == buffer.len() && count < MAX_READ {
+        buffer.resize(MAX_READ, 0);
+    }
+    Ok(count)
 }
 
 async fn run_connection(runtime: ConnectionRuntime) {
@@ -1184,18 +1197,20 @@ async fn run_connection(runtime: ConnectionRuntime) {
         }
         writer
     });
-    let mut buffer = vec![0_u8; 64 * 1024];
+    // Keep metadata-only connections small. Queue bounds still allow a
+    // full bulk read, independent of when the first large request arrives.
+    let mut buffer = vec![0_u8; INITIAL_READ];
     // Keep reading while request work is at the in-flight bound so a peer's
     // EOF can still terminate a connection whose replies are backpressured.
     // The previous per-delivery permit wait could stop before the next read:
     // a paused peer then left the connection task waiting forever for a permit
     // that only a readable peer could release.
-    let pending_limit = max_frame.saturating_mul(max_in_flight).max(buffer.len());
+    let pending_limit = max_frame.saturating_mul(max_in_flight).max(MAX_READ);
     // A byte cap alone permits millions of tiny frames and much larger queue
     // metadata. Keep one full read's minimal frames, then bound queued items.
     let pending_frame_limit = max_in_flight
         .saturating_mul(1_024)
-        .clamp(buffer.len() / P9_HDRSZ, 65_536);
+        .clamp(MAX_READ / P9_HDRSZ, 65_536);
     let mut pending_frames: VecDeque<PendingFrame> = VecDeque::new();
     let mut pending_bytes = 0_usize;
     let mut version_fenced = false;
@@ -1409,7 +1424,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     }
                 });
             }
-            read = reader.read(&mut buffer) => {
+            read = read_chunk(&mut reader, &mut buffer) => {
                 let count = match read {
                     Ok(count) => count,
                     Err(error) => {
@@ -1607,6 +1622,21 @@ fn bind_address(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
     use crate::constants::P9_TCLUNK;
+
+    #[tokio::test]
+    async fn full_read_grows_buffer_without_losing_the_first_chunk() {
+        let mut buffer = vec![0; INITIAL_READ];
+        let mut small = b"small".as_slice();
+        assert_eq!(read_chunk(&mut small, &mut buffer).await.unwrap(), 5);
+        assert_eq!(buffer.len(), 4096);
+        let bulk = vec![7; INITIAL_READ + MAX_READ];
+        let mut input = bulk.as_slice();
+        let count = read_chunk(&mut input, &mut buffer).await.unwrap();
+        assert_eq!(count, INITIAL_READ);
+        assert_eq!(&buffer[..count], &bulk[..count]);
+        assert_eq!(read_chunk(&mut input, &mut buffer).await.unwrap(), MAX_READ);
+        assert_eq!(buffer, bulk[count..]);
+    }
 
     #[test]
     fn one_extraction_pass_keeps_a_large_coalesced_tail_for_the_next_turn() {
