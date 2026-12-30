@@ -1,5 +1,8 @@
 # Disk cache layout experiments
 
+For the latest comparison with the published file cache, see the
+[read, write and compaction measurements](performance.md).
+
 See the [hybrid follow-up](hybrid.md) for the integrated SQLite and segment cache.
 
 Based on `afa65fa2` plus the local cache changes. The original per-block

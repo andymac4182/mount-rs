@@ -1,12 +1,16 @@
 # Host disk cache performance
 
+For the latest comparison with the published file cache, see the
+[read, write and compaction measurements](benchmarks/cache-layout/performance.md).
+
 Keep portable reads as the default. They use a vectored read into the header
 and final payload, then verify both hashes. The optional Linux path sends an
-opened file to one Tokio Uring runtime per shared budget for payloads above 4 KiB. It uses READV with
+opened file to one Tokio Uring runtime per shared budget for payloads above
+64 KiB. Smaller reads stay on the admitted worker. The ring uses READV with
 owned buffers. A blocking worker retains the permit and invalidation guard,
 waits for completion and verifies the result. The extra handoff is expensive
 for small hits. This experiment measures that design, not a ceiling for Linux
-asynchronous I/O. Fills still use temporary files and atomic rename.
+asynchronous I/O. The individual file layout still uses a temporary file and atomic rename for each fill.
 
 ## Small reads on the Linux backend
 
@@ -27,13 +31,15 @@ A worker holds its permit while waiting for the ring, so the delay also
 increases queueing for other readers. The READV interval includes runtime
 scheduling and cannot be attributed entirely to the device.
 
-The Linux backend now uses the portable read on the current worker for payloads
+The first bypass used the portable read on the current worker for payloads
 up to 4 KiB. In a second pass sequence without instrumentation, file time fell
 to 10.2 and 11.3 µs with the ring configured, versus 11.2 µs in both portable
 passes. Ring-configured throughput was 35,681 and 29,801 reads/s versus
 32,986 and 31,208 portable. No timed read reached backing storage. Host load
 varied between sequences, so compare the two paths within each sequence.
-The threshold covers the measured small size. Intermediate sizes remain untested.
+The [subsequent Linux comparison](benchmarks/cache-layout/performance.md#linux-ring-comparison)
+also found a regression on warm 64 KiB reads and led to the current
+64 KiB cutoff.
 
 ## Linux component measurements, 2026-12-29
 

@@ -1,5 +1,8 @@
 # SQLite and segment cache
 
+For the latest comparison with the published file cache, see the
+[read, write and compaction measurements](performance.md).
+
 The target is 10× the original portable path on warm 4 KiB hits with 25
 clients. This measures a complete call to the Rust disk cache, including
 admission, integrity verification and scheduling. It does not imply a
@@ -119,7 +122,10 @@ done
 - [SQLite mapping](https://sqlite.org/mmap.html) can reduce page copies,
   but a mapping I/O fault can terminate the process. Keep ordinary reads
   for a cache whose failures are supposed to fall back to the provider.
+- [CacheLib Navy](https://cachelib.org/docs/Cache_Library_Architecture_Guide/navy_overview/)
+  also splits small and large objects between two storage engines. Its
+  thresholds depend on the device. This cache uses its own 16 KiB cutoff.
 - [S3-FIFO](https://junchengyang.com/publication/sosp23-s3fifo.pdf)
   motivates testing against real incidence of one-off keys before adding
-  more admission policy. Current hot entries retain their bytes until
-  disk eviction or replacement. A long scan can occupy the allowance.
+  more admission policy. In this experiment hot entries retained their bytes until
+  disk eviction or replacement. A long scan could occupy the allowance. The subsequent implementation uses second chances to adapt to changes in the working set.
