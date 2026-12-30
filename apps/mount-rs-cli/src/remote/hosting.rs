@@ -26,6 +26,9 @@ pub(super) struct RepositoryConfig {
     partition: String,
     repository: String,
     path: PathBuf,
+    /// Hold a process lock on the coordinator's exclusively attached volume.
+    #[serde(default)]
+    exclusive_coordinator: bool,
     #[serde(default)]
     backing: Backing,
     /// Branch declarations without a writer or view are control operands.
@@ -280,6 +283,10 @@ trait Close: Send + Sync {
     fn worker_report(&self, _cache: Option<&ServerCache>) -> Option<Value> {
         None
     }
+    fn terminal_worker_error(&self) -> Option<mount_rs_core::FsError> {
+        None
+    }
+
     async fn finish(&self) -> Result<(), CliError>;
 }
 
@@ -302,6 +309,10 @@ struct WorkerCheckout<B: BlockStore + 'static> {
 
 #[async_trait::async_trait]
 impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
+    fn terminal_worker_error(&self) -> Option<mount_rs_core::FsError> {
+        self.fs.health().err()
+    }
+
     // Report known errors and cumulative counters. Never send an extra
     // heartbeat or treat the absence of a failure as proof of ownership.
     fn worker_report(&self, cache: Option<&ServerCache>) -> Option<Value> {
@@ -351,6 +362,8 @@ impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
 #[derive(Default)]
 pub(super) struct Hosted {
     services: Vec<Arc<dyn Close>>,
+    // Released only after the listener and all repository owners shut down.
+    coordinator_locks: Vec<std::fs::File>,
 }
 
 impl Hosted {
@@ -358,22 +371,42 @@ impl Hosted {
         &self,
         signal: &mut CtrlCHandler,
         seconds: Option<std::num::NonZeroU16>,
+        exit_on_failure: bool,
         cache: Option<&ServerCache>,
     ) -> Result<(), CliError> {
         use std::io::Write;
-        let Some(seconds) = seconds else {
+        if seconds.is_none() && !exit_on_failure {
             return signal.wait().await;
-        };
-        let interval = Duration::from_secs(u64::from(seconds.get()));
+        }
+        let mut reports = seconds.map(|seconds| {
+            let interval = Duration::from_secs(u64::from(seconds.get()));
+            let mut timer =
+                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer
+        });
+        let health_period = Duration::from_secs(1);
+        let mut health =
+            tokio::time::interval_at(tokio::time::Instant::now() + health_period, health_period);
+        health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let stop = signal.wait();
         tokio::pin!(stop);
         loop {
-            // Prioritize shutdown. Start the next delay after reporting,
-            // without accumulating a backlog when a host is suspended.
             tokio::select! {
                 biased;
                 result = &mut stop => return result,
-                () = tokio::time::sleep(interval) => {
+                _ = health.tick(), if exit_on_failure => {
+                    if let Some(err) = self.services.iter().find_map(|owner| owner.terminal_worker_error()) {
+                        return Err(CliError::runtime(format!("branch worker failed ({})", err.code.as_str())));
+                    }
+                }
+                () = async {
+                    if let Some(timer) = &mut reports {
+                        timer.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
                     for owner in &self.services {
                         if let Some(report) = owner.worker_report(cache) {
                             let _ = writeln!(std::io::stderr(), "{report}");
@@ -409,6 +442,9 @@ impl Hosted {
                 return Err(bad());
             }
             let path = relative(start.path, &cfg.path);
+            if cfg.exclusive_coordinator {
+                self.coordinator_locks.push(lock_coordinator(&path)?);
+            }
             let packed = match &cfg.backing {
                 Backing::Sqlite => None,
                 Backing::Packed { path: dir } => {
@@ -717,5 +753,44 @@ impl Hosted {
                 .require_exclusive_session(&cfg.partition, &cfg.drive)
         }
         .map_err(CliError::runtime)
+    }
+}
+
+/// A second listener must fail even if it would bind another address.
+/// The lock file is deliberately never unlinked. Every replica must see
+/// the same inode on the single attached catalog volume.
+fn lock_coordinator(path: &Path) -> Result<std::fs::File, CliError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.join("coordinator.lock"))
+        .map_err(|err| CliError::runtime(format!("cannot open branch coordinator lock: {err}")))?;
+    file.try_lock().map_err(|err| match err {
+        std::fs::TryLockError::WouldBlock => {
+            CliError::runtime("branch coordinator already running (EBUSY)")
+        }
+        std::fs::TryLockError::Error(err) => {
+            CliError::runtime(format!("cannot lock branch coordinator: {err}"))
+        }
+    })?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_coordinator;
+
+    #[test]
+    fn coordinator_lock_excludes_same_directory_and_survives_restart() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let first = lock_coordinator(a.path()).unwrap();
+        assert!(lock_coordinator(a.path()).is_err());
+        let _other_repository = lock_coordinator(b.path()).unwrap();
+        drop(first);
+        let _replacement = lock_coordinator(a.path()).unwrap();
+        assert!(a.path().join("coordinator.lock").is_file());
     }
 }

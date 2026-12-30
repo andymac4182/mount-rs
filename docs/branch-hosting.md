@@ -324,6 +324,15 @@ alert on I/O errors and journal growth.
 Allow space for immutable history, temporary receipt indexes, database
 migration, checkpoints, WAL, queued payloads and backups.
 
+## Automatic coordinator replacement
+
+The [single-coordinator Kubernetes deployment](../deploy/branch-coordinator/README.md)
+reopens the same catalog on an exclusively attached, storage-fenced
+volume after the coordinator pod fails. It retains the repository ID,
+published revisions and writer fences. Enable `exclusive_coordinator`
+on each repository and `exit_on_branch_worker_failure` on supervised
+gateways. For loss of the catalog volume, keep off-host checkpoints.
+
 ## Fork and handoff
 
 For a clean handoff, stop new work, checkpoint and close the engine, then

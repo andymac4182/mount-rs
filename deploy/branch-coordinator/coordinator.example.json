@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "listen": "0.0.0.0:4433",
+  "catalog": "/var/lib/mount-rs/access.sqlite3",
+  "certificate": "server.pem",
+  "private_key": "server.key",
+  "branch_repositories": [
+    {
+      "partition": "hosting",
+      "repository": "REPLACE_WITH_REPOSITORY_ID",
+      "path": "/var/lib/mount-rs/repo",
+      "backing": {"kind": "sqlite"},
+      "exclusive_coordinator": true
+    }
+  ]
+}

@@ -338,6 +338,33 @@ the guest lease is live and recovery after expiry. This exercises two
 kernels on one physical machine. Qualify
 independent machines and actual storage failure domains separately.
 
+## Automatic coordinator replacement
+
+Run this gate separately from the release matrix. It supervises the
+coordinator and gateway on fixed UDP endpoints, starts a second
+coordinator on another port and requires the volume lock to reject it.
+It kills the coordinator process, requires an automatic replacement and
+checks that the gateway exits on terminal failure and starts with a
+higher writer fence. Two mounts check acknowledged SQLite rows. The last
+one reads through a separate gateway with the cache disabled.
+
+```bash
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}"
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed
+```
+
+The four local drills passed on Linux FUSE 7.0.14 and macOS NFS 27.0.0,
+using both SQLite and packed backing. The replacement started listening
+within 0.62 seconds, and the gateway became writable after 30.09 to
+30.32 seconds from the coordinator kill. All four replacement gateways
+advanced the writer fence from 1 to 2 after refusing takeover during
+the outstanding lease. Every cold reopen found both commits.
+
+Use `--transport nfs` on macOS. This drill uses one physical host and
+the same persistent directory after restart. See the
+[CSI deployment guide](../../deploy/branch-coordinator/README.md) for
+the node-loss and storage fencing check.
+
 ## Compare performance
 
 ```bash
