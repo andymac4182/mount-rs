@@ -1,6 +1,6 @@
-# Connection cost on macOS
+# Connection cost and sustained capacity
 
-These measurements include both ends of each connection in a single
+The initial macOS measurements include both ends of each connection in a single
 process. The HTTP/3 workload uses one UDP endpoint per side. The 9P
 workload uses TCP and an in-memory filesystem. Both use two Tokio workers
 and one outstanding operation per link. They exercise separate transports.
@@ -228,10 +228,16 @@ TOKIO_WORKER_THREADS=2 ./scripts/cargo-shared test --release --locked -p mount-r
 ```
 
 For a smaller rehearsal set `P9_CAPACITY_LINKS=512 P9_CAPACITY_SECONDS=5`.
-For the same gate on Linux, run the **Native 9P** workflow with the
-`capacity` input selected. The Ubuntu job runs the release test with
-four Tokio workers and raises only its own descriptor limit. The log
-includes the counts for all 60 seconds and the measured worker count.
+
+For Linux, run **Native 9P** with the `capacity` input selected. The
+Ubuntu job runs the 9P workload followed by the HTTP/3 peer test on the
+same host. They run separately, each with four Tokio workers, 20,000
+connections, 12 seconds idle and 60 measured seconds. Only the job's
+descriptor limit changes. The log includes every one-second count.
+Both cost reports use the same pinned Agent Uplink sampler and include
+the client and the server. The HTTP/3 trial sends a 1 KiB echo on each
+request at 12,000 offers/s. For that trial the server checks both the
+open population and the cumulative number of accepted handshakes.
 
 The test accepts 64 to 20,000 clients, 2 to 300 measured seconds and
 `P9_CAPACITY_IDLE_SECONDS` from 1 to 300. The throughput threshold stays
@@ -281,3 +287,19 @@ message counter table for VERSION, ATTACH and GETATTR takes 512 bytes
 instead of 2,048. These are data structure sizes before allocator
 overhead. Sessions using additional tag ranges or message types allocate
 more pages, which stay live until teardown.
+
+### Linux 9P result, 29 December 2026 UTC
+
+At `793c56c0`, the [Ubuntu release run](https://github.com/andymac4182/mount-rs/actions/runs/52631664865/job/162879736419)
+negotiated, attached and warmed 20,000 TCP clients in 2.57 seconds.
+It kept them through five idle seconds, two warmup seconds and the
+60-second measurement. Four Tokio workers served both sides.
+All clients returned verified root attributes in that interval and
+the server drained to zero connections in 0.65 seconds.
+
+The test verified 767,979 GETATTR replies, averaging 12,799.65/s.
+The slowest second delivered 12,779. Latency from the scheduled send
+time was 1.16 ms at p50 and 2.14 ms at p99. See the
+[60 per-second counts](benchmarks/p9-tcp-20261229.json).
+The server used an in-memory filesystem. Disk I/O and remote provider
+latency require separate measurements.
