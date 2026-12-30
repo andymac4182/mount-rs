@@ -2095,6 +2095,55 @@ mod tests {
         audit(&cache, dir.path());
     }
     #[test]
+    fn colliding_keys_keep_their_seats_across_index_snapshots() {
+        let slab = Slab::new();
+        let mut next = State::new();
+        // KeyHasher reads only the first eight bytes. Deliberately share
+        // that prefix, including across the boundary of a vector leaf.
+        let key = |id| {
+            let mut bytes = [0; 32];
+            bytes[31] = id;
+            bytes
+        };
+        for id in 0..=65 {
+            next.put(
+                key(id),
+                Entry {
+                    bytes: Some(Arc::from([id])),
+                    size: 1,
+                    disk: false,
+                    scope: None,
+                    generation: u64::from(id),
+                    stamps: Stamps::new(&slab, u64::from(id)).unwrap(),
+                },
+            );
+        }
+        let held = next.clone();
+        let removed = next.take(&key(63)).unwrap();
+        assert_eq!(removed.generation, 63);
+        next.edit(&key(64), |entry| entry.bytes = None);
+        assert_eq!(held.entries.len(), 66);
+        assert_eq!(next.entries.len(), 65);
+        for id in 0..=65 {
+            let original = &held.entries[&key(id)];
+            let slot = original.slot as usize;
+            assert_eq!(original.bytes.as_deref(), Some([id].as_slice()));
+            assert_eq!(held.seats[slot].unwrap().key, key(id));
+            assert!(held.seats[slot].unwrap().resident);
+            if id == 63 {
+                assert!(!next.entries.contains_key(&key(id)));
+                assert!(next.seats[slot].is_none());
+            } else {
+                let updated = &next.entries[&key(id)];
+                assert_eq!(updated.generation, u64::from(id));
+                assert_eq!(updated.bytes.is_some(), id != 64);
+                let seat = next.seats[slot].unwrap();
+                assert_eq!((seat.key, seat.resident), (key(id), id != 64));
+            }
+        }
+    }
+
+    #[test]
     fn stamp_slots_are_never_held_twice() {
         let slab = Slab::new();
         std::thread::scope(|threads| {

@@ -2054,6 +2054,25 @@ async fn renames_racing_other_table_changes_lose_nothing() {
 }
 
 #[tokio::test]
+async fn rename_preserves_inodes_across_a_large_prefix_range() {
+    let (_, fs) = setup();
+    fs.mkdir("/dir", Default::default()).await.unwrap();
+    let mut expected = Vec::new();
+    for i in (0..97).rev() {
+        let path = format!("/dir/d{i:02}");
+        fs.mkdir(&path, Default::default()).await.unwrap();
+        expected.push((i, fs.stat(&path).await.unwrap().ino));
+    }
+    fs.rename("/dir", "/renamed").await.unwrap();
+    for (i, ino) in expected {
+        let old = format!("/dir/d{i:02}");
+        assert_eq!(fs.stat(&old).await.unwrap_err().code, ErrorCode::Enoent);
+        let new = format!("/renamed/d{i:02}");
+        assert_eq!(fs.stat(&new).await.unwrap().ino, ino, "{new}");
+    }
+}
+
+#[tokio::test]
 async fn rename_moves_what_is_inside_and_leaves_lookalike_siblings() {
     let (_store, fs) = setup();
     let mut inodes = HashMap::new();

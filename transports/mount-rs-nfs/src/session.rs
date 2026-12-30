@@ -6406,6 +6406,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provisional_snapshots_keep_each_handle_across_page_reordering_and_demotion() {
+        let mut rows = ProvisionalEntries::Flat(Vec::new());
+        let mut expected = std::collections::BTreeMap::new();
+        // Interleave delayed publications across more than two pages.
+        let count = (2 * CLOSE_WINDOW + 1) as u64;
+        for id in (1..=count).step_by(2).chain((2..=count).step_by(2)) {
+            let entry = Arc::new(CloseEntry::new(Arc::new(CountingCloseHandle {
+                started: AtomicU64::new(0),
+                fail_next: AtomicBool::new(false),
+                release: tokio::sync::Semaphore::new(0),
+            })));
+            rows = rows.with(id, &entry);
+            expected.insert(id, entry);
+        }
+        assert!(matches!(rows, ProvisionalEntries::Shared(_)));
+        let held = Arc::new(rows);
+        let mut live = Arc::clone(&held);
+        for id in (2..=count).step_by(2).chain((1..=count).rev().step_by(2)) {
+            assert!(Arc::ptr_eq(live.get(&id).unwrap(), &expected[&id]));
+            live = Arc::new(live.without(id));
+            assert!(live.get(&id).is_none());
+            assert!(Arc::ptr_eq(held.get(&id).unwrap(), &expected[&id]));
+            if live.len() == CLOSE_WINDOW / 2 {
+                assert!(matches!(&*live, ProvisionalEntries::Flat(_)));
+            }
+        }
+        assert!(live.is_empty());
+        assert_eq!(held.iter().count(), expected.len());
+        for (id, entry) in held.iter() {
+            assert!(Arc::ptr_eq(entry, &expected[&id]));
+        }
+    }
+
     /// The drop path and `destroy` may both ask for a provisional descriptor
     /// to be closed. However many ask at once, each attempt runs one close
     /// task; a failed attempt allows exactly one more.
