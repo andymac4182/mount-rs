@@ -88,7 +88,7 @@ struct Lock {
 /// that changed, so an operation costs the same however many paths hold
 /// locks. One path's list is copied whole, and is capped by
 /// `max_locks_per_file`.
-type LockFiles = im::HashMap<Arc<str>, Arc<Vec<Lock>>>;
+type LockFiles = imbl::HashMap<Arc<str>, Arc<Vec<Lock>>>;
 
 struct LockState {
     files: ArcSwap<LockFiles>,

@@ -253,7 +253,7 @@ impl P9Connection {
 
 // Updating a persistent map copies just the affected path. Share the entries
 // too, so connecting one client need not clone other clients' peer strings.
-type LiveConnections = im::HashMap<u64, Arc<P9Connection>>;
+type LiveConnections = imbl::HashMap<u64, Arc<P9Connection>>;
 
 /// The live connections of one server, published as atomic snapshots.
 ///

@@ -9,7 +9,7 @@ license = "Apache-2.0"
 [dependencies]
 arc-swap = "1.9"
 async-trait = "0.1"
-im = "15.1"
+imbl = "7.1"
 mount-rs-core = { path = "../.." }
 tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }
 

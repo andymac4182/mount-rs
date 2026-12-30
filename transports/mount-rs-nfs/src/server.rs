@@ -515,7 +515,7 @@ struct NfsTcpConnectionRuntime {
     control: Arc<NfsConnectionControl>,
 }
 
-type ClientMap = im::OrdMap<u64, Arc<NfsConnection>>;
+type ClientMap = imbl::OrdMap<u64, Arc<NfsConnection>>;
 
 struct ConnectionGuard {
     clients: Arc<ArcSwap<ClientMap>>,

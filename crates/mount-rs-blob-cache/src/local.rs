@@ -1,6 +1,6 @@
 use crate::*;
 use arc_swap::ArcSwap;
-use im::OrdMap;
+use imbl::{GenericHashMap, OrdMap, shared_ptr::DefaultSharedPtr};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -227,10 +227,10 @@ struct State {
     /// Changed only through `put`, `take` and `edit`, which keep `seats`
     /// in step. Nothing needs the keys in order, and a hash trie finds one
     /// in fewer steps than an ordered tree compares 32-byte keys.
-    entries: im::HashMap<CacheKey, Indexed, KeyHasher>,
+    entries: GenericHashMap<CacheKey, Indexed, KeyHasher, DefaultSharedPtr>,
     /// `seats[slot]` describes the entry whose stamps are in `slot`, and is
     /// empty for a slot none of this state's entries holds.
-    seats: im::Vector<Option<Seat>>,
+    seats: imbl::Vector<Option<Seat>>,
     memory: usize,
     /// Bytes of every file the cache may have on disk: those of indexed
     /// entries, of quarantined artifacts, of files unindexed but not yet
@@ -254,8 +254,8 @@ impl State {
         use std::hash::BuildHasher;
         let seed = std::collections::hash_map::RandomState::new().hash_one(0_u8);
         Self {
-            entries: im::HashMap::with_hasher(KeyHasher(seed)),
-            seats: im::Vector::new(),
+            entries: GenericHashMap::with_hasher(KeyHasher(seed)),
+            seats: imbl::Vector::new(),
             memory: 0,
             disk: 0,
             generation: 0,

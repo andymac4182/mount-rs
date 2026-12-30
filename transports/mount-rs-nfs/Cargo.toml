@@ -13,7 +13,7 @@ sparse-handle-clear = []
 [dependencies]
 arc-swap = "1.9"
 crossbeam-queue = "0.3"
-im = "15.1"
+imbl = "7.1"
 mount-rs-core = { path = "../.." }
 tokio = { version = "1.49", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 

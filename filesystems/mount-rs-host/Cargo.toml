@@ -8,7 +8,7 @@ license = "Apache-2.0"
 
 [dependencies]
 arc-swap = "1.9"
-im = "15.1"
+imbl = "7.1"
 async-trait = "0.1"
 hex = "0.4"
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint", "blob"] }

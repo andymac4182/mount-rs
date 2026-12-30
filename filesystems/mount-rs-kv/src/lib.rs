@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
-use im::{HashMap as SharedMap, OrdSet};
+use imbl::{HashMap as SharedMap, OrdSet};
 use mount_rs_core::drain_gate::{DrainExclusive, DrainGate, DrainShared};
 use mount_rs_core::driver::{FileHandle, FsDriver};
 use mount_rs_core::error::{ErrorCode, FsError, Result, backend_error};
@@ -754,15 +754,9 @@ fn below(parent: &str) -> Option<(String, String)> {
 /// The members of `set` at `from` or below it.
 fn members_inside(set: &OrdSet<Arc<str>>, from: &str) -> Vec<Arc<str>> {
     let mut inside = Vec::new();
-    inside.extend(lookup(set, from).cloned());
+    inside.extend(set.get(from).cloned());
     inside.extend(members_below(set, from));
     inside
-}
-
-/// The member of `set` equal to `path`.
-fn lookup<'a>(set: &'a OrdSet<Arc<str>>, path: &str) -> Option<&'a Arc<str>> {
-    let bounds = (Bound::Included(path), Bound::Included(path));
-    set.range::<_, str>(bounds).next()
 }
 
 /// The members of `set` strictly below `parent`.

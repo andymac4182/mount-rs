@@ -8,7 +8,7 @@ license = "Apache-2.0"
 mesh-cache-distributed = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false }
 mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables", "turn"] }
 arc-swap = "1.9"
-im = "15.1"
+imbl = "7.1"
 mesh-redis = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", features = ["io"] }
 mount-rs-core = { path = "../..", features = ["aws-lc-provider"] }
 async-trait = "0.1"

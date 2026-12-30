@@ -8,7 +8,7 @@
 //! rotation drain list remains a bounded vector.
 use super::{ClientConnection, PeerDestination, PeerTransportError};
 use arc_swap::ArcSwap;
-use im::HashMap;
+use imbl::HashMap;
 use mount_rs_core::turn_gate::TurnLock;
 use std::sync::{Arc, Weak};
 

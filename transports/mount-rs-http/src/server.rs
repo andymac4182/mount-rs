@@ -3607,8 +3607,8 @@ fn child_path(directory: &str, name: &str) -> String {
 
 /// The temporary siblings this process is writing right now. Any other
 /// reserved name in a directory was left by a process that stopped mid-upload.
-fn active_siblings() -> &'static ArcSwap<im::HashSet<String>> {
-    static ACTIVE: OnceLock<ArcSwap<im::HashSet<String>>> = OnceLock::new();
+fn active_siblings() -> &'static ArcSwap<imbl::HashSet<String>> {
+    static ACTIVE: OnceLock<ArcSwap<imbl::HashSet<String>>> = OnceLock::new();
     ACTIVE.get_or_init(Default::default)
 }
 

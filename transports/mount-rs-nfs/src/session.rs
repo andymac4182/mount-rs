@@ -1041,7 +1041,7 @@ struct ProvisionalPages {
     len: usize,
     current: Option<Arc<ProvisionalPage>>,
     previous: Option<Arc<ProvisionalPage>>,
-    others: im::HashMap<u64, Arc<ProvisionalPage>>,
+    others: imbl::HashMap<u64, Arc<ProvisionalPage>>,
 }
 
 impl ProvisionalPages {
@@ -1244,7 +1244,7 @@ impl ProvisionalCloses {
     }
 }
 
-type RetainedEntries = im::HashMap<u64, Arc<CloseEntry>>;
+type RetainedEntries = imbl::HashMap<u64, Arc<CloseEntry>>;
 
 // Every published version shares one reader admission until teardown.
 // A borrowed ArcSwap guard pins its entire version. Keep the entries first
@@ -1294,7 +1294,7 @@ struct RetainedHandles {
     provisional: ProvisionalCloses,
     // A distinct serial per close also covers several late opens racing one REMOVE.
     next_retired: AtomicU64,
-    retired: ArcSwap<im::HashMap<u64, Arc<CloseEntry>>>,
+    retired: ArcSwap<imbl::HashMap<u64, Arc<CloseEntry>>>,
     closes: CloseBudget,
     releasing: AtomicUsize,
     openers: mount_rs_core::drain_gate::DrainGate,
@@ -1929,7 +1929,7 @@ impl Nfs3Session {
             by_id: ArcSwap::from_pointee(RetainedRegistry::new(&readers)),
             provisional: ProvisionalCloses::new(),
             next_retired: AtomicU64::new(1),
-            retired: ArcSwap::from_pointee(im::HashMap::new()),
+            retired: ArcSwap::from_pointee(imbl::HashMap::new()),
             closes: CloseBudget::default(),
             releasing: AtomicUsize::new(0),
             openers: mount_rs_core::drain_gate::DrainGate::new(),

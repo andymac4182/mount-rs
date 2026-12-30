@@ -7,25 +7,6 @@
 
 [advisories]
 ignore = [
-    # --- Unsound, no fixed release -----------------------------------------
-
-    # im 15.1.0: stacked-borrows violation on `OrdSet` insertion. mount-rs-kv
-    # keeps two `OrdSet`s, so the code path is used; it is a Miri finding with
-    # no known miscompilation and no patched release (crate archived).
-    # Clearing it means replacing `im` in seven workspace crates.
-    "RUSTSEC-2023-0126",
-    # sized-chunks 0.6.5 (via im): double drop only when an element's `Drop`
-    # panics. The element types stored in `im` collections here are plain
-    # data and `Arc`s whose drops do not panic. No patched release.
-    "RUSTSEC-2026-0255",
-
-    # --- Unmaintained, no replacement without a source change --------------
-
-    # im 15.1.0 and its dependencies bitmaps 2.1.0 and sized-chunks 0.6.5:
-    # archived upstream. Seven crates use im directly.
-    "RUSTSEC-2026-0248",
-    "RUSTSEC-2026-0247",
-    "RUSTSEC-2026-0251",
     # chrono 0.4.46 is used by the S3 transport, object_store and SlateDB.
     # Recheck when both upstreams support a maintained time library.
     "RUSTSEC-2026-0543",

@@ -181,7 +181,7 @@ impl Default for DiskCacheBudget {
 // maintenance updates index membership, under the disk writer lock.
 #[derive(Default)]
 struct ReadIndex {
-    entries: arc_swap::ArcSwap<im::HashMap<Arc<str>, Arc<Entry>>>,
+    entries: arc_swap::ArcSwap<imbl::HashMap<Arc<str>, Arc<Entry>>>,
     segments: Option<Segments>,
     db: Option<Arc<hybrid::Database>>,
     hot_hits: AtomicU64,
@@ -985,7 +985,7 @@ impl Compaction {
     }
 }
 
-type Flights = Arc<arc_swap::ArcSwap<im::OrdMap<String, Weak<Flight>>>>;
+type Flights = Arc<arc_swap::ArcSwap<imbl::OrdMap<String, Weak<Flight>>>>;
 
 // Only active requests and admitted fills own a flight. Keeping the shared
 // gate until the last owner drops prevents a delete crossing a published result.
