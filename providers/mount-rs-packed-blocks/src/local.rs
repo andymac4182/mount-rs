@@ -2,22 +2,85 @@
 //! Only the catalog replacement needs a local compare-and-swap implementation.
 
 use super::{PackOptions, PackedBlockStore};
-use mount_rs_core::{FsError, Result};
+use mount_rs_core::{ErrorCode, FsError, Result};
 use object_store::UpdateVersion;
+use std::fs::{File, TryLockError};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use {
     object_store::local::LocalFileSystem,
     sha2::{Digest, Sha256},
     std::{
-        fs::File,
         io::{Read, Write},
         sync::Arc,
     },
 };
 
 impl PackedBlockStore {
+    /// Coordinate pack publication between independently opened stores on
+    /// this host. Configure a fresh store before cloning it. Use the same
+    /// private directory for all participating writers. It must support file
+    /// locks and exist before the first nonempty flush. Do not replace or
+    /// remove its lock file. The remote conditional update is still required.
+    pub fn with_publication_directory(mut self, directory: impl AsRef<Path>) -> Result<Self> {
+        let directory = directory.as_ref();
+        if directory.as_os_str().is_empty() {
+            return Err(super::invalid("empty packed publication directory"));
+        }
+        let inner = std::sync::Arc::get_mut(&mut self.inner)
+            .filter(|inner| inner.publisher.is_none())
+            .ok_or_else(|| super::invalid("configure publication once before sharing the store"))?;
+        let directory = std::path::absolute(directory).map_err(publication_error)?;
+        inner.publisher = Some(directory.join("pack-publisher.lock"));
+        Ok(self)
+    }
+
+    /// Keep the OS lock for the lifetime of this publication future. The
+    /// shorter catalog.lock protects compare-and-rename, including against
+    /// older writers and an uncancellable blocking rename after task abort.
+    pub(super) async fn publication_turn(&self) -> Result<Option<File>> {
+        let Some(path) = self.inner.publisher.clone() else {
+            return Ok(None);
+        };
+        let open = move || {
+            File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(publication_error)
+        };
+        let file = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle
+                .spawn_blocking(open)
+                .await
+                .map_err(|_| FsError::backend("packed publication worker stopped"))??
+        } else {
+            open()?
+        };
+        // Never fill the blocking pool with lock waiters. Its workers can
+        // be needed by the current holder to upload or replace the root.
+        let start = Instant::now();
+        let mut delay = Duration::from_millis(1);
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => {
+                    if start.elapsed() >= Duration::from_secs(30) {
+                        return Err(FsError::new(ErrorCode::Eagain)
+                            .with_message("timed out waiting for packed publication"));
+                    }
+                    async_io::Timer::after(delay).await;
+                    delay = (delay * 2).min(Duration::from_millis(16));
+                }
+                Err(TryLockError::Error(error)) => return Err(publication_error(error)),
+            }
+        }
+    }
+
     /// Open a dedicated, trusted local directory on a Unix filesystem with
     /// working file locks, file/directory fsync, hard links and atomic rename.
     pub fn open_local(directory: impl AsRef<Path>, options: PackOptions) -> Result<Self> {
@@ -50,7 +113,8 @@ impl PackedBlockStore {
                     .map_err(super::io)?
                     .with_fsync(true),
             );
-            let mut result = Self::new(store.clone(), "blocks", true, options)?;
+            let mut result = Self::new(store.clone(), "blocks", true, options)?
+                .with_publication_directory(directory)?;
             let path = store
                 .path_to_filesystem(&result.catalog_path())
                 .map_err(super::io)?;
@@ -65,6 +129,10 @@ impl PackedBlockStore {
             Err(FsError::enotsup("local packed storage"))
         }
     }
+}
+
+fn publication_error(_: std::io::Error) -> FsError {
+    FsError::backend("could not open or lock the packed publication file")
 }
 
 #[cfg(unix)]

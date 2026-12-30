@@ -10,6 +10,9 @@ use std::process::{Command as Process, Output, Stdio};
 
 #[path = "branches/cache.rs"]
 mod cache;
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[path = "branches/load.rs"]
+mod load;
 
 fn branch_command(repo: &Path, args: &[&str]) -> Process {
     let mut command = Process::new(env!("CARGO_BIN_EXE_mount-rs"));

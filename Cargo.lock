@@ -2283,6 +2283,7 @@ dependencies = [
 name = "mount-rs-packed-blocks"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "async-trait",
  "bytes",
  "futures-util",

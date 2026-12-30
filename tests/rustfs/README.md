@@ -12,8 +12,10 @@ The signed S3 test forks a snapshot without transferring file payloads. A
 child process exits after acknowledging a local journal write and before
 upload. A second client reopens the journal and publishes its change. The
 first client then overwrites a range across two chunks and merges the
-independent changes. Finally the test exports a checkpoint, compacts the
-remote packs and reconstructs both the merged file and the immutable snapshot
+independent changes. Eight more branches write through separate signed clients
+at the same time. Each client must upload only one pack, with no catalog
+conflicts. The test exports a checkpoint, compacts the remote packs and
+reconstructs the merged file, eight branch results and the immutable snapshot
 in a fresh catalog using the receipt and a new client.
 
 To run just this case from the repository root on a Unix host with Docker

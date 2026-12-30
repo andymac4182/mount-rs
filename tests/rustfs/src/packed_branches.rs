@@ -11,6 +11,7 @@ use std::{env, path::PathBuf, process::Command, time::Duration};
 const CHILD: &str = "MOUNT_RS_TEST_RUSTFS_DIRTY_EXIT";
 const TTL: Duration = Duration::from_secs(3);
 const EDIT: &[u8] = b"acknowledged before upload";
+const PUBLISHERS: u8 = 8;
 
 fn store() -> PackedBlockStore {
     PackedBlockStore::new(
@@ -118,6 +119,29 @@ async fn real_rustfs_packed_branch_recovery() {
     assert_eq!(blocks.stats().pack_gets, before.pack_gets);
     assert_eq!(blocks.stats().pack_puts, before.pack_puts);
 
+    // One S3 client per branch, exactly as in separate CLI processes.
+    // Start the writes together after all clients have checked the backing.
+    let ready = std::sync::Arc::new(tokio::sync::Barrier::new(PUBLISHERS.into()));
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..PUBLISHERS {
+        let name = format!("parallel-{i}");
+        repo.fork("initial", &name).await.unwrap();
+        let client = store().with_publication_directory(&path).unwrap();
+        let catalog = Repository::open_with(&path, client.clone()).await.unwrap();
+        let writer = catalog.checkout(&name, options()).await.unwrap();
+        let ready = ready.clone();
+        tasks.spawn(async move {
+            ready.wait().await;
+            writer.write_file("/result", &[i + 1; 1024]).await.unwrap();
+            writer.shutdown().await.unwrap();
+            let stats = client.stats();
+            assert_eq!((stats.pack_puts, stats.conflicts), (1, 0));
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+
     let receipt = repo.checkpoint().await.unwrap();
     let report = store().compact().await.unwrap();
     assert!(report.packs_removed > 0);
@@ -128,6 +152,10 @@ async fn real_rustfs_packed_branch_recovery() {
         .await
         .unwrap();
     assert_eq!(rebuilt.head("main").await.unwrap(), merged);
+    for i in 0..PUBLISHERS {
+        let view = rebuilt.view(&format!("parallel-{i}")).await.unwrap();
+        assert_eq!(view.read_file("/result").await.unwrap(), [i + 1; 1024]);
+    }
     let main = rebuilt.view("main").await.unwrap();
     assert_eq!(main.read_file("/edit").await.unwrap(), EDIT);
     assert_eq!(main.read_file("/base").await.unwrap(), expected);

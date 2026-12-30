@@ -212,6 +212,13 @@ which repacks indexed objects without removing logical block IDs. Repository
 `gc` reclaims unreachable catalog metadata and only collects payloads in its
 own SQLite block store.
 
+Processes writing packed blocks take turns publishing packs on this host.
+Keep `pack-publisher.lock` in place in the packed directory for local storage
+or the repository directory for S3. A writer still verifies the catalog
+version before committing. A wait exceeding 30 seconds returns `EAGAIN`.
+Preserve a pending journal and recover that checkout before retrying the
+application operation.
+
 Both private SQLite and packed branch repositories accept `--writeback`
 on writable mounts, `put`, `mkdir`, `mv`, `rm` and `rmdir`. This uses
 content-addressed blocks in the private branch store. The ordinary SQLite
@@ -316,6 +323,17 @@ The ordinary branch suite uses subprocesses without a native mount.
 
 ```sh
 ./scripts/cargo-shared test --locked -p mount-rs-cli --test branches
+```
+
+To stress independent writers on macOS or GNU Linux, use the opt-in
+subprocess test. Eight branches each write 100 files, journal one in ten
+writes and land together. The test checks both parents of each merge and
+rereads every file after deleting the worker branches and collecting garbage.
+It runs on private SQLite and a local packed store.
+
+```sh
+./scripts/cargo-shared test --locked -p mount-rs-cli --test branches \
+  load::parallel_branch_publication_and_reopen -- --exact --ignored --nocapture
 ```
 
 The opt-in native tests mount a writable worker with packed local storage

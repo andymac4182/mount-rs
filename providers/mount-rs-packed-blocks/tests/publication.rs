@@ -170,6 +170,81 @@ async fn racing_different_writers_keep_both_publications() {
 }
 
 #[tokio::test]
+async fn publication_directory_releases_on_abort_and_waiters_keep_their_bytes() {
+    let backend = Arc::new(Intercept::default());
+    let directory = tempfile::tempdir().unwrap();
+    let open = || {
+        backend
+            .open()
+            .with_publication_directory(directory.path())
+            .unwrap()
+    };
+    let first = open();
+    let second = open();
+    let a = first.put(b"first").await.unwrap();
+    let b = second.put(b"second").await.unwrap();
+    backend.arm(PAUSE_COMMIT);
+    let task = tokio::spawn({
+        let first = first.clone();
+        async move { first.flush().await }
+    });
+    backend.wait().await;
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(directory.path().join("pack-publisher.lock"))
+        .unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), second.flush())
+            .await
+            .is_err()
+    );
+    assert_eq!(second.stats().pack_puts, 0);
+    assert_eq!(second.get(&b).await.unwrap(), b"second");
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    tokio::time::timeout(Duration::from_secs(5), second.flush())
+        .await
+        .expect("aborted publisher released its turn")
+        .unwrap();
+    assert_eq!(first.get(&a).await.unwrap(), b"first");
+    first.flush().await.unwrap();
+    let fresh = backend.open();
+    assert_eq!(fresh.get(&a).await.unwrap(), b"first");
+    assert_eq!(fresh.get(&b).await.unwrap(), b"second");
+}
+
+#[tokio::test]
+async fn a_writer_outside_the_publication_directory_still_fences_a_stale_update() {
+    let backend = Arc::new(Intercept::default());
+    let directory = tempfile::tempdir().unwrap();
+    let first = backend
+        .open()
+        .with_publication_directory(directory.path())
+        .unwrap();
+    let other = backend.open();
+    let a = first.put(b"one").await.unwrap();
+    let b = other.put(b"two").await.unwrap();
+    backend.arm(PAUSE_COMMIT);
+    let task = tokio::spawn({
+        let first = first.clone();
+        async move { first.flush().await }
+    });
+    backend.wait().await;
+    other.flush().await.unwrap();
+    backend.resume.notify_one();
+    task.await.unwrap().unwrap();
+    assert_eq!(first.stats().conflicts, 1);
+    let reader = backend.open();
+    assert_eq!(reader.get(&a).await.unwrap(), b"one");
+    assert_eq!(reader.get(&b).await.unwrap(), b"two");
+}
+
+#[tokio::test]
 async fn cancelled_publication_can_be_retried_and_orphan_retired() {
     let backend = Arc::new(Intercept::default());
     let writer = backend.open();

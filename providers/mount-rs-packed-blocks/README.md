@@ -35,6 +35,21 @@ directory with synced files and directories, advisory locking, and atomic
 catalog replacement. Local storage requires a trusted filesystem supporting
 those operations and hard links. Use this constructor for local disks.
 
+When several processes publish to the same store, `open_local` coordinates
+their flushes with `pack-publisher.lock` in the storage directory. For a
+remote store, call `with_publication_directory` on each fresh store before
+cloning it. Give all writers on the same host the same private directory.
+The S3 branch CLI uses the repository directory. Keep the lock file in
+place while clients are active. The directory must support advisory locks.
+
+A publisher takes its turn before reading the current root and uploading
+a pack. Staged writes and reads can proceed independently. This avoids
+uploading many competing packs for a single catalog generation. A waiter
+returns `EAGAIN` after 30 seconds of contention and retains its staged data.
+Cancellation or process exit releases the advisory lock. All writers still
+check the catalog version at commit. A compactor or a writer on another host
+can win that race, so the loser backs off and retries with fresh object keys.
+
 The default target is 4 MiB with up to 4,096 blocks per pack. The target can
 change at each open. One block may exceed the target and gets a dedicated
 pack. The current hard limit on an individual block or a pack payload is

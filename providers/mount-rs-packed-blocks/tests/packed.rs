@@ -374,6 +374,51 @@ async fn independent_local_openers_preserve_competing_publications_and_durable_i
     assert_eq!(open().get(&two).await.unwrap(), b"immutable B");
 }
 
+#[cfg(unix)]
+#[test]
+fn independent_local_writers_upload_each_pack_once_with_one_blocking_worker() {
+    // The current publisher needs this worker to perform local object I/O.
+    // Other clients must not occupy it waiting for the publication lock.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || PackedBlockStore::open_local(dir.path(), PackOptions::default()).unwrap();
+        open().prepare_concurrent_backing().await.unwrap();
+        let stores = (0..8).map(|_| open()).collect::<Vec<_>>();
+        let writers = stores.iter().enumerate().map(|(index, store)| async move {
+            let mut ids = Vec::new();
+            for round in 0..4 {
+                let data = [index as u8, round];
+                let id = store.put(&data).await.unwrap();
+                store.flush().await.unwrap();
+                ids.push((id, data));
+            }
+            ids
+        });
+        let outputs = tokio::time::timeout(
+            Duration::from_secs(20),
+            futures_util::future::join_all(writers),
+        )
+        .await
+        .expect("publication waiters must leave the blocking worker available");
+        for store in stores {
+            let stats = store.stats();
+            assert_eq!(
+                (stats.pack_puts, stats.conflicts, stats.pending_blocks),
+                (4, 0, 0)
+            );
+        }
+        let reader = open();
+        for (id, data) in outputs.into_iter().flatten() {
+            assert_eq!(reader.get(&id).await.unwrap(), data);
+        }
+    });
+}
+
 #[tokio::test]
 async fn grouped_small_blocks_reduce_total_requests_including_all_index_operations() {
     const COUNT: usize = 128;

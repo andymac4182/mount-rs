@@ -229,7 +229,8 @@ pub(crate) async fn run(command: BranchCommand) -> Result<(), CliError> {
                 target_bytes,
                 ..Default::default()
             },
-        )?,
+        )?
+        .with_publication_directory(&repo)?,
     };
     if let Some(options) = cache {
         return cache::run(&repo, blocks, options, storage_paths, action, writeback).await;

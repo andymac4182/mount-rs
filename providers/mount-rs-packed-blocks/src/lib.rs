@@ -114,6 +114,7 @@ struct Inner {
     pending: ParkCell<Pending>,
     cached: ParkCell<Option<Arc<Catalog>>>,
     local_root: Option<std::path::PathBuf>,
+    publisher: Option<std::path::PathBuf>,
     identity: OnceLock<ConcurrentBackingId>,
     stats: Counters,
 }
@@ -174,6 +175,7 @@ impl PackedBlockStore {
                 pending: ParkCell::new(Pending::default()),
                 cached: ParkCell::new(None),
                 local_root: None,
+                publisher: None,
                 identity: OnceLock::new(),
                 stats: Counters::default(),
             }),
@@ -252,7 +254,19 @@ impl PackedBlockStore {
         if pending.order.is_empty() {
             return Ok(());
         }
-        for _ in 0..MAX_ATTEMPTS {
+        // Acquire before reading the root. Otherwise N processes can all
+        // upload the same generation's successor, discarding N-1 packs.
+        // The conditional update below still fences compaction, older
+        // clients, independent catalogs and detached in-flight operations.
+        let _publisher = self.publication_turn().await?;
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt != 0 {
+                // Different hosts cannot share an advisory file lock. Avoid
+                // repeatedly issuing their expensive retries in lockstep.
+                let window = 1000_u64 << (attempt - 1).min(7);
+                let jitter = uuid::Uuid::new_v4().as_u64_pair().0 % window;
+                async_io::Timer::after(Duration::from_micros(window + jitter)).await;
+            }
             let before = self.catalog(true, false).await?;
             let mut fresh = Pending::default();
             let mut existing = Vec::new();

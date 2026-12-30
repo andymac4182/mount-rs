@@ -227,7 +227,12 @@ A caller-provided store can serve other repositories. GC therefore reports
 live blocks and collects metadata only for that configuration. Use
 `exclusive_maintenance` for repository-scoped work. Reclaiming external
 objects requires retention and exclusion across every catalog using that
-prefix. [Pack compaction](../providers/mount-rs-packed-blocks/README.md)
+prefix. To keep concurrent workers from repeatedly uploading competing packs,
+the CLI coordinates pack publication on the same host. Local packed stores
+do this automatically. For an S3 store in Rust, call
+`with_publication_directory` with the same private directory for every
+writer. The version check still applies to every catalog update.
+[Pack compaction](../providers/mount-rs-packed-blocks/README.md)
 can repack indexed members without dropping logical IDs. Keep the handle
 from `PackedBlockStore::start_compactor` while periodic compaction is wanted.
 Inspect its status for failures and await shutdown before teardown.
