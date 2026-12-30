@@ -113,6 +113,18 @@ class SQLiteControl(unittest.TestCase):
         with sqlite.connect(source, "WAL") as db:
             snapshot.verify(db, [1, 2, 3])
 
+    def test_no_spill_reuses_pages_and_keeps_rolled_back_changes_out(self):
+        with soak.database(self.root, "WAL", seed=True, spill=False) as db:
+            self.assertEqual(sqlite.scalar(db, "PRAGMA cache_spill"), 0)
+            for n in range(1, 32):
+                soak.change(db, -n)
+                db.execute("ROLLBACK")
+                soak.change(db, n)
+                db.execute("COMMIT")
+        with soak.database(self.root, "WAL") as db:
+            self.assertGreater(sqlite.scalar(db, "PRAGMA cache_spill"), 0)
+            soak.verify(db, 31)
+
     def test_commit_groups_partition_overlapping_rollback_schedules(self):
         samples = [n * 1_000_000 for n in range(1, 254)]
         groups = soak.commit_groups(samples)

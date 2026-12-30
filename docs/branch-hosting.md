@@ -378,8 +378,10 @@ out of that flow.
    traffic. Test a new transaction and confirm it on a cold reopen.
 5. For loss of the catalog host, isolate every old authority before restoring
    [a consistent catalog checkpoint and matching backing](branch-checkpoints.md).
-   A checkpoint excludes later commits. Do a restore drill and state the
-   accepted recovery point before adopting this design.
+   Schedule off-host receipts with `branch sync --remote --live` to
+   capture published packed state while applications stay mounted. Each
+   receipt excludes later publications and unsynced writes. Run a restore
+   drill and record the accepted recovery point before rollout.
 
 ## Limits and engine qualification
 
@@ -401,6 +403,12 @@ densely fragmented one have similar metadata cost.
   Size SQLite's own page cache for the active working set separately
   from the gateway cache. A tiny page cache can force dirty pages through
   the mount even when the application rolls back a savepoint.
+  For bounded transactions that repeatedly roll back large savepoints,
+  compare the default with `PRAGMA cache_spill=OFF` on each application
+  connection. Keep FULL or EXTRA sync as appropriate for the journal mode.
+  Disabling spill can hold more dirty pages in memory until commit.
+  Measure peak memory and commit tails with the largest real transaction.
+  See [the matched spill trials](../tests/branch_hosting/README.md#test-sqlite-dirty-page-spilling).
   Prefer a single write queue for a busy database. Use a bounded lock wait
   and measure time spent in `BEGIN IMMEDIATE` as well as COMMIT.
   A rollback-journal writer can also block a reader. On `SQLITE_BUSY`

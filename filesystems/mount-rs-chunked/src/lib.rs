@@ -10272,7 +10272,14 @@ async fn rewrite_layout<B: BlockStore + ?Sized>(
             let (bytes, rest) = middle.split_at((length - offset).min(middle.len()));
             middle = rest;
             let mut chunk = preserved_chunk(blocks, layout, old_size, start, length, path).await?;
-            chunk[offset..offset + bytes.len()].copy_from_slice(bytes);
+            let edge = &mut chunk[offset..offset + bytes.len()];
+            // SQLite rollbacks can restore bytes already present in this
+            // chunk. Keep its existing extents and skip a redundant upload.
+            // The caller still updates metadata and runs its usual barriers.
+            if middle.is_empty() && input_end <= old_size && edge == bytes {
+                return Ok(layout.clone());
+            }
+            edge.copy_from_slice(bytes);
             Some(chunk)
         } else {
             None
@@ -10283,7 +10290,11 @@ async fn rewrite_layout<B: BlockStore + ?Sized>(
             let mut chunk =
                 preserved_chunk(blocks, layout, old_size, last, (end - last) as usize, path)
                     .await?;
-            chunk[..bytes.len()].copy_from_slice(bytes);
+            let edge = &mut chunk[..bytes.len()];
+            if start == last && input_end <= old_size && edge == bytes {
+                return Ok(layout.clone());
+            }
+            edge.copy_from_slice(bytes);
             Some(chunk)
         } else {
             None
@@ -10777,6 +10788,28 @@ mod tests {
             ErrorCode::Eoverflow
         );
         assert_eq!(node, overflow);
+    }
+
+    #[test]
+    fn unchanged_fixed_edge_writes_keep_existing_extent_without_upload() {
+        let blocks = FaultBlockStore::new();
+        let layout = FileLayout {
+            chunker: FixedSizeChunker::new(8).unwrap().config(),
+            extents: vec![BlockExtent {
+                file_offset: 0,
+                block: block_on(blocks.put(b"abcdefgh")).unwrap(),
+                block_offset: 0,
+                length: 8,
+            }],
+        };
+        blocks.puts_before_failure.store(0, Ordering::SeqCst);
+        for (offset, bytes) in [(0, b"ab"), (2, b"cd")] {
+            let unchanged =
+                block_on(rewrite_layout(&blocks, &layout, 8, offset, bytes, 8, "/db")).unwrap();
+            assert_eq!(unchanged.extents, layout.extents);
+        }
+        assert!(block_on(rewrite_layout(&blocks, &layout, 8, 2, b"XX", 8, "/db",)).is_err());
+        assert!(block_on(rewrite_layout(&blocks, &layout, 8, 7, b"h\0", 9, "/db",)).is_err());
     }
 
     #[test]

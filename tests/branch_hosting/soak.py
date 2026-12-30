@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
+import resource
 import sqlite3
 import sys
 import tempfile
@@ -54,12 +55,14 @@ def verify(db, count):
 
 
 @contextmanager
-def database(mount, journal, seed=False, cache_pages=24):
+def database(mount, journal, seed=False, cache_pages=24, *, spill=True):
     path, create = sqlite.database(mount / "hot", "seed" if seed else "verify")
     sync = "FULL" if journal == "WAL" else "EXTRA"
     with sqlite.connect(path, journal, create=create, synchronous=sync) as db:
         db.execute(f"PRAGMA cache_size={cache_pages}")
         require(sqlite.scalar(db, "PRAGMA cache_size") == cache_pages, "wrong page cache budget")
+        db.execute("PRAGMA cache_spill=" + ("ON" if spill else "OFF"))
+        require(bool(sqlite.scalar(db, "PRAGMA cache_spill")) == spill, "wrong page spill policy")
         if seed:
             db.executescript("""
                 CREATE TABLE ledger(n INTEGER PRIMARY KEY, slot INTEGER NOT NULL, digest BLOB NOT NULL);
@@ -82,7 +85,7 @@ def commit_groups(samples):
             for key, values in groups.items()}
 
 
-def exercise(c, journal, count, cache_pages, *, profile_commits=False):
+def exercise(c, journal, count, cache_pages, *, profile_commits=False, spill=True):
     with c.serve("catalog", c.coordinator()), hosted(c, "east") as root:
         marker = root / "old"
         original = sqlite.payload(0, 16401)
@@ -90,7 +93,7 @@ def exercise(c, journal, count, cache_pages, *, profile_commits=False):
         # Keep a handle to an unlinked inode through receipt turnover and
         # reuse the same pathname. Ask for the old bytes only at the end.
         with (marker.open("rb", buffering=0) as old,
-              database(root, journal, seed=True, cache_pages=cache_pages) as db):
+              database(root, journal, seed=True, cache_pages=cache_pages, spill=spill) as db):
             marker.unlink()
             marker.write_bytes(b"new")
             samples = []
@@ -114,9 +117,14 @@ def exercise(c, journal, count, cache_pages, *, profile_commits=False):
                     report(verified_through=n, elapsed_seconds=time.monotonic() - started)
             elapsed = time.monotonic() - started
             verify(db, count)
-            os.posix_fadvise(old.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            if hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(old.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
             require(old.read() == original and marker.read_bytes() == b"new", "unlinked inode changed")
-            profile = {"commit_groups": commit_groups(samples)} if profile_commits else {}
+            profile = {}
+            if profile_commits:
+                peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+                profile = dict(commit_groups=commit_groups(samples),
+                               peak_rss_bytes=peak_rss if sys.platform == "darwin" else peak_rss * 1024)
             report(commits=count, rollbacks=count // 23, committed_savepoints=count // 11,
                    checkpoints=count // 16 if journal == "WAL" else 0, unlinked=True,
                    commit_ms=sqlite.latencies(samples), seconds=elapsed, **profile)
@@ -139,20 +147,30 @@ if __name__ == "__main__":
     parser.add_argument("--journal", choices=("WAL", "DELETE"), required=True)
     parser.add_argument("--transactions", type=int, default=512)
     parser.add_argument("--cache-pages", type=int, default=24)
+    parser.add_argument("--no-cache-spill", action="store_true")
+    parser.add_argument("--block-bytes", type=int, choices=(4096, 16384), default=16384)
+    parser.add_argument("--transport", choices=("fuse", "nfs"), default="fuse")
     parser.add_argument("--profile-commits", action="store_true",
                         help="separate ordinary, savepoint and post-rollback commit latency")
     parser.add_argument("--packed", action="store_true")
     parser.add_argument("--buffered", action="store_true")
     args = parser.parse_args()
-    if os.geteuid() == 0 or sys.platform != "linux" or not 32 <= args.transactions <= 16384:
-        parser.error("use an unprivileged Linux FUSE account and 32..16384 transactions")
+    if os.geteuid() == 0 or not 32 <= args.transactions <= 16384:
+        parser.error("use an unprivileged account and 32..16384 transactions")
+    if (args.transport, sys.platform) not in (("fuse", "linux"), ("nfs", "darwin")):
+        parser.error("use Linux FUSE or macOS NFS")
+    if args.transport == "nfs" and args.journal != "DELETE":
+        parser.error("use DELETE on macOS NFS")
     if not 8 <= args.cache_pages <= 32768:
         parser.error("use 8..32768 SQLite cache pages")
     os.umask(0o077)
     work = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="soak-")).resolve()
     report_run(args.binary, work, journal=args.journal, transactions=args.transactions, packed=args.packed,
                cache_pages=args.cache_pages, buffered=args.buffered, sqlite=sqlite3.sqlite_version,
-               profile_commits=args.profile_commits,
+               profile_commits=args.profile_commits, cache_spill=not args.no_cache_spill,
+               transport=args.transport, block_bytes=args.block_bytes,
                synchronous="FULL" if args.journal == "WAL" else "EXTRA")
-    exercise(Cluster(args.binary, work, "fuse", deferred=True, buffered=args.buffered, packed=args.packed),
-             args.journal, args.transactions, args.cache_pages, profile_commits=args.profile_commits)
+    exercise(Cluster(args.binary, work, args.transport, block_bytes=args.block_bytes,
+                     deferred=True, buffered=args.buffered, packed=args.packed),
+             args.journal, args.transactions, args.cache_pages,
+             profile_commits=args.profile_commits, spill=not args.no_cache_spill)

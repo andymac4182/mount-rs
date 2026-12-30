@@ -123,6 +123,7 @@ python3 -B "$tests/credentials.py" "${mount_args[@]}"
 python3 -B "$tests/cache_recovery.py" "${mount_args[@]}"
 python3 -B "$tests/peer_outage.py" "${common[@]}"
 python3 -B "$tests/restore.py" "${mount_args[@]}"
+python3 -B "$tests/restore.py" "${mount_args[@]}" --live --wal
 python3 -B "$tests/journal.py" "${common[@]}"
 python3 -B "$tests/journal.py" "${common[@]}" --packed
 python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered --transactions 2048
@@ -250,7 +251,13 @@ python3 -B "$tests/busy.py" "${common[@]}" --buffered
   reads. At most three may take 450 ms or longer on the test host. Each
   must retrieve correct bytes, and the peer must serve the next new block
   after recovery. Use a host where backing reads are faster than this limit.
-- `restore.py` refuses to checkpoint an active writer, saves a packed
+- With `--live`, `restore.py` captures a packed checkpoint while two
+  branches have active writer leases. It verifies that subsequent
+  acknowledged commits are excluded, that a worker scoped to the lost
+  repository is rejected and that both recovered branches can commit
+  and reopen with caches disabled. The Linux `--wal` variant verifies
+  the published WAL bytes before letting SQLite recover the database.
+- `restore.py` without `--live` requires an idle writer, saves a packed
   checkpoint with two database histories, makes later edits and retires
   the original catalog. It requires a new repository identity, rejects a
   stale worker and verifies the recovery point and new writes on both
@@ -386,6 +393,42 @@ at 64 rows of 4 KiB each. Compare rows per second, report the new commit
 latency and retain the check of every row after the uncached reopen. A
 group is one atomic unit. Only use grouping when the application can wait
 for that whole transaction to commit before acknowledging any of its rows.
+
+### Test SQLite dirty-page spilling
+
+Keep the same mount profile, block size, journal mode, SQLite cache size
+and transaction count. Run the two spill settings in alternating order.
+The test classifies COMMIT latency and verifies every row, including
+after two cold reopens. With spill disabled, a dirty transaction can
+use more memory than the configured page-cache target. Keep the largest
+transaction bounded and measure peak process memory in the deployment.
+
+```bash
+for spill in on off off on on off; do
+  spill_args=()
+  if [[ "$spill" == off ]]; then spill_args=(--no-cache-spill); fi
+  python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered \
+    --transactions 128 --cache-pages 24 --profile-commits "${spill_args[@]}"
+done > "$work/cache-spill.jsonl"
+```
+
+On the Linux 7.0.14 FUSE guest with SQLite 3.40.1, 16 KiB repository
+blocks and an ARM64 debug build, the command above produced these
+medians across three runs per setting. Each run completed 128 WAL FULL
+commits, five rollbacks, eleven savepoint rollbacks and eight checkpoints.
+The rate includes those operations. The COMMIT percentiles are calculated
+per run before taking the median across repeats.
+
+| SQLite cache spill | Transactions/s | COMMIT p50 / p95 / p99 (ms) | Gateway file writes | Logical upload bytes | Peak process RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| On | 1.81 | 161 / 2,488 / 5,404 | 9,609 | 139,195,684 | 20.6 |
+| Off | 3.85 | 129 / 1,306 / 1,881 | 6,381 | 87,636,244 | 20.6 |
+
+All runs recovered the exact ledger twice and verified a new commit.
+The per-run p99 ranged from 2.94 to 5.77 seconds with spill enabled and
+1.46 to 3.29 seconds with it disabled. These numbers isolate the SQLite setting on one binary. They do not
+measure the benefit of skipping identical fixed-block writes. The guest
+and both services shared one physical machine.
 
 ### Test the block policy, page cache and lock waits
 

@@ -166,6 +166,17 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
     /// require another checkpoint. Keep the receipt and the complete external
     /// backing, including blocks no longer reachable from current heads.
     pub async fn checkpoint(&self) -> Result<Checkpoint> {
+        self.export_checkpoint(false).await
+    }
+
+    /// Export the published catalog while writers are mounted. Unpublished
+    /// edits and local journals are outside the recovery point. The read
+    /// transaction keeps a stable view without taking SQLite's writer lock.
+    pub async fn checkpoint_published(&self) -> Result<Checkpoint> {
+        self.export_checkpoint(true).await
+    }
+
+    async fn export_checkpoint(&self, live: bool) -> Result<Checkpoint> {
         if self.catalog.local {
             return Err(FsError::new(ErrorCode::Enotsup)
                 .with_message("a local-only repository cannot produce a remote checkpoint"));
@@ -175,9 +186,23 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
         let authority = self.authority;
         let repository_id = self.catalog.id.clone();
         self.blocks.verify_concurrent_backing(authority).await?;
-        let ((mut file, payloads, bytes), _pin) = self
-            .transaction(move |db| Ok((capture(db, &repository_id, authority)?, pin)))
-            .await?;
+        let ((mut file, payloads, bytes), _pin) = if live {
+            let path = self.catalog.dir.join(CATALOG);
+            blocking(move || {
+                let mut db = connect(&path)?;
+                let tx = db.transaction().map_err(backend_error)?;
+                let result = capture(&tx, &repository_id, authority)?;
+                tx.commit().map_err(backend_error)?;
+                Ok((result, pin))
+            })
+            .await?
+        } else {
+            self.transaction(move |db| {
+                maintenance_idle(db)?;
+                Ok((capture(db, &repository_id, authority)?, pin))
+            })
+            .await?
+        };
         self.blocks.flush().await?;
         verify_payloads(&self.blocks, payloads).await?;
         let mut chunks = Vec::new();
@@ -277,7 +302,6 @@ fn capture(
     id: &str,
     binding: ConcurrentBackingId,
 ) -> Result<(File, Payloads, u64)> {
-    maintenance_idle(db)?;
     let header = db.query_row(
         "SELECT format,repository,authority,next_range,
          (SELECT seq FROM sqlite_sequence WHERE name='revisions'),
