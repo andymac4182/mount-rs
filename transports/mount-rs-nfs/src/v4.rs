@@ -6667,48 +6667,42 @@ mod tests {
             .block_on(future)
     }
 
-    /// How many rounds a race test runs. Each round starts real threads that
-    /// spin until released together. On the four-core Windows CI runner the
-    /// full counts took over ten minutes, against four seconds on macOS, and
-    /// ran the job past its 25 minute limit. Windows runs a twentieth of
-    /// them, which still races every path; the full counts run elsewhere.
+    /// Windows runs a twentieth of the rounds because it takes longer to
+    /// start the real threads on its four-core CI runner.
     const fn stress_rounds(full: usize) -> usize {
         if cfg!(windows) { full / 20 } else { full }
     }
 
-    /// Run `threads` copies of `request` on real threads, released together
-    /// by a spin gate so they reach the session as close to at once as the
-    /// machine allows. Each thread has its runtime built before the gate
-    /// opens, so nothing but the request itself runs after it.
+    /// Prepare each request and its own runtime before releasing the real
+    /// threads together. Park at the barrier so waiting workers don't use
+    /// the cores needed to set up the remaining workers.
     fn race<T, F>(threads: usize, request: impl Fn(usize) -> F + Sync) -> Vec<T>
     where
         T: Send,
         F: std::future::Future<Output = T>,
     {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let ready = AtomicUsize::new(0);
-        let go = AtomicBool::new(false);
+        let start = std::sync::Barrier::new(threads);
         std::thread::scope(|scope| {
             let workers = (0..threads)
                 .map(|index| {
-                    let (ready, go, request) = (&ready, &go, &request);
+                    let (start, request) = (&start, &request);
                     scope.spawn(move || {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .build()
-                            .expect("test runtime");
-                        let request = request(index);
-                        ready.fetch_add(1, Ordering::SeqCst);
-                        while !go.load(Ordering::Acquire) {
-                            std::hint::spin_loop();
+                        // A setup panic must still release the other workers.
+                        let prepared =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                let runtime = tokio::runtime::Builder::new_current_thread()
+                                    .build()
+                                    .expect("test runtime");
+                                (runtime, request(index))
+                            }));
+                        start.wait();
+                        match prepared {
+                            Ok((runtime, request)) => runtime.block_on(request),
+                            Err(panic) => std::panic::resume_unwind(panic),
                         }
-                        runtime.block_on(request)
                     })
                 })
                 .collect::<Vec<_>>();
-            while ready.load(Ordering::SeqCst) < threads {
-                std::hint::spin_loop();
-            }
-            go.store(true, Ordering::Release);
             workers
                 .into_iter()
                 .map(|worker| worker.join().expect("racing request"))
@@ -6718,68 +6712,46 @@ mod tests {
 
     #[test]
     fn concurrent_conflicting_opens_grant_exactly_one_share_reservation() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         const OWNERS: usize = 4;
         const GRANTS: usize = stress_rounds(4_000);
         let session = block_on(race_session(NfsSessionOptions::default()));
-        let granted = AtomicUsize::new(0);
-        let holders = AtomicUsize::new(0);
-        let violations = AtomicUsize::new(0);
-        // Every owner asks for read+write and denies both to the others, so
-        // any two of these opens conflict. Each owner keeps asking; whoever
-        // is granted the file checks that it holds it alone, then closes it,
-        // which sets the others racing for it again.
-        let unexpected = race(OWNERS, |index| {
-            let (session, granted, holders, violations) =
-                (&session, &granted, &holders, &violations);
-            async move {
-                let owner = format!("owner-{index}");
-                let mut unexpected = Vec::new();
-                while granted.load(Ordering::Acquire) < GRANTS
-                    && violations.load(Ordering::Acquire) == 0
-                {
-                    let (status, mut cursor) = open_file(
-                        session,
-                        owner.as_bytes(),
-                        super::OPEN4_SHARE_ACCESS_BOTH,
-                        super::OPEN4_SHARE_DENY_BOTH,
-                    )
-                    .await;
-                    if status == super::NFS4ERR_SHARE_DENIED {
-                        std::hint::spin_loop();
-                        continue;
+        let owners: [_; OWNERS] = std::array::from_fn(|index| format!("owner-{index}"));
+        for round in 0..GRANTS {
+            // Every pair conflicts. Keep the winner open until every other
+            // owner has answered, so every round must have three denials.
+            let results = race(OWNERS, |index| {
+                open_file(
+                    &session,
+                    owners[index].as_bytes(),
+                    super::OPEN4_SHARE_ACCESS_BOTH,
+                    super::OPEN4_SHARE_DENY_BOTH,
+                )
+            });
+            let mut winner = None;
+            for (status, cursor) in results {
+                match status {
+                    super::NFS4_OK => {
+                        assert!(winner.is_none(), "round {round}: conflicting grants");
+                        winner = Some(cursor);
                     }
-                    if status != super::NFS4_OK {
-                        unexpected.push(status);
-                        break;
-                    }
-                    let mut alone = holders.fetch_add(1, Ordering::SeqCst) == 0;
-                    for _ in 0..4 {
-                        std::thread::yield_now();
-                        alone &= session.state.lock().unwrap().opens.len() == 1;
-                    }
-                    if !alone {
-                        violations.fetch_add(1, Ordering::SeqCst);
-                    }
-                    holders.fetch_sub(1, Ordering::SeqCst);
-                    let stateid = cursor.stateid.clone();
-                    let closed = session.close(0, &stateid, &mut cursor).await;
-                    if closed.status != super::NFS4_OK {
-                        unexpected.push(closed.status);
-                        break;
-                    }
-                    granted.fetch_add(1, Ordering::Release);
+                    super::NFS4ERR_SHARE_DENIED => {}
+                    other => panic!("round {round}: unexpected OPEN status {other}"),
                 }
-                unexpected
             }
-        });
-        assert_eq!(
-            violations.load(Ordering::SeqCst),
-            0,
-            "two owners held conflicting share reservations on one file at once"
-        );
-        assert!(unexpected.iter().all(Vec::is_empty), "{unexpected:?}");
-        assert!(session.state.lock().unwrap().opens.is_empty());
+            let mut cursor = winner.expect("one owner must be granted the file");
+            let stateid = cursor.stateid.clone();
+            {
+                let state = session.state.lock().unwrap();
+                assert_eq!(state.opens.len(), 1, "round {round}");
+                assert!(state.opens.contains_key(&stateid.other), "round {round}");
+            }
+            let closed = block_on(session.close(0, &stateid, &mut cursor));
+            assert_eq!(closed.status, super::NFS4_OK, "round {round}");
+            assert!(
+                session.state.lock().unwrap().opens.is_empty(),
+                "round {round}"
+            );
+        }
     }
 
     #[test]
@@ -6887,10 +6859,13 @@ mod tests {
             // LOCK through the emptied state races FREE_STATEID of it. The
             // new range overlaps the kept one, so a granted LOCK trims it; a
             // LOCK that loses to the free must change nothing at all.
-            let statuses = race(2, |index| {
+            // Rotate the two operations between workers in case the last
+            // worker spawned tends to leave the barrier first.
+            let lock_index = round % 2;
+            let mut statuses = race(2, |index| {
                 let (session, second, emptied) = (&session, &second, &emptied);
                 async move {
-                    if index == 0 {
+                    if index == lock_index {
                         let mut cursor = second.clone();
                         let locker = super::Locker4 {
                             new_lock_owner: false,
@@ -6912,6 +6887,7 @@ mod tests {
                     session.free_stateid(emptied, second).status
                 }
             });
+            statuses.swap(0, lock_index);
             let state = session.state.lock().unwrap();
             let kept_ranges = state.locks[&kept]
                 .ranges
@@ -7040,11 +7016,16 @@ mod tests {
         });
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !stop.load(Ordering::Acquire) {
+            let (progress, batches) = std::sync::mpsc::sync_channel(0);
+            let (stopping, handles) = (&stop, &session.handles);
+            scope.spawn(move || {
+                while !stopping.load(Ordering::Acquire) {
                     for (path, stats) in &churn {
-                        session.handles.bind(path, stats);
+                        handles.bind(path, stats);
                     }
+                    // Never wait for the opener. Keep churning during OPEN,
+                    // including the step that binds and pins the handle.
+                    let _ = progress.try_send(());
                 }
             });
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7061,9 +7042,10 @@ mod tests {
                         let stateid = cursor.stateid.clone();
                         let handle_id =
                             session.state.lock().unwrap().opens[&stateid.other].handle_id;
-                        // Give the other thread time to bind past the limit.
+                        // The rendezvous cannot queue old notifications.
+                        // Require actual bind attempts between handle checks.
                         for _ in 0..4 {
-                            std::thread::yield_now();
+                            batches.recv().expect("churn worker exited");
                             assert!(
                                 session.handles.entry(handle_id).is_some(),
                                 "round {round}: an open file's handle was evicted"

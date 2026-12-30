@@ -920,11 +920,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
         with:
           components: rustfmt, clippy
-      # Cold Windows builds spent over 17 minutes checking and compiling
-      # before tests started. Omit debug symbols for this job while keeping
+      # Cold Windows and macOS builds have spent over 17 minutes checking
+      # and compiling before tests start. Omit debug symbols while keeping
       # debug assertions, overflow checks and the full workspace test set.
-      - name: Skip debug symbols for Windows CI builds
-        if: runner.os == 'Windows'
+      - name: Skip debug symbols for Windows and macOS CI builds
+        if: runner.os == 'Windows' || runner.os == 'macOS'
         shell: bash
         run: |
           echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
