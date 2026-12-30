@@ -225,3 +225,21 @@ A repeated datagram reuses the normal refusal response without extending
 the deadline. A fresh connection ID is immediately eligible for admission.
 Run `refused_initial_cannot_claim_a_released_slot` and the manual refusal
 and Retry tests on upgrades.
+
+## Compact connection events
+
+Ported from [Agent Uplink 49cc500d1](https://github.com/andymac4182/agentuplink/commit/49cc500d1bb6588464f0d523044e70cad579a84a).
+The `compact-quic-events` feature is off by default. Enable it on
+`tunnel-transport` or `mount-rs-cluster` to select the smaller queue
+layout. Cargo unifies this feature for every user of this Quinn package
+in the same build. The peer can use either layout.
+
+Only datagrams queued for an existing connection use the new layout.
+Short headers stay inline. A long header uses one box, shared with the
+tail buffer handle when packets are coalesced. Pending admissions pass
+their datagrams directly to the same receive logic. Packet bytes, cursor
+position, flow control and the wire format are unchanged.
+
+Run `packet::queue_tests` in the standalone vendored library with the
+feature both off and on. These tests check layout, byte ownership and
+header round trips. The separate allocation meter remains in Agent Uplink.

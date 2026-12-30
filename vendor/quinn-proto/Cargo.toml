@@ -50,6 +50,8 @@ aws-lc-rs-fips = [
     "aws-lc-rs?/fips",
 ]
 bloom = ["dep:fastbloom"]
+# Only changes storage between the endpoint and an established connection.
+compact-quic-events = []
 default = [
     "rustls-aws-lc-rs",
     "log",

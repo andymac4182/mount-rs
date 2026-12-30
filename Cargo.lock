@@ -4616,6 +4616,7 @@ dependencies = [
  "mesh-transport",
  "mount-rs-core",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustix",
  "rustls",

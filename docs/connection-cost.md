@@ -539,3 +539,42 @@ Uplink at `adc644b67` from the extracted artifact directory.
 python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --revisions < cost-revisions.jsonl
 python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --saturation < cost-saturation.jsonl
 ```
+
+### Compare the two Quinn event layouts
+
+The `compact-quic-events` feature on `mount-rs-cluster` turns on HTTP/3
+and the [optional Quinn queue layout](../vendor/quinn-proto/UPSTREAM_PATCH.md#compact-connection-events).
+The default stays unchanged. Cargo unifies the feature for all users of
+the same Quinn package in a build. The remote peer can use either layout.
+
+On 64-bit macOS the layout tests measure 208 bytes per event with the
+default and 112 with the feature. Common short headers stay inline. Long
+headers and coalesced packets need one extra allocation when queued.
+The event size alone does not predict resident memory or request cost.
+
+Run the tests for both layouts, then check cluster integration.
+
+```sh
+./scripts/cargo-shared test --locked --manifest-path vendor/quinn-proto/Cargo.toml
+./scripts/cargo-shared test --locked --manifest-path vendor/quinn-proto/Cargo.toml \
+  --features compact-quic-events
+./scripts/cargo-shared test --locked -p tunnel-transport --features compact-quic-events --lib --tests
+./scripts/cargo-shared test --locked -p mount-rs-cluster --features compact-quic-events --lib --tests
+```
+
+Dispatch [Native 9P](../.github/workflows/native-9p.yml) with
+`peer_cost=true` and `peer_baseline=events`. Both builds come from the
+selected commit. The comparison checks the actual Cargo feature graphs,
+test and scheduler input, and executable digests. It alternates the first
+layout for four pairs of 60-second windows under the same 20,000-link
+requirements as the certificate comparison.
+
+It then pins two workers to two CPUs for four uncapped pairs with one
+connection (50,000 echoes) and 256 connections (500 echoes each).
+Both tests use the same release executables. With Agent Uplink at
+`e670c7561`, run these commands in the extracted connection-cost artifact.
+
+```sh
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events < cost-events.jsonl
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" < cost-uncapped.jsonl
+```
