@@ -561,7 +561,7 @@ impl Reader {
     }
 }
 impl Disk {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn open(root: &Path, scope: &str, max_bytes: u64, max_entries: usize) -> Result<Self> {
         Self::open_layout(root, scope, max_bytes, max_entries, 0, false)
     }
