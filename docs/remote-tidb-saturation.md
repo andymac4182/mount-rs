@@ -58,6 +58,11 @@ the benchmark does not override provider limits to make a dataset fit.
 
 ## Measurement boundaries
 
+For a shared TiDB namespace, clients can connect in parallel but create and
+seed their files one at a time. This avoids contention on the namespace row
+during setup. The artifact records this as `serialized_file_seeding`.
+The setup lock is released before any warmup or measured operation.
+
 Each phase opens handles before measurement and runs reads or writes separately.
 Increasing per-client queue depth increases the number of outstanding requests.
 Each lane has its own handle to avoid serializing requests on a handle lock.

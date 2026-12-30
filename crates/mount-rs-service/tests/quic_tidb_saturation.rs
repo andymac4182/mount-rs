@@ -581,6 +581,12 @@ async fn packet() -> Result<(), String> {
     let preseed = std::env::var("MOUNT_RS_REMOTE_SATURATION_PRESEED").as_deref() == Ok("1");
     let separate =
         std::env::var("MOUNT_RS_REMOTE_SATURATION_SEPARATE_DRIVES").as_deref() == Ok("1");
+    // The shared TiDB namespace is one CAS row. Competing file creation
+    // and bulk seed writes can exhaust an operation deadline before the
+    // first timed stage. Keep connections parallel and serialize just the
+    // fixture mutations, leaving the measured workload unrestricted.
+    let seed_gate = (backend.name == "tidb" && !separate)
+        .then(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
     let mut drive_backends = vec![];
     if separate {
         for i in 0..client_count {
@@ -662,6 +668,7 @@ async fn packet() -> Result<(), String> {
             let endpoint = endpoints[client % server_count].clone();
             let address = servers[client % server_count].local_addr();
             let setup_slots = setup_slots.clone();
+            let seed_gate = seed_gate.clone();
             setup_tasks.spawn(async move {
                 let _permit = setup_slots.acquire_owned().await.map_err(|_| "setup semaphore closed")?;
                 let drive = if separate {format!("sandbox-{client}")} else {"left".into()};
@@ -674,6 +681,10 @@ async fn packet() -> Result<(), String> {
                     if separate { wire::success(&connection, 1, &drive, OperationName::Stat, json!({"path":"/"})).await?; }
                     return Ok((client, Client { drive, connection, handles: vec![] }));
                 }
+                let seed = match &seed_gate {
+                    Some(gate) => Some(gate.lock().await),
+                    None => None,
+                };
                 let handle = wire::success(
                     &connection,
                     1,
@@ -692,6 +703,7 @@ async fn packet() -> Result<(), String> {
                         return Err("short setup write".into());
                     }
                 }
+                drop(seed);
                 let mut handles = vec![handle];
                 for lane in 1..max_depth {
                     let extra = wire::success(
@@ -879,6 +891,7 @@ async fn packet() -> Result<(), String> {
     let snapshot_verification =
         std::env::var("MOUNT_RS_REMOTE_SATURATION_SNAPSHOT_VERIFY").as_deref() == Ok("1");
     let mut artifact = json!({"separate_drives":separate,"drive_count":if separate {client_count} else {1},"driver_replicas":if separate {client_count*server_count} else {server_count},"verification_method":if separate {"all fresh driver files"} else if snapshot_verification {"all stored files plus fresh driver sample"} else {"all fresh driver files"},"fresh_driver_sample_limit":if separate {active_clients} else if snapshot_verification {64} else {active_clients},"schema":"mount-rs-provider-saturation-v2","inode_updates":std::env::var("MOUNT_RS_REMOTE_SATURATION_INODE_UPDATES").as_deref()==Ok("1"),"provider":backend.name,"provider_identity":backend.identity,"provider_version":backend.version,"volume_key":key,"clients":client_count,"active_clients":active_clients,"servers":server_count,"offline_empty_file_preseed":preseed,"setup_concurrency":setup_concurrency,"setup_seconds":setup_seconds,"driver_setup_seconds":driver_setup_seconds,"parallel_server_startup":separate,"drives_provisioned_before_startup":provision,"provisioning_seconds":provisioning_seconds,"dataset_bytes":active_clients*blocks*BYTES,"namespace_bytes":namespace_bytes,"topology":topology,"debug_assertions":cfg!(debug_assertions),"build_profile":if cfg!(debug_assertions){"debug"}else{"release"},"warmup_seconds":warmup,"nominal_stage_seconds":seconds,"configured_modes":modes.iter().map(|m|format!("{m:?}")).collect::<Vec<_>>(),"audit_logging":"enabled; request audit cost included","latency_histogram":"power-of-two microsecond upper bounds","stages":reports,"failed_phase":failed_phase,"verification_status":verification_status,"verified_files":if verification_status=="passed"{active_clients}else{0},"work_error":work.as_ref().err(),"cleanup_error":cleanup.as_ref().err(),"verification_error":verification.as_ref().err()});
+    artifact["serialized_file_seeding"] = json!(seed_gate.is_some());
     artifact["wire_protocol_version"] = json!(2);
     artifact["wire_io"] = json!(codec.label());
     artifact["read_buffers"] = json!("binary lane reuses per-lane buffer");

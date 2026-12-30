@@ -125,6 +125,7 @@ impl HttpChild {
     }
 
     #[cfg(unix)]
+    #[track_caller]
     fn wait_for_exit(&mut self, timeout: Duration) -> ExitStatus {
         let deadline = Instant::now() + timeout;
         loop {
@@ -2992,21 +2993,26 @@ async fn run_configured_session_case(tidb: bool, rustfs: bool, crash: bool) {
                 Err(_) => break,
             }
         }
-        // Keep accepted sockets occupied until the accept task encounters its limit.
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while std::net::TcpStream::connect_timeout(&address, Duration::from_millis(50)).is_ok() {
-            assert!(Instant::now() < deadline, "limited listener kept accepting");
-            thread::sleep(Duration::from_millis(10));
+        // A full listen backlog is not evidence of a failed accept. Wait for
+        // the listener to report the descriptor limit before freeing sockets.
+        let deadline = Instant::now() + timeout;
+        loop {
+            let line = exhausted
+                .stderr
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("limited listener did not report an accept failure");
+            if let Ok(record) = serde_json::from_str::<serde_json::Value>(&line)
+                && record["event"] == "http_accept_failed"
+            {
+                assert!(record["total"].as_u64().unwrap() > 0);
+                break;
+            }
         }
         drop(sockets);
-        assert!(!exhausted.wait_for_exit(timeout).success());
-        let (_, stderr) = exhausted.output();
-        assert!(
-            stderr
-                .iter()
-                .any(|line| line.contains("HTTP listener exited unexpectedly")),
-            "{stderr:?}"
-        );
+        // The listener retries transient failures without dropping the drive.
+        assert_eq!(request(address, "GET", "/healthz", "", &[]).status, 200);
+        exhausted.signal(libc::SIGTERM);
+        assert!(exhausted.wait_for_exit(timeout).success());
         let (released, fence): (i64, i64) = pool
             .get_conn()
             .await
@@ -3018,7 +3024,10 @@ async fn run_configured_session_case(tidb: bool, rustfs: bool, crash: bool) {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(released, 1, "failed accept retained writer lease");
+        assert_eq!(
+            released, 1,
+            "shutdown after accept recovery retained writer lease"
+        );
         assert!(fence > previous_fence);
     }
     let check_failed_put = tidb && !rustfs && !crash;

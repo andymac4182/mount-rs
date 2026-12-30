@@ -1518,10 +1518,10 @@ struct PreparedHandleWrite {
 }
 
 impl PreparedHandleWrite {
-    // For non-delegated exclusive owners only. Another edit may have
-    // changed attributes or moved the file. Keep the current attributes,
-    // follow the inode, and never install bytes based on a stale version.
-    fn apply(&mut self, namespace: &mut Namespace) -> Result<MutationResult> {
+    // Another edit may have changed attributes or moved the file.
+    // Follow the inode and keep its current attributes. Never install
+    // bytes based on a stale version.
+    fn apply(&mut self, namespace: &mut Namespace, concurrent: bool) -> Result<MutationResult> {
         let Some(current) = namespace
             .nodes
             .get(&self.inode)
@@ -1531,9 +1531,9 @@ impl PreparedHandleWrite {
         };
         let replacement = file_after_write(
             current.stats.clone(),
-            layout_for_attempt(&mut self.layout, false),
+            layout_for_attempt(&mut self.layout, concurrent),
             self.size,
-            false,
+            concurrent,
         )?;
         namespace.nodes.insert_snapshot(self.inode, replacement);
         Ok(MutationResult::Unit)
@@ -5008,8 +5008,10 @@ where
                 }
                 let result = match request {
                     MutationRequest::WriteAt { mutation, .. } => {
-                        debug_assert!(self.lock_free_reads() && !self.inner.options.writeback);
-                        mutation.apply(&mut namespace)
+                        debug_assert!(
+                            !self.inner.options.delegated && !self.inner.options.writeback
+                        );
+                        mutation.apply(&mut namespace, self.inner.options.concurrent_writes)
                     }
                     MutationRequest::WholeFile { mutation, .. } => apply_whole_file_mutation(
                         &mut namespace,
@@ -5432,14 +5434,18 @@ where
             .await
             .map_err(|error| with_context(error, "block-flush", Some(path)))?;
 
-        // A lone writer keeps the direct publication path. Only share
-        // a snapshot and durable commit when other work overlaps. The
-        // counter is a scheduling hint, never a revision or lease check.
-        if preparation.is_some_and(|guard| {
-            let others = guard.counter.load(Ordering::Acquire) > 1;
-            guard.release();
-            others || self.inner.mutations.running.load(Ordering::Acquire)
-        }) {
+        // Shared writers race other coordinators even with one local caller.
+        // Queue their flushed layouts so a known CAS miss can reapply the
+        // batch to fresh metadata without uploading unchanged blocks again.
+        let shared =
+            !orphan && self.inner.options.concurrent_writes && !self.inner.options.delegated;
+        if shared
+            || preparation.is_some_and(|guard| {
+                let others = guard.counter.load(Ordering::Acquire) > 1;
+                guard.release();
+                others || self.inner.mutations.running.load(Ordering::Acquire)
+            })
+        {
             let mutation = Box::new(PreparedHandleWrite {
                 inode,
                 original,
@@ -9944,6 +9950,7 @@ mod tests {
         inner: MemoryBlockStore,
         backing: Arc<Mutex<Option<ConcurrentBackingId>>>,
         preparations: Arc<AtomicUsize>,
+        puts: Arc<AtomicUsize>,
         before_get: Arc<Mutex<Option<FlushHook>>>,
     }
 
@@ -9953,6 +9960,7 @@ mod tests {
                 inner: MemoryBlockStore::new(),
                 backing: Arc::new(Mutex::new(None)),
                 preparations: Arc::new(AtomicUsize::new(0)),
+                puts: Arc::default(),
                 before_get: Arc::new(Mutex::new(None)),
             }
         }
@@ -9986,6 +9994,7 @@ mod tests {
         }
 
         async fn put(&self, bytes: &[u8]) -> Result<mount_rs_core::storage::BlockId> {
+            self.puts.fetch_add(1, Ordering::Relaxed);
             self.inner.put(bytes).await
         }
 
@@ -10488,6 +10497,7 @@ mod tests {
         state: Arc<Mutex<LoadedMetadata>>,
         mode: Arc<Mutex<ConcurrentModeState>>,
         on_flush: Arc<Mutex<Option<FlushHook>>>,
+        before_publish: Arc<Mutex<Option<FlushHook>>>,
         on_preflight: Arc<Mutex<Option<PreflightHook>>>,
         loads: Arc<AtomicUsize>,
     }
@@ -10501,6 +10511,7 @@ mod tests {
                 })),
                 mode: Arc::new(Mutex::new(ConcurrentModeState::Legacy)),
                 on_flush: Arc::new(Mutex::new(None)),
+                before_publish: Arc::default(),
                 on_preflight: Arc::new(Mutex::new(None)),
                 loads: Arc::new(AtomicUsize::new(0)),
             }
@@ -10604,6 +10615,10 @@ mod tests {
                 != ConcurrentModeState::Mrc2(backing)
             {
                 return Err(FsError::new(ErrorCode::Estale));
+            }
+            let hook = self.before_publish.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
             }
             self.apply_revision(expected_revision, namespace)
         }
@@ -11472,6 +11487,44 @@ mod tests {
         assert_eq!(namespace.nodes, before);
         assert_eq!(namespace.next_inode, inode + 1);
         namespace.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn handle_write_reuses_blocks_only_while_the_file_base_matches() {
+        let metadata = RevisionRaceMetadata::new();
+        let blocks = SharedTestBlockStore::new();
+        let fs = ChunkedFs::open(
+            metadata.clone(),
+            blocks.clone(),
+            ChunkedOptions::fixed("retry", 4)
+                .unwrap()
+                .with_concurrent_writes(true),
+        )
+        .await
+        .unwrap();
+        let file = fs.open("/file", "w+", 0o600).await.unwrap();
+
+        // Lose the first CAS without any change to the target inode.
+        let state = metadata.state.clone();
+        *metadata.before_publish.lock().unwrap() = Some(Box::new(move || {
+            state.lock().unwrap().revision += 1;
+        }));
+        file.write(b"abcd", Some(0)).await.unwrap();
+        assert_eq!(blocks.puts.load(Ordering::Relaxed), 1);
+
+        // This time the winner changed bytes outside our partial write.
+        let winner = metadata.load().await.unwrap().namespace.unwrap();
+        file.write(b"1234", Some(0)).await.unwrap();
+        let state = metadata.state.clone();
+        *metadata.before_publish.lock().unwrap() = Some(Box::new(move || {
+            let mut state = state.lock().unwrap();
+            state.namespace = Some(winner);
+            state.revision += 1;
+        }));
+        file.write(b"X", Some(1)).await.unwrap();
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"aXcd");
+        file.close().await.unwrap();
+        fs.shutdown().await.unwrap();
     }
 
     #[test]
