@@ -1,5 +1,7 @@
+#[cfg(unix)]
 use super::{command, invoke};
 use mount_rs_cli::parse_args;
+#[cfg(unix)]
 use serde_json::Value;
 
 #[test]
@@ -70,6 +72,7 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
     .unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn private_sqlite_checkout_supports_journal_and_drain() {
     let dir = tempfile::tempdir().unwrap();

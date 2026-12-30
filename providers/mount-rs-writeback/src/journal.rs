@@ -191,14 +191,16 @@ fn open_file(path: &Path, create: bool) -> Result<File> {
 }
 
 fn claim(path: &Path, allow_create: bool) -> Result<(File, Connection, bool)> {
-    let mut directory = fs::DirBuilder::new();
-    #[cfg(unix)]
-    directory.mode(0o700);
-    if allow_create
-        && let Err(error) = directory.create(path)
-        && error.kind() != ErrorKind::AlreadyExists
-    {
-        return Err(io_error(error));
+    if allow_create {
+        #[cfg(unix)]
+        let created = fs::DirBuilder::new().mode(0o700).create(path);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(path);
+        if let Err(error) = created
+            && error.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(io_error(error));
+        }
     }
     let metadata = fs::symlink_metadata(path).map_err(io_error)?;
     if !metadata.is_dir() {

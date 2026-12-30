@@ -593,6 +593,18 @@ impl<B: BlockStore + Clone + 'static> FileHandle for ViewHandle<B> {
 mod tests {
     use super::*;
     use mount_rs_chunked::ChunkedOptions;
+    use mount_rs_packed_blocks::{PackOptions, PackedBlockStore};
+    use object_store::memory::InMemory;
+
+    fn backing() -> PackedBlockStore {
+        PackedBlockStore::new(
+            Arc::new(InMemory::new()),
+            "views",
+            true,
+            PackOptions::default(),
+        )
+        .unwrap()
+    }
 
     fn options(owner: &str) -> ChunkedOptions {
         ChunkedOptions::fixed(owner, 4).unwrap()
@@ -604,7 +616,7 @@ mod tests {
         use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path().join("repo"), options("init"))
+        let repo = Repository::init_with(dir.path().join("repo"), backing(), options("init"))
             .await
             .unwrap();
         let writer = repo.checkout("main", options("writer")).await.unwrap();
@@ -659,7 +671,7 @@ mod tests {
     #[tokio::test]
     async fn detached_handle_retains_revision_and_reads_unaligned_sparse_ranges() {
         let dir = tempfile::tempdir().unwrap();
-        let repo = Repository::init(dir.path().join("repo"), options("init"))
+        let repo = Repository::init_with(dir.path().join("repo"), backing(), options("init"))
             .await
             .unwrap();
         let fs = repo.checkout("main", options("writer")).await.unwrap();
@@ -717,7 +729,10 @@ mod tests {
     async fn paged_paths_support_guards_bounded_directories_and_read_only_links() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo");
-        let repo = Repository::init(&path, options("init")).await.unwrap();
+        let blocks = backing();
+        let repo = Repository::init_with(&path, blocks.clone(), options("init"))
+            .await
+            .unwrap();
         let fs = repo.checkout("main", options("writer")).await.unwrap();
         fs.mkdir("/d", MkdirOptions::default()).await.unwrap();
         fs.mkdir("/d/sub", MkdirOptions::default()).await.unwrap();
@@ -731,7 +746,7 @@ mod tests {
         drop(fs);
         drop(repo);
 
-        let repo = Repository::open(path).await.unwrap();
+        let repo = Repository::open_with(path, blocks).await.unwrap();
         let view = repo.view("baseline").await.unwrap();
         assert!(view.capabilities().read_only);
         assert!(view.lstat("/alias").await.unwrap().is_symbolic_link());

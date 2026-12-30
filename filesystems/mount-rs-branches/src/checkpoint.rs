@@ -603,10 +603,14 @@ fn stage_at(path: &Path) -> Result<(PathBuf, tempfile::TempDir)> {
 fn publish(target: &Path, stage: tempfile::TempDir) -> Result<PathBuf> {
     // An exclusive mkdir fences competing recoveries. Link the complete
     // database last and never overwrite an existing file, even in a race.
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(target).map_err(|e| {
+    let created = {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(target)
+    };
+    #[cfg(not(unix))]
+    let created = fs::create_dir(target);
+    created.map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             FsError::new(ErrorCode::Eexist)
         } else {

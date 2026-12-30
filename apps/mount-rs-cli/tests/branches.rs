@@ -2,6 +2,7 @@
 //! branch-specific leases, pin retention and cleanup after an operation fails.
 //! No test below requests a real mount or requires native mount privileges.
 use mount_rs_cli::{Command, parse_args};
+#[cfg(unix)]
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
@@ -40,18 +41,31 @@ fn invoke(repo: &Path, args: &[&str], input: &[u8], code: i32) -> Output {
     out
 }
 
+#[cfg(unix)]
 fn command(repo: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&invoke(repo, args, b"", 0).stdout).unwrap()
 }
 
+#[cfg(unix)]
 fn put(repo: &Path, branch: &str, path: &str, bytes: &[u8]) {
     let out = invoke(repo, &["put", branch, path], bytes, 0);
     let result: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(result["branch"], branch);
 }
 
+#[cfg(unix)]
 fn cat(repo: &Path, name: &str, path: &str) -> Vec<u8> {
     invoke(repo, &["cat", name, path], b"", 0).stdout
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unsupported_private_backing_does_not_leave_a_partial_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("private");
+    let out = invoke(&repo, &["init"], b"", 1);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("macOS or GNU Linux"));
+    assert!(!repo.exists());
 }
 
 #[test]
@@ -158,6 +172,7 @@ fn incorrect_branch_arguments_and_help_never_open_the_repository() {
     ));
 }
 
+#[cfg(unix)]
 #[test]
 fn overwrite_crosses_a_chunk_boundary_and_checks_the_selected_revision() {
     let dir = tempfile::tempdir().unwrap();
@@ -205,6 +220,7 @@ fn overwrite_crosses_a_chunk_boundary_and_checks_the_selected_revision() {
     assert!(cat(repo, &branch, "/file") == bytes);
 }
 
+#[cfg(unix)]
 #[test]
 fn overwrite_allows_sparse_extension_and_rejects_excess_input_before_publication() {
     let dir = tempfile::tempdir().unwrap();
@@ -227,6 +243,7 @@ fn overwrite_allows_sparse_extension_and_rejects_excess_input_before_publication
     assert_eq!(cat(repo, "main", "/note"), b"abc\0\0xyz");
 }
 
+#[cfg(unix)]
 #[test]
 fn snapshot_fork_land_restore_and_gc_survive_reopening() {
     let dir = tempfile::tempdir().unwrap();
@@ -281,6 +298,7 @@ fn snapshot_fork_land_restore_and_gc_survive_reopening() {
     assert_eq!(command(repo, &["ls", "main"]), json!([]));
 }
 
+#[cfg(unix)]
 #[test]
 fn reviewed_integrations_reject_moved_heads_and_keep_preview_read_only() {
     let dir = tempfile::tempdir().unwrap();
@@ -347,6 +365,7 @@ fn reviewed_integrations_reject_moved_heads_and_keep_preview_read_only() {
     assert_eq!(cat(repo, &target, "/other"), b"new target");
 }
 
+#[cfg(unix)]
 #[test]
 fn conflicts_are_machine_readable_and_never_move_the_target_before_resolution() {
     let dir = tempfile::tempdir().unwrap();
@@ -369,6 +388,7 @@ fn conflicts_are_machine_readable_and_never_move_the_target_before_resolution() 
     assert_eq!(cat(repo, "main", "/note"), b"theirs");
 }
 
+#[cfg(unix)]
 #[test]
 fn branch_mount_rejects_an_overlapping_directory_without_creating_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -385,6 +405,7 @@ fn branch_mount_rejects_an_overlapping_directory_without_creating_it() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn guarded_incarnation_cannot_write_a_recreated_branch() {
     let dir = tempfile::tempdir().unwrap();
@@ -533,6 +554,7 @@ fn packed_checkouts_flush_memory_journal_and_remote_modes_across_processes() {
     invoke(repo, &["status"], b"", 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn streamed_replacement_spans_multiple_windows_and_handles_empty_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -550,6 +572,7 @@ fn streamed_replacement_spans_multiple_windows_and_handles_empty_input() {
     assert!(cat(repo, "original", "/large") == bytes);
 }
 
+#[cfg(unix)]
 #[test]
 fn text_replay_and_json_squash_preserve_both_sides() {
     let dir = tempfile::tempdir().unwrap();

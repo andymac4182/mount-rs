@@ -124,6 +124,15 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 impl Repository<SqliteBlockStore> {
     /// Create a new local repository. Never adopt an existing block database.
     pub async fn init(path: impl AsRef<Path>, options: ChunkedOptions) -> Result<Self> {
+        // Check before creating the private payload database. A platform
+        // without SQLite's physical-file guard cannot claim its authority.
+        if !cfg!(any(
+            target_os = "macos",
+            all(target_os = "linux", target_env = "gnu")
+        )) {
+            return Err(FsError::enotsup("initialize private branch repository")
+                .with_message("private SQLite branches require macOS or GNU Linux"));
+        }
         let ns = mount_rs_chunked::initial_namespace(&options)?;
         let path = path.as_ref().to_owned();
         let (path, blocks) = blocking(move || {

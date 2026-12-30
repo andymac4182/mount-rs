@@ -8,8 +8,9 @@ fixed at one revision.
 
 The catalog belongs in a trusted directory on one Unix host with SQLite
 transactions, advisory file locks and durable file and directory sync.
-Each repository verifies its block authority on open. Only its private
-SQLite store is eligible for automatic payload deletion. External stores
+Each repository verifies its block authority on open. The private SQLite
+store uses physical file checks on macOS or GNU Linux and is the only
+store eligible for automatic payload deletion. External stores
 can have multiple owners and require coordinated reclamation. To make an
 independent copy in a different store, use the copying fork in
 `mount-rs-versioned`.

@@ -59,7 +59,9 @@ provider handshake and deployment certificate checks.
 ## Local branch repositories
 
 `mount-rs branch` works on a repository directory on one host. By default
-each repository owns its SQLite catalog and block database. Keep that directory
+each repository owns its SQLite catalog and block database. The private
+SQLite backing needs macOS or GNU Linux with a supported local filesystem
+so the provider can verify the physical file identity. Keep that directory
 private, on a local disk with working file locks and outside all mountpoints.
 Use a fresh directory for `init`. This command cannot adopt an existing
 split-store database or the files in a host directory.
