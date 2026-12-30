@@ -60,6 +60,8 @@ pub struct DiskCacheStats {
     pub hot_hits: u64,
     pub descriptor_hits: u64,
     pub compactions: u64,
+    /// Segment record bytes copied during compaction, including headers.
+    pub compaction_bytes_written: u64,
     pub coalesced_reads: u64,
     pub skipped_read_fills: u64,
     /// Time inside the cache probe, including file I/O, checksums and LRU updates.
@@ -128,7 +130,8 @@ impl DiskCacheBudget {
         self.reader.descriptors = (limit != 0).then(|| Arc::new(Descriptors::new(limit)));
         self
     }
-    /// Target segment size. Zero keeps the original one-file-per-block layout.
+    /// Target segment size. Zero selects individual files, or automatic sizing
+    /// in hybrid mode (one eighth of the drive budget, capped at 8 MiB).
     pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
         self.reader.segment_bytes = bytes;
         self
@@ -182,6 +185,7 @@ struct ReadIndex {
     hot_hits: AtomicU64,
     reused: AtomicU64,
     compactions: AtomicU64,
+    compaction_bytes_written: AtomicU64,
     sequence: AtomicU64,
     disabled: AtomicBool,
     hits: AtomicU64,
@@ -597,7 +601,9 @@ impl Disk {
             return Err(error("hybrid cache needs hybrid mode or a fresh scope"));
         }
         let segment_bytes = if hybrid && segment_bytes == 0 {
-            8 << 20
+            // Leave several independently reclaimable files on small drives.
+            // Otherwise a single hot record can force a full-cache rewrite.
+            (max_bytes / 8).min(8 << 20)
         } else {
             segment_bytes
         };
@@ -1383,6 +1389,8 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 stats.hot_hits = disk.index.hot_hits.load(Ordering::Relaxed);
                 stats.descriptor_hits = disk.index.reused.load(Ordering::Relaxed);
                 stats.compactions = disk.index.compactions.load(Ordering::Relaxed);
+                stats.compaction_bytes_written =
+                    disk.index.compaction_bytes_written.load(Ordering::Relaxed);
                 stats.coalesced_reads = disk.index.coalesced.load(Ordering::Relaxed);
                 stats.skipped_read_fills = disk.index.skipped.load(Ordering::Relaxed);
                 stats.read_service_nanoseconds = disk.index.service_ns.load(Ordering::Relaxed);
@@ -1955,6 +1963,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn small_hybrid_cache_only_rewrites_the_sparse_segment() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let len = hybrid::INLINE + 1;
+        let record = (HEADER + len) as u64;
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "small-volume",
+                16 * record,
+                16,
+                DiskCacheBudget::default().with_hybrid(true),
+            )
+        };
+        let cache = open().await.unwrap();
+        let mut ids = Vec::new();
+        // Two records per segment. Once nine keys have been evicted,
+        // the first four files are dead and the fifth has one survivor.
+        for n in 0..25u8 {
+            ids.push(cache.put(&vec![n; len]).await.unwrap());
+        }
+        drop(cache.io.clone().write_owned().await);
+        let stats = cache.stats().await.unwrap();
+        assert_eq!((stats.compactions, stats.evictions), (1, 9));
+        assert_eq!(stats.compaction_bytes_written, record);
+        assert!(!stats.disabled);
+        drop(cache);
+        let cache = open().await.unwrap();
+        for (n, id) in ids.iter().enumerate().skip(9) {
+            assert_eq!(cache.get(id).await.unwrap(), vec![n as u8; len]);
+        }
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
     async fn hybrid_compaction_reopens_full_and_partial_locator_batches() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
@@ -1969,6 +2013,7 @@ mod tests {
                 limit,
                 DiskCacheBudget::default()
                     .with_hybrid(true)
+                    .with_segment_bytes(8 << 20)
                     .with_open_files(2),
             )
         };
@@ -1982,6 +2027,10 @@ mod tests {
         drop(cache.io.clone().write_owned().await);
         let stats = cache.stats().await.unwrap();
         assert_eq!((stats.compactions, stats.resident_entries), (1, limit));
+        assert_eq!(
+            stats.compaction_bytes_written,
+            (limit * (len + HEADER)) as u64
+        );
         assert!(!stats.disabled);
         drop(cache);
         let cache = open().await.unwrap();

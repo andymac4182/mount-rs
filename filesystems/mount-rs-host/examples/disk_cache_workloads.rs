@@ -3,6 +3,7 @@
 //! CACHE_STREAM to synchronize just the start. CACHE_SIZE filters cases,
 //! CACHE_KEYS sets the wide working set and CACHE_BLOCK_BYTES overrides
 //! the 4 KiB case size for threshold and compaction experiments.
+//! CACHE_SEGMENT_BYTES overrides the hybrid segment target.
 use async_trait::async_trait;
 use mount_rs_core::{
     Result,
@@ -73,12 +74,18 @@ fn advise_cold(root: &std::path::Path) {
 async fn main() {
     let backend = std::env::args().nth(1).unwrap_or_else(|| "portable".into());
     let budget = DiskCacheBudget::new(4, 4).unwrap();
+    let segment_bytes =
+        std::env::var("CACHE_SEGMENT_BYTES").map_or(0, |s| s.parse::<u64>().unwrap());
     let budget = match backend.as_str() {
         "portable" => budget,
-        "hybrid" => budget.with_open_files(128).with_hybrid(true),
+        "hybrid" => budget
+            .with_open_files(128)
+            .with_hybrid(true)
+            .with_segment_bytes(segment_bytes),
         "tiered" => budget
             .with_open_files(128)
             .with_hybrid(true)
+            .with_segment_bytes(segment_bytes)
             .with_hot_bytes(8 << 20),
         "held" => budget.with_open_files(128),
         "held-ring" => budget.with_open_files(128).with_io_uring().unwrap(),
@@ -95,7 +102,7 @@ async fn main() {
         ),
     };
     println!(
-        "backend,workload,bytes,clients,reads,reads_s,p50_ms,p99_ms,backing_gets,puts,evictions,admission_us,dispatch_us,file_us,checksum_us,descriptor_hits,compactions,hot_hits"
+        "backend,workload,bytes,clients,reads,reads_s,p50_ms,p99_ms,backing_gets,puts,evictions,admission_us,dispatch_us,file_us,checksum_us,descriptor_hits,compactions,hot_hits,compaction_bytes_written"
     );
     let clients = std::env::var("CACHE_CLIENTS").map_or(25, |v| v.parse::<usize>().unwrap());
     let repeat = std::env::var("CACHE_REPEAT").map_or(1, |v| v.parse::<usize>().unwrap());
@@ -241,12 +248,13 @@ async fn main() {
         ];
         let [a, d, f, h] = timings.map(|n| n as f64 / count as f64 / 1000.);
         println!(
-            "{backend},{case},{size},{clients},{count},{rate:.1},{:.4},{:.4},{gets},{puts},{evictions},{a:.2},{d:.2},{f:.2},{h:.2},{},{},{}",
+            "{backend},{case},{size},{clients},{count},{rate:.1},{:.4},{:.4},{gets},{puts},{evictions},{a:.2},{d:.2},{f:.2},{h:.2},{},{},{},{}",
             times[count / 2],
             times[(count * 99).div_ceil(100) - 1],
             after.descriptor_hits - before.descriptor_hits,
             after.compactions - before.compactions,
-            after.hot_hits - before.hot_hits
+            after.hot_hits - before.hot_hits,
+            after.compaction_bytes_written - before.compaction_bytes_written
         );
         if backend.starts_with("packed") {
             cache.clear().await.unwrap();

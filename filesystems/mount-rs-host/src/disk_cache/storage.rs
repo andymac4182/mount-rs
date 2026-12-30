@@ -314,6 +314,9 @@ impl Writer {
                         self.append(root, key, &data[..HEADER], &data[HEADER..], Vec::new())?
                     };
                     // Both files stay readable until all locator updates commit.
+                    index
+                        .compaction_bytes_written
+                        .fetch_add(loc.len, Ordering::Relaxed);
                     pointer.store(new);
                 }
                 if let Some(db) = db

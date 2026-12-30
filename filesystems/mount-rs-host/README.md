@@ -35,7 +35,9 @@ Use a **fresh, private local scope** for the hybrid layout. Retire the previous
 scope before deleting backing data. An inactive scope misses invalidations.
 One dedicated worker per drive owns a SQLite WAL database. Payloads up to
 16 KiB live in the database. Larger payloads live in segments with locators
-in that database. The default segment target in hybrid mode is 8 MiB.
+in that database. The default hybrid segment target is the smaller of 8 MiB
+and one eighth of the drive byte budget. Set `with_segment_bytes` to
+override it. One large record can occupy a segment on its own.
 
 ```rust,ignore
 let budget = DiskCacheBudget::new(4, 4)?
@@ -98,6 +100,8 @@ all-reads-under-10ms target or qualify AWS performance.
 admission rejections, residency and the disabled state. `descriptor_hits`
 counts descriptor reuse. `hot_hits` counts reads served by the optional
 RAM tier and is included in `hits`. `compactions` counts segment cleanups.
+`compaction_bytes_written` counts the record bytes copied during cleanup,
+including headers. It excludes the original append and SQLite traffic.
 
 `read_queue_nanoseconds` includes admission and blocking dispatch. File time
 includes the SQLite or ring round trip when used. Service time includes

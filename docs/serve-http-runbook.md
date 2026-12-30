@@ -164,8 +164,10 @@ The distributed blob cache has separate limits.
 - For an opt-in hybrid cache on a **fresh, private local scope**, try
   `{"workers":4,"fill_copies":4,"hybrid":true,"open_files":128,"hot_bytes":8388608}`.
   One dedicated worker owns an exclusive SQLite WAL connection per drive.
-  Blocks up to 16 KiB are inline. Larger blocks use segments (8 MiB target
-  by default) with their locators in SQLite. Use a fresh scope to switch
+  Blocks up to 16 KiB are inline. Larger blocks use segments with locators
+  in SQLite. The segment target defaults to the smaller of 8 MiB and one
+  eighth of the drive byte limit. This reduces the amount of live data
+  rewritten on small drives. Use a fresh scope to switch
   layouts. Stop the old cache first and retire its scope permanently before
   deleting backing data. Reusing an inactive cache across deletions can
   resurrect invalid blocks. Never copy the database without its WAL.
@@ -202,7 +204,9 @@ The distributed blob cache has separate limits.
   worker rewrites sparse segments and removes unused ones. This threshold
   is a trigger, not a hard physical limit. Compaction serializes with appends,
   consumes one fill slot and can delay delete or clear. Monitor free space and
-  the `compactions` counter. Leave segments disabled on tightly provisioned drives.
+  the `compactions` and `compaction_bytes_written` counters. The latter
+  counts copied records including headers. Leave segments disabled on
+  tightly provisioned drives.
   See [layout measurements](benchmarks/cache-layout/README.md).
 - With two or more workers, fills can occupy at most `workers - 1` places.
   Foreground reads and invalidations can use all workers. One worker serializes disk work.
