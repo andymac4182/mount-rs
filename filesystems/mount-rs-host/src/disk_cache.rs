@@ -956,14 +956,18 @@ impl Compaction {
 
     fn start(self, disk: Arc<Shared>, root: Arc<PathBuf>, held: impl Send + 'static) {
         tokio::task::spawn_blocking(move || {
+            // Locals drop in reverse order, before the closure captures.
+            // Release this worker's directory ownership before the guard
+            // wakes a drain that can immediately drop and reopen the cache.
             let _held = held;
+            let scope = disk;
             let index = self.0.clone();
             let mut writer = index.segments.as_ref().unwrap().writer.lock_recovered();
             // Clear the pending flag before unlocking the writer. The next
             // packed append can cross the threshold again immediately.
             let _request = self;
             if writer.needs_gc() && writer.compact(&root, &index, false).is_err() {
-                let _ = with_disk(&disk, Disk::disable);
+                let _ = with_disk(&scope, Disk::disable);
             }
         });
     }
@@ -2511,6 +2515,52 @@ mod tests {
         assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
         assert_eq!(cache.get(&id).await.unwrap(), b"hello");
         assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn compaction_releases_the_directory_before_signalling_drain() {
+        // Sample in the guard's destructor. Waiting until the task returns
+        // would miss a final reference held by the closure itself.
+        struct OnRelease {
+            disk: std::sync::Weak<Shared>,
+            observed: Option<tokio::sync::oneshot::Sender<usize>>,
+        }
+        impl Drop for OnRelease {
+            fn drop(&mut self) {
+                let _ = self.observed.take().unwrap().send(self.disk.strong_count());
+            }
+        }
+
+        for hybrid in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let cache = DiskCachedBlockStore::open_with_budget(
+                Arc::new(Backing::default()),
+                root.path(),
+                "release",
+                85000,
+                8,
+                DiskCacheBudget::default()
+                    .with_hybrid(hybrid)
+                    .with_segment_bytes(42000),
+            )
+            .await
+            .unwrap();
+            let (observed, released) = tokio::sync::oneshot::channel();
+            let guard = OnRelease {
+                disk: Arc::downgrade(&cache.disk),
+                observed: Some(observed),
+            };
+            Compaction::claim(cache.index.clone()).unwrap().start(
+                cache.disk.clone(),
+                cache.root.clone(),
+                guard,
+            );
+            assert_eq!(
+                released.await.unwrap(),
+                1,
+                "only the live cache may own the directory"
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
