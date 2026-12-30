@@ -893,6 +893,11 @@ fi
 "$repo_dir/scripts/cargo-shared" test \
   --manifest-path "$repo_dir/tests/rustfs/Cargo.toml" \
   --locked \
+  -- "packed_branches::real_rustfs_packed_branch_recovery" --exact --test-threads=1 --nocapture
+
+"$repo_dir/scripts/cargo-shared" test \
+  --manifest-path "$repo_dir/tests/rustfs/Cargo.toml" \
+  --locked \
   -- "real_rustfs_sqlite_metadata_round_trip" --exact --test-threads=1 --nocapture
 
 "$repo_dir/scripts/cargo-shared" test \

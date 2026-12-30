@@ -704,6 +704,213 @@ fn cli_foundationdb_rustfs_config_binary_mounts_and_reopens() {
     artifacts.finish();
 }
 
+#[test]
+#[ignore = "requires opt-in macOS NFS or Linux FUSE access"]
+fn cli_branch_writer_and_read_only_snapshot_round_trip() {
+    run_branch_mount_cycle(false);
+}
+
+#[test]
+#[ignore = "requires opt-in macOS NFS or Linux FUSE access"]
+fn cli_branch_cached_writer_and_snapshot_share_a_disk_cache() {
+    run_branch_mount_cycle(true);
+}
+
+fn branch_transport() -> &'static str {
+    if cfg!(target_os = "macos") {
+        require_opt_in("MOUNT_RS_CLI_NATIVE_NFS");
+        "nfs"
+    } else {
+        require_opt_in("MOUNT_RS_CLI_NATIVE_FUSE");
+        "fuse"
+    }
+}
+
+fn branch_command(root: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mount-rs"));
+    command
+        .args(["branch", "--repo"])
+        .arg(root.join("catalog"))
+        .arg("--packed-dir")
+        .arg(root.join("packs"));
+    command
+}
+
+#[test]
+#[ignore = "requires opt-in macOS NFS or Linux FUSE access"]
+fn cli_branch_two_journal_writers_and_a_live_snapshot_are_isolated() {
+    let transport = branch_transport();
+    let [snapshot, alpha, beta] = std::array::from_fn(|_| unique_mountpoint());
+    let mut artifacts = NativeArtifacts::new(snapshot.clone(), transport);
+    artifacts.mountpoints.extend([alpha.clone(), beta.clone()]);
+    for path in &artifacts.mountpoints {
+        fs::create_dir(path).unwrap();
+    }
+    let root = tempfile::tempdir().unwrap().keep();
+    artifacts.private_tree = Some(root.clone());
+    let command = || branch_command(&root);
+    let seed = root.join("seed");
+    fs::write(&seed, b"original").unwrap();
+    let run = |args: &[&str]| {
+        let result = command()
+            .args(args)
+            .stdin(fs::File::open(&seed).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        result.stdout
+    };
+    run(&["init", "--fastcdc"]);
+    run(&["put", "main", "/base"]);
+    run(&["snapshot", "main", "initial"]);
+    for name in ["alpha", "beta"] {
+        run(&["fork", "initial", name]);
+    }
+
+    let mount = |name: &str, target: &std::path::Path| {
+        let mut cmd = command();
+        cmd.args(["mount", name])
+            .arg(target)
+            .args(["--transport", transport]);
+        if name == "initial" {
+            cmd.arg("--read-only");
+        } else {
+            cmd.args(["--writeback", "journal", "--journal"])
+                .arg(root.join(format!("{name}-journal")));
+        }
+        cmd
+    };
+    let write = |path: PathBuf, content: &[u8]| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create(path)?;
+        file.write_all(content)?;
+        file.sync_all()
+    };
+    let left = vec![b'a'; 390_000];
+    let right = vec![b'b'; 399_000];
+    let exercise = |_: &std::path::Path| -> std::io::Result<()> {
+        for path in [&alpha, &beta, &snapshot] {
+            assert_eq!(fs::read(path.join("base"))?, b"original");
+        }
+        thread::scope(|scope| -> std::io::Result<()> {
+            let a = scope.spawn(|| write(alpha.join("a"), &left));
+            write(beta.join("b"), &right)?;
+            a.join().unwrap()
+        })?;
+        assert_eq!(fs::read(alpha.join("a"))?, left);
+        assert_eq!(fs::read(beta.join("b"))?, right);
+        for path in [
+            alpha.join("b"),
+            beta.join("a"),
+            snapshot.join("a"),
+            snapshot.join("b"),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        for (args, reason) in [
+            (&["gc"][..], "repository is in use"),
+            (
+                &["merge", "alpha", "beta"],
+                "checkout or writeback recovery pending",
+            ),
+        ] {
+            let result = command().args(args).output()?;
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                !result.status.success() && stderr.contains(reason),
+                "{args:?}: {stderr}"
+            );
+        }
+        Ok(())
+    };
+    // Mount in order so any early failure unwinds through each child guard.
+    run_native_cycle(
+        &mut mount("initial", &snapshot),
+        &snapshot,
+        transport,
+        |_| {
+            run_native_cycle(&mut mount("alpha", &alpha), &alpha, transport, |_| {
+                run_native_cycle(&mut mount("beta", &beta), &beta, transport, exercise);
+                Ok(())
+            });
+            Ok(())
+        },
+    );
+    for name in ["alpha", "beta"] {
+        run(&["merge", "main", name]);
+    }
+    run(&["gc"]);
+    assert_eq!(run(&["cat", "main", "/a"]), left);
+    assert_eq!(run(&["cat", "main", "/b"]), right);
+    assert_eq!(run(&["cat", "initial", "/base"]), b"original");
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&run(&["ls", "initial"])).unwrap();
+    assert_eq!(entries.len(), 1);
+    artifacts.finish();
+}
+
+fn run_branch_mount_cycle(cached: bool) {
+    let transport = branch_transport();
+    let mountpoint = unique_mountpoint();
+    let mut artifacts = NativeArtifacts::new(mountpoint.clone(), transport);
+    fs::create_dir(&mountpoint).unwrap();
+    let root = tempfile::tempdir().unwrap().keep();
+    artifacts.private_tree = Some(root.clone());
+    let command = || branch_command(&root);
+    for action in [&["init"][..], &["fork", "main", "worker"]] {
+        assert!(command().args(action).status().unwrap().success());
+    }
+    let mounted = |name: &str| {
+        let mut cmd = command();
+        cmd.args(["mount", name])
+            .arg(&mountpoint)
+            .args(["--transport", transport]);
+        if cached {
+            cmd.arg("--cache-dir").arg(root.join("cache"));
+        }
+        cmd
+    };
+    let mut writer = mounted("worker");
+    writer
+        .args(["--writeback", "journal", "--journal"])
+        .arg(root.join("journal"));
+    run_native_cycle(&mut writer, &mountpoint, transport, |target| {
+        fs::write(target.join("note"), b"from worker")
+    });
+    assert!(
+        command()
+            .args(["snapshot", "worker", "review"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    run_native_cycle(
+        mounted("review").arg("--read-only"),
+        &mountpoint,
+        transport,
+        |target| {
+            if fs::read(target.join("note"))? != b"from worker" {
+                return Err(std::io::Error::other("snapshot lost branch content"));
+            }
+            if fs::write(target.join("note"), b"wrong").is_ok() {
+                return Err(std::io::Error::other("snapshot accepted a write"));
+            }
+            Ok(())
+        },
+    );
+    let main = command().args(["ls", "main"]).output().unwrap();
+    assert!(main.status.success());
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&main.stdout).unwrap();
+    assert!(entries.is_empty());
+    artifacts.finish();
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_configured_mount_cycle<F>(
     config_path: &std::path::Path,
@@ -713,10 +920,23 @@ fn run_configured_mount_cycle<F>(
 ) where
     F: FnOnce(&std::path::Path) -> std::io::Result<()>,
 {
-    let child = Command::new(env!("CARGO_BIN_EXE_mount-rs"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mount-rs"));
+    command
         .args(["mount", "--config"])
         .arg(config_path)
-        .args(["--quiet"])
+        .arg("--quiet");
+    run_native_cycle(&mut command, mountpoint, transport, io);
+}
+
+fn run_native_cycle<F>(
+    command: &mut Command,
+    mountpoint: &std::path::Path,
+    transport: &'static str,
+    io: F,
+) where
+    F: FnOnce(&std::path::Path) -> std::io::Result<()>,
+{
+    let child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -932,9 +1152,10 @@ fn require_opt_in(variable: &str) {
 }
 
 struct NativeArtifacts {
-    mountpoint: PathBuf,
+    mountpoints: Vec<PathBuf>,
     files: Vec<PathBuf>,
     directories: Vec<PathBuf>,
+    private_tree: Option<PathBuf>,
     transport: &'static str,
     armed: bool,
 }
@@ -942,9 +1163,10 @@ struct NativeArtifacts {
 impl NativeArtifacts {
     fn new(mountpoint: PathBuf, transport: &'static str) -> Self {
         Self {
-            mountpoint,
+            mountpoints: vec![mountpoint],
             files: Vec::new(),
             directories: Vec::new(),
+            private_tree: None,
             transport,
             armed: true,
         }
@@ -965,19 +1187,21 @@ impl NativeArtifacts {
     }
 
     fn cleanup(&mut self) -> Result<(), String> {
-        cleanup_native_mount(&self.mountpoint, self.transport);
         let mut errors = Vec::new();
-
-        if is_mounted_at(&self.mountpoint) {
-            return Err(format!(
-                "mountpoint {} remained mounted; preserving backing artifacts",
-                self.mountpoint.display()
-            ));
-        } else if let Err(error) = remove_directory(&self.mountpoint) {
-            errors.push(format!(
-                "remove mountpoint {}: {error}",
-                self.mountpoint.display()
-            ));
+        for path in self.mountpoints.iter().rev() {
+            cleanup_native_mount(path, self.transport);
+        }
+        // The branch tests can have multiple kernel mounts sharing a single
+        // repository. Preserve it if any child failed to detach.
+        for path in &self.mountpoints {
+            if is_mounted_at(path) {
+                return Err(format!(
+                    "mountpoint {} remained mounted; preserving backing artifacts",
+                    path.display()
+                ));
+            } else if let Err(error) = remove_directory(path) {
+                errors.push(format!("remove mountpoint {}: {error}", path.display()));
+            }
         }
 
         for path in &self.files {
@@ -989,6 +1213,11 @@ impl NativeArtifacts {
             if let Err(error) = remove_directory(path) {
                 errors.push(format!("remove directory {}: {error}", path.display()));
             }
+        }
+        if let Some(tree) = self.private_tree.take()
+            && let Err(error) = fs::remove_dir_all(&tree)
+        {
+            errors.push(format!("remove repository {}: {error}", tree.display()));
         }
 
         if errors.is_empty() {

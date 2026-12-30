@@ -9,7 +9,7 @@ commit protocol and its acceptance limits, see [ARCHITECTURE.md](../ARCHITECTURE
 | --- | --- |
 | `src/` (`mount-rs-core`) | `FsDriver`/`FileHandle`, paths, errors, types, `Loopback`, and the metadata, block, chunker and versioning contracts. Core has no runtime dependency on a concrete provider, filesystem, or transport. |
 | `providers/` | One crate per backend: memory, SQLite, PGlite, TiDB, FoundationDB, Cloudflare R2, RustFS and AWS S3. The shared object-store block adapter has its own crate. |
-| `filesystems/` | One crate per `FsDriver` implementation or composition: memfs, chunked, host, KV, persisted snapshots, versioned views, and SQLite/PGlite/R2 snapshot facades. |
+| `filesystems/` | Each `FsDriver` has a crate, including memfs, chunked, host, KV, persisted snapshots, versioned views, [branch repositories](branches.md), and SQLite/PGlite/R2 snapshot facades. |
 | `transports/` | One crate per protocol or native bridge: FUSE, 9P, NFS, WebDAV, incoming S3 gateway, HTTP, auto-mount and the macOS FSKit bridge. |
 | `bindings/` | Node N-API, JavaScript virtual-filesystem adapters and the SQLite VFS bridge. |
 | `crates/` | Rust SDK, observability wrapper and fault-injection test support. |

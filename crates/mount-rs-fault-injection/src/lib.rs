@@ -1068,6 +1068,18 @@ impl<S> BlockStore for FaultBlockStore<S>
 where
     S: BlockStore,
 {
+    fn repository_id(&self) -> Option<&str> {
+        self.inner.repository_id()
+    }
+
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.inner.uses_sha256_block_ids()
+    }
+
+    fn namespace_writeback(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+        self.inner.namespace_writeback()
+    }
+
     fn durable(&self) -> bool {
         self.inner.durable()
     }

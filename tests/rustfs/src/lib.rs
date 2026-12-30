@@ -24,6 +24,9 @@ use object_store::path::Path as ObjectPath;
 use object_store::{GetOptions, ObjectStore, PutMode, PutOptions, PutPayload, UpdateVersion};
 use tokio::sync::Barrier;
 
+#[cfg(unix)]
+mod packed_branches;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn local_config() -> RustFsConfig {

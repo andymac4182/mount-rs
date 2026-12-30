@@ -202,12 +202,77 @@ async fn configured_r2_gateway_stays_unqualified_for_concurrent_backing() {
             .unwrap_err()
             .is(ErrorCode::Enotsup)
     );
+    let offline_probe = config.build_health_check_store().unwrap();
     assert!(
-        probe_configured_concurrent_prefix(config.build_store().unwrap().as_ref(), prefix)
+        probe_configured_concurrent_prefix(offline_probe.as_ref(), prefix)
             .await
             .expect_err("an unavailable signed gateway must fail its probe")
             .is(ErrorCode::Eio)
     );
+}
+
+async fn check_gateway_health(response: Option<&[u8]>) {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = R2Config {
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        bucket: "mountx".to_owned(),
+        access_key_id: "fixture-key".to_owned(),
+        secret_access_key: "fixture-secret".to_owned(),
+        state_key: "preflight/state.json".to_owned(),
+    };
+    let client = config.build_health_check_store().unwrap();
+    let path = ObjectPath::from("preflight/committed");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut signed = false;
+        let gateway = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "HEAD /mountx/preflight/committed HTTP/1.1\r\n");
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                signed |= line
+                    .to_ascii_lowercase()
+                    .starts_with("authorization: aws4-hmac-sha256 ");
+            }
+            if let Some(bytes) = response {
+                stream.write_all(bytes).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+            // Keep a silent socket open while the request clock runs.
+            listener.accept().await.unwrap()
+        };
+        let error = tokio::select! {
+            _ = gateway => panic!("the health check retried"),
+            result = client.head(&path) => result.unwrap_err(),
+        };
+        assert!(signed, "no signed HEAD reached the gateway");
+        assert!(!matches!(error, object_store::Error::NotFound { .. }));
+    })
+    .await
+    .expect("the health check exceeded the stopped-gateway guard");
+}
+
+#[tokio::test]
+async fn signed_health_check_does_not_retry_service_unavailable() {
+    check_gateway_health(Some(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn signed_health_check_times_out_on_a_silent_gateway() {
+    check_gateway_health(None).await;
 }
 
 #[tokio::test]

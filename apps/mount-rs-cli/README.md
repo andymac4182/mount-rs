@@ -13,6 +13,7 @@ mount-rs mount [mountpoint] [options]
 mount-rs probe
 mount-rs validate-config --config PATH
 mount-rs sdk-self-test [--config PATH] [--reopen]
+mount-rs branch --help
 
 For multiple writable views in one CLI, supply a primary mountpoint and
 repeat `--also-mountpoint` for each additional empty, user-owned directory:
@@ -54,6 +55,305 @@ with `--features rustls` and use a connection environment variable whose URL
 includes `require_ssl=true`. The URL and credentials remain environment
 references; the feature build does not replace the required credentialed
 provider handshake and deployment certificate checks.
+
+## Local branch repositories
+
+`mount-rs branch` works on a repository directory on one host. By default
+each repository owns its SQLite catalog and block database. The private
+SQLite backing needs macOS or GNU Linux with a supported local filesystem
+so the provider can verify the physical file identity. Keep that directory
+private, on a local disk with working file locks and outside all mountpoints.
+Use a fresh directory for `init`. This command cannot adopt an existing
+split-store database or the files in a host directory.
+
+The following example needs no native mount privileges. Each invocation
+reopens the same repository and returns JSON, except for the raw bytes from
+`cat`. The first argument after `merge`, `land`, `preview` or `restore` is the
+target. The source comes second.
+
+```sh
+repo="$(mktemp -d)/project"
+mount-rs branch --repo "$repo" init
+printf 'original\n' | mount-rs branch --repo "$repo" put main /note
+mount-rs branch --repo "$repo" snapshot main baseline
+mount-rs branch --repo "$repo" fork baseline worker
+printf 'from worker\n' | mount-rs branch --repo "$repo" put worker /note
+mount-rs branch --repo "$repo" diff main worker
+mount-rs branch --repo "$repo" preview main worker
+mount-rs branch --repo "$repo" merge main worker
+mount-rs branch --repo "$repo" cat main /note
+mount-rs branch --repo "$repo" cat baseline /note
+mount-rs branch --repo "$repo" history main --limit 5
+```
+
+A snapshot pins a read-only revision. A fork shares its source revision and
+has a separate writable head. You can also select a retained revision by
+its decimal ID, for example `@12`. Use `status [REF]` to see a revision and
+`list` to inspect all named heads. To keep a script from following a
+deleted and recreated name, append the ID from `list`, for example
+`worker#3`. This selects the branch incarnation, which can still acquire
+new revisions. `restore main baseline` creates a new main
+revision. `delete worker` removes the name. Run `gc` after closing mounts and
+readers to reclaim unreachable data. Keep a named snapshot for history you
+need to retain.
+
+To change part of an existing regular file, use `overwrite` with a zero-based
+byte offset. This example uses `jq` to guard both the branch identity and
+the revision read by the script. After the merge above, it changes
+`from worker` to `from reader` and preserves the trailing newline.
+
+```sh
+head="$(mount-rs branch --repo "$repo" status main | jq '.head')"
+branch="$(printf '%s' "$head" | jq -r '"\(.name)#\(.id)"')"
+revision="$(printf '%s' "$head" | jq -r '.revision')"
+printf 'reader' | mount-rs branch --repo "$repo" overwrite "$branch" /note 5 \
+    --expected-revision "$revision"
+mount-rs branch --repo "$repo" cat main /note
+```
+
+`overwrite` follows symlinks inside the drive and patches the selected file
+without loading the entire namespace. It takes up to 64 MiB from stdin and
+rejects excess input before publication. It preserves the rest of the file.
+An offset past EOF creates a sparse gap. Empty input checks the file and
+leaves the revision unchanged. Both fixed and FastCDC layouts work. The
+command requires an idle writable branch and does not accept `--writeback`.
+Use `--expected-revision` to reject a stale edit. On success, JSON includes
+the revision and page I/O counters for loading and updating the file,
+excluding path lookup.
+
+Use `merge` for a two-parent integration or `land` to replay changes. An
+unresolved integration leaves the target unchanged and exits with status 1.
+Read the conflicts from stdout. `preview` and `merge --dry-run` only check for
+conflicts and exit successfully when the check runs. Preview does not reserve
+the target. Inspect both sides again if another writer moves a head.
+
+For a reviewed merge or landing, pass `--report` to preview with the
+target, source and merge-base revision IDs. This implies `--dry-run`.
+Use the same `name#ID` selectors from `list`, mode and conflict options
+when you publish. The following example uses `jq` to read the IDs.
+
+```sh
+heads="$(mount-rs branch --repo "$repo" list)"
+target="$(printf '%s' "$heads" | jq -r '.[] | select(.name=="main") | "main#\(.id)"')"
+source="$(printf '%s' "$heads" | jq -r '.[] | select(.name=="worker") | "worker#\(.id)"')"
+report="$(mount-rs branch --repo "$repo" land "$target" "$source" --report)"
+printf '%s\n' "$report" | jq .
+# After reviewing the report, publish against the two reviewed revisions.
+mount-rs branch --repo "$repo" land "$target" "$source" --reviewed \
+    "$(printf '%s' "$report" | jq -r '.target_revision')" \
+    "$(printf '%s' "$report" | jq -r '.source_revision')"
+```
+
+The queued operation checks both revisions before planning, uses the
+selected source revision, and checks the target again at publication.
+If either check fails, review a fresh report before trying again.
+
+For an immediate integration, choose a resolution policy when necessary.
+
+```sh
+mount-rs branch --repo "$repo" merge main worker --take-theirs /note
+mount-rs branch --repo "$repo" land main worker --squash --merge-text
+```
+
+`--ours` selects the target and `--theirs` selects the incoming version.
+Use `--take-ours PATH` and `--take-theirs PATH` for individual files. Other
+policies include `--keep-both`, `--merge-text` and `--merge-json`. Use
+`--merge-extents` only for formats where independent byte ranges can safely
+change together. Use `--ff-only` to reject divergent history.
+
+For a native mount, choose an empty directory separate from the repository.
+The mount runs in the foreground. Ctrl-C requests unmount and writer shutdown.
+Only one writer may hold a branch at a time. Read-only mounts pin the selected
+revision, including when you name a moving branch.
+
+```sh
+mount-rs branch --repo "$repo" mount worker /absolute/path/to/work
+mount-rs branch --repo "$repo" mount baseline /absolute/path/to/review --read-only
+```
+
+The default for new repositories is fixed 1 MiB chunks. Use `init --fastcdc`
+for content-defined chunks with a 256 KiB minimum, 1 MiB target and 4 MiB
+maximum. Reopens use the persisted layout settings. `put` and `cat` stream
+file bytes using a 1 MiB transfer buffer. `put` publishes the replacement only
+after reading to the end of stdin. `sync` flushes the
+repository's backing storage. It cannot drain another process's kernel or
+application buffers.
+
+### Packed blocks and writeback
+
+To store the payload in packed objects, specify the same backing option at
+initialization and on every subsequent invocation. The live catalog stays
+on the original host. Use `sync --remote` to checkpoint that catalog to
+packed storage for recovery.
+For local testing, use a dedicated directory on a Unix filesystem supporting
+file locks, hard links, fsync and atomic rename.
+
+```sh
+base="$(mktemp -d)"
+branch() {
+    mount-rs branch --repo "$base/catalog" --packed-dir "$base/packs" "$@"
+}
+branch init --fastcdc
+branch fork main worker
+printf 'durable edit\n' | branch put worker /note \
+    --writeback journal --journal "$base/worker-journal"
+branch status worker
+branch cat worker /note
+branch merge main worker --ff-only
+branch compact
+```
+
+For AWS S3 use `--packed-s3 s3://BUCKET/PREFIX --region REGION` in place of
+`--packed-dir PATH`. Supply a dedicated prefix and the existing AWS provider's
+environment or workload identity credentials. The optional `--pack-size`
+sets a target in bytes for new writes (default 4194304, maximum 67108864).
+Larger blocks can occupy their own pack. Close checkouts before `compact`,
+which repacks indexed objects without removing logical block IDs. Repository
+`gc` reclaims unreachable catalog metadata and only collects payloads in its
+own SQLite block store.
+
+Processes writing packed blocks take turns publishing packs on this host.
+Keep `pack-publisher.lock` in place in the packed directory for local storage
+or the repository directory for S3. A writer still verifies the catalog
+version before committing. A wait exceeding 30 seconds returns `EAGAIN`.
+Preserve a pending journal and recover that checkout before retrying the
+application operation.
+
+Both private SQLite and packed branch repositories accept `--writeback`
+on writable mounts, `put`, `mkdir`, `mv`, `rm` and `rmdir`. This uses
+content-addressed blocks in the private branch store. The ordinary SQLite
+driver is unchanged. The default direct writer commits through the backing
+store. Choose `memory` for volatile buffering, `journal` to stage on durable
+local storage, or `remote` for a
+backing-store barrier on each block. `--dirty-bytes`, `--upload-concurrency`
+and `--bytes-per-second` set per-writer limits. A short-lived operation drains
+before successful exit. A mounted writer can have pending work until a
+publication, sync or shutdown.
+
+For example, use the local SQLite repository from the first example.
+
+```sh
+journal="$(mktemp -d)/worker"
+printf 'journaled\n' | mount-rs branch --repo "$repo" put worker /local \
+    --writeback journal --journal "$journal"
+mount-rs branch --repo "$repo" sync worker --writeback journal --journal "$journal"
+```
+
+Give each journaled branch its own private directory. Keep the journal and
+catalog together across restarts. If a process stops unexpectedly, inspect
+`branch status worker`. A reserved journal appears under `writeback`. A
+locked journal can have unknown pending counts. After the old writer has
+stopped and its lease expires, drain the original journal explicitly
+with the same storage options.
+
+```sh
+branch sync worker --writeback journal --journal "$base/worker-journal"
+```
+
+The plain `sync` command reports an outstanding journal reservation and
+cannot recover it. A completed backing-store flush cannot restore uncommitted
+memory-mode writes after a crash.
+
+### Sharing a clean cache across branches
+
+For packed storage on Unix, pass `--cache-dir DIR` to `prefetch`, `cat` or
+`mount`. A cache belongs to one process at a time. The next process can
+reuse the clean blocks on disk after the first exits. Use a dedicated
+private directory on a trusted local filesystem. The CLI creates it with
+mode 0700 under an existing parent. Keep it separate from the catalog,
+packs, journal and mountpoints. Avoid symlinks and parents that other
+users can replace. A long-running mount holds the cache lock.
+
+Using the packed `branch` shell function above, warm a snapshot and read
+the same file on a fork in separate processes.
+
+```sh
+branch snapshot main saved
+branch fork saved second
+branch --cache-dir "$base/clean" prefetch saved /note
+branch --cache-dir "$base/clean" prefetch second /note 0 7
+branch --cache-dir "$base/clean" cat second /note
+```
+
+The optional offset and length are bytes. Omitting them warms the whole
+file. Prefetch pins one revision, loads that file's extent list and warms
+complete immutable blocks in batches of up to eight extents. It skips holes.
+The second report above should show zero `backing_fetches`, `pack_gets`
+and `pack_bytes_read`. These counters measure payload reads. Opening a
+repository still verifies the backing identity and may read index data.
+The cache key includes the catalog identity and verified backing. A restored
+catalog has a new identity and starts cold even with the same packed store.
+
+Defaults are 64 MiB of memory and 1 GiB of disk. Use positive byte counts
+with `--cache-memory-bytes` and `--cache-disk-bytes`. The cache tracks up
+to 65,536 entries. Check `resident` for cache-wide usage after the command.
+The `blocks` and `bytes` fields count warmed blocks, including hits. Disk
+admission is best effort. Large requests can evict earlier blocks. Check
+`cache_errors` and `maintenance_dropped` for failed or skipped cache work.
+Keep journals separate. The clean cache never replaces durable storage.
+
+### Recovering a packed catalog
+
+Close writers and drain journals first. Use the `branch` shell function
+above to publish the current catalog and save the JSON receipt. Keep a
+trusted copy of the receipt outside the original host and preserve the
+packed objects it references. The receipt alone cannot restore the data.
+Save each new receipt separately so a failed command cannot truncate an
+earlier one.
+
+```sh
+branch sync --remote > "$base/checkpoint.json"
+mount-rs branch --repo "$base/restored" --packed-dir "$base/packs" \
+    recover-checkpoint "$base/checkpoint.json"
+mount-rs branch --repo "$base/restored" --packed-dir "$base/packs" cat main /note
+```
+
+Recovery requires the same packed directory or S3 bucket and prefix. Choose
+a new destination directory under an existing parent. It creates a fresh repository
+identity with the saved heads. Later changes to the original catalog stay
+on that catalog. Checkpoint again when you need a newer recovery point.
+Plain `sync` flushes storage without creating a checkpoint. These recovery
+commands require packed storage. For protection against loss of a device,
+keep the packed objects on storage that survives its loss. Avoid external
+deletion, lifecycle expiry and pruning based on a single catalog.
+
+### Branch command tests
+
+The ordinary branch suite uses subprocesses without a native mount.
+
+```sh
+./scripts/cargo-shared test --locked -p mount-rs-cli --test branches
+```
+
+To stress independent writers on macOS or GNU Linux, use the opt-in
+subprocess test. Eight branches each write 100 files, journal one in ten
+writes and land together. The test checks both parents of each merge and
+rereads every file after deleting the worker branches and collecting garbage.
+It runs on private SQLite and a local packed store.
+
+```sh
+./scripts/cargo-shared test --locked -p mount-rs-cli --test branches \
+  load::parallel_branch_publication_and_reopen -- --exact --ignored --nocapture
+```
+
+The opt-in native tests mount a writable worker with packed local storage
+and journal mode, unmount on SIGINT, then mount its snapshot read-only.
+One test shares a disk cache between the two mounts and another runs
+without a cache. A third test keeps a snapshot and two journaled FastCDC
+workers mounted at once. It syncs files in parallel, checks isolation,
+rejects maintenance with active writers, then lands both changes after
+unmount and verifies the original snapshot. Choose the command for your platform.
+
+```sh
+# Linux
+MOUNT_RS_CLI_NATIVE_FUSE=1 ./scripts/cargo-shared test --locked -p mount-rs-cli \
+  --test native_lifecycle cli_branch_ \
+  -- --ignored --nocapture --test-threads=1
+# macOS
+MOUNT_RS_CLI_NATIVE_NFS=1 ./scripts/cargo-shared test --locked -p mount-rs-cli \
+  --test native_lifecycle cli_branch_ \
+  -- --ignored --nocapture --test-threads=1
+```
 
 ## Optional observability
 

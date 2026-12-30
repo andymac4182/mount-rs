@@ -9,6 +9,7 @@ description = "Server-side advisory volume routing for mount-rs"
 [features]
 default = []
 audit-storage-timing = ["mount-rs-sdk/observability"]
+compact-quic-events = ["http3", "tunnel-transport/compact-quic-events"]
 peer-stream-timing = ["http3", "tunnel-transport/peer-stream-timing"]
 http3 = ["dep:mesh-cache", "dep:mesh-http", "dep:tunnel-transport", "dep:quinn-proto", "dep:mount-rs-http", "dep:http", "dep:http-body-util", "dep:hyper", "dep:futures-util"]
 

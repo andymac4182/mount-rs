@@ -790,6 +790,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
+name = "fastcdc"
+version = "5.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0431c3132902a1bed6fe77dcfa5d03844e083f263b81288246a2d43dd7d4b2ad"
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1868,6 +1874,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-branches"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "mount-rs-blob-cache",
+ "mount-rs-chunked",
+ "mount-rs-core",
+ "mount-rs-memory",
+ "mount-rs-merge",
+ "mount-rs-packed-blocks",
+ "mount-rs-sqlite",
+ "mount-rs-versioned",
+ "mount-rs-writeback",
+ "object_store",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mount-rs-chunked"
 version = "0.1.0"
 dependencies = [
@@ -1897,7 +1926,10 @@ dependencies = [
  "http",
  "libc",
  "mount-rs-auto",
+ "mount-rs-aws-s3",
  "mount-rs-blob-cache",
+ "mount-rs-branches",
+ "mount-rs-chunked",
  "mount-rs-cluster",
  "mount-rs-core",
  "mount-rs-foundationdb",
@@ -1905,11 +1937,13 @@ dependencies = [
  "mount-rs-memfs",
  "mount-rs-nfs",
  "mount-rs-observability",
+ "mount-rs-packed-blocks",
  "mount-rs-remote",
  "mount-rs-remote-client",
  "mount-rs-sdk",
  "mount-rs-service",
  "mount-rs-sqlite",
+ "mount-rs-writeback",
  "mysql_async",
  "quinn",
  "rcgen",
@@ -1975,6 +2009,7 @@ dependencies = [
  "async-trait",
  "atomic-waker",
  "crossbeam-queue",
+ "fastcdc",
  "mount-rs-9p",
  "mount-rs-auto",
  "mount-rs-aws-s3",
@@ -2150,6 +2185,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-merge"
+version = "0.1.0"
+dependencies = [
+ "mount-rs-core",
+ "mount-rs-memory",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mount-rs-napi"
 version = "0.1.0"
 dependencies = [
@@ -2234,6 +2280,26 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "mount-rs-packed-blocks"
+version = "0.1.0"
+dependencies = [
+ "async-io",
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "hex",
+ "mount-rs-core",
+ "mount-rs-object-store-blocks",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2423,13 +2489,16 @@ dependencies = [
  "bytes",
  "libc",
  "mesh-cache",
+ "mount-rs-branches",
  "mount-rs-chunked",
  "mount-rs-core",
  "mount-rs-memfs",
+ "mount-rs-packed-blocks",
  "mount-rs-remote-protocol",
  "mount-rs-sdk",
  "mount-rs-sqlite",
  "mount-rs-tidb",
+ "mount-rs-writeback",
  "mysql_async",
  "quinn",
  "rcgen",
@@ -2470,12 +2539,14 @@ dependencies = [
  "async-trait",
  "crossbeam-queue",
  "futures-lite",
+ "hex",
  "libc",
  "mount-rs-core",
  "mount-rs-memfs",
  "mount-rs-persist",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2558,6 +2629,23 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "mount-rs-writeback"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "mount-rs-chunked",
+ "mount-rs-core",
+ "mount-rs-memory",
+ "mount-rs-sqlite",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4616,6 +4704,7 @@ dependencies = [
  "mesh-transport",
  "mount-rs-core",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustix",
  "rustls",

@@ -613,6 +613,16 @@ impl LocalCache {
         Self::key_hashed(&Self::scope_hash(scope), id)
     }
     pub fn register_scope(&self, scope: CacheScope, policy: IntegrityPolicy) -> Result<()> {
+        if scope.identity.drive.starts_with(repository::TAG) {
+            return Err(error());
+        }
+        self.register_verified_scope(scope, policy)
+    }
+    pub(crate) fn register_verified_scope(
+        &self,
+        scope: CacheScope,
+        policy: IntegrityPolicy,
+    ) -> Result<()> {
         if [
             &scope.identity.cluster,
             &scope.identity.partition,

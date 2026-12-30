@@ -1,5 +1,6 @@
-"""Run the pinned Agent Uplink sampler on the three native-9p release builds."""
+"""Run the pinned Agent Uplink sampler on native HTTP/3 release builds."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -23,8 +24,6 @@ def workload(log, root, binary):
 
 
 def compare(tmp, paths):
-    # The workflow checks out all three source revisions and the sampler by SHA.
-    sys.path.insert(0, str(Path("capacity-sampler/scripts").resolve()))
     from peer_event_cost import revision_schedule, run_schedule, saturation_rows
 
     versions = {}
@@ -53,5 +52,39 @@ def compare(tmp, paths):
             print(json.dumps(row), file=stream)
 
 
+def compare_events(tmp, control, compact):
+    """Check the two feature graphs before measuring the same release executables."""
+    from peer_event_cost import build_info, event_schedule, event_throughput_rows, run_schedule
+
+    graphs, inputs, hashes = [], set(), {}
+    for binary, label, enabled in [(control, "peer", False), (compact, "compact", True)]:
+        log = tmp / f"build-{label}.jsonl"
+        inputs.add(workload(log, Path.cwd(), binary))
+        with log.open() as stream:
+            exe, graph = build_info(map(json.loads, stream), enabled,
+                                    forwarding_targets=("tunnel_transport", "peer_stalls"))
+        if exe.resolve() != binary.resolve():
+            raise ValueError("unexpected peer test executable")
+        graphs.append(graph)
+        hashes[binary] = hashlib.sha256(binary.read_bytes()).hexdigest()
+    if len(inputs) != 1 or graphs[0] != graphs[1] or len(set(hashes.values())) != 2:
+        raise ValueError("expected matching workloads and feature graphs with two distinct binaries")
+    run_schedule(event_schedule(control, compact), hashes)
+    with (tmp / "cost-uncapped.jsonl").open("w") as stream:
+        for row in event_throughput_rows([control, compact], hashes):
+            print(json.dumps(row), file=stream)
+
+
 if __name__ == "__main__":
-    compare(Path(sys.argv[1]), [Path(path) for path in sys.argv[2:]])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--events", action="store_true")
+    parser.add_argument("tmp", type=Path)
+    parser.add_argument("binaries", nargs="+", type=Path)
+    args = parser.parse_args()
+    sys.path.insert(0, str(Path("capacity-sampler/scripts").resolve()))
+    if args.events:
+        if len(args.binaries) != 2:
+            parser.error("expected default and compact peer binaries")
+        compare_events(args.tmp, *args.binaries)
+    else:
+        compare(args.tmp, args.binaries)

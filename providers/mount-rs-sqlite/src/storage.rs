@@ -6,6 +6,9 @@
 #[path = "direct_io_benchmark.rs"]
 mod direct_io_benchmark;
 
+#[path = "private.rs"]
+pub(super) mod private;
+
 use super::owner::{self, Owner, Settle, SqliteWorkerPool, State};
 use super::write_error;
 use async_trait::async_trait;
@@ -405,6 +408,7 @@ fn require_local_concurrent_backing(
 enum Schema {
     Metadata,
     Blocks,
+    PrivateBlocks,
 }
 
 #[derive(Clone)]
@@ -420,6 +424,7 @@ struct Database {
     /// top of the stored document (see `changes`).
     namespace_changes: bool,
     durable: bool,
+    repository_id: Option<Arc<str>>,
     #[cfg(unix)]
     opened_file: Option<Arc<OpenedFile>>,
     #[cfg(unix)]
@@ -550,7 +555,9 @@ fn canonical_database_path(path: &Path) -> Result<PathBuf> {
 
 impl Database {
     fn open(path: Option<&Path>, schema: Schema, pool: Option<&SqliteWorkerPool>) -> Result<Self> {
-        if let Some(path) = path {
+        if let Some(path) = path
+            && !matches!(schema, Schema::PrivateBlocks)
+        {
             super::ensure_parent_directory(path)?;
         }
         #[cfg(unix)]
@@ -577,6 +584,8 @@ impl Database {
                 let canonical = canonical_database_path(&requested)?;
                 let (expected, created_by_open) = if let Some(before) = before {
                     (before, false)
+                } else if matches!(schema, Schema::PrivateBlocks) {
+                    return Err(FsError::new(ErrorCode::Enoent));
                 } else {
                     // Claim a truly fresh database path before SQLite opens
                     // it. ENOENT alone would let an intervening copied legacy
@@ -607,6 +616,15 @@ impl Database {
             })
             .transpose()?;
         let connection = match path {
+            Some(path) if matches!(schema, Schema::PrivateBlocks) => {
+                #[cfg(unix)]
+                let path = path_info.as_ref().map_or(path, |entry| entry.1.as_path());
+                Connection::open_with_flags(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+            }
             #[cfg(unix)]
             Some(_) if path_info.is_some() => {
                 Connection::open(&path_info.as_ref().expect("checked").1)
@@ -637,10 +655,12 @@ impl Database {
         connection
             .busy_timeout(DEFAULT_BUSY_TIMEOUT)
             .map_err(backend_error)?;
+        let repository_id =
+            private::check_mode(&connection, matches!(schema, Schema::PrivateBlocks))?;
         if let Some(pool) = pool {
             match schema {
                 Schema::Metadata => pool.configure(&connection)?,
-                Schema::Blocks => pool.configure_blocks(&connection)?,
+                Schema::Blocks | Schema::PrivateBlocks => pool.configure_blocks(&connection)?,
             }
         }
         connection
@@ -654,6 +674,7 @@ impl Database {
             owner,
             namespace_changes: matches!(schema, Schema::Metadata),
             durable,
+            repository_id,
             #[cfg(unix)]
             opened_file,
             #[cfg(unix)]
@@ -664,7 +685,9 @@ impl Database {
         // or triggers, and a new database only syncs one schema commit.
         database.run_blocking_unfolded(|connection| match schema {
             Schema::Metadata => initialize_version_schema(&database, connection),
-            Schema::Blocks => initialize_block_schema(&database, connection),
+            Schema::Blocks | Schema::PrivateBlocks => {
+                initialize_block_schema(&database, connection)
+            }
         })?;
         Ok(database)
     }
@@ -2124,6 +2147,7 @@ fn read_ranges(connection: &Connection, ranges: &[ReadRange]) -> rusqlite::Resul
 #[derive(Default)]
 struct PutGroup {
     pooled: bool,
+    content_addressed: bool,
     queued: crossbeam_queue::SegQueue<QueuedPut>,
 }
 
@@ -2131,6 +2155,9 @@ struct PutGroup {
 // cross the byte threshold. Bound the work for tiny and empty blocks too.
 const MIXED_PUT_BYTES: usize = 640 * 1024;
 const MIXED_PUT_BLOCKS: usize = 64;
+// Private stores also hash every input before BEGIN. Bound a write-only
+// turn so new arrivals cannot extend a single hashing pass indefinitely.
+const PRIVATE_PUT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct PutHints {
@@ -2228,7 +2255,11 @@ impl CommitQueued {
         self.ran = true;
         let mut shared = Vec::new();
         let mut alone = None;
-        let mut remaining = MIXED_PUT_BYTES;
+        let mut remaining = if !mixed && self.group.content_addressed {
+            PRIVATE_PUT_BYTES
+        } else {
+            MIXED_PUT_BYTES
+        };
         while let Some(put) = self.group.queued.pop() {
             if put.alone {
                 // Each retry needs a private transaction and can take
@@ -2240,7 +2271,9 @@ impl CommitQueued {
             }
             remaining = remaining.saturating_sub(put.bytes.len());
             shared.push(put);
-            if mixed && (remaining == 0 || shared.len() == MIXED_PUT_BLOCKS) {
+            if (mixed || self.group.content_addressed)
+                && (remaining == 0 || shared.len() == MIXED_PUT_BLOCKS)
+            {
                 break;
             }
         }
@@ -2271,12 +2304,14 @@ impl CommitQueued {
     fn store(&self, state: &mut State, puts: &[QueuedPut]) -> Result<Vec<BlockId>> {
         Database::fold(self.namespace_changes, state)?;
         let connection = &mut state.connection;
-        if !self.group.pooled {
-            return SqliteBlockStore::put_once_on(connection, puts);
+        let store = |connection: &mut Connection| {
+            SqliteBlockStore::put_once_on(connection, puts, self.group.content_addressed)
+        };
+        if self.group.pooled {
+            short_wait(connection, store)
+        } else {
+            store(connection)
         }
-        short_wait(connection, |connection| {
-            SqliteBlockStore::put_once_on(connection, puts)
-        })
     }
 }
 
@@ -2302,11 +2337,16 @@ impl SqliteBlockStore {
 
     fn connect(path: Option<&Path>, pool: Option<&SqliteWorkerPool>) -> Result<Self> {
         let database = Database::open(path, Schema::Blocks, pool)?;
+        Ok(Self::from_database(database))
+    }
+
+    fn from_database(database: Database) -> Self {
         let group = PutGroup {
             pooled: database.owner.is_pooled(),
+            content_addressed: database.repository_id.is_some(),
             ..Default::default()
         };
-        Ok(Self(database, Arc::new(group)))
+        Self(database, Arc::new(group))
     }
 
     /// Queues `bytes` for the next transaction and waits for the answer
@@ -2399,8 +2439,18 @@ impl SqliteBlockStore {
         })
     }
 
-    fn put_once_on(connection: &mut Connection, blocks: &[QueuedPut]) -> Result<Vec<BlockId>> {
+    fn put_once_on(
+        connection: &mut Connection,
+        blocks: &[QueuedPut],
+        content_addressed: bool,
+    ) -> Result<Vec<BlockId>> {
         let mut trace = mount_rs_core::diagnostics::RequestTrace::new("sqlite", "put_batch");
+        let mut ids = Vec::with_capacity(blocks.len());
+        if content_addressed {
+            // Hash on the worker, outside the SQLite write transaction. This
+            // also keeps the per-request queue entry unchanged for all stores.
+            ids.extend(blocks.iter().map(|put| private::content_id(&put.bytes)));
+        }
         let was_autocommit = connection.is_autocommit();
         let transaction = match connection.transaction_with_behavior(TransactionBehavior::Immediate)
         {
@@ -2412,8 +2462,9 @@ impl SqliteBlockStore {
                 );
             }
         };
-        let mut ids: Vec<BlockId> = Vec::with_capacity(blocks.len());
-        {
+        if content_addressed {
+            private::insert_blocks(&transaction, blocks, &ids)?;
+        } else {
             let mut generate = transaction
                 .prepare_cached("SELECT lower(hex(randomblob(32)))")
                 .map_err(write_error)?;
@@ -5057,6 +5108,14 @@ impl SqliteBlockStore {
 
 #[async_trait]
 impl BlockStore for SqliteBlockStore {
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.1.content_addressed
+    }
+
+    fn repository_id(&self) -> Option<&str> {
+        self.0.repository_id.as_deref()
+    }
+
     fn durable(&self) -> bool {
         self.0.durable
     }

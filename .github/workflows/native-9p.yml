@@ -8,15 +8,16 @@ on:
         type: boolean
         default: false
       peer_cost:
-        description: Compare three HTTP/3 revisions on this runner
+        description: Compare HTTP/3 builds on this runner
         type: boolean
         default: false
       peer_baseline:
-        description: Revisions to compare when peer_cost is enabled
+        description: Comparison when peer_cost is enabled
         type: choice
         options:
           - stream-permits
           - certificates
+          - events
         default: stream-permits
   push:
     paths:
@@ -80,7 +81,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: andymac4182/agentuplink
-          ref: adc644b674d1f405d103df88201e364ce48236d6
+          ref: e670c75612e861496a33e588243db98fbb4640b0
           path: capacity-sampler
           persist-credentials: false
           sparse-checkout: |
@@ -89,14 +90,14 @@ jobs:
             scripts/peer_event_cost.py
           sparse-checkout-cone-mode: false
       - name: Check out the peer baseline with its own Cargo target directory
-        if: github.event_name == 'workflow_dispatch' && inputs.peer_cost
+        if: github.event_name == 'workflow_dispatch' && inputs.peer_cost && inputs.peer_baseline != 'events'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ inputs.peer_baseline == 'certificates' && '0d1d91ca1a72c0b7a5a96cc48d121cb2f0ce505e' || '583d7cd48111ddbf5aea5064c4552069860a0734' }}
           path: peer-baseline
           persist-credentials: false
       - name: Check out the middle revision of the comparison
-        if: github.event_name == 'workflow_dispatch' && inputs.peer_cost
+        if: github.event_name == 'workflow_dispatch' && inputs.peer_cost && inputs.peer_baseline != 'events'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ inputs.peer_baseline == 'certificates' && 'cc13cf98002dfa6a134ba99cf993aa034b465b0b' || 'c88682b650925f5d1e038b74277916546a23d74c' }}
@@ -122,7 +123,7 @@ jobs:
             # Use the target keyed by each checkout's canonical root.
             unset CARGO_TARGET_DIR MOUNT_RS_CARGO_TARGET_DIR
             cd "$1"
-            ./scripts/cargo-shared test --locked --release --no-run -p "$2" --test "$3" \
+            ./scripts/cargo-shared test --locked --release --no-run -p "$2" --test "$3" "${@:5}" \
               --message-format=json-render-diagnostics > "$RUNNER_TEMP/build-$4.jsonl"
             jq -ers --arg target "$3" '
               [.[] | select(.target.name == $target and .executable) | .executable]
@@ -137,6 +138,15 @@ jobs:
             python3 -IB "$sampler" --capacity peer "$peer" | tee "$RUNNER_TEMP/cost-peer.jsonl"
           fi
           if [[ "$PEER_COST" == true ]]; then
+            if [[ "$PEER_BASELINE" == events ]]; then
+              compact=$(build_test . tunnel-transport peer_stalls compact --features compact-quic-events)
+              python3 -IB scripts/compare-peer-cost.py --events "$RUNNER_TEMP" "$peer" "$compact" \
+                | tee "$RUNNER_TEMP/cost-events.jsonl"
+              python3 -IB capacity-sampler/scripts/peer_cost_summary.py --events < "$RUNNER_TEMP/cost-events.jsonl"
+              cat "$RUNNER_TEMP/cost-uncapped.jsonl"
+              python3 -IB capacity-sampler/scripts/peer_cost_summary.py < "$RUNNER_TEMP/cost-uncapped.jsonl"
+              exit 0
+            fi
             before=$(build_test peer-baseline tunnel-transport peer_stalls baseline)
             middle=$(build_test peer-middle tunnel-transport peer_stalls middle)
             [[ "$before" != "$peer" && "$before" != "$middle" && "$peer" != "$middle" ]]

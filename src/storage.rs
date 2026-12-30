@@ -1377,8 +1377,52 @@ pub trait SharedBlockWriter: Send + Sync {
     }
 }
 
+/// Optional companion to a buffering block store. An exclusive writer stages
+/// a complete namespace before acknowledging a mutation. The base revision
+/// remains the last remotely published revision across coalesced edits.
+/// Recovery runs under a freshly acquired, provider-enforced writer lease.
+/// A local stage does not satisfy a filesystem sync or publish any references.
+#[async_trait]
+pub trait NamespaceWriteback: Send + Sync {
+    /// Optional background publication cadence. Explicit sync and shutdown
+    /// must drain regardless of this value.
+    fn publication_interval(&self) -> Option<Duration>;
+    /// Replay pending edits or fail closed on a conflicting remote revision.
+    /// Recovery may renew a long-running replay. Return the newest exact
+    /// token to the mount even on failure so it can release the writer.
+    async fn recover(
+        &self,
+        metadata: &dyn MetadataStore,
+        lease: &mut WriterLease,
+        ttl: Duration,
+    ) -> Result<()>;
+    /// Replace the pending candidate only after all its blocks have been
+    /// accepted at the selected durability level.
+    async fn stage(&self, expected_revision: u64, candidate: &Namespace) -> Result<()>;
+    /// Called only after the remote block and metadata barriers both succeed.
+    async fn retire(&self, expected_revision: u64, candidate: &Namespace) -> Result<()>;
+}
+
 #[async_trait]
 pub trait BlockStore: Send + Sync {
+    /// Scoped caches can be bound to one immutable repository identity.
+    /// Wrappers around such a store must forward the binding. This is an
+    /// additional constraint, never a substitute for backing verification.
+    fn repository_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// True iff every successful put returns 'b' followed by the lower-case
+    /// SHA-256 hex digest of its input. Buffering adapters need this contract
+    /// to compute a final immutable ID before contacting the backing store.
+    fn uses_sha256_block_ids(&self) -> bool {
+        false
+    }
+    /// A buffering adapter may couple its payload queue to the exclusive
+    /// filesystem's pending namespace. Transparent wrappers must forward it.
+    fn namespace_writeback(&self) -> Option<&dyn NamespaceWriteback> {
+        None
+    }
     /// Allow a paired metadata store to run this exact store's flush.
     /// A wrapper may delegate only if it forwards flush unconditionally
     /// without additional work, error handling or instrumentation.

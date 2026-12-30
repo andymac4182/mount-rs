@@ -116,7 +116,7 @@ pub type BoundServer = (
     tempfile::TempDir,
 );
 
-async fn bind_dispatcher(
+pub(crate) async fn bind_dispatcher(
     dispatcher: DriveDispatcher,
     directory: tempfile::TempDir,
     authenticator: Arc<dyn Authenticator>,

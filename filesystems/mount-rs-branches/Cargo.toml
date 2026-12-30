@@ -1,0 +1,29 @@
+[package]
+name = "mount-rs-branches"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Shared immutable filesystem revisions and writable branch checkouts"
+
+[dependencies]
+async-trait = "0.1"
+mount-rs-core = { path = "../.." }
+mount-rs-chunked = { path = "../mount-rs-chunked" }
+mount-rs-merge = { path = "../../crates/mount-rs-merge" }
+mount-rs-versioned = { path = "../mount-rs-versioned" }
+mount-rs-writeback = { path = "../../providers/mount-rs-writeback" }
+mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+mount-rs-packed-blocks = { path = "../../providers/mount-rs-packed-blocks" }
+object_store = { version = "0.14", default-features = false }
+mount-rs-blob-cache = { path = "../../crates/mount-rs-blob-cache" }
+mount-rs-memory = { path = "../../providers/mount-rs-memory" }
