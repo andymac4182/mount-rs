@@ -1383,6 +1383,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-branches"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "mount-rs-chunked",
+ "mount-rs-core",
+ "mount-rs-merge",
+ "mount-rs-sqlite",
+ "mount-rs-versioned",
+ "mount-rs-writeback",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mount-rs-chunked"
 version = "0.1.0"
 dependencies = [
@@ -1486,6 +1505,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-merge"
+version = "0.1.0"
+dependencies = [
+ "mount-rs-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "mount-rs-nfs"
 version = "0.1.0"
 dependencies = [
@@ -1509,6 +1537,24 @@ dependencies = [
  "mount-rs-core",
  "object_store",
  "sha2 0.11.3",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "mount-rs-packed-blocks"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "hex",
+ "mount-rs-core",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -1565,12 +1611,15 @@ name = "mount-rs-rustfs-tests"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "mount-rs-branches",
  "mount-rs-chunked",
  "mount-rs-core",
+ "mount-rs-packed-blocks",
  "mount-rs-pglite",
  "mount-rs-rustfs",
  "mount-rs-sdk",
  "mount-rs-sqlite",
+ "mount-rs-writeback",
  "object_store",
  "tokio",
 ]
@@ -1646,6 +1695,28 @@ dependencies = [
  "async-trait",
  "mount-rs-core",
  "mysql_async",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+]
+
+[[package]]
+name = "mount-rs-versioned"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "mount-rs-core",
+ "tokio",
+]
+
+[[package]]
+name = "mount-rs-writeback"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hex",
+ "mount-rs-core",
+ "rusqlite",
  "serde_json",
  "sha2 0.11.3",
  "tokio",

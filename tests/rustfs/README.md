@@ -6,6 +6,28 @@ actual RustFS container. The tests refuse non-loopback endpoints, so a local
 RustFS run cannot silently become live Cloudflare R2 evidence. The separate
 live-R2 gates remain required.
 
+## Packed branch recovery
+
+The signed S3 test forks a snapshot without transferring file payloads. A
+child process exits after acknowledging a local journal write and before
+upload. A second client reopens the journal and publishes its change. The
+first client then overwrites a range across two chunks and merges the
+independent changes. Finally the test exports a checkpoint, compacts the
+remote packs and reconstructs both the merged file and the immutable snapshot
+in a fresh catalog using the receipt and a new client.
+
+To run just this case from the repository root on a Unix host with Docker
+and Node.js, use the same loopback fixture as the full gate.
+
+```sh
+RUSTFS_COMBO_ONLY=1 RUSTFS_COMBO_NAME=packed-branches \
+RUSTFS_COMBO_COMMAND='./scripts/cargo-shared test --locked --manifest-path tests/rustfs/Cargo.toml --lib -- packed_branches::real_rustfs_packed_branch_recovery --exact --nocapture' \
+./scripts/test-rustfs.sh
+```
+
+This checks the S3 protocol against RustFS. Deployment still needs to
+qualify the chosen service's conditional writes, consistency and durability.
+
 ## Pinned service
 
 The harness uses the official RustFS release image:
