@@ -5129,6 +5129,22 @@ where
         })
     }
 
+    /// A rename or whole-file replay can race a batch just as another batch
+    /// can. Take the same turn before the operation gate and the fresh load.
+    /// A stalled peer must not prevent another coordinator from trying its
+    /// own revision CAS. Admission never replaces the provider's checks.
+    async fn namespace_turn(&self) -> Option<AsyncGateGuard<'_>> {
+        let turn = self.inner.publication_turn.as_ref()?;
+        if let Some(guard) = turn.try_lock() {
+            return Some(guard);
+        }
+        let deadline = async_io::Timer::after(Duration::from_millis(250));
+        match futures_util::future::select(turn.lock(), deadline).await {
+            futures_util::future::Either::Left((guard, _)) => Some(guard),
+            futures_util::future::Either::Right(_) => None,
+        }
+    }
+
     async fn run_mutation_batches(&self, detached: bool) {
         let mut runner = MutationRunnerGuard::new(&self.inner.mutations);
         let mut served = false;
@@ -5181,10 +5197,7 @@ where
                 }
             }
 
-            let _turn = match &self.inner.publication_turn {
-                Some(turn) => Some(turn.lock().await),
-                None => None,
-            };
+            let _turn = self.namespace_turn().await;
             let batch = self.inner.mutations.drain();
             // Most drives have a single client. Reserve just that one
             // slot, or the current batch's upper bound under contention.
@@ -5336,6 +5349,7 @@ where
         let mut trace = RequestTrace::new("chunked", "mutate");
         trace.stage("gate_wait", format_args!(""));
         let gate_profile = Span::new(Event::GateWait);
+        let _turn = self.namespace_turn().await;
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
         trace.stage("gate_acquired", format_args!(""));
@@ -6052,6 +6066,7 @@ where
         mut prepared_layout: FileLayout,
     ) -> Result<FileLayout> {
         let gate_profile = Span::new(Event::GateWait);
+        let _turn = self.namespace_turn().await;
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
         for attempt in 0..MAX_CONCURRENT_CAS_RETRIES {
@@ -6183,6 +6198,7 @@ where
                 .await;
         }
         let gate_profile = Span::new(Event::GateWait);
+        let _turn = self.namespace_turn().await;
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
         let attempts = if self.inner.options.concurrent_writes {
@@ -6649,6 +6665,11 @@ where
         }
         trace.stage("gate_wait", format_args!("path={normalized:?}"));
         let gate_profile = Span::new(Event::GateWait);
+        let _turn = if flags.create || flags.truncate {
+            self.namespace_turn().await
+        } else {
+            None
+        };
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
         trace.stage("gate_acquired", format_args!("path={normalized:?}"));
@@ -11588,6 +11609,136 @@ mod tests {
         drop(turn);
         assert!(weak.upgrade().is_none());
         assert!(publication_turn(backing, None).try_lock().is_some());
+    }
+
+    #[test]
+    fn namespace_edits_wait_for_the_shared_batch_turn_before_loading() {
+        let metadata = ConditionalRevisionMetadata::new();
+        let blocks = SharedTestBlockStore::new();
+        let backing = ConcurrentBackingId::from_bytes([0x75; 16]).unwrap();
+        *blocks.backing.lock().unwrap() = Some(backing);
+        let fs = block_on(ChunkedFs::open(
+            metadata.clone(),
+            blocks,
+            ChunkedOptions::fixed("namespace-turn", 4)
+                .unwrap()
+                .with_concurrent_writes(true),
+        ))
+        .unwrap();
+        block_on(fs.write_file("/before", b"abc")).unwrap();
+        let handle = block_on(fs.open("/before", "r+", 0)).unwrap();
+        let (mut remote, revision) = fs.snapshot().unwrap();
+        let inode = resolve(&remote, "/before", true, "test").unwrap();
+        let layout = file_layout(remote.nodes.get(&inode).unwrap(), "test", "/before")
+            .unwrap()
+            .clone();
+
+        // Hold the turn a second coordinator would take for a batch.
+        let shared = publication_turn(backing, None);
+        let held = block_on(shared.lock());
+        let loads = metadata.conditional_loads.load(Ordering::SeqCst);
+        let mut rename = Box::pin(fs.rename("/before", "/after"));
+        let mut replay = Box::pin(fs.write_file_atomic_concurrent_replay("/copy", None, 3, layout));
+        let mut create = Box::pin(fs.open("/cancelled", "w", 0o600));
+        let mut truncate = Box::pin(handle.truncate(0));
+        let waker = Waker::from(Arc::new(NoopWaker));
+        let mut cx = Context::from_waker(&waker);
+        assert!(rename.as_mut().poll(&mut cx).is_pending());
+        assert!(replay.as_mut().poll(&mut cx).is_pending());
+        assert!(create.as_mut().poll(&mut cx).is_pending());
+        assert!(truncate.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(metadata.conditional_loads.load(Ordering::SeqCst), loads);
+        // A queued operation must not hold this coordinator's operation gate.
+        assert!(fs.inner.gate.state.try_lock().is_some());
+        drop(create);
+        drop(truncate);
+
+        // Another process can still publish. Both queued operations must
+        // re-read that revision, including its unrelated metadata change.
+        remote.default_uid = 987;
+        metadata.inner.apply_revision(revision, remote).unwrap();
+        drop(held);
+        block_on(rename).unwrap();
+        block_on(replay).unwrap();
+        assert_eq!(block_on(fs.read_file("/after")).unwrap(), b"abc");
+        assert_eq!(block_on(fs.read_file("/copy")).unwrap(), b"abc");
+        let (after, next) = fs.snapshot().unwrap();
+        assert_eq!(next, revision + 3);
+        assert_eq!(after.default_uid, 987);
+        assert_eq!(
+            resolve(&after, "/cancelled", true, "test")
+                .unwrap_err()
+                .code,
+            ErrorCode::Enoent
+        );
+        block_on(handle.close()).unwrap();
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_fastcdc_handle_retry_keeps_the_winners_adjacent_bytes() {
+        let metadata = RevisionRaceMetadata::new();
+        let blocks = SharedTestBlockStore::new();
+        let fs = ChunkedFs::open(
+            metadata.clone(),
+            blocks,
+            ChunkedOptions::fastcdc("retry", 64, 256, 1024)
+                .unwrap()
+                .with_concurrent_writes(true),
+        )
+        .await
+        .unwrap();
+        let file = fs.open("/file", "w+", 0o600).await.unwrap();
+        file.write(b"111122223333", Some(0)).await.unwrap();
+        let winner = metadata.load().await.unwrap().namespace.unwrap();
+        file.write(b"aaaabbbbcccc", Some(0)).await.unwrap();
+        let state = metadata.state.clone();
+        *metadata.before_publish.lock().unwrap() = Some(Box::new(move || {
+            let mut state = state.lock().unwrap();
+            state.namespace = Some(winner);
+            state.revision += 1;
+        }));
+        file.write(b"BBBB", Some(4)).await.unwrap();
+        assert_eq!(fs.read_file("/file").await.unwrap(), b"1111BBBB3333");
+        file.close().await.unwrap();
+        fs.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_publication_turn_does_not_disable_independent_revision_checks() {
+        let metadata = RevisionRaceMetadata::new();
+        let blocks = SharedTestBlockStore::new();
+        let backing = ConcurrentBackingId::from_bytes([0x76; 16]).unwrap();
+        *blocks.backing.lock().unwrap() = Some(backing);
+        let fs = ChunkedFs::open(
+            metadata.clone(),
+            blocks,
+            ChunkedOptions::fixed("stalled-turn", 4)
+                .unwrap()
+                .with_concurrent_writes(true),
+        )
+        .await
+        .unwrap();
+        fs.write_file("/old", b"data").await.unwrap();
+        let (mut winner, revision) = fs.snapshot().unwrap();
+        winner.default_uid = 345;
+        let remote = metadata.clone();
+        *metadata.before_publish.lock().unwrap() = Some(Box::new(move || {
+            remote.apply_revision(revision, winner).unwrap();
+        }));
+
+        let shared = publication_turn(backing, None);
+        let held = shared.lock().await;
+        tokio::time::timeout(Duration::from_secs(5), fs.rename("/old", "/new"))
+            .await
+            .expect("a stalled peer cannot monopolize the backing")
+            .unwrap();
+        drop(held);
+        let (current, next) = fs.snapshot().unwrap();
+        assert_eq!(next, revision + 2);
+        assert_eq!(current.default_uid, 345);
+        assert_eq!(fs.read_file("/new").await.unwrap(), b"data");
+        fs.shutdown().await.unwrap();
     }
 
     #[test]
