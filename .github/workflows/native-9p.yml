@@ -67,7 +67,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: andymac4182/agentuplink
-          ref: 5fa058584692a106ce74950992302ad252e1fd57
+          ref: cb29feae24ba5ccdb805b625d3b636e8c054bbb3
           path: capacity-sampler
           persist-credentials: false
           sparse-checkout: scripts/peer-connection-cost.py
