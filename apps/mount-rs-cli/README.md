@@ -318,8 +318,11 @@ The ordinary branch suite uses subprocesses without a native mount.
 
 The opt-in native tests mount a writable worker with packed local storage
 and journal mode, unmount on SIGINT, then mount its snapshot read-only.
-One test shares a disk cache between the two mounts and the other runs
-without a cache. Choose the command for your platform.
+One test shares a disk cache between the two mounts and another runs
+without a cache. A third test keeps a snapshot and two journaled FastCDC
+workers mounted at once. It syncs files in parallel, checks isolation,
+rejects maintenance with active writers, then lands both changes after
+unmount and verifies the original snapshot. Choose the command for your platform.
 
 ```sh
 # Linux
