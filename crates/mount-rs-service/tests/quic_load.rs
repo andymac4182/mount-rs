@@ -615,10 +615,18 @@ async fn connection_admission(limit: usize) {
 
     // Every hello was answered, so each server session has passed handshake and
     // retains one connection permit. A refused extra connection must not disturb them.
-    let extra = tokio::time::timeout(Duration::from_secs(5), connect(&endpoint, address))
+    let extra = endpoint
+        .connect(address, "localhost")
+        .expect("start extra connection");
+    let error = tokio::time::timeout(Duration::from_secs(5), extra)
         .await
-        .expect("extra connection did not resolve");
-    assert!(extra.is_err(), "extra connection was admitted");
+        .expect("extra connection did not resolve")
+        .expect_err("extra connection was admitted");
+    assert!(
+        matches!(&error, quinn::ConnectionError::ConnectionClosed(close)
+            if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED),
+        "expected an explicit transport refusal, got {error:?}"
+    );
     success(
         &sessions[limit - 1],
         1,

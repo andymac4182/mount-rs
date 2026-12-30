@@ -829,9 +829,7 @@ async fn redis_three_candidates_never_serve_one_volume_twice_across_repeated_sto
 async fn opening_a_volume_its_owner_is_writing_to_only_finds_the_lease_held() {
     let dir = tempfile::tempdir().unwrap();
     let open = |node: &str| factory(dir.path().to_owned(), node.to_owned(), Arc::default());
-    let (attempts, written) = open_against_a_writing_owner(open, Duration::from_secs(5)).await;
-    assert!(written > 50, "the owner only wrote {written} files");
-    assert!(attempts > 20, "the standby only tried {attempts} times");
+    open_against_a_writing_owner(open, Duration::from_secs(5)).await;
 }
 
 /// The same with the lease in TiDB, where a standby's attempt is a new
@@ -877,21 +875,23 @@ async fn opening_a_tidb_volume_its_owner_is_writing_to_only_finds_the_lease_held
          window_seconds={}",
         window.as_secs()
     );
-    assert!(written > 50, "the owner only wrote {written} files");
-    assert!(attempts > 20, "the standby only tried {attempts} times");
 }
 
 /// Open a volume as `node-a` and keep writing to it while `node-b` tries
-/// to open it for `window`; then check the files as a successor. Returns
+/// to open it for at least `window`. Then check the files as a successor. Returns
 /// how often the standby tried and how many files the owner wrote.
 async fn open_against_a_writing_owner(
     open: impl Fn(&str) -> Arc<dyn DriveFactory>,
     window: Duration,
 ) -> (usize, u32) {
+    const MIN_WRITES: u32 = 51;
+    const MIN_ATTEMPTS: usize = 21;
+    const CONTENTION_LIMIT: Duration = Duration::from_secs(30);
     let owner = open("node-a").open().await.unwrap();
     let stop = Arc::new(AtomicBool::new(false));
+    let wrote_enough = Arc::new(AtomicBool::new(false));
     let writer = {
-        let (owner, stop) = (owner.clone(), stop.clone());
+        let (owner, stop, wrote_enough) = (owner.clone(), stop.clone(), wrote_enough.clone());
         tokio::spawn(async move {
             let mut written = 0u32;
             while !stop.load(Ordering::SeqCst) {
@@ -902,6 +902,9 @@ async fn open_against_a_writing_owner(
                     .await
                     .unwrap();
                 written += 1;
+                if written == MIN_WRITES {
+                    wrote_enough.store(true, Ordering::Relaxed);
+                }
             }
             written
         })
@@ -909,13 +912,24 @@ async fn open_against_a_writing_owner(
     let standby = open("node-b");
     let mut outcomes = std::collections::BTreeMap::<String, usize>::new();
     let started = Instant::now();
-    while started.elapsed() < window {
+    // This tests lease exclusion, not local fsync throughput. Always exercise
+    // the whole window. On a busy disk keep both contenders running until the
+    // original coverage thresholds are met, bounded by the TiDB test window.
+    let mut attempts = 0;
+    while started.elapsed() < window
+        || (started.elapsed() < CONTENTION_LIMIT
+            && (attempts < MIN_ATTEMPTS || !wrote_enough.load(Ordering::Relaxed)))
+    {
+        if writer.is_finished() {
+            break;
+        }
         let outcome = match standby.open().await {
             Ok(_) => "opened".to_owned(),
             Err(error) if error.code == mount_rs_core::ErrorCode::Eagain => "EAGAIN".to_owned(),
             Err(error) => format!("{error:?}"),
         };
         *outcomes.entry(outcome).or_default() += 1;
+        attempts += 1;
     }
     stop.store(true, Ordering::SeqCst);
     let written = writer.await.unwrap();
@@ -938,5 +952,13 @@ async fn open_against_a_writing_owner(
         assert!(read == vec![last as u8; 20_000], "file {}", last % 8);
     }
     successor.shutdown().await.unwrap();
-    (outcomes["EAGAIN"], written)
+    assert!(
+        written >= MIN_WRITES,
+        "the owner only wrote {written} files"
+    );
+    assert!(
+        attempts >= MIN_ATTEMPTS,
+        "the standby only tried {attempts} times"
+    );
+    (attempts, written)
 }

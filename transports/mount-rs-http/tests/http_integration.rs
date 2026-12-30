@@ -1706,6 +1706,12 @@ async fn read_all(driver: &Arc<dyn FsDriver>, path: &str) -> Vec<u8> {
     out
 }
 
+// The successful and over-limit uploads exercise hundreds of 1 KiB writes
+// on three backends. Leave room for slow debug builds and let the server
+// report its own timeout before the raw client gives up waiting for EOF.
+// Tests of stalled bodies use their own short server deadlines.
+const STREAMING_IO_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Send a raw request and read the whole reply.
 async fn raw_exchange(port: u16, head: &str, body: &[u8]) -> String {
     let mut socket = TcpStream::connect(("127.0.0.1", port))
@@ -1717,10 +1723,13 @@ async fn raw_exchange(port: u16, head: &str, body: &[u8]) -> String {
         .expect("request head");
     socket.write_all(body).await.expect("request body");
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(10), socket.read_to_end(&mut response))
-        .await
-        .expect("response in time")
-        .expect("response read");
+    tokio::time::timeout(
+        STREAMING_IO_TIMEOUT + Duration::from_secs(5),
+        socket.read_to_end(&mut response),
+    )
+    .await
+    .expect("response in time")
+    .expect("response read");
     String::from_utf8_lossy(&response).into_owned()
 }
 
@@ -1737,7 +1746,7 @@ fn chunked(body: &[u8], piece: usize) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn uploads_larger_than_the_request_limit_stream_to_storage() {
-    let (server, memory, sqlite, split) = streaming_server(Duration::from_secs(10), 1 << 20).await;
+    let (server, memory, sqlite, split) = streaming_server(STREAMING_IO_TIMEOUT, 1 << 20).await;
     let split: Arc<dyn FsDriver> = Arc::new(split);
     let client = loopback::client();
     for (drive, driver) in [("memory", &memory), ("sqlite", &sqlite), ("split", &split)] {
@@ -1798,8 +1807,7 @@ async fn uploads_larger_than_the_request_limit_stream_to_storage() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_over_the_upload_limit_leaves_the_target_unchanged() {
-    let (server, memory, sqlite, split) =
-        streaming_server(Duration::from_secs(10), 64 * 1024).await;
+    let (server, memory, sqlite, split) = streaming_server(STREAMING_IO_TIMEOUT, 64 * 1024).await;
     let split: Arc<dyn FsDriver> = Arc::new(split);
     let client = loopback::client();
     for (drive, driver) in [("memory", &memory), ("sqlite", &sqlite), ("split", &split)] {

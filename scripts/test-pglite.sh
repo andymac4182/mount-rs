@@ -238,10 +238,17 @@ step "$cargo_limit" "provider matrix: Rust SDK" \
 step "$node_limit" "provider matrix: Node SDK" \
   env PGLITE_DATABASE_URL="$url" MOUNT_RS_PROVIDER_MATRIX_RUN_ID="$provider_matrix_run_id" \
   node "$repo_dir/tests/provider_matrix/node-sdk.mjs"
+step "$node_limit" "provider matrix: CLI runner tests" \
+  node --test "$repo_dir/tests/provider_matrix/cli-commands.test.mjs"
 # The CLI cases build this binary themselves, quietly; do it here where the
 # compiler's progress is visible, so theirs finds it built.
 step "$build_limit" "provider matrix: build the CLI" \
   "$cargo_shared" build --offline --locked -p mount-rs-cli
+# The runtime cases use the libtest executable, which cargo build does not
+# produce. Compile just that target here so a slow build is visible and
+# separately bounded, before the CLI runner starts its two-minute cases.
+step "$build_limit" "provider matrix: build the CLI library tests" \
+  "$cargo_shared" test --offline --locked -p mount-rs-cli --lib --no-run
 step "$build_limit" "provider matrix: CLI" \
   env PGLITE_DATABASE_URL="$url" MOUNT_RS_PROVIDER_MATRIX_RUN_ID="$provider_matrix_run_id" \
   node "$repo_dir/tests/provider_matrix/cli.mjs"

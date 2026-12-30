@@ -303,3 +303,115 @@ time was 1.16 ms at p50 and 2.14 ms at p99. See the
 [60 per-second counts](benchmarks/p9-tcp-20261229.json).
 The server used an in-memory filesystem. Disk I/O and remote provider
 latency require separate measurements.
+
+### Both transports on one Linux runner, 30 December 2026 UTC
+
+The [four-vCPU run at 65887acf](https://github.com/andymac4182/mount-rs/actions/runs/52646812787/job/162922288275)
+ran the tests in sequence. Each held 20,000 connections and reached
+every client during its own 60-second measurement. Each of the 120
+one-second counts exceeded 10,000 completions.
+
+| Workload | Verified | Mean/s | Minimum/s | p50 | p99 | Idle KiB/pair | Active KiB/pair | CPU µs/reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,979 | 12,799.65 | 12,779 | 1.14 ms | 2.12 ms | 9.87 | 10.03 | 33.09 |
+| HTTP/3 1 KiB echo | 719,982 | 11,999.70 | 11,984 | 1.04 ms | 3.02 ms | 98.44 | 110.58 | 78.90 |
+
+These are gross process costs for both ends on loopback. Divide the
+median process RSS by 20,000 for KiB per pair. The idle CPU counters
+did not advance at the Linux clock resolution during the 12-second
+sample. Active CPU averaged 0.42 and 0.95 cores respectively. RSS
+excludes kernel socket memory. The two protocols do different work.
+
+Of 720,000 scheduled peer offers, three went unsent at cutoff and 15
+answers arrived in drain. There were no peer request errors and no
+extra handshakes. The [counts and cost samples](benchmarks/host-capacity-20261230.json)
+exclude drain from both rates. The peer test measures authenticated
+transport. HTTP authorization and relay routing require their own run.
+
+### Incremental 9P costs on Apple silicon, 30 December 2026 UTC
+
+On an M1 Pro, the same two-worker TCP test compared `3be227f4` with
+`194fe9c5` in eight alternating pairs. Each revision ran first in four
+pairs. Each fresh process warmed its connections, idled for three
+seconds, then verified 10,000 GETATTR replies on one connection or
+500 on each of 128. For each pair, subtract the one-connection physical
+footprint from the 128-connection footprint and divide by 127.
+
+| Median | Before | After | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle footprint per additional pair | 22.17 KiB | 12.47 KiB | −44.3% |
+| Active footprint per additional pair | 25.58 KiB | 12.16 KiB | −52.7% |
+| CPU per GETATTR at 128 connections | 33.51 µs | 30.18 µs | −9.7% |
+
+All three costs fell in all eight pairs. The idle CPU difference was
+too small to resolve. The shared host was compiling other work, and
+the candidate was faster in five pairs and slower in three. Use the
+fixed-rate Linux test for sustained capacity.
+
+The [first four pairs](benchmarks/p9-macos-20261230-a.jsonl) and
+[second four pairs](benchmarks/p9-macos-20261230-b.jsonl) preserve
+the raw samples and executable hashes. Run the Agent Uplink
+`scripts/peer_cost_summary.py` reporter on each file separately.
+The second file includes the sampler's explicit metric and worker
+settings. Percentages summarize the individual before/after pairs.
+
+### Paired Linux connection costs, 30 December 2026 UTC
+
+The same checkout built release test binaries at `3be227f4` and
+`65887acf` with Rust 1.95.0 and each revision's locked dependencies.
+The host was a dedicated c8g.16xlarge running Ubuntu 24.04 arm64.
+The sampler and its child ran on CPUs 1 and 2 with
+`TOKIO_WORKER_THREADS=2`, one process at a time. No other load test or
+compilation ran during the pairs. The order alternated between revisions.
+
+Each revision used fresh one-link and 128-link processes, each with three
+idle seconds after warmup. The one-link control ran 50,000 operations.
+The original 10,000-operation control sometimes finished before the
+sampler had three readings. Both revisions used the longer control for
+all reported pairs. The 128-link processes ran 2,500 GETATTRs per link
+or 500 HTTP/3 echoes per link. The RSS delta subtracts the matched
+control and divides by 127. CPU per operation and throughput come from
+the 128-link process, which contains both endpoints. Idle CPU was below
+the resolution of the process counters.
+
+| Metric | Before, median | After, median | Median of paired changes |
+| --- | ---: | ---: | ---: |
+| 9P idle RSS per additional link | 18.14 KiB | 8.06 KiB | −55.1% |
+| 9P active RSS per additional link | 24.19 KiB | 8.06 KiB | −67.5% |
+| CPU per GETATTR | 14.76 µs | 11.83 µs | −19.9% |
+| GETATTR/s | 135,349 | 167,420 | +24.0% |
+| HTTP/3 idle RSS per additional link | 100.72 KiB | 100.79 KiB | −0.03% |
+| HTTP/3 active RSS per additional link | 128.94 KiB | 127.01 KiB | −1.6% |
+| CPU per 1 KiB echo | 34.39 µs | 33.96 µs | −0.5% |
+| Echoes/s | 58,040 | 58,703 | +0.3% |
+
+All [six 9P pairs](benchmarks/p9-linux-20261230.jsonl) improved on
+all four metrics. The [four HTTP/3 pairs](benchmarks/peer-linux-20261230.jsonl)
+split evenly on throughput and CPU. The results provide no clear evidence
+of a change to per-echo performance. Relative changes use each matched
+pair, so they can differ from a ratio of the displayed medians. This
+comparison covers both the source and dependency changes between the
+revisions. It measures costs at 128 links, separate from the 20,000-client
+sustained trials above.
+
+Use `./scripts/cargo-shared test --release --locked --no-run` with
+`-p mount-rs-9p --test protocol_integration` and
+`-p tunnel-transport --test peer_stalls` at each revision. Keep both
+executables for each protocol. The files include their SHA-256 digests.
+The original Linux runs called the Agent Uplink sampler's `measure`
+function with the counts above. Its paired command now accepts the
+same operation floor. Run from an Agent Uplink checkout with the
+executable paths set in the environment.
+
+```sh
+export TOKIO_WORKER_THREADS=2
+taskset -c 1,2 python3 -IB scripts/peer-connection-cost.py \
+  --repeats 6 --idle 3 --links 128 --rounds 2500 --minimum-operations 50000 \
+  "$P9_BEFORE" "$P9_AFTER" > p9.jsonl
+taskset -c 1,2 python3 -IB scripts/peer-connection-cost.py \
+  --repeats 4 --idle 3 --links 128 --rounds 500 --minimum-operations 50000 \
+  "$PEER_BEFORE" "$PEER_AFTER" > peer.jsonl
+for rows in p9.jsonl peer.jsonl; do
+  python3 -IB scripts/peer_cost_summary.py < "$rows"
+done
+```

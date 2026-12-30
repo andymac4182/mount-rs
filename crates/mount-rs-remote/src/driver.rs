@@ -992,8 +992,11 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let registry =
-            Arc::new(VolumeSessions::new(owner.clone(), 1, 4, Duration::from_secs(1)).unwrap());
+        // The advertised timeout also sets the refresh request deadline to
+        // one third of this window. Give the real HTTP peer time to return
+        // the denial below even when the test runner is busy.
+        let idle = Duration::from_secs(3);
+        let registry = Arc::new(VolumeSessions::new(owner.clone(), 1, 4, idle).unwrap());
         let secret = "k".repeat(32);
         let handler = SessionHttpHandler::new(
             "volume",
@@ -1011,11 +1014,22 @@ mod tests {
         let file = remote.open("/idle", "w+", 0o600).await.unwrap();
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let worker_remote = remote.clone();
+        let baseline = remote.diagnostics().successful_bodies;
+        let started = std::time::Instant::now();
         let worker = tokio::spawn(async move { worker_remote.run_keepalive(receiver).await });
-        for _ in 0..7 {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            assert_eq!(registry.expire_idle().await.unwrap(), 0);
-        }
+        // No foreground requests while the worker keeps the handle live.
+        // Require seven completed refreshes across two full owner idle
+        // windows. A sleep alone cannot prove that a request completed.
+        within(async {
+            while remote.diagnostics().successful_bodies < baseline + 7
+                || started.elapsed() < idle * 2
+            {
+                tokio::time::sleep(idle / 12).await;
+                assert!(!worker.is_finished(), "keepalive ended before stop");
+                assert_eq!(registry.expire_idle().await.unwrap(), 0);
+            }
+        })
+        .await;
         assert_eq!(file.stat().await.unwrap().size, 0);
         stop.send(true).unwrap();
         tokio::time::timeout(Duration::from_secs(1), worker)
@@ -1024,10 +1038,15 @@ mod tests {
             .unwrap()
             .unwrap();
         // Without the worker, the same idle session expires normally.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let headers = remote.diagnostics().response_headers;
+        let stopped = std::time::Instant::now();
+        while let Some(remaining) = idle.checked_sub(stopped.elapsed()) {
+            tokio::time::sleep(remaining).await;
+        }
         assert_eq!(registry.expire_idle().await.unwrap(), 1);
+        assert_eq!(remote.diagnostics().response_headers, headers);
         let (_stop, receiver) = tokio::sync::watch::channel(false);
-        let failure = tokio::time::timeout(Duration::from_secs(2), remote.run_keepalive(receiver))
+        let failure = tokio::time::timeout(idle, remote.run_keepalive(receiver))
             .await
             .unwrap()
             .unwrap_err();
