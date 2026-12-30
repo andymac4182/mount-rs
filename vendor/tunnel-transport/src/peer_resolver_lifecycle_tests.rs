@@ -97,6 +97,98 @@ fn endpoints_with_client_limits(
     })
 }
 
+#[tokio::test]
+async fn diagnostics_keep_drain_counters_until_an_authenticated_replacement() -> TestResult {
+    async fn connect(pair: &Endpoints) -> TestResult<(quinn::Connection, quinn::Connection)> {
+        let destination = &pair.destination;
+        let dialing = pair
+            .client
+            .endpoint
+            .connect(destination.address, &destination.server_name)?;
+        let accepting = pair
+            .server
+            .accept()
+            .await
+            .ok_or("no QUIC connection")?
+            .accept()?;
+        let (dialed, accepted) = tokio::join!(dialing, accepting);
+        Ok((dialed?, accepted?))
+    }
+
+    let pair = endpoints(&limits())?;
+    let mut slots = PeerServerSlots::new(2)?;
+    let stats = slots.diagnostics.clone();
+    let ids = || {
+        stats
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|row| row.connection_id)
+            .collect::<Vec<_>>()
+    };
+    let (caller, first) = timeout(BOUND, connect(&pair)).await??;
+    let closed = std::pin::pin!(first.closed());
+    let original = slots.try_acquire().expect("first lease");
+    let old = original.register(
+        "c246-client",
+        &first,
+        closed,
+        Arc::new(Semaphore::new(1)),
+        1,
+    );
+    let (_caller, second) = timeout(BOUND, connect(&pair)).await??;
+    let closed = std::pin::pin!(second.closed());
+    let other = slots.try_acquire().expect("second lease");
+    other.register(
+        "c246-client",
+        &second,
+        closed,
+        Arc::new(Semaphore::new(1)),
+        1,
+    );
+
+    // A registration before the close must not hide the final counters.
+    old.planned_goaway_sent.store(true, Ordering::Release);
+    caller.close(0u32.into(), b"done");
+    timeout(BOUND, first.closed()).await?;
+    assert_eq!(ids(), [1, 2]);
+    drop(other);
+    let handshake = slots.try_acquire().expect("returned permit");
+    assert!(stats.snapshot().connections[0].planned_goaway_sent);
+    drop(handshake);
+    assert_eq!(ids(), [1], "a failed handshake never supersedes a row");
+
+    // The new transport can already be closed as its waiter is installed.
+    let (_caller, third) = timeout(BOUND, connect(&pair)).await??;
+    third.close(0u32.into(), b"done");
+    let closed = std::pin::pin!(third.closed());
+    let replacement = slots.try_acquire().expect("replacement");
+    replacement.register(
+        "c246-client",
+        &third,
+        closed,
+        Arc::new(Semaphore::new(1)),
+        1,
+    );
+    assert_eq!(ids(), [3]);
+    drop(original);
+    let (_caller, fourth) = timeout(BOUND, connect(&pair)).await??;
+    let closed = std::pin::pin!(fourth.closed());
+    let reused = slots.try_acquire().expect("reused first cell");
+    reused.register(
+        "c246-client",
+        &fourth,
+        closed,
+        Arc::new(Semaphore::new(1)),
+        1,
+    );
+    assert_eq!(ids(), [4]);
+    drop(reused);
+    assert!(ids().is_empty(), "superseded rows stay hidden");
+    drop(replacement);
+    Ok(())
+}
+
 // Use raw Quinn on the configured endpoints to observe connection credit before
 // the peer adapters run. A fresh stream isolates MAX_DATA from MAX_STREAM_DATA.
 async fn check_initial_credit(server_receives: bool, stalled: usize) -> TestResult {
@@ -333,6 +425,8 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
             .ok_or("no sibling")?;
         let mut tasks = JoinSet::new();
         tasks.spawn(handle_incoming_stream(
+            #[cfg(feature = "peer-stream-timing")]
+            Instant::now(),
             first,
             identity.clone(),
             pins.clone(),
@@ -362,6 +456,8 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
                 planned.token.cancel();
             }
             let mut resolving = Box::pin(handle_incoming_stream(
+                #[cfg(feature = "peer-stream-timing")]
+                Instant::now(),
                 target,
                 identity,
                 pins,
