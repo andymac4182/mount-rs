@@ -56,7 +56,7 @@ pub struct DiskCacheStats {
     /// Metadata, open and read, including ring or SQLite round trips.
     pub read_file_nanoseconds: u64,
     pub read_checksum_nanoseconds: u64,
-    /// Hits supplied by verified in-memory copies of inline records.
+    /// Hits supplied by verified in-memory copies of hybrid records.
     pub hot_hits: u64,
     pub descriptor_hits: u64,
     pub compactions: u64,
@@ -906,6 +906,69 @@ fn fill(
     }))
 }
 
+// Several appends can cross the cleanup threshold in a single SQL batch.
+// Keep one request per drive. Clear it even if the runtime drops a queued
+// task before the exclusive lease or the blocking worker becomes available.
+struct Compaction(Arc<ReadIndex>);
+impl Drop for Compaction {
+    fn drop(&mut self) {
+        self.0
+            .segments
+            .as_ref()
+            .unwrap()
+            .pending
+            .store(false, Ordering::Release);
+    }
+}
+impl Compaction {
+    fn claim(index: Arc<ReadIndex>) -> Option<Self> {
+        let pending = &index.segments.as_ref()?.pending;
+        if pending.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self(index))
+    }
+
+    // A database request can share its worker with other SQL jobs. Release
+    // that admission and the shared fill lease before waiting here. Retain
+    // the caller's invalidation guard and fill slots across both waits.
+    async fn queued(
+        self,
+        disk: Arc<Shared>,
+        root: Arc<PathBuf>,
+        workers: Arc<tokio::sync::Semaphore>,
+        held: impl Send + 'static,
+    ) {
+        let lease = self
+            .0
+            .db
+            .as_ref()
+            .unwrap()
+            .fills
+            .clone()
+            .write_owned()
+            .await;
+        let Ok(worker) = workers.acquire_owned().await else {
+            return;
+        };
+        self.start(disk, root, (held, lease, worker));
+    }
+
+    fn start(self, disk: Arc<Shared>, root: Arc<PathBuf>, held: impl Send + 'static) {
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            let index = self.0.clone();
+            let mut writer = index.segments.as_ref().unwrap().writer.lock_recovered();
+            // Clear the pending flag before unlocking the writer. The next
+            // packed append can cross the threshold again immediately.
+            let _request = self;
+            if writer.needs_gc() && writer.compact(&root, &index, false).is_err() {
+                let _ = with_disk(&disk, Disk::disable);
+            }
+        });
+    }
+}
+
 type Flights = Arc<arc_swap::ArcSwap<im::OrdMap<String, Weak<Flight>>>>;
 
 // Only active requests and admitted fills own a flight. Keeping the shared
@@ -1326,25 +1389,51 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
         let fill_workers = self.fill_workers.clone();
         let work = async move {
             let lane = fill_workers.acquire_owned().await.map_err(error)?;
-            // Only segment writes and compaction need to exclude inline
-            // reservations. Never wait on their writer lock in the SQL thread.
+            // The SQL owner can append up to one default chunk per job.
+            // Larger records and compaction keep their exclusive writer.
             let segment_lease = if let Some(db) = &index.db {
-                if let Some(bytes) = bytes.as_ref().filter(|data| data.len() <= hybrid::INLINE) {
-                    let inline_lease = db.fills.clone().read_owned().await;
-                    let worker = workers.acquire_owned().await.map_err(error)?;
+                if let Some(bytes) = bytes
+                    .as_ref()
+                    .filter(|data| data.len() <= dispatch::MAX_BATCH_PAYLOAD)
+                {
+                    let lease = db.fills.clone().read_owned().await;
+                    let worker = db.admit(workers.clone()).await?;
                     let started = std::time::Instant::now();
-                    let held = (guard, permit, worker, lane, inline_lease);
-                    return db
-                        .fill(
-                            disk,
-                            key,
-                            bytes,
-                            Box::new(move |state| {
-                                let _held = held;
-                                finish(state, started);
-                            }),
-                        )
-                        .await;
+                    let finish = move |state: &mut Disk| finish(state, started);
+                    let held = (guard, permit, lane);
+                    if bytes.len() <= hybrid::INLINE {
+                        let data = hybrid::Payload::inline(&key, bytes);
+                        return db
+                            .fill(
+                                disk,
+                                key,
+                                data,
+                                Box::new(move |state| {
+                                    let _held = (held, lease, worker);
+                                    finish(state);
+                                }),
+                            )
+                            .await;
+                    }
+
+                    let after = {
+                        let (disk, root, index) = (disk.clone(), root.clone(), index.clone());
+                        let runtime = tokio::runtime::Handle::current();
+                        Box::new(move |collect| {
+                            drop((lease, worker));
+                            if collect && let Some(gc) = Compaction::claim(index) {
+                                runtime.spawn(gc.queued(disk, root, workers, held));
+                            }
+                        })
+                    };
+                    let data = hybrid::Payload::Segment {
+                        bytes: bytes.clone(),
+                        header: encode_header(&key, bytes),
+                        index: index.clone(),
+                        root,
+                        after,
+                    };
+                    return db.fill(disk, key, data, Box::new(finish)).await;
                 }
                 Some(db.fills.clone().write_owned().await)
             } else {
@@ -1365,18 +1454,9 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 )?;
                 if let Some(segments) = &index.segments
                     && segments.writer.lock_recovered().needs_gc()
-                    && !segments.pending.swap(true, Ordering::AcqRel)
+                    && let Some(gc) = Compaction::claim(index.clone())
                 {
-                    // Transfer the original admission and invalidation leases.
-                    tokio::task::spawn_blocking(move || {
-                        let _held = held;
-                        let segments = index.segments.as_ref().unwrap();
-                        let mut writer = segments.writer.lock_recovered();
-                        if writer.compact(&root, &index, false).is_err() {
-                            let _ = with_disk(&disk, Disk::disable);
-                        }
-                        segments.pending.store(false, Ordering::Release);
-                    });
+                    gc.start(disk, root, held);
                 }
                 Ok(())
             })
@@ -1710,6 +1790,163 @@ mod tests {
         assert!(cache.get(&new).await.is_err());
         assert_eq!(cache.stats().await.unwrap().resident_entries, 1);
         assert_eq!(cache.fills.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_segment_batch_drains_before_delete_and_reopens() {
+        use std::task::{Context, Waker};
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "queued-segments",
+                1 << 20,
+                16,
+                DiskCacheBudget::default().with_hybrid(true),
+            )
+        };
+        let cache = open().await.unwrap();
+        let first = vec![1; hybrid::INLINE + 1];
+        let second = vec![2; dispatch::MAX_BATCH_PAYLOAD];
+        let removed = backing.put(&first).await.unwrap();
+        let retained = backing.put(&second).await.unwrap();
+        let small = backing.put(b"inline").await.unwrap();
+        let db = cache.index.db.as_ref().unwrap();
+        let resume = db.pause().await;
+        // All three submissions reach the SQL queue before any can commit.
+        // Cancelling the clients must leave all fill slots and guards owned.
+        for bytes in [&first[..], &second, b"inline"] {
+            let mut write = cache.put(bytes);
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(cache.fill_workers.available_permits(), 0);
+        assert_eq!(cache.fills.available_permits(), 1);
+        assert_eq!(cache.workers.available_permits(), 3);
+        assert!(cache.io.try_write().is_none());
+        assert!(db.fills.try_write().is_none());
+        resume.send(()).unwrap();
+        cache.delete(&removed).await.unwrap();
+        assert_eq!(cache.fills.available_permits(), 4);
+        assert_eq!(cache.stats().await.unwrap().resident_entries, 2);
+        drop(cache);
+
+        let cache = open().await.unwrap();
+        assert_eq!(cache.get(&retained).await.unwrap(), second);
+        assert_eq!(cache.get(&small).await.unwrap(), b"inline");
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        assert!(cache.get(&removed).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_segment_append_stops_queued_writes_and_releases_reservations() {
+        use std::task::{Context, Waker};
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let open = || {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "failed-append",
+                1 << 20,
+                16,
+                DiskCacheBudget::default().with_hybrid(true),
+            )
+        };
+        let cache = open().await.unwrap();
+        let resume = cache.index.db.as_ref().unwrap().pause().await;
+        // Force the first create_new to fail without changing permissions or
+        // depending on the identity of the test process.
+        let collision = cache.root.join(".segment-0000000000000001");
+        fs::write(&collision, b"occupied").unwrap();
+        let a = vec![1; hybrid::INLINE + 1];
+        let b = vec![2; hybrid::INLINE + 1];
+        let (mut first, mut second) = (cache.put(&a), cache.put(&b));
+        for write in [&mut first, &mut second] {
+            assert!(
+                write
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        resume.send(()).unwrap();
+        let (id_a, id_b) = (first.await.unwrap(), second.await.unwrap());
+        let stats = cache.stats().await.unwrap();
+        assert!(stats.disabled);
+        assert_eq!(
+            (
+                stats.io_failures,
+                stats.admission_rejections,
+                stats.resident_entries
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            with_disk(&cache.disk, |state| (
+                state.reserved_bytes,
+                state.reserved_entries
+            ))
+            .unwrap(),
+            (0, 0)
+        );
+        assert!(!cache.root.join(".segment-0000000000000002").exists());
+        fs::remove_file(collision).unwrap();
+        drop(cache);
+
+        let cache = open().await.unwrap();
+        assert_eq!(cache.stats().await.unwrap().resident_entries, 0);
+        assert_eq!(cache.get(&id_a).await.unwrap(), a);
+        assert_eq!(cache.get(&id_b).await.unwrap(), b);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn queued_compaction_releases_its_claim_and_runs_with_one_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let size = hybrid::INLINE + 1;
+        let cache = DiskCachedBlockStore::open_with_budget(
+            backing,
+            root.path(),
+            "single-worker",
+            (size + HEADER) as u64,
+            1,
+            DiskCacheBudget::new(1, 1).unwrap().with_hybrid(true),
+        )
+        .await
+        .unwrap();
+
+        // A shutdown can discard the whole task before it is first polled.
+        let queued = Compaction::claim(cache.index.clone()).unwrap().queued(
+            cache.disk.clone(),
+            cache.root.clone(),
+            cache.workers.clone(),
+            (),
+        );
+        assert!(Compaction::claim(cache.index.clone()).is_none());
+        drop(queued);
+
+        // The second record crosses the cleanup threshold. Reclaiming the
+        // one worker while still holding its old admission would deadlock.
+        cache.put(&vec![1; size]).await.unwrap();
+        let new = cache.put(&vec![2; size]).await.unwrap();
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            cache.io.clone().write_owned(),
+        )
+        .await
+        .expect("queued compaction did not drain");
+        drop(drained);
+        assert_eq!(cache.stats().await.unwrap().compactions, 1);
+        assert_eq!(cache.get(&new).await.unwrap(), vec![2; size]);
+        assert!(Compaction::claim(cache.index.clone()).is_some());
     }
 
     #[test]

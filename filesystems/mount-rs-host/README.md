@@ -81,8 +81,12 @@ entries, removes interrupted temporary files and rebuilds the eviction
 order. Default admission allows four workers and four fill copies per cache.
 Hits use an index snapshot and publish recency to that entry alone. Under
 pressure an admitted worker can take up to seven additional small file
-reads. The SQLite worker groups up to 32 inline reads per admission. A
-queued read or write keeps its invalidation guard after caller cancellation.
+reads. Up to 32 queued inline reads and fills through 64 KiB can share
+one SQLite worker permit. Each fill still occupies a fill slot. The
+worker appends payloads above the 16 KiB inline cutoff to segments
+and commits their locators with queued inline writes and evictions.
+Larger appends and compaction take exclusive access to the writer.
+A queued read or write keeps its invalidation guard after caller cancellation.
 
 Allow extra disk space for temporary files, unlinked files with outstanding
 readers, locators, SQLite free pages, WAL and compaction. Once segment bytes

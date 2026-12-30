@@ -1,6 +1,6 @@
 //! One SQLite owner per scope. Only metadata and small records enter the WAL.
-//! Inline fills use the same queue as reads. No separate blocking worker
-//! waits for a transaction to commit.
+//! Inline records and medium appends use the same queue as reads. One
+//! transaction publishes the queued rows, locators and evictions together.
 use super::*;
 use mount_rs_core::park_cell::ParkCell;
 use rusqlite::{Connection, OpenFlags, params};
@@ -31,7 +31,7 @@ type Record = ([u8; HEADER], Vec<u8>);
 type ReadReply = (OwnedDrainShared, io::Result<Record>);
 type Complete = Box<dyn FnOnce(io::Result<i64>) + Send>;
 enum Job {
-    Fill(InlineFill),
+    Fill(QueuedFill),
     Get {
         row: i64,
         reply: oneshot::Sender<ReadReply>,
@@ -47,14 +47,32 @@ enum Change {
     Put(String, Vec<u8>, Vec<String>),
     Remove(Vec<String>),
 }
-struct InlineFill {
+pub(super) enum Payload {
+    Inline(Vec<u8>),
+    Segment {
+        bytes: Arc<Vec<u8>>,
+        header: [u8; HEADER],
+        index: Arc<ReadIndex>,
+        root: Arc<PathBuf>,
+        after: Box<dyn FnOnce(bool) + Send>,
+    },
+}
+impl Payload {
+    pub fn inline(key: &str, bytes: &[u8]) -> Self {
+        let mut data = Vec::with_capacity(HEADER + bytes.len());
+        data.extend_from_slice(&encode_header(key, bytes));
+        data.extend_from_slice(bytes);
+        Self::Inline(data)
+    }
+}
+struct QueuedFill {
     disk: Arc<Shared>,
     key: String,
-    data: Vec<u8>,
+    data: Payload,
     finish: Commit,
     reply: oneshot::Sender<Result<()>>,
 }
-impl InlineFill {
+impl QueuedFill {
     // Drain evictions even on admission failure. Shared::finish must never
     // synchronously submit removal work to its own SQL thread.
     fn prepare(self) -> Result<(Change, Complete)> {
@@ -65,26 +83,74 @@ impl InlineFill {
             finish,
             reply,
         } = self;
-        let size = data.len() as u64;
+        let size = match &data {
+            Payload::Inline(record) => record.len(),
+            Payload::Segment { bytes, .. } => HEADER + bytes.len(),
+        } as u64;
         let (reserved, victims) = with_disk(&disk, |state| {
             let reserved = state.reserve(&key, size);
             (reserved, std::mem::take(&mut state.evicted))
         })?;
-        let op = if reserved {
-            Change::Put(key.clone(), data, victims)
-        } else {
-            Change::Remove(victims)
+
+        // The writer never holds the index while doing file I/O. Only the
+        // committed SQLite row makes the new record discoverable on reopen.
+        let mut segment = None;
+        let mut on_commit = None;
+        let mut collect = false;
+        let record = match data {
+            Payload::Inline(data) => reserved.then_some(data),
+            Payload::Segment {
+                bytes,
+                header,
+                index,
+                root,
+                after,
+            } => {
+                on_commit = Some(after);
+                if reserved {
+                    let writer = index.segments.as_ref().unwrap();
+                    match writer.stage(&root, &header, &bytes) {
+                        Ok((loc, gc)) => {
+                            let pointer = loc.encode().to_vec();
+                            segment = Some(loc);
+                            collect = gc;
+                            Some(pointer)
+                        }
+                        Err(_) => {
+                            // A short append can leave the file cursor ahead of
+                            // its recorded offset. Stop the rest of this batch
+                            // before it can write another locator.
+                            with_disk(&disk, Disk::disable)?;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let op = match record {
+            Some(data) => Change::Put(key.clone(), data, victims),
+            None => Change::Remove(victims),
         };
         let complete = Box::new(move |written: io::Result<i64>| {
             let result = with_disk(&disk, |state| {
                 if reserved {
-                    state.commit_location(key, size, written.map(Source::inline));
+                    let source = written.map(|row| match segment {
+                        Some(loc) => Source::from_file(Some(loc)),
+                        None => Source::inline(row),
+                    });
+                    state.commit_location(key, size, source);
                 } else if written.is_err() {
                     state.disable();
                 }
+                collect &= !state.stats.disabled;
                 finish(state);
             });
             drop(disk);
+            if let Some(after) = on_commit {
+                after(collect && result.is_ok());
+            }
             let _ = reply.send(result);
         });
         Ok((op, complete))
@@ -221,15 +287,12 @@ impl Database {
         &self,
         disk: Arc<Shared>,
         key: String,
-        bytes: &[u8],
+        data: Payload,
         finish: Commit,
     ) -> Result<()> {
-        let mut data = Vec::with_capacity(HEADER + bytes.len());
-        data.extend_from_slice(&encode_header(&key, bytes));
-        data.extend_from_slice(bytes);
         let (reply, recv) = oneshot::channel();
         self.sender
-            .send(Job::Fill(InlineFill {
+            .send(Job::Fill(QueuedFill {
                 disk,
                 key,
                 data,
@@ -247,7 +310,7 @@ impl Database {
     pub fn invalidate(&self, keys: Vec<String>, clear: bool) -> io::Result<()> {
         self.change(Change::Invalidate { keys, clear })
     }
-    // The database is serial. Up to 32 reads can share one admission
+    // The database is serial. Up to 32 requests can share one admission
     // while that permit is still in the queue. Never retain an idle permit
     // or extend a batch indefinitely when another drive is waiting.
     pub async fn admit(

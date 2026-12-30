@@ -214,10 +214,12 @@ The distributed blob cache has separate limits.
   Foreground reads and invalidations can use all workers. One worker serializes disk work.
 - A worker can take up to seven more queued file reads of at most 64 KiB
   each when all permits are busy. Larger reads get their own admission.
-  The SQLite worker can share a permit across up to 32 inline reads. Neither
-  path waits for a batch to fill. Small SQLite writes go straight to that
-  worker, with the usual limits on fills and copies. Segment compaction
-  excludes writes to the same database while it moves live records.
+  The SQLite worker can share one permit across up to 32 queued inline
+  reads and fills through 64 KiB. Each fill still requires its own fill
+  and copy slots. Neither path waits for a batch to fill. Payloads above
+  16 KiB go to a segment. The worker commits their locators together
+  with any inline records and evictions in the batch. Larger appends
+  and compaction exclude other fills on the same drive.
 - A background read fill returns the backing result without waiting for the
   cache file. If all fill slots are busy the cache skips the copy. Each admitted
   payload is at most 16 MiB. Set `background_read_fills` to false to wait for
@@ -239,7 +241,8 @@ The distributed blob cache has separate limits.
   on restricted hosts. One thread per shared budget runs the ring for
   file payloads above 64 KiB. Shorter file reads stay on the admitted
   worker. SQLite handles inline records. Opens, checksums for file reads,
-  segment appends and directory sync still use blocking workers.
+  segment appends above 64 KiB and directory sync use blocking workers.
+  Outside hybrid mode, all segment appends use blocking workers.
   See the [component measurements](disk-cache-performance.md) before enabling it.
 
 ### `http.drives[]` keys

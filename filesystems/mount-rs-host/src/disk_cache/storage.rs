@@ -84,7 +84,7 @@ pub(super) struct Location {
     pub len: u64,
 }
 impl Location {
-    fn encode(&self) -> [u8; 32] {
+    pub(super) fn encode(&self) -> [u8; 32] {
         let mut pointer = [0; 32];
         pointer[..8].copy_from_slice(POINTER);
         for (chunk, n) in
@@ -159,6 +159,23 @@ pub(super) struct Writer {
 pub(super) struct Segments {
     pub writer: ParkCell<Writer>,
     pub pending: AtomicBool,
+}
+impl Segments {
+    // Only the SQLite owner appends under a shared fill lease. Large writes
+    // and compaction take an exclusive lease and can wait for SQLite.
+    // Fail closed if that exclusion is ever violated.
+    pub(super) fn stage(
+        &self,
+        root: &Path,
+        header: &[u8; HEADER],
+        bytes: &[u8],
+    ) -> io::Result<(Arc<Location>, bool)> {
+        let Some(Ok(mut writer)) = self.writer.try_lock() else {
+            return Err(io::Error::other("segment writer unavailable"));
+        };
+        let loc = writer.write_data(root, header, bytes)?;
+        Ok((loc, writer.needs_gc()))
+    }
 }
 impl Writer {
     pub fn recover(root: &Path, limit: u64, budget: u64) -> io::Result<Self> {
