@@ -24,5 +24,21 @@ def adapt(source):
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[3]
-    example = root / "filesystems/mount-rs-host/examples/disk_cache_workloads.rs"
-    sys.stdout.write(adapt(example.read_text()))
+    examples = root / "filesystems/mount-rs-host/examples"
+    if sys.argv[1:] == ["--reopen"]:
+        source = (examples / "disk_cache_reopen.rs").read_text()
+        source = source[:source.index('            "hybrid" =>')] + source[
+            source.index('            _ => panic!'):
+        ]
+    elif not sys.argv[1:]:
+        source = adapt((examples / "disk_cache_workloads.rs").read_text())
+        backing = (examples / "cache_support/backing.rs").read_text()
+        source = source.replace(
+            '#[path = "cache_support/backing.rs"]\nmod backing;',
+            "mod backing {\n" + backing + "}",
+        )
+    else:
+        sys.exit("usage: baseline.py [--reopen]")
+    # Keep the reference example self-contained for a pristine old checkout.
+    helper = (examples / "cache_support/mod.rs").read_text()
+    sys.stdout.write(source.replace("mod cache_support;", "mod cache_support {\n" + helper + "}"))

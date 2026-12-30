@@ -20,6 +20,9 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Reads {
     pending: ParkCell<Pending>,
+    // Only one small reader waits on the worker semaphore. The rest can
+    // join its burst once it has acquired a permit and advertised slots.
+    admission: mount_rs_core::turn_gate::TurnGate,
 }
 struct Batch {
     reads: Arc<Reads>,
@@ -64,7 +67,11 @@ impl Reads {
         &self,
         job: impl FnOnce(Instant) + Send + 'static,
     ) -> std::result::Result<(), impl FnOnce(Instant) + Send + 'static> {
-        let mut pending = self.pending.lock_recovered();
+        // A busy follower queue sends this reader back to the async
+        // worker FIFO. The runtime thread stays free to run other tasks.
+        let Some(Ok(mut pending)) = self.pending.try_lock() else {
+            return Err(job);
+        };
         if pending.jobs.len() >= pending.slots {
             return Err(job);
         }
@@ -100,7 +107,13 @@ impl Reads {
             Ok(permit) => self.start(permit, job),
             Err(_) => {
                 if let Err(job) = self.enqueue(job) {
-                    self.start(workers.acquire_owned().await.map_err(error)?, job);
+                    // A slot may have appeared while we were queued. A
+                    // separate permit wait for every reader would leave
+                    // earlier callers behind several full bursts.
+                    let _turn = self.admission.lock().await;
+                    if let Err(job) = self.enqueue(job) {
+                        self.start(workers.acquire_owned().await.map_err(error)?, job);
+                    }
                 }
             }
         }
@@ -112,11 +125,18 @@ impl Reads {
         first: impl FnOnce(Instant) + Send + 'static,
     ) {
         let admitted = Instant::now();
+        // A contended queue is optional. This worker can still service
+        // the request it admitted without taking on a batch.
+        let remaining = if let Some(Ok(mut pending)) = self.pending.try_lock() {
+            pending.slots += FOLLOWERS;
+            FOLLOWERS
+        } else {
+            0
+        };
         let mut batch = Batch {
             reads: self.clone(),
-            remaining: FOLLOWERS,
+            remaining,
         };
-        self.pending.lock_recovered().slots += FOLLOWERS;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             first(admitted);
@@ -178,6 +198,134 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), FOLLOWERS as u64);
         assert_eq!(reads.pending.lock_recovered().slots, 0);
         drop(permit);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn continuous_reads_drain_all_bursts_within_the_worker_budget() {
+        const CLIENTS: usize = 64;
+        const WORKERS: usize = 4;
+        let reads = Arc::new(Reads::default());
+        let workers = Arc::new(Semaphore::new(WORKERS));
+        let start = Arc::new(tokio::sync::Barrier::new(CLIENTS));
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut clients = tokio::task::JoinSet::new();
+        for client in 0..CLIENTS {
+            let (reads, workers, start, active) = (
+                reads.clone(),
+                workers.clone(),
+                start.clone(),
+                active.clone(),
+            );
+            clients.spawn(async move {
+                start.wait().await;
+                for n in 0..32 {
+                    let running = active.clone();
+                    let queued = Instant::now();
+                    let result = reads
+                        .run(workers.clone(), n % 8 != 7, move |admitted| {
+                            assert!((queued..=Instant::now()).contains(&admitted));
+                            assert!(running.fetch_add(1, Ordering::SeqCst) < WORKERS);
+                            std::thread::yield_now();
+                            running.fetch_sub(1, Ordering::SeqCst);
+                            Ok((client, n))
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(result, (client, n));
+                }
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while let Some(result) = clients.join_next().await {
+                result.unwrap();
+            }
+            // A reply can arrive before its worker retires the last slot.
+            let _all = workers.acquire_many(WORKERS as u32).await.unwrap();
+            let pending = reads.pending.lock_recovered();
+            assert_eq!(pending.slots, 0);
+            assert!(pending.jobs.is_empty());
+            assert_eq!(active.load(Ordering::SeqCst), 0);
+        })
+        .await
+        .expect("a read or a worker permit was stranded");
+    }
+
+    #[tokio::test]
+    async fn queued_readers_recheck_the_batch_after_a_cancelled_waiter() {
+        fn pending(read: std::pin::Pin<&mut impl Future>) {
+            assert!(
+                read.poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+
+        let reads = Arc::new(Reads::default());
+        let workers = Arc::new(Semaphore::new(1));
+        let only = workers.clone().acquire_owned().await.unwrap();
+        let (entered, started) = oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut cancelled = Box::pin(reads.run(workers.clone(), true, |_| -> Result<()> {
+            panic!("cancelled read ran");
+        }));
+        let mut leader = Box::pin(reads.run(workers.clone(), true, move |_| {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(1)
+        }));
+        let mut follower = Box::pin(reads.run(workers.clone(), true, |_| Ok(2)));
+
+        // All three readers arrive before a worker can offer any slots.
+        pending(cancelled.as_mut());
+        pending(leader.as_mut());
+        pending(follower.as_mut());
+        drop(cancelled);
+        pending(leader.as_mut());
+        drop(only);
+        pending(leader.as_mut());
+        started.await.unwrap();
+        // The waiting follower should now use a slot on the live worker.
+        // With independent permit waits this queue was still empty.
+        pending(follower.as_mut());
+        let queued = reads.pending.lock_recovered().jobs.len();
+        resume.send(()).unwrap();
+        assert_eq!(leader.await.unwrap(), 1);
+        assert_eq!(follower.await.unwrap(), 2);
+        assert_eq!(queued, 1);
+        let _idle = workers.acquire().await.unwrap();
+        assert_eq!(reads.pending.lock_recovered().slots, 0);
+    }
+
+    #[tokio::test]
+    async fn a_busy_queue_cannot_park_an_async_reader() {
+        let reads = Arc::new(Reads::default());
+        let workers = Arc::new(Semaphore::new(1));
+        let only = workers.clone().acquire_owned().await.unwrap();
+        let (entered, locked) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = {
+            let reads = reads.clone();
+            std::thread::spawn(move || {
+                let _pending = reads.pending.lock_recovered();
+                entered.send(()).unwrap();
+                // Release even if a regression blocks the runtime thread.
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+            })
+        };
+        locked.await.unwrap();
+        let mut read = std::pin::pin!(reads.run(workers.clone(), true, |_| Ok(42)));
+        // With no free worker, try to join the busy queue.
+        assert!(
+            read.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        // Starting a new worker must also succeed while the queue is busy.
+        drop(only);
+        assert_eq!(read.await.unwrap(), 42);
+        release.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+        let _idle = workers.acquire().await.unwrap();
+        assert_eq!(reads.pending.lock_recovered().slots, 0);
     }
 
     #[test]

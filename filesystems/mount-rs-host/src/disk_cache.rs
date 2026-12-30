@@ -494,6 +494,18 @@ fn elapsed_ns(start: std::time::Instant) -> u64 {
 }
 
 impl Reader {
+    fn record_hit(&self, index: &ReadIndex, entry: &Arc<Entry>, bytes: &[u8]) {
+        let sequence = index.tick();
+        let previous = entry.touched.fetch_max(sequence, Ordering::Relaxed);
+        if let Some(hot) = &self.hot
+            && index.db.is_some()
+        {
+            // Approximate reuse with the drive's existing eviction clock.
+            // Concurrent completions can publish a newer tick first.
+            hot.admit(entry, bytes, sequence.saturating_sub(previous));
+        }
+    }
+
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     fn ring_for(&self, size: usize) -> Option<&ring::Ring> {
         // Stay on the admitted worker for a batch of short reads. A ring
@@ -1233,10 +1245,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 .fetch_add(elapsed_ns(started), Ordering::Relaxed);
             match result {
                 Ok(bytes) if !index.disabled.load(Ordering::Acquire) => {
-                    if let Some(hot) = &self.reader.hot {
-                        hot.admit(entry, &bytes);
-                    }
-                    entry.touched.fetch_max(index.tick(), Ordering::Relaxed);
+                    self.reader.record_hit(index, entry, &bytes);
                     index.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok((guard, Some(bytes)));
                 }
@@ -1299,12 +1308,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                     })();
                     match result {
                         Ok(bytes) if !index.disabled.load(Ordering::Acquire) => {
-                            if index.db.is_some()
-                                && let Some(hot) = &reader.hot
-                            {
-                                hot.admit(&entry, &bytes);
-                            }
-                            entry.touched.fetch_max(index.tick(), Ordering::Relaxed);
+                            reader.record_hit(&index, &entry, &bytes);
                             hit = Some(bytes);
                         }
                         Err(error) => {

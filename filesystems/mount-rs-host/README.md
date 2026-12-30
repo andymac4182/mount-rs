@@ -53,9 +53,11 @@ The optional RAM tier holds verified hybrid records with payloads up to
 64 KiB, including the default chunk size. The first read checks the SQLite
 row or segment before promotion. Larger reads always go to disk. Scopes
 share the byte limit, which charges payload plus the 80-byte header.
-A second-chance queue skips promotion when busy. Omit `with_hot_bytes`
-to verify every hit from disk or when another RAM cache sits above the
-wrapper. SQLite separately targets 12 MiB of pager memory per hybrid drive.
+A second-chance queue reserves space before copying the payload and
+skips promotion when busy. A scan that reuses keys infrequently gives
+recently read blocks priority. Omit `with_hot_bytes` to verify every
+hit from disk or when another RAM cache sits above the wrapper. SQLite
+separately targets 12 MiB of pager memory per hybrid drive.
 
 ### Persistence and limits
 
@@ -81,7 +83,9 @@ entries, removes interrupted temporary files and rebuilds the eviction
 order. Default admission allows four workers and four fill copies per cache.
 Hits use an index snapshot and publish recency to that entry alone. Under
 pressure an admitted worker can take up to seven additional small file
-reads. Up to 32 queued inline reads and fills through 64 KiB can share
+reads. When all slots are busy, one small reader waits for a permit.
+The next reader checks for a free slot as soon as that worker starts.
+Up to 32 queued inline reads and fills through 64 KiB can share
 one SQLite worker permit. Each fill still occupies a fill slot. The
 worker appends payloads above the 16 KiB inline cutoff to segments
 and commits their locators with queued inline writes and evictions.

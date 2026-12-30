@@ -1,7 +1,7 @@
 # Host disk cache performance
 
-For the latest comparison with the published file cache, see the
-[read, write and compaction measurements](benchmarks/cache-layout/performance.md).
+See the [latest macOS and Linux results](benchmarks/cache-layout/results.md) and the
+[comparison of grouped and individual writes](benchmarks/cache-layout/write-batching.md).
 
 Keep portable reads as the default. They use a vectored read into the header
 and final payload, then verify both hashes. The optional Linux path sends an
@@ -9,8 +9,17 @@ opened file to one Tokio Uring runtime per shared budget for payloads above
 64 KiB. Smaller reads stay on the admitted worker. The ring uses READV with
 owned buffers. A blocking worker retains the permit and invalidation guard,
 waits for completion and verifies the result. The extra handoff is expensive
-for small hits. This experiment measures that design, not a ceiling for Linux
-asynchronous I/O. The individual file layout still uses a temporary file and atomic rename for each fill.
+for small hits. The individual file layout still uses a temporary file
+and atomic rename for each fill.
+
+[Michael LaPlante's example](https://michaellaplante.com/blog/2026-06-09-unlocking-peak-performance-with-rust-and-io-uring/)
+illustrates one read followed by a wait for completion using the
+[low-level Rust interface](https://github.com/tokio-rs/io-uring).
+The cache uses [Tokio Uring](https://github.com/tokio-rs/tokio-uring),
+which uses that interface internally. Its driver can run multiple requests
+on one ring. The measurements here include our channel round trip,
+worker admission and verification. Other ways of submitting and
+completing Linux I/O can have different costs.
 
 ## Small reads on the Linux backend
 

@@ -2,7 +2,7 @@
 //! Inline records and medium appends use the same queue as reads. One
 //! transaction publishes the queued rows, locators and evictions together.
 use super::*;
-use mount_rs_core::park_cell::ParkCell;
+use mount_rs_core::turn_cell::TurnCell;
 use rusqlite::{Connection, OpenFlags, params};
 use std::{io, sync::mpsc};
 use tokio::sync::oneshot;
@@ -159,7 +159,7 @@ impl QueuedFill {
 pub(super) struct Database {
     pub fills: Arc<DrainGate>,
     sender: mpsc::Sender<Job>,
-    batch: ParkCell<(Weak<tokio::sync::OwnedSemaphorePermit>, usize)>,
+    batch: TurnCell<(Weak<tokio::sync::OwnedSemaphorePermit>, usize)>,
 }
 
 fn sql(e: rusqlite::Error) -> io::Error {
@@ -317,17 +317,19 @@ impl Database {
         &self,
         workers: Arc<tokio::sync::Semaphore>,
     ) -> Result<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        // Sharing is opportunistic. On contention use normal async
+        // worker admission without blocking an executor thread.
+        if let Some(Ok(mut batch)) = self.batch.try_lock()
+            && batch.1 < 32
+            && let Some(active) = batch.0.upgrade()
         {
-            let mut batch = self.batch.lock_recovered();
-            if batch.1 < 32
-                && let Some(active) = batch.0.upgrade()
-            {
-                batch.1 += 1;
-                return Ok(active);
-            }
+            batch.1 += 1;
+            return Ok(active);
         }
         let permit = Arc::new(workers.acquire_owned().await.map_err(error)?);
-        *self.batch.lock_recovered() = (Arc::downgrade(&permit), 1);
+        if let Some(Ok(mut batch)) = self.batch.try_lock() {
+            *batch = (Arc::downgrade(&permit), 1);
+        }
         Ok(permit)
     }
     pub async fn get(
@@ -546,5 +548,80 @@ fn run(db: Connection, recv: mpsc::Receiver<Job>) {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Poll, Waker};
+
+    fn database() -> Database {
+        let (sender, _recv) = mpsc::channel();
+        Database {
+            fills: Arc::default(),
+            sender,
+            batch: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sharing_is_bounded_and_idle_groups_release_the_worker() {
+        let db = database();
+        let workers = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut group = Vec::new();
+        for _ in 0..32 {
+            let mut request = std::pin::pin!(db.admit(workers.clone()));
+            let Poll::Ready(Ok(permit)) = request.as_mut().poll(&mut cx) else {
+                panic!("a request in the first group blocked")
+            };
+            group.push(permit);
+        }
+        assert!(group.iter().all(|permit| Arc::ptr_eq(permit, &group[0])));
+        let mut next = std::pin::pin!(db.admit(workers.clone()));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        group.truncate(1);
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        drop(group);
+        let Poll::Ready(Ok(only)) = next.as_mut().poll(&mut cx) else {
+            panic!("the next group never acquired the released worker")
+        };
+        assert_eq!(workers.available_permits(), 0);
+        drop(only);
+        assert_eq!(workers.available_permits(), 1);
+    }
+
+    #[test]
+    fn contention_skips_both_sharing_and_publishing_a_permit() {
+        let db = database();
+        let workers = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(only)) = std::pin::pin!(db.admit(workers.clone())).poll(&mut cx) else {
+            panic!("the initial worker was unavailable")
+        };
+        std::thread::scope(|scope| {
+            let (entered, locked) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let db = &db;
+            let holder = scope.spawn(move || {
+                let _held = db.batch.lock_recovered();
+                entered.send(()).unwrap();
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+            });
+            locked.recv().unwrap();
+            let mut next = std::pin::pin!(db.admit(workers.clone()));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            drop(only);
+            let Poll::Ready(Ok(permit)) = next.as_mut().poll(&mut cx) else {
+                panic!("a busy batch blocked an available worker")
+            };
+            release.send(()).unwrap();
+            holder.join().unwrap().unwrap();
+            // The fresh worker was never advertised for sharing.
+            assert!(db.batch.lock_recovered().0.upgrade().is_none());
+            drop(permit);
+            assert_eq!(workers.available_permits(), 1);
+        });
     }
 }

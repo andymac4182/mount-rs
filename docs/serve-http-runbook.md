@@ -175,11 +175,12 @@ The distributed blob cache has separate limits.
   verified payloads up to 64 KiB after their first disk read, including
   both SQLite records and segment records. Larger blocks bypass the tier.
   Each entry costs its payload plus 80 header bytes, excluding index
-  overhead. When full, the tier
-  normally waits for a second read before admitting another key. Recently
-  used keys get a second chance during eviction. Under contention, cache
-  promotion can be skipped. Leave it out when a separate RAM cache already
-  covers the working set. `hot_hits` is a subset of `hits`.
+  overhead. When full, the tier normally waits for a second read before
+  admitting another key. A long interval between reads makes the cache
+  less likely to displace recently used blocks during a scan. Promotions
+  reserve space before copying bytes and may skip a busy queue. Omit this
+  tier when another RAM cache already covers the working set. `hot_hits` is
+  a subset of `hits`.
 - Hybrid mode batches queued writes. WAL NORMAL synchronization allows
   recent cache fills to be lost on power failure. Explicit delete and clear
   checkpoint the WAL before reporting success. Budget extra disk space for
@@ -213,7 +214,10 @@ The distributed blob cache has separate limits.
 - With two or more workers, fills can occupy at most `workers - 1` places.
   Foreground reads and invalidations can use all workers. One worker serializes disk work.
 - A worker can take up to seven more queued file reads of at most 64 KiB
-  each when all permits are busy. Larger reads get their own admission.
+  each when all permits are busy. When no slot is free, one small reader
+  waits for a permit. The others wait asynchronously and recheck the queue
+  in turn. A worker that cannot advertise spare slots still runs its own
+  read. Larger reads get their own admission.
   The SQLite worker can share one permit across up to 32 queued inline
   reads and fills through 64 KiB. Each fill still requires its own fill
   and copy slots. Neither path waits for a batch to fill. Payloads above

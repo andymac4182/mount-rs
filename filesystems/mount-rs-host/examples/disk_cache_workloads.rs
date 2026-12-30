@@ -8,73 +8,19 @@
 //! Select `fill` explicitly to request distinct misses including insertion
 //! and eviction, or `duplicate` for mixed reads and repeated successful
 //! puts of one resident ID. The default `miss` shares each key across clients.
-use async_trait::async_trait;
-use mount_rs_core::{
-    Result,
-    storage::{BlockId, BlockStore},
-};
+#[path = "cache_support/backing.rs"]
+mod backing;
+
+use backing::Backing;
+use mount_rs_core::storage::{BlockId, BlockStore};
 use mount_rs_host::{DiskCacheBudget, DiskCachedBlockStore};
 use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 
-struct Backing {
-    data: Vec<u8>,
-    gets: AtomicUsize,
-    puts: AtomicUsize,
-    duplicate: bool,
-}
-#[async_trait]
-impl BlockStore for Backing {
-    fn durable(&self) -> bool {
-        false
-    }
-    async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-        tokio::task::yield_now().await;
-        let number =
-            id.0.strip_prefix("read-")
-                .unwrap()
-                .parse::<usize>()
-                .unwrap();
-        let mut bytes = self.data.clone();
-        bytes[..8].copy_from_slice(&(number as u64).to_le_bytes());
-        Ok(bytes)
-    }
-    async fn put(&self, _: &[u8]) -> Result<BlockId> {
-        let n = self.puts.fetch_add(1, Ordering::Relaxed);
-        Ok(BlockId(format!(
-            "write-{}",
-            if self.duplicate { 0 } else { n }
-        )))
-    }
-    async fn flush(&self) -> Result<()> {
-        Ok(())
-    }
-    async fn delete(&self, _: &BlockId) -> Result<()> {
-        unreachable!()
-    }
-}
-
 #[cfg(target_os = "linux")]
-fn advise_cold(root: &std::path::Path) {
-    use std::os::fd::AsRawFd;
-    for dir in root.read_dir().unwrap() {
-        for path in dir.unwrap().path().read_dir().unwrap() {
-            let file = std::fs::File::open(path.unwrap().path()).unwrap();
-            file.sync_all().unwrap();
-            // SAFETY: live descriptor, advisory only, entire file.
-            assert_eq!(
-                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) },
-                0
-            );
-        }
-    }
-}
+mod cache_support;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
@@ -152,12 +98,7 @@ async fn main() {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let backing = Arc::new(Backing {
-            data: vec![0x5a; size],
-            gets: AtomicUsize::new(0),
-            puts: AtomicUsize::new(0),
-            duplicate: case == "duplicate",
-        });
+        let backing = Arc::new(Backing::new(size, case == "duplicate"));
         let capacity = if case == "wide" {
             std::env::var("CACHE_KEYS").map_or(1024, |v| v.parse::<usize>().unwrap())
         } else if case == "fill" {
@@ -192,7 +133,7 @@ async fn main() {
         }
         #[cfg(target_os = "linux")]
         if case == "cold-advice" {
-            advise_cold(root.path())
+            cache_support::advise_eviction(root.path());
         }
         if case == "duplicate" {
             cache.put(&backing.data).await.unwrap();
