@@ -7,6 +7,15 @@ one real TiDB metadata/block namespace. The instances run in one process on the
 same host. Authentication uses the existing synthetic test identity; production
 grant checks, framing, TLS, and request audit logging remain enabled.
 
+The harness defaults to two SQL connections per metadata pool and two per
+block pool, for up to 40 provider sessions across ten coordinators. Supplying
+either `pool_min` or `pool_max` in `MOUNT_RS_TIDB_URL` leaves pool sizing to
+the driver and the supplied settings. The JSON report records both limits.
+Coordinators in the same process queue shared namespace publications by
+backing ID. With inode updates enabled, handle writes queue by backing ID
+and inode instead. Separate processes still compete through provider revision
+checks.
+
 ## Run
 
 ```sh

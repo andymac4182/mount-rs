@@ -902,6 +902,9 @@ async fn packet() -> Result<(), String> {
         "request construction and serialization included; payload generation excluded equally"
     );
     let limits = mount_rs_service::server::RemoteTransferLimits::default();
+    if let Some(pool) = backend.tidb_pool_limits() {
+        artifact["tidb_connections_per_pool"] = json!({"min": pool.min(), "max": pool.max()});
+    }
     artifact["server_admission"] = json!({"scope":"per server, shared across all connections","active_data_operations":limits.active_data_operations,"active_control_operations":limits.active_control_operations,"data_bytes_each_direction":limits.data_bytes,"reserved_control_bytes_each_direction":limits.control_bytes,"quic_bidi_streams_per_connection":40});
     if let Ok(path) = std::env::var("MOUNT_RS_REMOTE_TIDB_SATURATION_OUTPUT") {
         let path = std::path::PathBuf::from(path);
