@@ -1959,6 +1959,7 @@ async fn report_cache_stats(
                     "hot_hits": s.hot_hits, "descriptor_hits": s.descriptor_hits,
                     "compactions": s.compactions, "compaction_bytes_written": s.compaction_bytes_written,
                     "coalesced_reads": s.coalesced_reads, "skipped_read_fills": s.skipped_read_fills,
+                    "duplicate_puts": s.duplicate_puts,
                 })),
                 Err(error) => Some(serde_json::json!({"error": error.code.as_str()})),
             };

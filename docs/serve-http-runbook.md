@@ -221,8 +221,11 @@ The distributed blob cache has separate limits.
 - A background read fill returns the backing result without waiting for the
   cache file. If all fill slots are busy the cache skips the copy. Each admitted
   payload is at most 16 MiB. Set `background_read_fills` to false to wait for
-  admission and insertion. Puts still wait for their cache attempt. Clear and
-  delete drain admitted work before invalidating files.
+  admission and insertion. Puts always reach the backing store. A successful
+  put that returns a resident immutable ID of the same length refreshes
+  recency and avoids a redundant local write. `duplicate_puts` counts these
+  saved rewrites. Other puts wait for the cache attempt. Clear and delete
+  drain admitted work before invalidating files.
 - Concurrent misses for the same block share one backing request per cache.
   Monitor `coalesced_reads` and `skipped_read_fills` in `mount_cache_stats`.
   The cumulative `read_admission_nanoseconds`, `read_dispatch_nanoseconds`,

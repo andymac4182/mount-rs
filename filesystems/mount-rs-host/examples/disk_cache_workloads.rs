@@ -5,7 +5,8 @@
 //! the 4 KiB case size for threshold and compaction experiments.
 //! CACHE_SEGMENT_BYTES overrides the hybrid segment target.
 //! Select `fill` explicitly to request distinct misses including insertion
-//! and eviction. The default `miss` workload shares each key across clients.
+//! and eviction, or `duplicate` for mixed reads and repeated successful
+//! puts of one resident ID. The default `miss` shares each key across clients.
 use async_trait::async_trait;
 use mount_rs_core::{
     Result,
@@ -24,6 +25,7 @@ struct Backing {
     data: Vec<u8>,
     gets: AtomicUsize,
     puts: AtomicUsize,
+    duplicate: bool,
 }
 #[async_trait]
 impl BlockStore for Backing {
@@ -43,9 +45,10 @@ impl BlockStore for Backing {
         Ok(bytes)
     }
     async fn put(&self, _: &[u8]) -> Result<BlockId> {
+        let n = self.puts.fetch_add(1, Ordering::Relaxed);
         Ok(BlockId(format!(
             "write-{}",
-            self.puts.fetch_add(1, Ordering::Relaxed)
+            if self.duplicate { 0 } else { n }
         )))
     }
     async fn flush(&self) -> Result<()> {
@@ -104,7 +107,7 @@ async fn main() {
         ),
     };
     println!(
-        "backend,workload,bytes,clients,reads,reads_s,p50_ms,p99_ms,backing_gets,puts,evictions,admission_us,dispatch_us,file_us,checksum_us,descriptor_hits,compactions,hot_hits,compaction_bytes_written"
+        "backend,workload,bytes,clients,reads,reads_s,p50_ms,p99_ms,backing_gets,puts,evictions,admission_us,dispatch_us,file_us,checksum_us,descriptor_hits,compactions,hot_hits,compaction_bytes_written,fill_attempts"
     );
     let clients = std::env::var("CACHE_CLIENTS").map_or(25, |v| v.parse::<usize>().unwrap());
     let repeat = std::env::var("CACHE_REPEAT").map_or(1, |v| v.parse::<usize>().unwrap());
@@ -121,6 +124,7 @@ async fn main() {
         ("mixed", block_bytes, 80),
         ("miss", block_bytes, 80),
         ("fill", block_bytes, 80),
+        ("duplicate", block_bytes, 80),
         ("cold-advice", 1048576, 4),
     ] {
         if case == "warm" && block_bytes == 1048576 && rounds == 400 {
@@ -128,7 +132,7 @@ async fn main() {
         }
         if selected
             .as_deref()
-            .map_or(case == "fill", |only| only != case)
+            .map_or(matches!(case, "fill" | "duplicate"), |only| only != case)
         {
             continue;
         }
@@ -148,11 +152,14 @@ async fn main() {
             data: vec![0x5a; size],
             gets: AtomicUsize::new(0),
             puts: AtomicUsize::new(0),
+            duplicate: case == "duplicate",
         });
         let capacity = if case == "wide" {
             std::env::var("CACHE_KEYS").map_or(1024, |v| v.parse::<usize>().unwrap())
         } else if case == "fill" {
             std::env::var("CACHE_KEYS").map_or(64, |v| v.parse::<usize>().unwrap())
+        } else if case == "duplicate" {
+            64.max(clients + 1)
         } else if case == "cold-advice" {
             clients * rounds
         } else {
@@ -183,6 +190,10 @@ async fn main() {
         if case == "cold-advice" {
             advise_cold(root.path())
         }
+        if case == "duplicate" {
+            cache.put(&backing.data).await.unwrap();
+        }
+        let preloaded_puts = backing.puts.load(Ordering::Relaxed);
         let before = cache.stats().await.unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(clients));
         let mut tasks = tokio::task::JoinSet::new();
@@ -209,7 +220,7 @@ async fn main() {
                         assert_eq!(&bytes[..8], &(number as u64).to_le_bytes());
                         assert_eq!(bytes[8..], backing.data[8..]);
                     };
-                    if case == "mixed" && client % 5 == 0 {
+                    if matches!(case, "mixed" | "duplicate") && client % 5 == 0 {
                         let ((), put) = tokio::join!(read, cache.put(&backing.data));
                         put.unwrap();
                     } else {
@@ -241,7 +252,7 @@ async fn main() {
         let gets = backing.gets.load(Ordering::Relaxed) - preload;
         assert_eq!(count, clients * rounds);
         assert!(!after.disabled && after.io_failures == 0 && after.corruptions == 0);
-        if matches!(case, "wide" | "warm" | "cold-advice") {
+        if matches!(case, "wide" | "warm" | "cold-advice" | "duplicate") {
             assert_eq!(gets, 0)
         } else if case == "fill" {
             assert_eq!(gets, count);
@@ -250,7 +261,7 @@ async fn main() {
         if backend.starts_with("packed") && case == "mixed" && clients == 25 && barrier_rounds {
             assert!(after.compactions > 0);
         }
-        let puts = backing.puts.load(Ordering::Relaxed);
+        let puts = backing.puts.load(Ordering::Relaxed) - preloaded_puts;
         let evictions = after.evictions - before.evictions;
         let timings = [
             after.read_admission_nanoseconds - before.read_admission_nanoseconds,
@@ -260,13 +271,14 @@ async fn main() {
         ];
         let [a, d, f, h] = timings.map(|n| n as f64 / count as f64 / 1000.);
         println!(
-            "{backend},{case},{size},{clients},{count},{rate:.1},{:.4},{:.4},{gets},{puts},{evictions},{a:.2},{d:.2},{f:.2},{h:.2},{},{},{},{}",
+            "{backend},{case},{size},{clients},{count},{rate:.1},{:.4},{:.4},{gets},{puts},{evictions},{a:.2},{d:.2},{f:.2},{h:.2},{},{},{},{},{}",
             times[count / 2],
             times[(count * 99).div_ceil(100) - 1],
             after.descriptor_hits - before.descriptor_hits,
             after.compactions - before.compactions,
             after.hot_hits - before.hot_hits,
-            after.compaction_bytes_written - before.compaction_bytes_written
+            after.compaction_bytes_written - before.compaction_bytes_written,
+            after.fill_attempts - before.fill_attempts
         );
         if backend.starts_with("packed") {
             cache.clear().await.unwrap();

@@ -64,6 +64,8 @@ pub struct DiskCacheStats {
     pub compaction_bytes_written: u64,
     pub coalesced_reads: u64,
     pub skipped_read_fills: u64,
+    /// Successful backing puts that reused an already resident immutable ID.
+    pub duplicate_puts: u64,
     /// Time inside the cache probe, including file I/O, checksums and LRU updates.
     pub read_service_nanoseconds: u64,
     /// Completed fill attempts, including rejected or disabled-cache attempts.
@@ -197,6 +199,7 @@ struct ReadIndex {
     checksum_ns: AtomicU64,
     coalesced: AtomicU64,
     skipped: AtomicU64,
+    duplicate_puts: AtomicU64,
     service_ns: AtomicU64,
 }
 impl ReadIndex {
@@ -1401,6 +1404,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                     disk.index.compaction_bytes_written.load(Ordering::Relaxed);
                 stats.coalesced_reads = disk.index.coalesced.load(Ordering::Relaxed);
                 stats.skipped_read_fills = disk.index.skipped.load(Ordering::Relaxed);
+                stats.duplicate_puts = disk.index.duplicate_puts.load(Ordering::Relaxed);
                 stats.read_service_nanoseconds = disk.index.service_ns.load(Ordering::Relaxed);
                 stats
             })
@@ -1431,6 +1435,19 @@ impl<B: BlockStore + ?Sized + 'static> BlockStore for DiskCachedBlockStore<B> {
         // before it was called.
         let id = self.backing.put(bytes).await?;
         let key = digest(id.0.as_bytes());
+        // A successful put may only reuse an ID for identical bytes. Touch
+        // that generation without copying, reserving or rewriting it. This
+        // is only a residency hint. Reads still verify the stored record.
+        if !self.index.disabled.load(Ordering::Acquire)
+            && let Some(entry) = self.index.entries.load().get(key.as_str())
+            && entry.size == (HEADER + bytes.len()) as u64
+        {
+            entry
+                .touched
+                .fetch_max(self.index.tick(), Ordering::Relaxed);
+            self.index.duplicate_puts.fetch_add(1, Ordering::Relaxed);
+            return Ok(id);
+        }
         // The block is stored. A cache that cannot take a copy only costs a
         // later miss; reporting it would tell the caller a completed write
         // failed.
@@ -1570,6 +1587,78 @@ mod tests {
             Ok(())
         }
     }
+    #[tokio::test]
+    async fn repeated_puts_reach_backing_and_keep_the_resident_generation_recent() {
+        let root = tempfile::tempdir().unwrap();
+        for (scope, hybrid, len) in [
+            ("files", false, 4096),
+            ("inline", true, 4096),
+            ("segments", true, 65536),
+        ] {
+            let backing = Arc::new(Backing::default());
+            let cache = DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                scope,
+                1 << 20,
+                2,
+                DiskCacheBudget::new(1, 1).unwrap().with_hybrid(hybrid),
+            )
+            .await
+            .unwrap();
+            let bytes = vec![1; len];
+            let first = cache.put(&bytes).await.unwrap();
+            let second = cache.put(b"second").await.unwrap();
+            // A duplicate must still go through the authoritative write.
+            backing.fail_put.store(true, Ordering::SeqCst);
+            assert!(cache.put(&bytes).await.is_err());
+            backing.fail_put.store(false, Ordering::SeqCst);
+            let copy = cache.fills.clone().acquire_owned().await.unwrap();
+            let worker = cache.workers.clone().acquire_owned().await.unwrap();
+            let same = tokio::time::timeout(std::time::Duration::from_secs(3), cache.put(&bytes))
+                .await
+                .expect("duplicate should need no fill or worker slot")
+                .unwrap();
+            assert_eq!(same, first);
+            drop((worker, copy));
+            let stats = cache.stats().await.unwrap();
+            assert_eq!((stats.duplicate_puts, stats.fill_attempts), (1, 2));
+            cache.put(b"third").await.unwrap();
+            assert_eq!(cache.get(&first).await.unwrap(), bytes);
+            assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+            assert_eq!(cache.get(&second).await.unwrap(), b"second");
+            assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+            cache.clear().await.unwrap();
+            assert_eq!(cache.put(&bytes).await.unwrap(), first);
+            let stats = cache.stats().await.unwrap();
+            assert_eq!((stats.duplicate_puts, stats.fill_attempts), (1, 5));
+            assert_eq!(stats.resident_entries, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_put_does_not_mark_an_unread_file_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "corrupt", 1024, 8)
+            .await
+            .unwrap();
+        let id = cache.put(b"valid").await.unwrap();
+        let path = cache_path(root.path(), "corrupt", &id);
+        let mut record = fs::read(&path).unwrap();
+        record[HEADER] ^= 1;
+        fs::write(&path, record).unwrap();
+        assert_eq!(cache.put(b"valid").await.unwrap(), id);
+        assert_eq!(cache.get(&id).await.unwrap(), b"valid");
+        assert_eq!(cache.get(&id).await.unwrap(), b"valid");
+        let stats = cache.stats().await.unwrap();
+        assert_eq!(
+            (stats.duplicate_puts, stats.corruptions, stats.hits),
+            (1, 1, 1)
+        );
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+    }
+
     #[tokio::test]
     async fn cancelled_hybrid_jobs_retain_scope_and_exclude_delete() {
         use std::task::{Context, Waker};

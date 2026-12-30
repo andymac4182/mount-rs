@@ -114,9 +114,14 @@ cumulative elapsed times overlap across callers. Use the
 percentiles and throughput together.
 
 Fill diagnostics expose `fill_attempts`, `fill_wait_and_copy_nanoseconds` and
-`fill_service_nanoseconds`. Attempts include puts and miss fills, even when
-admission is rejected or caching is disabled. Preparation includes admission,
-copying, worker dispatch and mutex waiting; service includes checksum, eviction
+`fill_service_nanoseconds`. A put always reaches the backing store. If it
+returns an immutable ID that is already resident with the same length,
+the cache updates recency and skips the local rewrite. These puts increment
+`duplicate_puts` and do not count as fill attempts. This check does not
+verify a file or promote it to RAM. Reads still verify records before use.
+Other puts and miss fills count as attempts even when admission is rejected
+or caching is disabled. Preparation includes admission, copying, worker
+dispatch and mutex waiting. Service includes checksum, eviction
 and insertion filesystem operations. Completed blocking attempts are counted
 even if their async caller was cancelled. Authoritative backing I/O is excluded.
 
