@@ -1,5 +1,8 @@
 # Branch scaling on a local SQLite repository
 
+See the [measured results and CSV files](branches-20261230/README.md)
+for the four volume sizes, from 64 KiB to 1 GiB.
+
 Measure payload traffic separately from elapsed time. The acceptance suite
 also checks snapshot recovery, garbage collection with a live reader, rejected
 fast-forwards, repeated integration from the same branch, conflict resolution

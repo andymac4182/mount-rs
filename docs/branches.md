@@ -267,6 +267,9 @@ status visibility.
 
 ## Verification
 
+See the [measured results and raw counters](benchmarks/branches-20261230/README.md)
+for shared forks, one-file edits, merges, cache sharing and object packing.
+
 The [signed RustFS test](../tests/rustfs/README.md#packed-branch-recovery)
 exercises an abrupt process exit before upload, journal replay, compaction
 and checkpoint recovery through a loopback S3 endpoint.

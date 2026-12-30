@@ -2,7 +2,8 @@
 
 - [The branch guide](branches.md) explains shared forks, landing, retention,
   cache isolation and writeback recovery. See [checkpoints](branch-checkpoints.md),
-  [branch measurements](benchmarks/branch-scaling.md),
+  [measurements](benchmarks/branches-20261230/README.md),
+  [branch workloads](benchmarks/branch-scaling.md),
   [single-file edits](benchmarks/lazy-overwrite.md) and
   [chunking policies](content-chunking.md).
 - [Code architecture](code-architecture.md): workspace map, dependency direction

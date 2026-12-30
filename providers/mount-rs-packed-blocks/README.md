@@ -122,6 +122,9 @@ objects. The worker releases its store reference between passes.
 
 ## Measure
 
+The [paired runs](../../docs/benchmarks/branches-20261230/README.md#object-packing)
+show both the request savings and the catalog overhead for each backing.
+
 Run these commands from the repository root.
 
 ```sh

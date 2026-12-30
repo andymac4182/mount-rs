@@ -53,4 +53,6 @@ a 64 KiB target for this experiment. FastCDC uses 16 KiB and 256 KiB bounds.
 On this input, 99.34% of the replacement bytes reused existing FastCDC
 blocks. These are logical layout counts. A provider can receive duplicate
 puts even when it stores only one copy. Measure upload bytes and request
-counts on the intended backing store before estimating network cost.
+counts on the intended backing store before estimating network cost. See
+the [measured packed-store reads and writes](benchmarks/branches-20261230/README.md#bytes-written-after-an-edit)
+for this prefix edit and a 4 KiB overwrite.

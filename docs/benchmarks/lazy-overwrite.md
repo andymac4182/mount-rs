@@ -1,5 +1,8 @@
 # Fork and overwrite one file
 
+The [paired measurements](branches-20261230/README.md#editing-one-file)
+compare the direct edit and checkout paths on 1, 128 and 4,096 files.
+
 Run the [workload](../../filesystems/mount-rs-branches/examples/lazy_overwrite.rs)
 from the checkout root on a Unix host with local file locking. Use the first
 command to check the fixture and the second for a longer run.
