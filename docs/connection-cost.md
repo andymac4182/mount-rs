@@ -539,11 +539,12 @@ and 500 echoes on each of 256 links. Both endpoints share the process.
 
 The connection-cost artifact includes the per-second counts, resource
 samples and build identities. Recompute the two summaries with Agent
-Uplink at `adc644b67` from the extracted artifact directory.
+Uplink at `cbe03c42e` from the extracted artifact directory. The report
+matches revisions, executable names, digests and positions across both
+files before displaying any results.
 
 ```sh
-python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --revisions < cost-revisions.jsonl
-python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --saturation < cost-saturation.jsonl
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --revisions cost-saturation.jsonl < cost-revisions.jsonl
 ```
 
 ### Compare the two Quinn event layouts
@@ -552,6 +553,13 @@ In the [20,000-link Linux comparison](benchmarks/peer-20261230/README.md#compact
 the compact layout used 6.07% less idle RSS and 9.60% less active RSS.
 Both layouts sustained the required rate for all four minutes each.
 The two-CPU uncapped test measured a 0.63% gain on that runner.
+
+The [repeat at `17471374`](benchmarks/peer-20261230/README.md#repeat-with-the-shared-pool-and-decoder)
+used Agent Uplink at `0de31ff1d`. At 20,000 connections, the slowest
+seconds of the separate 9P and HTTP/3 checks delivered 12,775 verified
+GETATTR replies and 11,839 verified echoes. In the paired HTTP/3 runs
+the compact layout saved 6.06% idle and 9.62% active memory. CPU per
+echo increased 1.46% at the fixed rate and fell 1.71% when uncapped.
 
 The `compact-quic-events` feature on `mount-rs-cluster` turns on HTTP/3
 and the [optional Quinn queue layout](../vendor/quinn-proto/UPSTREAM_PATCH.md#compact-connection-events).
@@ -583,9 +591,10 @@ requirements as the certificate comparison.
 It then pins two workers to two CPUs for four uncapped pairs with one
 connection (50,000 echoes) and 256 connections (500 echoes each).
 Both tests use the same release executables. With Agent Uplink at
-`e670c7561`, run these commands in the extracted connection-cost artifact.
+`cbe03c42e`, run this command in the extracted connection-cost artifact.
+It checks the recorded CPU pair, workload and rates, and binds both
+controls to the matching executable in each 20,000-link window.
 
 ```sh
-python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events < cost-events.jsonl
-python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" < cost-uncapped.jsonl
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events cost-uncapped.jsonl < cost-events.jsonl
 ```

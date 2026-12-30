@@ -91,6 +91,53 @@ adapter](https://github.com/andymac4182/agentuplink/blob/2a625c4ff/docs/benchmar
 Keep the feature opt-in. Use the [layout comparison commands](../../connection-cost.md#compare-the-two-quinn-event-layouts)
 in this directory to recompute the table.
 
+## Repeat with the shared pool and decoder
+
+[Run 52746800217](https://github.com/andymac4182/mount-rs/actions/runs/52746800217/job/163257924037)
+tested `17471374` with the Agent Uplink dependencies at `0de31ff1d`.
+The connection-cost archive matched GitHub's SHA-256
+`bd4f8f2a672fd7c28717be160217d08638f7fc94ed762f280800152484735318`.
+The [initial checks](capacity-events-updated.jsonl) each used 20,000
+live links for 60 seconds. For HTTP/3 the driver excluded four unsent
+requests and 19 replies that arrived after the window. All 20,000 links
+answered and the driver reported no errors.
+
+| Workload | Verified | Minimum/s | p50 / p99 ms | Idle / active KiB per pair | CPU µs per reply |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,991 | 12,775 | 1.150 / 2.131 | 9.871 / 10.025 | 38.91 |
+| HTTP/3 1 KiB echo | 719,977 | 11,839 | 1.210 / 7.462 | 97.280 / 109.319 | 106.35 |
+
+The [eight fixed-rate windows](cost-events-updated.jsonl) and the
+[uncapped controls](cost-uncapped-updated.jsonl) repeat the layout
+comparison above. For each metric the last column takes the median
+of four within-pair changes. Each job received its own hosted runner.
+Comparing absolute rates across jobs cannot isolate the effect of
+the dependency update.
+
+| Median | Default | Compact | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle RSS, KiB/pair | 97.28 | 91.39 | −6.06% |
+| Active RSS, KiB/pair | 109.33 | 98.80 | −9.62% |
+| Active CPU, µs/pair/s | 63.35 | 63.66 | +1.46% |
+| CPU µs/echo at 12,000/s | 105.58 | 106.10 | +1.46% |
+| p50, ms | 1.226 | 1.213 | −0.07% |
+| p99, ms | 6.394 | 3.051 | −54.99% |
+| Uncapped echoes/s | 31,840 | 32,428 | +1.71% |
+| Uncapped CPU µs/echo | 62.69 | 61.54 | −1.71% |
+
+Idle CPU was below the sampler's resolution for both layouts. The
+default verified 2,879,961 on time, with a minimum of 11,764/s, 35
+unsent and four late. Compact verified 2,879,954 on time, with a minimum
+of 11,961/s, 28 unsent and 18 late. Both cleared the floor in every
+second with zero errors. Compact reduced memory in every pair. It
+increased CPU per echo in three fixed-rate pairs and reduced it in
+three uncapped pairs. Recompute both summaries using Agent Uplink
+at `cbe03c42e` from this directory.
+
+```sh
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events cost-uncapped-updated.jsonl < cost-events-updated.jsonl
+```
+
 ## Local checks
 
 [Unpinned Apple silicon samples](mac-revisions.jsonl) repeat the

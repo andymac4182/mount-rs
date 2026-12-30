@@ -81,7 +81,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: andymac4182/agentuplink
-          ref: e670c75612e861496a33e588243db98fbb4640b0
+          ref: cbe03c42ef04b75453d5980882946f9dc0d609bf
           path: capacity-sampler
           persist-credentials: false
           sparse-checkout: |
@@ -142,9 +142,9 @@ jobs:
               compact=$(build_test . tunnel-transport peer_stalls compact --features compact-quic-events)
               python3 -IB scripts/compare-peer-cost.py --events "$RUNNER_TEMP" "$peer" "$compact" \
                 | tee "$RUNNER_TEMP/cost-events.jsonl"
-              python3 -IB capacity-sampler/scripts/peer_cost_summary.py --events < "$RUNNER_TEMP/cost-events.jsonl"
               cat "$RUNNER_TEMP/cost-uncapped.jsonl"
-              python3 -IB capacity-sampler/scripts/peer_cost_summary.py < "$RUNNER_TEMP/cost-uncapped.jsonl"
+              python3 -IB capacity-sampler/scripts/peer_cost_summary.py --events "$RUNNER_TEMP/cost-uncapped.jsonl" \
+                < "$RUNNER_TEMP/cost-events.jsonl"
               exit 0
             fi
             before=$(build_test peer-baseline tunnel-transport peer_stalls baseline)
@@ -154,8 +154,8 @@ jobs:
             if [[ "$PEER_BASELINE" == certificates ]]; then
               python3 -IB scripts/compare-peer-cost.py "$RUNNER_TEMP" "$before" "$middle" "$peer" \
                 | tee "$RUNNER_TEMP/cost-revisions.jsonl"
-              python3 -IB capacity-sampler/scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/cost-revisions.jsonl"
-              python3 -IB capacity-sampler/scripts/peer_cost_summary.py --saturation < "$RUNNER_TEMP/cost-saturation.jsonl"
+              python3 -IB capacity-sampler/scripts/peer_cost_summary.py --revisions "$RUNNER_TEMP/cost-saturation.jsonl" \
+                < "$RUNNER_TEMP/cost-revisions.jsonl"
               exit 0
             fi
             cpus=$(python3 -IB -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:2])))')
