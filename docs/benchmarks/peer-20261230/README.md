@@ -50,6 +50,47 @@ orders (+66.75% paired median versus the first control) and ranged from
 2.816 to 5.823 ms. This run establishes the capacity floor and a memory
 saving. It leaves a tail latency question open.
 
+## Compact QUIC events under load
+
+[The Linux repeat at `046a0927`](https://github.com/andymac4182/mount-rs/actions/runs/52742035559/job/163240911160)
+used the existing shared dependency pin `adc644b67`. The archive matched
+GitHub's SHA-256
+`836e71310528ec3f3218220252b3eebe62273d0defb71afe0c4fbffe11125b96`.
+The [initial checks](capacity-events.jsonl) combine the artifact with
+the corresponding seconds and latencies from the log. With 20,000 live
+connections each, GETATTR verified 767,987 replies in 60 seconds, at least
+12,787/s, with p99 of 2.099 ms. The separate default HTTP/3 test
+verified 719,988 echoes in 60 seconds, at least 11,982/s, with p99 of
+2.124 ms.
+
+The [eight windows](cost-events.jsonl) alternate which release build
+runs first in each pair. Both endpoints share one process. The driver
+offered 12,000 1 KiB echoes per second over 20,000 links with four
+workers. Each layout completed four 60-second windows. Median RSS
+includes the whole process divided by the number of links. Idle CPU
+was below the sampler's resolution for both layouts.
+
+| Median | Default | Compact | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle RSS, KiB/pair | 97.28 | 91.37 | −6.07% |
+| Active RSS, KiB/pair | 109.30 | 98.83 | −9.60% |
+| Active CPU, µs/pair/s | 42.99 | 42.69 | −0.62% |
+| CPU µs/echo at 12,000/s | 71.64 | 71.15 | −0.62% |
+| p50, ms | 0.991 | 0.985 | −0.61% |
+| p99, ms | 4.583 | 2.232 | −49.36% |
+| Uncapped echoes/s | 64,890 | 65,291 | +0.63% |
+| Uncapped CPU µs/echo | 30.77 | 30.59 | −0.60% |
+
+All 480 seconds cleared the floor, with minima of 11,743/s and 11,679/s
+respectively. The default completed 2,879,943 on time, excluding 27
+unsent and 30 late. Compact completed 2,879,963 on time, excluding
+37 unsent. Neither reported errors. The [uncapped runs](cost-uncapped.jsonl)
+use two pinned CPUs and the same binaries. The small throughput gain
+here differs from the local timings below and from the [Agent Uplink
+adapter](https://github.com/andymac4182/agentuplink/blob/2a625c4ff/docs/benchmarks/peer-events-20261230/README.md).
+Keep the feature opt-in. Use the [layout comparison commands](../../connection-cost.md#compare-the-two-quinn-event-layouts)
+in this directory to recompute the table.
+
 ## Local checks
 
 [Unpinned Apple silicon samples](mac-revisions.jsonl) repeat the
