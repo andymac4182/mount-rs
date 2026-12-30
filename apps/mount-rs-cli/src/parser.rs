@@ -190,6 +190,7 @@ impl Default for CliOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Mount(CliOptions),
+    Branch(Box<crate::BranchCommand>),
     ServeHttp(PathBuf),
     ServeRemote(PathBuf),
     MountRemote(PathBuf),
@@ -231,7 +232,7 @@ pub struct ParseError {
 }
 
 impl ParseError {
-    fn new(message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
@@ -271,6 +272,11 @@ where
         if raw == "--" {
             after_double_dash = true;
             continue;
+        }
+        if first_argument && raw == "branch" {
+            return crate::runtime::branch::parse(args)
+                .map(Box::new)
+                .map(Command::Branch);
         }
         if first_argument && raw == "probe" {
             if args.next().is_some() {
@@ -919,7 +925,7 @@ pub fn help_text(color: Color) -> String {
         &format!("{config_help}      --sqlite-single-host"),
     );
     format!(
-        "{output}{}\n",
+        "{output}       mount-rs branch --help  Manage and mount versioned local repositories\n\n{}\n",
         d(
             "Before MRC1 migration, stop all old mounts on every host and keep them stopped until all clients are upgraded."
         )

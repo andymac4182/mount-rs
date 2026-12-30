@@ -1389,6 +1389,10 @@ impl SharedBlockWriter for ObjectStoreBlockStore {
 
 #[async_trait]
 impl BlockStore for ObjectStoreBlockStore {
+    fn uses_sha256_block_ids(&self) -> bool {
+        true
+    }
+
     fn durable(&self) -> bool {
         self.durable
     }

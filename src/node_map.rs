@@ -302,6 +302,21 @@ impl NodeMap {
         true
     }
 
+    /// Visit exactly the inserted, removed and modified inodes in ascending
+    /// order. Like [`Self::differences`], this skips shared subtrees and
+    /// returns `false` if the visitor stops the walk. It also compares
+    /// unshared leaves by value, so merely borrowing a node mutably or
+    /// loading an equivalent tree from storage produces no change.
+    pub fn changes(
+        &self,
+        newer: &Self,
+        mut visit: impl FnMut(InodeId, Option<&NodeMetadata>, Option<&NodeMetadata>) -> bool,
+    ) -> bool {
+        self.differences(newer, |inode, before, after| {
+            before == after || visit(inode, before, after)
+        })
+    }
+
     /// The largest inode number present.
     pub fn last_key(&self) -> Option<InodeId> {
         let mut branch = &*self.root;
@@ -344,6 +359,8 @@ fn differ(
     let occupied = |branch: Option<&Branch>| branch.map_or(0, |branch| branch.occupied);
     let mut indexes = (occupied(before) | occupied(after)) & (u64::MAX << from);
     while indexes != 0 {
+        #[cfg(test)]
+        tests::DIFF_SLOTS.set(tests::DIFF_SLOTS.get() + 1);
         let index = u64::from(indexes.trailing_zeros());
         indexes &= indexes - 1;
         let finished = match (slot_at(before, index), slot_at(after, index)) {
@@ -475,7 +492,7 @@ impl<const N: usize> From<[(InodeId, NodeMetadata); N]> for NodeMap {
 
 impl PartialEq for NodeMap {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().eq(other.iter())
+        self.len == other.len && self.changes(other, |_, _, _| false)
     }
 }
 
@@ -537,6 +554,10 @@ mod tests {
     use crate::storage::NodeData;
     use crate::types::Stats;
     use std::collections::BTreeMap;
+
+    thread_local! {
+        pub(super) static DIFF_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     fn node(size: u64) -> NodeMetadata {
         NodeMetadata {
@@ -808,6 +829,61 @@ mod tests {
         let mut grown = small.clone();
         grown.insert(1 << 30, node(9));
         assert_eq!(changes(&small, &grown), vec![(1 << 30, None, Some(9))]);
+    }
+
+    #[test]
+    fn changes_compare_unshared_leaves_and_keep_additions_and_removals_ordered() {
+        let original: NodeMap = (0..128).map(|key| (key, node(key))).collect();
+        let mut edited = original.clone();
+        edited.get_mut(&0).unwrap().stats.size = 0;
+        edited.insert(1, node(1));
+        edited.insert(u64::MAX, node(7));
+        edited.remove(&u64::MAX);
+        // Trees can have different heights even when their keys agree.
+        assert_eq!(original, edited);
+        let restored: NodeMap =
+            serde_json::from_slice(&serde_json::to_vec(&edited).unwrap()).unwrap();
+        assert!(edited.changes(&restored, |_, _, _| panic!("identical contents")));
+
+        edited.remove(&17);
+        edited.get_mut(&120).unwrap().stats.mode = 1;
+        edited.insert(u64::MAX, node(23));
+        for (old, new) in [(&original, &edited), (&edited, &original)] {
+            let mut changed = Vec::new();
+            assert!(old.changes(new, |key, before, after| {
+                assert_eq!(before, old.get(&key));
+                assert_eq!(after, new.get(&key));
+                changed.push(key);
+                true
+            }));
+            assert_eq!(changed, [17, 120, u64::MAX]);
+            assert!(!old.changes(new, |key, _, _| {
+                assert_eq!(key, 17);
+                false
+            }));
+            assert_ne!(old, new);
+        }
+    }
+
+    #[test]
+    fn one_inode_change_only_examines_slots_along_its_radix_path() {
+        let before: NodeMap = (0..16_384).map(|key| (key, node(key))).collect();
+        let mut after = before.clone();
+        DIFF_SLOTS.set(0);
+        assert_eq!(before, after);
+        assert_eq!(DIFF_SLOTS.get(), 0);
+
+        after.get_mut(&12_345).unwrap().stats.size += 1;
+        let mut changed = Vec::new();
+        assert!(before.changes(&after, |key, _, _| {
+            changed.push(key);
+            true
+        }));
+        assert_eq!(changed, [12_345]);
+        // Four occupied root slots plus two full 64-slot branches. Even
+        // shared leaves would avoid a callback in a full traversal, so
+        // count the actual slots examined, not just reported differences.
+        assert_eq!(DIFF_SLOTS.get(), 4 + 64 + 64);
     }
 
     #[test]

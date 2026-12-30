@@ -165,6 +165,10 @@ impl R2BlockStore {
 
 #[async_trait]
 impl BlockStore for R2BlockStore {
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.0.uses_sha256_block_ids()
+    }
+
     fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
         self.0.shared_writer()
     }

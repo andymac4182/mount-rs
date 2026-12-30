@@ -32,6 +32,8 @@ use crate::parser::{
 use crate::stale::{stale_command_line, unmount_stale};
 use crate::watch::{WatchOptions, watch_driver};
 
+pub(crate) mod branch;
+
 #[derive(Debug, Clone)]
 pub struct CliError {
     code: u8,
@@ -832,6 +834,7 @@ where
     initialize_telemetry();
 
     match parse_args(args)? {
+        Command::Branch(command) => startup_future(|| branch::run(*command)).await,
         Command::Help => {
             println!("{}", help_text(Color::from_env()));
             Ok(())

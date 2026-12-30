@@ -1,6 +1,7 @@
 //! Server-owned Drive catalog and remote mount service.
 
 pub mod auth;
+pub mod branches;
 pub mod catalog;
 pub mod dispatch;
 pub mod server;

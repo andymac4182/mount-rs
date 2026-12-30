@@ -9,12 +9,15 @@ publish = false
 
 [dependencies]
 async-trait = "0.1"
+mount-rs-branches = { path = "../../filesystems/mount-rs-branches" }
 mount-rs-chunked = { path = "../../filesystems/mount-rs-chunked" }
 mount-rs-core = { path = "../.." }
+mount-rs-packed-blocks = { path = "../../providers/mount-rs-packed-blocks" }
 mount-rs-pglite = { path = "../../providers/mount-rs-pglite" }
 mount-rs-rustfs = { path = "../../providers/mount-rs-rustfs" }
 mount-rs-sdk = { path = "../../crates/mount-rs-sdk" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
+mount-rs-writeback = { path = "../../providers/mount-rs-writeback" }
 object_store = { version = "0.14", default-features = false, features = ["aws"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 

@@ -503,6 +503,71 @@ where
     }
 }
 
+/// Copy a namespace while the caller holds a nonexpiring pin on its
+/// source and prevents target collection through publication. For a
+/// leased source use [`VersionedView::copy_namespace_to`] instead.
+/// This only writes immutable blocks. No metadata is published.
+pub async fn copy_pinned_namespace(
+    namespace: Namespace,
+    source: &impl BlockStore,
+    target: &impl BlockStore,
+) -> Result<Namespace> {
+    namespace.validate()?;
+    copy_blocks(namespace, source, target, || std::future::ready(Ok(()))).await
+}
+
+async fn copy_blocks<F: Future<Output = Result<()>>>(
+    mut copied: Namespace,
+    source: &impl BlockStore,
+    target: &impl BlockStore,
+    mut renew: impl FnMut() -> F,
+) -> Result<Namespace> {
+    let mut blocks: BTreeMap<BlockId, (BlockId, u64)> = BTreeMap::new();
+    let files: Vec<_> = copied
+        .nodes
+        .iter()
+        .filter_map(|(inode, node)| matches!(node.data, NodeData::File(_)).then_some(*inode))
+        .collect();
+    for inode in files {
+        let node = copied
+            .nodes
+            .get_mut(&inode)
+            .expect("captured inode remains present");
+        let NodeData::File(layout) = &mut node.data else {
+            continue;
+        };
+        for extent in &mut layout.extents {
+            let (id, length) = match blocks.entry(extent.block.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    renew().await?;
+                    // Recheck the backing object when the provider can
+                    // bypass its read cache. Never mask a failed recheck.
+                    let bytes = match source.get_for_migration(entry.key()).await {
+                        Err(e) if e.is(ErrorCode::Enotsup) => source.get(entry.key()).await?,
+                        result => result?,
+                    };
+                    renew().await?;
+                    let id = target.put(&bytes).await?;
+                    renew().await?;
+                    entry.insert((id, bytes.len() as u64))
+                }
+            };
+            // Structural validation alone cannot establish the physical
+            // length of a referenced block, including its later slices.
+            if extent.block_offset + extent.length > *length {
+                return Err(FsError::new(ErrorCode::Eio)
+                    .with_message("source extent exceeds immutable block length"));
+            }
+            extent.block = id.clone();
+        }
+    }
+    copied.validate()?;
+    renew().await?;
+    target.flush().await?;
+    Ok(copied)
+}
+
 fn validate_replayed_fork(
     existing: VersionInfo,
     source: &VersionInfo,
@@ -982,45 +1047,25 @@ where
         self.lifetime.renew(ttl).await
     }
 
-    async fn copy_namespace_to<B2>(&self, target: &B2) -> Result<Namespace>
+    /// Copy this retained version into a target block authority. Every
+    /// distinct source block is copied once and references are rewritten to
+    /// identities returned by the target. The target is flushed before
+    /// success. The caller protects the target from collection until
+    /// publication and still owns the view, including explicit close.
+    pub async fn copy_namespace_to<B2>(&self, target: &B2) -> Result<Namespace>
     where
         B2: BlockStore,
     {
-        self.renew(self.lifetime.default_ttl).await?;
-        let mut copied = self.record.namespace.clone();
-        let mut blocks: BTreeMap<BlockId, BlockId> = BTreeMap::new();
-        let file_inodes: Vec<_> = copied
-            .nodes
-            .iter()
-            .filter_map(|(inode, node)| matches!(node.data, NodeData::File(_)).then_some(*inode))
-            .collect();
-        for inode in file_inodes {
-            let node = copied
-                .nodes
-                .get_mut(&inode)
-                .expect("captured inode remains present");
-            let NodeData::File(layout) = &mut node.data else {
-                continue;
-            };
-            for extent in &mut layout.extents {
-                let source_id = extent.block.clone();
-                let target_id = if let Some(id) = blocks.get(&source_id) {
-                    id.clone()
-                } else {
-                    self.renew(self.lifetime.default_ttl).await?;
-                    let bytes = self.blocks.get(&source_id).await?;
-                    let id = target.put(&bytes).await?;
-                    blocks.insert(source_id, id.clone());
-                    self.renew(self.lifetime.default_ttl).await?;
-                    id
-                };
-                extent.block = target_id;
-            }
-        }
-        self.renew(self.lifetime.default_ttl).await?;
-        target.flush().await?;
-        copied.validate()?;
-        Ok(copied)
+        self.lifetime
+            .with_operation(false, "copy namespace", || async {
+                self.record
+                    .validate_for_volume(&self.lifetime.metadata.volume_id())?;
+                copy_blocks(self.record.namespace.clone(), &self.blocks, target, || {
+                    self.renew(self.lifetime.default_ttl)
+                })
+                .await
+            })
+            .await
     }
 
     /// Close is explicit because Rust cannot await provider cleanup from

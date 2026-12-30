@@ -1,3 +1,5 @@
+mod repository_io;
+
 use crate::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
@@ -475,6 +477,29 @@ impl CachedBlockStore {
         let flushed = self.flushed_gen.load(Ordering::SeqCst);
         self.put_gen.load(Ordering::SeqCst) != flushed
     }
+    fn begin_put(&self) -> InflightPut<'_> {
+        // In flight first, then counted: a flush that reads a `put_gen`
+        // including this put and then sees nothing in flight knows this put
+        // has returned. The guard also leaves on cancellation, after which
+        // the count it added keeps the store dirty until a later flush.
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        let guard = InflightPut(&self.inflight);
+        self.put_gen.fetch_add(1, Ordering::SeqCst);
+        guard
+    }
+    fn stage_pending(&self, id: &BlockId, bytes: &[u8]) {
+        if let Some(scope) = self.current()
+            && let Some(reservation) = self.cache.reserve_pending(bytes.len())
+            && self.policy.verify(id, bytes).is_ok()
+        {
+            self.pending.push(PendingBlob {
+                scope,
+                id: id.clone(),
+                bytes: Arc::from(bytes),
+                _reservation: Arc::new(reservation),
+            });
+        }
+    }
     fn current(&self) -> Option<Arc<CacheScope>> {
         self.current_hashed().map(|(scope, _)| scope)
     }
@@ -482,6 +507,12 @@ impl CachedBlockStore {
         self.scope.load().as_deref().cloned()
     }
     fn activate(&self, backing: ConcurrentBackingId) -> Result<()> {
+        if self.identity.drive.starts_with(repository::TAG) {
+            return Err(error());
+        }
+        self.activate_verified(backing)
+    }
+    fn activate_verified(&self, backing: ConcurrentBackingId) -> Result<()> {
         if [
             &self.identity.cluster,
             &self.identity.partition,
@@ -506,7 +537,8 @@ impl CachedBlockStore {
         });
         // Registrations are counted, and every scope stored here carries one
         // that is released when it is swapped out, whoever swaps it.
-        self.cache.register_scope((*scope).clone(), self.policy)?;
+        self.cache
+            .register_verified_scope((*scope).clone(), self.policy)?;
         let fingerprint = LocalCache::scope_hash(&scope);
         if let Some(previous) = self.scope.swap(Some(Arc::new((scope, fingerprint)))) {
             self.cache.unregister_scope(&previous.0);
@@ -748,6 +780,16 @@ impl Drop for CachedBlockStore {
 }
 #[async_trait]
 impl BlockStore for CachedBlockStore {
+    fn repository_id(&self) -> Option<&str> {
+        self.backing.repository_id()
+    }
+
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.backing.uses_sha256_block_ids()
+    }
+    fn namespace_writeback(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+        self.backing.namespace_writeback()
+    }
     fn durable(&self) -> bool {
         self.backing.durable()
     }
@@ -785,25 +827,9 @@ impl BlockStore for CachedBlockStore {
         self.backing.get_for_migration(id).await
     }
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        // In flight first, then counted: a flush that reads a `put_gen`
-        // including this put and then sees nothing in flight knows this put
-        // has returned. The guard also leaves on cancellation, after which
-        // the count it added keeps the store dirty until a later flush.
-        self.inflight.fetch_add(1, Ordering::SeqCst);
-        let _inflight = InflightPut(&self.inflight);
-        self.put_gen.fetch_add(1, Ordering::SeqCst);
+        let _inflight = self.begin_put();
         let id = self.backing.put(bytes).await?;
-        if let Some(scope) = self.current()
-            && let Some(reservation) = self.cache.reserve_pending(bytes.len())
-            && self.policy.verify(&id, bytes).is_ok()
-        {
-            self.pending.push(PendingBlob {
-                scope,
-                id: id.clone(),
-                bytes: Arc::from(bytes),
-                _reservation: Arc::new(reservation),
-            });
-        }
+        self.stage_pending(&id, bytes);
         Ok(id)
     }
     fn get<'life0, 'life1, 'async_trait>(

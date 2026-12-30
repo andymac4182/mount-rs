@@ -3,8 +3,16 @@
 //! [`ChunkedFs`] deliberately keeps namespace records and file bytes in
 //! separate providers. A write stores new immutable blocks and flushes them
 //! before a coordinated metadata revision publishes references to those blocks.
-//! The implementation is intentionally not a snapshot adapter and does not
-//! provide copy-on-write views.
+//! Historical views and branch selection belong to the metadata coordinator.
+//!
+//! Choose [`ChunkedOptions::fixed`] for frequent positional writes or
+//! [`ChunkedOptions::fastcdc`] when whole files are replaced with shifted
+//! content. A FastCDC upload keeps its cuts across stream fragments. A
+//! positional edit instead cuts the new bytes independently and keeps both
+//! surviving slices of an old block by reference. Many small positional
+//! edits can therefore grow the extent list. A whole-file replacement
+//! rechunks it. The `shifted_chunks` example measures logical block reuse
+//! after inserting a prefix into the same input under both policies.
 
 pub mod cache;
 mod migration;
@@ -12,7 +20,7 @@ pub use cache::{BlockCacheStats, CachedBlockStore};
 pub use migration::{migrate_mrc1_backing, migrate_trusted_unstamped_mrc1_backing};
 
 use async_trait::async_trait;
-use mount_rs_core::chunking::{Chunker, FixedSizeChunker, from_config};
+use mount_rs_core::chunking::{Chunker, FastCdcChunker, FixedSizeChunker, from_config};
 use mount_rs_core::diagnostics::RequestTrace;
 use mount_rs_core::diagnostics::profile::{self, Event, Span};
 use mount_rs_core::driver::{
@@ -73,7 +81,7 @@ const LIFECYCLE_STRIPES: usize = 16;
 // below caps each delay at 20 ms, so 128 attempts bound retry waiting to at
 // most about 2.6 seconds before reporting a known, uncommitted conflict.
 const MAX_CONCURRENT_CAS_RETRIES: usize = 128;
-/// Most block puts a single fixed-size write keeps in flight. Blocks are
+/// Most block puts a single write keeps in flight. Blocks are
 /// immutable and independent, so small chunks need not wait on each other,
 /// and a store that batches puts (SQLite) can commit many in one step.
 const MAX_WRITE_PUTS: usize = 64;
@@ -208,6 +216,20 @@ impl ChunkedOptions {
         Ok(Self::new(
             owner,
             Arc::new(FixedSizeChunker::new(chunk_size)?),
+        ))
+    }
+
+    /// Choose FastCDC 2020 for a new namespace. Existing namespaces and
+    /// files always restore their own persisted layout settings.
+    pub fn fastcdc(
+        owner: impl Into<String>,
+        min_size: usize,
+        avg_size: usize,
+        max_size: usize,
+    ) -> Result<Self> {
+        Ok(Self::new(
+            owner,
+            Arc::new(FastCdcChunker::new(min_size, avg_size, max_size)?),
         ))
     }
 
@@ -1499,7 +1521,7 @@ impl ReplacementBytes<'_> {
             }
         }
         rewrite_layout(
-            blocks,
+            blocks.as_ref(),
             &layout,
             0,
             0,
@@ -2684,6 +2706,18 @@ where
             return Err(FsError::new(ErrorCode::Einval)
                 .with_message("shared ownership cannot enable writeback"));
         }
+        if let Some(writeback) = blocks.namespace_writeback() {
+            if !options.writeback {
+                return Err(FsError::new(ErrorCode::Einval)
+                    .with_message("buffered payloads require exclusive namespace writeback"));
+            }
+            if let Some(interval) = writeback.publication_interval()
+                && (interval.is_zero() || tokio::runtime::Handle::try_current().is_err())
+            {
+                return Err(FsError::new(ErrorCode::Einval)
+                    .with_message("background writeback needs a nonzero interval and Tokio"));
+            }
+        }
         if options.delegated {
             return Self::open_delegated(metadata, blocks, options).await;
         }
@@ -2855,9 +2889,20 @@ where
                 .with_syscall("initialize concurrent metadata")
                 .with_message("another writer repeatedly changed the new volume"));
         }
-        let lease = metadata
+        let mut lease = metadata
             .acquire_writer(&options.owner, options.lease_ttl)
             .await?;
+        // A previous crash may have left a staged namespace, or a committed
+        // one whose acknowledgment never reached the journal. Reconcile it
+        // under the new lease before choosing the namespace for this mount.
+        if let Some(writeback) = blocks.namespace_writeback()
+            && let Err(error) = writeback
+                .recover(metadata.as_ref(), &mut lease, options.lease_ttl)
+                .await
+        {
+            let _ = metadata.release_writer(&lease).await;
+            return Err(error);
+        }
         let loaded = match metadata.load().await {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -2960,7 +3005,44 @@ where
             return Err(error);
         }
         filesystem.start_lease_worker();
+        filesystem.start_writeback_worker();
         Ok(filesystem)
+    }
+
+    /// A weak reference keeps an idle task from extending a writer lease or
+    /// pinning an abandoned journal. The same lifecycle gate as syncfs and
+    /// shutdown serializes publication, including any final atime changes.
+    fn start_writeback_worker(&self) {
+        let Some(interval) = self
+            .inner
+            .blocks
+            .namespace_writeback()
+            .and_then(|queue| queue.publication_interval())
+        else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.inner);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let filesystem = Self { inner };
+                match filesystem.lock_state() {
+                    Ok(state) if state.failure.is_none() && !state.closed => {
+                        if !state.pending_namespace {
+                            continue;
+                        }
+                    }
+                    _ => return,
+                }
+                if let Err(error) = filesystem.syncfs_with_syscall("writeback").await {
+                    filesystem.fail_closed(error);
+                    return;
+                }
+            }
+        });
     }
 
     /// Keep an idle exclusive owner's provider lease alive. Each renewal is
@@ -3761,7 +3843,7 @@ where
             }
             let size = original.stats.size.max(end);
             let layout = rewrite_layout(
-                &self.inner.blocks,
+                self.inner.blocks.as_ref(),
                 layout,
                 original.stats.size,
                 start,
@@ -3963,7 +4045,7 @@ where
             let layout = if data.is_empty() {
                 empty
             } else {
-                rewrite_layout(&self.inner.blocks, &empty, 0, 0, data, size, path).await?
+                rewrite_layout(self.inner.blocks.as_ref(), &empty, 0, 0, data, size, path).await?
             };
             self.flush_mutation_blocks().await?;
             let node = file_after_write(original.stats.clone(), layout, size, true)?;
@@ -4603,6 +4685,32 @@ where
                 .publish_namespace_durable(expected_revision, namespace, blocks_flushed, removed)
                 .await;
         }
+        if let Some(writeback) = self.inner.blocks.namespace_writeback() {
+            let persisted = {
+                let state = self.lock_state()?;
+                if let Some(error) = &state.failure {
+                    return Err(error.clone());
+                }
+                if state.closed {
+                    return Err(FsError::new(ErrorCode::Ebadf));
+                }
+                if expected_revision != state.revision {
+                    return Err(FsError::new(ErrorCode::Eagain));
+                }
+                if expected_revision == u64::MAX {
+                    return Err(FsError::new(ErrorCode::Eoverflow));
+                }
+                state.persisted_revision
+            };
+            // No state lock across I/O. The operation gate serializes edits.
+            // A cancelled local commit can be as ambiguous as a remote one.
+            let mut guard = PublicationGuard::new(&self.inner.state);
+            writeback
+                .stage(persisted, &namespace)
+                .await
+                .map_err(|error| self.fail_closed(error))?;
+            guard.disarm();
+        }
         let mut state = self.lock_state()?;
         if let Some(error) = &state.failure {
             return Err(error.clone());
@@ -4629,21 +4737,41 @@ where
             return Ok(false);
         }
         let (namespace, generation) = self.snapshot()?;
-        let persisted = {
+        let (persisted, pending_atime) = {
             let state = self.lock_state()?;
-            if !state.pending_namespace && !state.has_pending_atime() {
+            let pending_atime = state.has_pending_atime();
+            if !state.pending_namespace && !pending_atime {
                 return Ok(false);
             }
-            state.persisted_revision
+            (state.persisted_revision, pending_atime)
         };
         // Arm before block I/O: canceling a required barrier makes this owner unusable.
         let mut barrier = PublicationGuard::new(&self.inner.state);
+        let staged = if let Some(writeback) = self.inner.blocks.namespace_writeback() {
+            // Every acknowledged edit is already staged. Only access times
+            // coalesced since that edit can change the candidate here.
+            if pending_atime {
+                writeback
+                    .stage(persisted, &namespace)
+                    .await
+                    .map_err(|error| self.fail_closed(error))?;
+            }
+            Some((writeback, namespace.clone()))
+        } else {
+            None
+        };
         // Immutable block flushing does not publish references or require
         // writer authority. The durable path forces a provider lease check
         // after flushing, immediately before its fenced metadata publication.
         self.publish_namespace_durable(persisted, namespace, false, &NO_REMOVALS)
             .await
             .map_err(|error| self.fail_closed(error))?;
+        if let Some((writeback, namespace)) = staged {
+            writeback
+                .retire(persisted, &namespace)
+                .await
+                .map_err(|error| self.fail_closed(error))?;
+        }
         let mut state = self.lock_state()?;
         state.revision = generation;
         state.pending_namespace = false;
@@ -5518,7 +5646,7 @@ where
             && self.inner.blocks.put_includes_flush_barrier())
         .then(|| self.begin_mutation_preparation());
         let new_layout = rewrite_layout(
-            &self.inner.blocks,
+            self.inner.blocks.as_ref(),
             layout,
             original.stats.size,
             start,
@@ -5674,7 +5802,7 @@ where
             }
             let new_size = node.stats.size.max(end);
             let new_layout = rewrite_layout(
-                &self.inner.blocks,
+                self.inner.blocks.as_ref(),
                 layout,
                 node.stats.size,
                 start,
@@ -5978,7 +6106,7 @@ where
                     empty_layout
                 } else {
                     rewrite_layout(
-                        &self.inner.blocks,
+                        self.inner.blocks.as_ref(),
                         &empty_layout,
                         0,
                         0,
@@ -6773,6 +6901,41 @@ fn file_after_write(
     })
 }
 
+/// Apply a positional write to one regular file from an immutable revision.
+/// This works without an open filesystem or a complete namespace. It uses
+/// the file's persisted chunker, sparse rules and concurrent-write timestamps.
+///
+/// The caller resolves the inode, pins its source blocks and supplies the
+/// same block store. It must flush the store and fence publication against
+/// the source revision. On failure or cancellation the node is unchanged.
+/// As with a cancelled handle write, unreferenced puts may need reclaiming.
+pub async fn overwrite_file<B: BlockStore + ?Sized>(
+    blocks: &B,
+    node: &mut NodeMetadata,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<()> {
+    // This interface has no pathname. Let the caller supply its own context.
+    let anonymous = |mut error: FsError| {
+        error.path = None;
+        error
+    };
+    mount_rs_core::storage::validate_node_kind(node)?;
+    let layout = file_layout(node, "write", "").map_err(anonymous)?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let end = offset
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| FsError::new(ErrorCode::Efbig).with_syscall("write"))?;
+    let size = node.stats.size.max(end);
+    let updated = rewrite_layout(blocks, layout, node.stats.size, offset, bytes, size, "")
+        .await
+        .map_err(anonymous)?;
+    *node = file_after_write(node.stats.clone(), updated, size, true)?;
+    Ok(())
+}
+
 fn write_base_unchanged(current: &NodeMetadata, original: &NodeMetadata) -> bool {
     if std::ptr::eq(current, original) {
         return true;
@@ -7226,6 +7389,28 @@ where
     }
 }
 
+/// Chunks whose boundary is final even if the uploader sends more bytes.
+/// The unconsumed length gives the next window's carry without scanning
+/// the content a second time or allocating a list of cuts.
+struct CompleteChunks<'a> {
+    cuts: Box<dyn Iterator<Item = &'a [u8]> + Send + 'a>,
+    remaining: usize,
+    maximum: usize,
+}
+
+impl<'a> Iterator for CompleteChunks<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let part = self.cuts.next()?;
+        if part.len() == self.remaining && part.len() < self.maximum {
+            return None;
+        }
+        self.remaining -= part.len();
+        Some(part)
+    }
+}
+
 /// A whole-file replacement on the split store whose bytes arrive in pieces.
 ///
 /// Each piece is cut into the target's chunks and stored as immutable blocks
@@ -7242,7 +7427,7 @@ where
     path: String,
     chunker: mount_rs_core::chunking::ChunkerConfig,
     chunk_size: usize,
-    /// The start of the next chunk, always shorter than a chunk.
+    /// Uncommitted suffix, always shorter than the maximum chunk length.
     carry: Vec<u8>,
     /// Bytes written so far, `carry` included.
     length: u64,
@@ -7314,10 +7499,77 @@ where
         Ok(())
     }
 
+    // FastCDC can decide a boundary only after seeing the following byte
+    // pair or reaching the maximum. Retain a short last chunk until more
+    // input arrives, so upload fragment boundaries never affect the result.
+    async fn store_content_defined(&mut self, mut data: &[u8]) -> Result<Vec<BlockExtent>> {
+        if data.len() < self.chunk_size - self.carry.len() {
+            self.keep_partial(data)?;
+            return Ok(Vec::new());
+        }
+        let chunker = from_config(&self.chunker)?;
+        let mut offset = self.length - self.carry.len() as u64;
+        let mut extents = Vec::new();
+        while !data.is_empty() {
+            // Borrow complete windows directly from the request. When the
+            // previous piece left a suffix, only copy enough to finish it.
+            let previous = self.carry.len();
+            let direct = previous == 0 && data.len() >= self.chunk_size;
+            let window = if direct {
+                data
+            } else {
+                let take = (self.chunk_size - previous).min(data.len());
+                self.keep_partial(&data[..take])?;
+                if self.carry.len() < self.chunk_size {
+                    break;
+                }
+                self.carry.as_slice()
+            };
+            let mut complete = CompleteChunks {
+                cuts: chunker.chunks(window),
+                remaining: window.len(),
+                maximum: self.chunk_size,
+            };
+            append_extents(
+                &mut extents,
+                store_chunks(
+                    self.fs.inner.blocks.as_ref(),
+                    &self.path,
+                    offset,
+                    self.chunk_size as u64,
+                    &mut complete,
+                )
+                .await?,
+            );
+            let consumed = window.len() - complete.remaining;
+            drop(complete);
+            debug_assert!(consumed > 0);
+            offset += consumed as u64;
+            if direct {
+                self.keep_partial(&data[consumed..])?;
+                break;
+            }
+            if consumed >= previous {
+                // The remaining suffix belongs entirely to this piece.
+                // Borrow it again so a large body can switch back to direct
+                // chunking after one split across the piece boundary.
+                self.carry.clear();
+                data = &data[consumed - previous..];
+            } else {
+                self.carry.drain(..consumed);
+                data = &data[self.chunk_size - previous..];
+            }
+        }
+        Ok(extents)
+    }
+
     /// Store `data` after what was written so far. Must run under a
     /// lifecycle read lock, which the caller holds until the stored blocks
     /// are registered.
     async fn store(&mut self, data: &[u8]) -> Result<Vec<BlockExtent>> {
+        if self.chunker.algorithm != "fixed-size" {
+            return self.store_content_defined(data).await;
+        }
         let size = u64::try_from(self.chunk_size).map_err(|_| self.too_big())?;
         let carried = u64::try_from(self.carry.len()).map_err(|_| self.too_big())?;
         let mut file_offset = self.length - carried;
@@ -7328,7 +7580,7 @@ where
             self.keep_partial(&rest[..take])?;
             rest = &rest[take..];
             if self.carry.len() == self.chunk_size {
-                extents = store_fixed_chunks(
+                extents = store_chunks(
                     self.fs.inner.blocks.as_ref(),
                     &self.path,
                     file_offset,
@@ -7343,7 +7595,7 @@ where
         let whole = rest.len() - rest.len() % self.chunk_size;
         append_extents(
             &mut extents,
-            store_fixed_chunks(
+            store_chunks(
                 self.fs.inner.blocks.as_ref(),
                 &self.path,
                 file_offset,
@@ -7410,16 +7662,30 @@ where
         fs.health()?;
         let size = u64::try_from(self.chunk_size).map_err(|_| self.too_big())?;
         let tail_offset = self.length - self.carry.len() as u64;
-        let tail = store_fixed_chunks(
-            fs.inner.blocks.as_ref(),
-            &self.path,
-            tail_offset,
-            size,
-            (!self.carry.is_empty())
-                .then_some(self.carry.as_slice())
-                .into_iter(),
-        )
-        .await?;
+        let tail = if self.carry.is_empty() {
+            Vec::new()
+        } else if self.chunker.algorithm == "fixed-size" {
+            store_chunk(
+                fs.inner.blocks.as_ref(),
+                &self.path,
+                tail_offset,
+                &self.carry,
+            )
+            .await?
+            .into_iter()
+            .collect()
+        } else {
+            // A short final FastCDC window may contain several cuts.
+            let chunker = from_config(&self.chunker)?;
+            store_chunks(
+                fs.inner.blocks.as_ref(),
+                &self.path,
+                tail_offset,
+                size,
+                chunker.chunks(&self.carry),
+            )
+            .await?
+        };
         if self.length > 0 {
             fs.flush_mutation_blocks()
                 .await
@@ -7437,10 +7703,10 @@ where
     }
 }
 
-/// Store consecutive chunks starting at `start`, `size` bytes apart, a
-/// bounded number at a time, and return their extents in file order. All-zero
-/// chunks are left as holes, as a handle write leaves them.
-async fn store_fixed_chunks<'a, B: BlockStore + ?Sized>(
+/// Store consecutive chunks starting at `start`, budgeting in-flight puts by
+/// their maximum size. Use the actual (possibly variable) lengths for offsets.
+/// All-zero chunks are left as holes, as a handle write leaves them.
+async fn store_chunks<'a, B: BlockStore + ?Sized>(
     blocks: &B,
     path: &str,
     start: u64,
@@ -7452,7 +7718,7 @@ async fn store_fixed_chunks<'a, B: BlockStore + ?Sized>(
         let Some(first) = chunks.next() else {
             return Ok(Vec::new());
         };
-        return Ok(store_fixed_chunk(blocks, path, start, first)
+        return Ok(store_chunk(blocks, path, start, first)
             .await?
             .into_iter()
             .collect());
@@ -7561,7 +7827,7 @@ async fn store_shared_chunk(
     }])
 }
 
-async fn store_fixed_chunk<B: BlockStore + ?Sized>(
+async fn store_chunk<B: BlockStore + ?Sized>(
     blocks: &B,
     path: &str,
     file_offset: u64,
@@ -7621,7 +7887,7 @@ where
         Ok(())
     }
 
-    /// Streams fixed-size-chunked files outside the selected-inode mode; see
+    /// Streams files outside the selected-inode mode; see
     /// [`ChunkedStreamedWrite`].
     async fn begin_file_write(&self, path: &str) -> Result<Option<Box<dyn StreamedFileWrite>>> {
         if self.inner.options.inode_updates {
@@ -7664,9 +7930,7 @@ where
                 namespace.default_chunker.clone()
             }
         };
-        let Some(chunk_size) = fixed_chunk_size(&chunker)? else {
-            return Ok(None);
-        };
+        let chunk_size = chunker.max_chunk_size()?;
         Ok(Some(Box::new(ChunkedStreamedWrite::new(
             self, normalized, chunker, chunk_size,
         ))))
@@ -8981,7 +9245,9 @@ fn validate_checkout_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn initial_namespace(options: &ChunkedOptions) -> Result<Namespace> {
+/// Construct the empty namespace used when opening a fresh volume, without
+/// acquiring its writer lease or publishing it to a metadata store.
+pub fn initial_namespace(options: &ChunkedOptions) -> Result<Namespace> {
     // Capture the serialized configuration once. Besides avoiding needless
     // work, this makes validation and persistence one logical decision for a
     // custom chunker whose config is computed at runtime.
@@ -9670,8 +9936,8 @@ fn replace_extent_range(
     Ok(kept)
 }
 
-async fn preserved_chunk<B: BlockStore>(
-    blocks: &Arc<B>,
+async fn preserved_chunk<B: BlockStore + ?Sized>(
+    blocks: &B,
     layout: &FileLayout,
     old_size: u64,
     start: u64,
@@ -9684,13 +9950,46 @@ async fn preserved_chunk<B: BlockStore>(
         .map_err(|_| error_with_path(ErrorCode::Enomem, "write", path))?;
     chunk.resize(length, 0);
     let _profile = Span::new(Event::RewriteRead).units(length as u64);
-    read_layout_into(blocks, layout, old_size, start, &mut chunk, path, "write").await?;
+    read_extents_into(
+        blocks,
+        &layout.extents,
+        old_size,
+        start,
+        &mut chunk,
+        path,
+        "write",
+    )
+    .await?;
     Ok(chunk)
 }
 
 async fn read_layout_into<B: BlockStore>(
     blocks: &Arc<B>,
     layout: &FileLayout,
+    file_size: u64,
+    position: u64,
+    buffer: &mut [u8],
+    path: &str,
+    syscall: &str,
+) -> Result<()> {
+    read_extents_into(
+        blocks.as_ref(),
+        &layout.extents,
+        file_size,
+        position,
+        buffer,
+        path,
+        syscall,
+    )
+    .await
+}
+
+/// Read a range from ordered, non-overlapping extents, zero-filling holes.
+/// A paged reader may supply only the extents intersecting the request.
+/// Offsets are absolute within the file, even when passing a partial list.
+pub async fn read_extents_into<B: BlockStore + ?Sized>(
+    blocks: &B,
+    extents: &[BlockExtent],
     file_size: u64,
     position: u64,
     buffer: &mut [u8],
@@ -9705,10 +10004,9 @@ async fn read_layout_into<B: BlockStore>(
         .ok_or_else(|| error_with_path(ErrorCode::Efbig, syscall, path))?;
     // Extents are sorted and non-overlapping (namespace validation), so the
     // first one that can overlap the read is found without scanning the file.
-    let first = layout
-        .extents
+    let first = extents
         .partition_point(|extent| extent.file_offset.saturating_add(extent.length) <= position);
-    let extents = &layout.extents[first..];
+    let extents = &extents[first..];
     // Keep one-block reads allocation-free here. Limit the work queued by
     // any one read, even if a provider advertises a larger preferred size.
     let batch_size = if extents
@@ -9786,6 +10084,7 @@ async fn read_layout_into<B: BlockStore>(
     Ok(())
 }
 
+#[cfg(test)]
 async fn read_layout_all<B: BlockStore>(
     blocks: &Arc<B>,
     layout: &FileLayout,
@@ -9814,8 +10113,8 @@ fn fixed_chunks<'a>(
         .chain(tail)
 }
 
-async fn rewrite_layout<B: BlockStore>(
-    blocks: &Arc<B>,
+async fn rewrite_layout<B: BlockStore + ?Sized>(
+    blocks: &B,
     layout: &FileLayout,
     old_size: u64,
     position: u64,
@@ -9874,7 +10173,7 @@ async fn rewrite_layout<B: BlockStore>(
             store_shared_chunk(writer, path, start, &Arc::new(chunk)).await?
         } else {
             let chunks = fixed_chunks(head.as_deref(), middle, tail.as_deref(), chunk_size);
-            store_fixed_chunks(blocks.as_ref(), path, start, size, chunks).await?
+            store_chunks(blocks, path, start, size, chunks).await?
         };
         let extents = replace_extent_range(&layout.extents, start, end, replacement)?;
         return Ok(FileLayout {
@@ -9883,57 +10182,29 @@ async fn rewrite_layout<B: BlockStore>(
         });
     }
 
+    // With content-defined boundaries a positional write starts a fresh
+    // run. Keep both surviving fragments by reference, including the two
+    // slices of a single partially overwritten block. This avoids fetching
+    // unrelated payloads or materializing a sparse gap up to `position`.
     let chunker = from_config(&layout.chunker)?;
-    let mut bytes = read_layout_all(blocks, layout, old_size, path).await?;
-    let new_length =
-        usize::try_from(new_size).map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-    let additional = new_length
-        .checked_sub(bytes.len())
-        .ok_or_else(|| error_with_path(ErrorCode::Eio, "write", path))?;
-    bytes
-        .try_reserve_exact(additional)
-        .map_err(|_| error_with_path(ErrorCode::Enomem, "write", path))?;
-    bytes.resize(new_length, 0);
-    let start =
-        usize::try_from(position).map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-    let input_end = start
-        .checked_add(input.len())
+    if input.is_empty() {
+        return Ok(layout.clone());
+    }
+    let end = position
+        .checked_add(input.len() as u64)
+        .filter(|end| *end <= new_size)
         .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-    if input_end > bytes.len() {
-        return Err(error_with_path(ErrorCode::Efbig, "write", path));
-    }
-    bytes[start..input_end].copy_from_slice(input);
-    let mut extents = Vec::new();
-    let mut offset = 0_u64;
-    for chunk in chunker.chunks(&bytes) {
-        if chunk.is_empty() {
-            return Err(error_with_path(ErrorCode::Eio, "write", path));
-        }
-        let length = u64::try_from(chunk.len())
-            .map_err(|_| error_with_path(ErrorCode::Efbig, "write", path))?;
-        if chunk.iter().any(|byte| *byte != 0) {
-            let block = blocks
-                .put(chunk)
-                .await
-                .map_err(|error| with_context(error, "block-put", Some(path)))?;
-            extents.push(BlockExtent {
-                file_offset: offset,
-                block,
-                block_offset: 0,
-                length,
-            });
-        }
-        offset = offset
-            .checked_add(length)
-            .ok_or_else(|| error_with_path(ErrorCode::Efbig, "write", path))?;
-    }
-    if offset != new_size {
-        return Err(error_with_path(ErrorCode::Eio, "write", path)
-            .with_message("chunker did not cover the complete file"));
-    }
+    let replacement = store_chunks(
+        blocks,
+        path,
+        position,
+        layout.chunker.max_chunk_size()? as u64,
+        chunker.chunks(input),
+    )
+    .await?;
     Ok(FileLayout {
         chunker: layout.chunker.clone(),
-        extents,
+        extents: replace_extent_range(&layout.extents, position, end, replacement)?,
     })
 }
 
@@ -9941,15 +10212,7 @@ fn fixed_chunk_size(config: &mount_rs_core::chunking::ChunkerConfig) -> Result<O
     if config.algorithm != "fixed-size" {
         return Ok(None);
     }
-    // validate checks the algorithm version, the exact parameter set
-    // and a positive, representable size without rebuilding the config.
-    config.validate()?;
-    let size = config
-        .parameters
-        .get("chunk_size")
-        .and_then(|value| usize::try_from(*value).ok())
-        .ok_or_else(|| FsError::new(ErrorCode::Einval).with_message("invalid chunk_size"))?;
-    Ok(Some(size))
+    config.max_chunk_size().map(Some)
 }
 
 fn error_with_path(code: ErrorCode, syscall: &str, path: &str) -> FsError {
@@ -10253,6 +10516,244 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_file_preserves_ranges_and_metadata_without_flushing() {
+        for chunker in [
+            FixedSizeChunker::new(4).unwrap().config(),
+            FastCdcChunker::new(64, 256, 1024).unwrap().config(),
+        ] {
+            let blocks = Arc::new(FaultBlockStore::new());
+            blocks.fail_flush.store(true, Ordering::SeqCst);
+            let mut node = new_file_node(
+                23,
+                S_IFREG | 0o640,
+                42,
+                43,
+                FileLayout {
+                    chunker,
+                    extents: Vec::new(),
+                },
+            );
+            node.stats.nlink = 2;
+            block_on(overwrite_file(blocks.as_ref(), &mut node, 0, b"abcdefgh")).unwrap();
+            let old = node.clone();
+            block_on(overwrite_file(blocks.as_ref(), &mut node, 3, b"XY")).unwrap();
+            block_on(overwrite_file(blocks.as_ref(), &mut node, 512, b"tail")).unwrap();
+            let mut expected = old.stats.clone();
+            expected.size = 516;
+            expected.blocks = 2;
+            assert!(node.stats.mtime_ms > expected.mtime_ms);
+            assert!(node.stats.ctime_ms > expected.ctime_ms);
+            expected.mtime_ms = node.stats.mtime_ms;
+            expected.ctime_ms = node.stats.ctime_ms;
+            assert_eq!(node.stats, expected);
+            let read = |node: &NodeMetadata| {
+                block_on(read_layout_all(
+                    &blocks,
+                    file_layout(node, "read", "/doc").unwrap(),
+                    node.stats.size,
+                    "/doc",
+                ))
+                .unwrap()
+            };
+            assert_eq!(read(&old), b"abcdefgh");
+            let appended = read(&node);
+            assert_eq!(&appended[..8], b"abcXYfgh");
+            assert!(appended[8..512].iter().all(|b| *b == 0));
+            assert_eq!(&appended[512..], b"tail");
+        }
+    }
+
+    #[test]
+    fn overwrite_file_rejects_errors_without_mutating_the_candidate() {
+        let blocks = FaultBlockStore::new();
+        let mut directory = new_directory_node(5, S_IFDIR | 0o700, 0, 0);
+        assert_eq!(
+            block_on(overwrite_file(&blocks, &mut directory, 0, b""))
+                .unwrap_err()
+                .code,
+            ErrorCode::Eisdir
+        );
+        let mut node = new_file_node(
+            10,
+            S_IFREG | 0o644,
+            0,
+            0,
+            FileLayout {
+                chunker: FixedSizeChunker::new(4).unwrap().config(),
+                extents: Vec::new(),
+            },
+        );
+        let original = node.clone();
+        block_on(overwrite_file(&blocks, &mut node, u64::MAX, b"")).unwrap();
+        assert_eq!(node, original);
+        assert_eq!(
+            block_on(overwrite_file(&blocks, &mut node, u64::MAX, b"x"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Efbig
+        );
+        blocks.puts_before_failure.store(1, Ordering::SeqCst);
+        assert_eq!(
+            block_on(overwrite_file(&blocks, &mut node, 0, b"abcdefgh"))
+                .unwrap_err()
+                .code,
+            ErrorCode::Eio
+        );
+        assert_eq!(node, original);
+        let pending = ParkingBlockStore::new();
+        pending.park_puts.store(true, Ordering::SeqCst);
+        let mut write = Box::pin(overwrite_file(&pending, &mut node, 0, b"1234"));
+        let waker = Waker::from(Arc::new(NoopWaker));
+        assert!(
+            write
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(write);
+        assert_eq!(node, original);
+        node.stats.ctime_ms = i64::MAX;
+        let overflow = node.clone();
+        assert_eq!(
+            block_on(overwrite_file(&blocks, &mut node, 0, &[0]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Eoverflow
+        );
+        assert_eq!(node, overflow);
+    }
+
+    #[test]
+    fn fastcdc_edits_reference_both_surviving_slices_without_fetching_payloads() {
+        let blocks = Arc::new(FaultBlockStore::new());
+        let block = block_on(blocks.put(b"_abcdefghij_")).unwrap();
+        let original = FileLayout {
+            chunker: FastCdcChunker::new(64, 256, 1024).unwrap().config(),
+            extents: vec![BlockExtent {
+                file_offset: 2,
+                block: block.clone(),
+                block_offset: 1,
+                length: 10,
+            }],
+        };
+        let edit = |input: &[u8]| {
+            block_on(rewrite_layout(
+                blocks.as_ref(),
+                &original,
+                14,
+                5,
+                input,
+                14,
+                "/doc",
+            ))
+            .unwrap()
+        };
+        let changed = edit(b"XYZ");
+        let cleared = edit(&[0; 3]);
+        assert_eq!(blocks.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(changed.extents.len(), 3);
+        assert_eq!(cleared.extents.len(), 2);
+        assert_eq!(cleared.extents[0], changed.extents[0]);
+        assert_eq!(cleared.extents[1], changed.extents[2]);
+        assert_eq!(cleared.extents[0].block, block);
+        assert_eq!(cleared.extents[1].block, block);
+        assert_eq!(cleared.extents[1].block_offset, 7);
+        for (layout, expected) in [
+            (&original, b"\0\0abcdefghij\0\0"),
+            (&changed, b"\0\0abcXYZghij\0\0"),
+            (&cleared, b"\0\0abc\0\0\0ghij\0\0"),
+        ] {
+            assert_eq!(
+                block_on(read_layout_all(&blocks, layout, 14, "/doc")).unwrap(),
+                expected.as_slice()
+            );
+        }
+    }
+
+    #[test]
+    fn fastcdc_sparse_write_keeps_the_full_offset_range() {
+        let blocks = Arc::new(FaultBlockStore::new());
+        let empty = FileLayout {
+            chunker: FastCdcChunker::new(64, 256, 1024).unwrap().config(),
+            extents: Vec::new(),
+        };
+        let write = |offset| {
+            block_on(rewrite_layout(
+                blocks.as_ref(),
+                &empty,
+                0,
+                offset,
+                b"tail",
+                u64::MAX,
+                "/doc",
+            ))
+        };
+        assert_eq!(write(u64::MAX - 3).unwrap_err().code, ErrorCode::Efbig);
+        let layout = write(u64::MAX - 4).unwrap();
+        assert_eq!(layout.extents.len(), 1);
+        assert_eq!(layout.extents[0].file_offset, u64::MAX - 4);
+        assert_eq!(layout.extents[0].length, 4);
+        assert_eq!(blocks.gets.load(Ordering::SeqCst), 0);
+        let mut out = [0xff; 8];
+        block_on(read_layout_into(
+            &blocks,
+            &layout,
+            u64::MAX,
+            u64::MAX - 8,
+            &mut out,
+            "/doc",
+            "read",
+        ))
+        .unwrap();
+        assert_eq!(&out, b"\0\0\0\0tail");
+    }
+
+    #[test]
+    fn fastcdc_streamed_boundaries_survive_fragmentation_and_reopen() {
+        let meta = MemoryMetadataStore::new();
+        let blocks = MemoryBlockStore::new();
+        let config = ChunkedOptions::fastcdc("initial", 64, 256, 1024).unwrap();
+        let expected_chunker = config.chunker.config();
+        let fs = block_on(ChunkedFs::open(meta.clone(), blocks.clone(), config)).unwrap();
+        let mut state = 0x1234_5678_u32;
+        let mut data: Vec<u8> = (0..8193)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        data[1024..4608].fill(0);
+        block_on(fs.write_file("/doc", &data)).unwrap();
+        let layout = |fs: &ChunkedFs<MemoryMetadataStore, MemoryBlockStore>, path: &str| {
+            let namespace = fs.snapshot().unwrap().0;
+            let ino = walk(&namespace, path, true, "read", 0)
+                .unwrap()
+                .node
+                .unwrap();
+            file_layout(namespace.nodes.get(&ino).unwrap(), "read", path)
+                .unwrap()
+                .clone()
+        };
+        let original = layout(&fs, "/doc");
+        assert_eq!(original.chunker, expected_chunker);
+        assert!(original.extents.len() > 3);
+        block_on(fs.shutdown()).unwrap();
+        let fs = block_on(ChunkedFs::open(meta, blocks, options("reopened"))).unwrap();
+        for piece in [1, 333, 1024, 1025, 4097, data.len()] {
+            let mut stream = block_on(fs.begin_file_write("/other")).unwrap().unwrap();
+            for bytes in data.chunks(piece) {
+                block_on(stream.write(bytes)).unwrap();
+            }
+            assert_eq!(block_on(stream.commit()).unwrap(), data.len() as u64);
+            assert_eq!(layout(&fs, "/other"), original, "piece length {piece}");
+            assert_eq!(block_on(fs.read_file("/other")).unwrap(), data);
+        }
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
     fn fixed_rewrite_reads_only_chunks_with_preserved_bytes() {
         let mut cross_chunk_expected = vec![1; 12 * 1024];
         cross_chunk_expected[2048..2048 + 8192].fill(2);
@@ -10288,7 +10789,7 @@ mod tests {
                 extents,
             };
             let rewritten = block_on(rewrite_layout(
-                &blocks,
+                blocks.as_ref(),
                 &layout,
                 old.len() as u64,
                 position,
@@ -10345,7 +10846,7 @@ mod tests {
                 expected[start..start + length].copy_from_slice(&input);
                 let size = expected.len() as u64;
                 let rewritten = block_on(rewrite_layout(
-                    &blocks,
+                    blocks.as_ref(),
                     &layout,
                     old.len() as u64,
                     start as u64,
@@ -10378,7 +10879,7 @@ mod tests {
         };
         let start = u64::MAX - 7;
         let layout = block_on(rewrite_layout(
-            &blocks,
+            blocks.as_ref(),
             &empty,
             0,
             start,
@@ -10400,7 +10901,7 @@ mod tests {
         .unwrap();
         assert_eq!(&bytes, b"abcdefg");
         let overflow = block_on(rewrite_layout(
-            &blocks,
+            blocks.as_ref(),
             &empty,
             0,
             start,
@@ -10468,7 +10969,7 @@ mod tests {
         input[8] = 2;
         input[MAX_WRITE_PUTS * 4] = 3;
         input.push(4);
-        let extents = block_on(store_fixed_chunks(&store, "/f", 32, 4, input.chunks(4))).unwrap();
+        let extents = block_on(store_chunks(&store, "/f", 32, 4, input.chunks(4))).unwrap();
         assert_eq!(*store.finished.lock().unwrap(), [2, 1, 3, 4]);
         assert_eq!(extents.len(), 4);
         for (extent, at) in extents
@@ -10489,7 +10990,7 @@ mod tests {
                 let mut data = vec![3; count];
                 data[0] = 0xfe;
                 data[bad] = 0xff;
-                let mut write = Box::pin(store_fixed_chunks(&store, "/f", 0, 1, data.chunks(1)));
+                let mut write = Box::pin(store_chunks(&store, "/f", 0, 1, data.chunks(1)));
                 let Poll::Ready(Err(error)) = write.as_mut().poll(&mut cx) else {
                     panic!("expected immediate failure with {count} chunks, error at {bad}");
                 };
@@ -10502,7 +11003,7 @@ mod tests {
         let mut delayed = [3; MAX_WRITE_PUTS];
         delayed[0] = 0xfe;
         delayed[MAX_WRITE_PUTS - 1] = 0xfd;
-        let mut write = Box::pin(store_fixed_chunks(&store, "/f", 0, 1, delayed.chunks(1)));
+        let mut write = Box::pin(store_chunks(&store, "/f", 0, 1, delayed.chunks(1)));
         assert!(write.as_mut().poll(&mut cx).is_pending());
         assert_eq!(store.active.load(Ordering::SeqCst), 2);
         let Poll::Ready(Err(error)) = write.as_mut().poll(&mut cx) else {
@@ -10511,13 +11012,7 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Enospc);
         assert_eq!(store.active.load(Ordering::SeqCst), 0);
 
-        let mut waiting = Box::pin(store_fixed_chunks(
-            &store,
-            "/f",
-            0,
-            1,
-            [0xfe, 0xfe].chunks(1),
-        ));
+        let mut waiting = Box::pin(store_chunks(&store, "/f", 0, 1, [0xfe, 0xfe].chunks(1)));
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         assert_eq!(store.active.load(Ordering::SeqCst), 2);
         drop(waiting);
@@ -10535,7 +11030,7 @@ mod tests {
             };
             let input = vec![1; (limit + 1) * size];
             let mut write = Box::pin(rewrite_layout(
-                &blocks,
+                blocks.as_ref(),
                 &empty,
                 0,
                 0,
@@ -10570,7 +11065,13 @@ mod tests {
             let size = input.len() as u64;
             let rewrite = || {
                 block_on(rewrite_layout(
-                    &blocks, &layout, 0, 0, &input, size, "/bench",
+                    blocks.as_ref(),
+                    &layout,
+                    0,
+                    0,
+                    &input,
+                    size,
+                    "/bench",
                 ))
                 .unwrap()
             };
@@ -14982,14 +15483,7 @@ mod tests {
         let blocks = MemoryBlockStore::new();
         let uploads = StreamedWrites::default();
         let id = uploads.register();
-        let first = block_on(store_fixed_chunks(
-            &blocks,
-            "/move",
-            0,
-            4,
-            b"abcdefgh".chunks(4),
-        ))
-        .unwrap();
+        let first = block_on(store_chunks(&blocks, "/move", 0, 4, b"abcdefgh".chunks(4))).unwrap();
         let allocation = first.as_ptr();
         uploads.extend(id, Vec::new());
         uploads.extend(id, first);
@@ -15001,7 +15495,7 @@ mod tests {
         assert_eq!(kept.as_ptr(), allocation);
         append_extents(
             &mut kept,
-            block_on(store_fixed_chunks(&blocks, "/move", 8, 4, b"ij".chunks(4))).unwrap(),
+            block_on(store_chunks(&blocks, "/move", 8, 4, b"ij".chunks(4))).unwrap(),
         );
         assert_eq!(
             kept.iter()

@@ -575,6 +575,16 @@ impl DriveDispatcher {
         }
     }
 
+    pub(crate) fn uses_catalog(&self, catalog: &Arc<dyn CatalogStore>) -> bool {
+        Arc::ptr_eq(&self.catalog, catalog)
+    }
+
+    pub(crate) fn registered(&self, partition_id: &str, drive_id: &str) -> bool {
+        self.drives
+            .get(partition_id)
+            .is_some_and(|drives| drives.contains_key(drive_id))
+    }
+
     fn index_for(&self, catalog: &Arc<CatalogSnapshot>) -> Option<Arc<GrantIndex>> {
         // A provider that returns a new owned snapshot on every load
         // cannot amortize a reverse index. Scan small catalogs directly.
@@ -947,7 +957,7 @@ impl DriveDispatcher {
                         }
                         OperationName::HandleWrite => {
                             if let PayloadMode::Write { data, position, .. } = mode {
-                                if data.len() > 1024 * 1024 {
+                                if data.len() > MAX_WRITE_BYTES {
                                     return Err(error("EINVAL"));
                                 }
                                 let count = handle.write(data, position).await.map_err(fs_error)?;
@@ -1148,7 +1158,10 @@ fn path(body: &Value) -> Result<&str, WireError> {
 }
 
 fn named_path<'a>(body: &'a Value, name: &str) -> Result<&'a str, WireError> {
-    let path = string(body, name)?;
+    checked_path(string(body, name)?)
+}
+
+pub(crate) fn checked_path(path: &str) -> Result<&str, WireError> {
     if path.len() > 4096
         || !path.starts_with('/')
         || path.contains('\0')
@@ -1159,17 +1172,17 @@ fn named_path<'a>(body: &'a Value, name: &str) -> Result<&'a str, WireError> {
     Ok(path)
 }
 
-fn error(code: &str) -> WireError {
+pub(crate) fn error(code: &str) -> WireError {
     WireError {
         code: code.to_owned(),
     }
 }
 
-fn fs_error(error_value: mount_rs_core::FsError) -> WireError {
+pub(crate) fn fs_error(error_value: mount_rs_core::FsError) -> WireError {
     error(error_value.code.as_str())
 }
 
-fn encode(value: impl serde::Serialize) -> Result<Value, WireError> {
+pub(crate) fn encode(value: impl serde::Serialize) -> Result<Value, WireError> {
     serde_json::to_value(value).map_err(|_| error("EIO"))
 }
 fn string<'a>(body: &'a Value, name: &str) -> Result<&'a str, WireError> {
@@ -1197,12 +1210,14 @@ fn position(body: &Value) -> Result<Option<u64>, WireError> {
         None => Err(error("EINVAL")),
     }
 }
+pub(crate) const MAX_WRITE_BYTES: usize = 1024 * 1024;
+
 fn bytes(body: &Value) -> Result<Vec<u8>, WireError> {
     let values = body
         .get("data")
         .and_then(Value::as_array)
         .ok_or_else(|| error("EINVAL"))?;
-    if values.len() > 1024 * 1024 {
+    if values.len() > MAX_WRITE_BYTES {
         return Err(error("EINVAL"));
     }
     values

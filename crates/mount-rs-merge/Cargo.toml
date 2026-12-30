@@ -1,0 +1,17 @@
+[package]
+name = "mount-rs-merge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+description = "Three-way filesystem merges for mount-rs immutable namespace revisions"
+repository = "https://github.com/andymac4182/mount-rs"
+
+[dependencies]
+mount-rs-core = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[dev-dependencies]
+mount-rs-memory = { path = "../../providers/mount-rs-memory" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
