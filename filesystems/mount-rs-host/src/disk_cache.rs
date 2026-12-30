@@ -141,7 +141,7 @@ impl DiskCacheBudget {
         self.reader.hybrid = enabled;
         self
     }
-    /// Optional shared byte budget for verified inline records.
+    /// Optional shared byte budget for verified hybrid payloads up to 64 KiB.
     pub fn with_hot_bytes(mut self, bytes: usize) -> Self {
         self.reader.hot = (bytes != 0).then(|| Arc::new(hot::HotCache::new(bytes)));
         self
@@ -1118,23 +1118,24 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
             );
             return Ok((guard, None));
         };
-        if let Some(db) = &self.index.db
-            && let Source::Inline { row, hot } = &initial.source
-            && !self.index.disabled.load(Ordering::Acquire)
+        let index = &self.index;
+        if self.reader.hot.is_some()
+            && !index.disabled.load(Ordering::Acquire)
+            && let Some(bytes) = initial.source.hot_slot().and_then(hot::Slot::get)
+        {
+            initial.touched.fetch_max(index.tick(), Ordering::Relaxed);
+            index.hot_hits.fetch_add(1, Ordering::Relaxed);
+            index.hits.fetch_add(1, Ordering::Relaxed);
+            index
+                .service_ns
+                .fetch_add(elapsed_ns(queued), Ordering::Relaxed);
+            return Ok((guard, Some(bytes)));
+        }
+        if let Some(db) = &index.db
+            && let Source::Inline { row, .. } = &initial.source
+            && !index.disabled.load(Ordering::Acquire)
         {
             let entry = &initial;
-            let index = &self.index;
-            if self.reader.hot.is_some()
-                && let Some(bytes) = hot.get()
-            {
-                entry.touched.fetch_max(index.tick(), Ordering::Relaxed);
-                index.hot_hits.fetch_add(1, Ordering::Relaxed);
-                index.hits.fetch_add(1, Ordering::Relaxed);
-                index
-                    .service_ns
-                    .fetch_add(elapsed_ns(queued), Ordering::Relaxed);
-                return Ok((guard, Some(bytes)));
-            }
             let permit = db.admit(self.workers.clone()).await?;
             let started = std::time::Instant::now();
             let waited = started.duration_since(queued).as_nanos() as u64;
@@ -1221,6 +1222,11 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                     })();
                     match result {
                         Ok(bytes) if !index.disabled.load(Ordering::Acquire) => {
+                            if index.db.is_some()
+                                && let Some(hot) = &reader.hot
+                            {
+                                hot.admit(&entry, &bytes);
+                            }
                             entry.touched.fetch_max(index.tick(), Ordering::Relaxed);
                             hit = Some(bytes);
                         }
@@ -1699,6 +1705,106 @@ mod tests {
         assert_eq!(a.get(&old).await.unwrap(), b"a");
         assert_eq!(a.get(&old).await.unwrap(), b"a");
         assert_eq!(a.stats().await.unwrap().hot_hits, 3);
+    }
+
+    #[tokio::test]
+    async fn hybrid_hot_tier_covers_default_chunks_and_retires_each_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let bytes = vec![7; 64 << 10];
+        let cache = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "medium",
+            1 << 20,
+            8,
+            DiskCacheBudget::new(1, 1)
+                .unwrap()
+                .with_hybrid(true)
+                .with_hot_bytes(2 * (HEADER + bytes.len())),
+        )
+        .await
+        .unwrap();
+        let id = cache.put(&bytes).await.unwrap();
+        // The first read must verify a segment record before promotion.
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 0);
+        let worker = cache.workers.clone().acquire_owned().await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut returned = cache.get(&id).await.unwrap();
+            returned[0] = 3;
+            assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        })
+        .await
+        .expect("hot hit should not queue a disk read");
+        drop(worker);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 2);
+
+        // Even with spare RAM, larger records stay on the disk path.
+        let large = vec![5; bytes.len() + 1];
+        let other = cache.put(&large).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(cache.get(&other).await.unwrap(), large);
+        }
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 2);
+        cache.delete(&id).await.unwrap();
+        assert!(cache.get(&id).await.is_err());
+        assert_eq!(cache.put(&bytes).await.unwrap(), id);
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 2);
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 3);
+        cache.clear().await.unwrap();
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 3);
+    }
+
+    #[tokio::test]
+    async fn hot_segments_share_the_inline_budget_and_require_verification() {
+        use std::os::unix::fs::FileExt;
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let bytes = vec![8; hybrid::INLINE + 1];
+        let cache = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "mixed",
+            1 << 20,
+            8,
+            DiskCacheBudget::default()
+                .with_hybrid(true)
+                .with_hot_bytes(HEADER + bytes.len()),
+        )
+        .await
+        .unwrap();
+        let id = cache.put(&bytes).await.unwrap();
+        let loc = cache.index.entries.load()[&digest(id.0.as_bytes())].segment();
+        OpenOptions::new()
+            .write(true)
+            .open(&loc.segment.path)
+            .unwrap()
+            .write_all_at(b"X", loc.offset + HEADER as u64)
+            .unwrap();
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().corruptions, 1);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+        // A refetch repairs disk. A verified hit promotes it on the next read.
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 0);
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 1);
+
+        let small = cache.put(b"x").await.unwrap();
+        // One segment occupies the entire budget. The first scan gives it
+        // a second chance, the next promotes the competing inline record.
+        for _ in 0..3 {
+            assert_eq!(cache.get(&small).await.unwrap(), b"x");
+        }
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 2);
+        assert_eq!(cache.get(&id).await.unwrap(), bytes);
+        assert_eq!(cache.stats().await.unwrap().hot_hits, 2);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
     }
 
     #[test]

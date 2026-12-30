@@ -172,8 +172,10 @@ The distributed blob cache has separate limits.
   deleting backing data. Reusing an inactive cache across deletions can
   resurrect invalid blocks. Never copy the database without its WAL.
 - Optional `hot_bytes` requires hybrid mode. This shared RAM allowance holds
-  verified small records after their first disk read. It charges payload
-  plus 80 header bytes, excluding index overhead. When full, the tier
+  verified payloads up to 64 KiB after their first disk read, including
+  both SQLite records and segment records. Larger blocks bypass the tier.
+  Each entry costs its payload plus 80 header bytes, excluding index
+  overhead. When full, the tier
   normally waits for a second read before admitting another key. Recently
   used keys get a second chance during eviction. Under contention, cache
   promotion can be skipped. Leave it out when a separate RAM cache already

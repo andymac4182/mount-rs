@@ -49,11 +49,13 @@ let disk = DiskCachedBlockStore::open_with_budget(
 ).await?;
 ```
 
-Omit `with_hot_bytes` to verify every inline hit from SQLite or when a RAM
-cache already sits above the wrapper. This option caps verified inline records
-across scopes, charging the payload plus its 80-byte header. It uses a
-second-chance queue. A busy queue skips promotion. SQLite separately targets
-12 MiB of pager memory per hybrid drive.
+The optional RAM tier holds verified hybrid records with payloads up to
+64 KiB, including the default chunk size. The first read checks the SQLite
+row or segment before promotion. Larger reads always go to disk. Scopes
+share the byte limit, which charges payload plus the 80-byte header.
+A second-chance queue skips promotion when busy. Omit `with_hot_bytes`
+to verify every hit from disk or when another RAM cache sits above the
+wrapper. SQLite separately targets 12 MiB of pager memory per hybrid drive.
 
 ### Persistence and limits
 

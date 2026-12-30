@@ -99,16 +99,31 @@ impl Location {
 }
 pub(super) enum Source {
     File(std::sync::OnceLock<Arc<Slot>>),
-    Segment(arc_swap::ArcSwap<Location>),
+    Segment {
+        pointer: arc_swap::ArcSwap<Location>,
+        hot: hot::Slot,
+    },
     // Row IDs are process-local hints, rebuilt on open. A verified header
     // still has to match the requested key and indexed length.
-    Inline { row: i64, hot: hot::Slot },
+    Inline {
+        row: i64,
+        hot: hot::Slot,
+    },
 }
 impl Source {
     pub fn from_file(loc: Option<Arc<Location>>) -> Self {
         match loc {
-            Some(loc) => Self::Segment(arc_swap::ArcSwap::new(loc)),
+            Some(loc) => Self::Segment {
+                pointer: arc_swap::ArcSwap::new(loc),
+                hot: Default::default(),
+            },
             None => Self::File(Default::default()),
+        }
+    }
+    pub fn hot_slot(&self) -> Option<&hot::Slot> {
+        match self {
+            Self::Inline { hot, .. } | Self::Segment { hot, .. } => Some(hot),
+            Self::File(_) => None,
         }
     }
     pub fn inline(row: i64) -> Self {
@@ -126,10 +141,10 @@ pub(super) struct Entry {
 impl Entry {
     #[cfg(all(test, unix))]
     pub fn segment(&self) -> Arc<Location> {
-        let Source::Segment(loc) = &self.source else {
+        let Source::Segment { pointer, .. } = &self.source else {
             panic!("expected a segment")
         };
-        loc.load_full()
+        pointer.load_full()
     }
 }
 pub(super) struct Writer {
@@ -271,7 +286,7 @@ impl Writer {
         let mut live = BTreeMap::<u64, Vec<_>>::new();
         let snapshot = index.entries.load_full();
         for (key, entry) in snapshot.iter() {
-            if let Source::Segment(pointer) = &entry.source {
+            if let Source::Segment { pointer, .. } = &entry.source {
                 let loc = pointer.load_full();
                 live.entry(loc.segment.id)
                     .or_default()
@@ -371,7 +386,7 @@ impl Reader {
         started: std::time::Instant,
     ) -> io::Result<Vec<u8>> {
         let (file, offset, standalone) = match &entry.source {
-            Source::Segment(pointer) => loop {
+            Source::Segment { pointer, .. } => loop {
                 let loc = pointer.load_full();
                 let opened = self.open_at_slot(&loc.segment.slot, index, || {
                     regular_options().open(&loc.segment.path)

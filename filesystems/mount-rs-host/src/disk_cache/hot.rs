@@ -1,9 +1,12 @@
-//! Byte-bounded second-chance queue for verified SQLite hits. Entries own
+//! Byte-bounded second-chance queue for verified hybrid hits. Entries own
 //! their bytes. The queue keeps only weak references, so invalidation and
 //! replacement immediately retire the corresponding generation.
 use super::*;
 use mount_rs_core::park_cell::ParkCell;
 use std::collections::VecDeque;
+
+// Cover the default chunk size while bounding the copy on the async read path.
+const MAX_HOT_PAYLOAD: usize = 64 << 10;
 
 #[derive(Default)]
 pub(super) struct Slot {
@@ -35,11 +38,11 @@ impl HotCache {
         }
     }
     pub fn admit(&self, entry: &Arc<Entry>, bytes: &[u8]) {
-        let Source::Inline { hot, .. } = &entry.source else {
+        let Some(hot) = entry.source.hot_slot() else {
             return;
         };
         let charge = entry.size as usize;
-        if charge > self.limit {
+        if charge > self.limit || charge > HEADER + MAX_HOT_PAYLOAD {
             return;
         }
         // Avoid parking an async executor for a best-effort promotion.
@@ -67,7 +70,7 @@ impl HotCache {
                     break;
                 };
                 if let Some(victim) = weak.upgrade()
-                    && let Source::Inline { hot: slot, .. } = &victim.source
+                    && let Some(slot) = victim.source.hot_slot()
                 {
                     if slot.referenced.swap(false, Ordering::Relaxed) {
                         queue.order.push_back((weak, size));
