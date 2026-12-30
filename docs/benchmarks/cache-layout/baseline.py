@@ -32,6 +32,11 @@ if __name__ == "__main__":
         ]
     elif not sys.argv[1:]:
         source = adapt((examples / "disk_cache_workloads.rs").read_text())
+        backing = (examples / "cache_support/backing.rs").read_text()
+        source = source.replace(
+            '#[path = "cache_support/backing.rs"]\nmod backing;',
+            "mod backing {\n" + backing + "}",
+        )
     else:
         sys.exit("usage: baseline.py [--reopen]")
     # Keep the reference example self-contained for a pristine old checkout.
