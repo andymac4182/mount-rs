@@ -1,16 +1,39 @@
 //! Repository-only bulk paths. Keep the ordinary drive's admission and
 //! publication rules, including the same in-flight counters for every put.
 use super::*;
-use mount_rs_core::storage::{BlockInput, BlockRead, SharedBlockWriter};
+use mount_rs_core::storage::{BlockInput, BlockRead, FencedBlockFlush, SharedBlockWriter};
 
 impl CachedBlockStore {
-    pub(crate) async fn bind_repository(&self, expected: ConcurrentBackingId) -> Result<()> {
+    pub(crate) async fn bind_repository(&mut self, expected: ConcurrentBackingId) -> Result<()> {
         if !self.identity.drive.starts_with(repository::TAG) {
             return Err(error());
         }
         self.backing.verify_concurrent_backing(expected).await?;
+        self.barrier_on_put = self.backing.put_includes_flush_barrier();
         self.activate_verified(expected)
     }
+    pub(crate) fn repository_put_barrier(&self) -> bool {
+        self.barrier_on_put
+    }
+    pub(crate) async fn flush_repository(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+    ) -> Result<Option<FencedBlockFlush>> {
+        let result = self
+            .flush_covering(self.backing.flush_for_commit(expected))
+            .await;
+        if let Some(id) = expected {
+            if result.is_err() {
+                // The backing could have failed the post-flush identity
+                // check. Do not serve any more hits under the old scope.
+                self.deactivate();
+            } else {
+                self.check_repository(id)?;
+            }
+        }
+        result
+    }
+
     pub(crate) async fn recheck_repository(&self, expected: ConcurrentBackingId) -> Result<()> {
         if let Err(e) = self.backing.verify_concurrent_backing(expected).await {
             self.deactivate();
@@ -52,15 +75,17 @@ impl CachedBlockStore {
         let Some(writer) = self.repository_writer() else {
             return self.put(bytes).await;
         };
-        let _inflight = self.begin_put();
+        let inflight = self.begin_put();
         let id = writer.put_shared(bytes).await?;
         self.stage_pending(&id, bytes);
+        self.complete_put(inflight);
         Ok(id)
     }
 
     pub(crate) async fn repository_put_batch(
         &self,
         parts: &[BlockInput<'_>],
+        expected: Option<ConcurrentBackingId>,
     ) -> Result<Option<Vec<BlockId>>> {
         let Some(writer) = self.repository_writer() else {
             return Ok(None);
@@ -68,8 +93,22 @@ impl CachedBlockStore {
         if !writer.accepts_batches() {
             return Ok(None);
         }
-        let _inflight = self.begin_put();
-        let Some(ids) = writer.try_put_batch(parts).await? else {
+        let inflight = self.begin_put();
+        let response = if let Some(expected) = expected {
+            let response = writer.try_put_verified_batch(expected, parts).await;
+            if response.is_err() {
+                // A failed backing check bars hits for every clone.
+                self.deactivate();
+            }
+            let ids = response?;
+            self.check_repository(expected)?;
+            ids
+        } else {
+            writer.try_put_batch(parts).await?
+        };
+        let Some(ids) = response else {
+            // A declined batch has not submitted anything.
+            self.complete_put(inflight);
             return Ok(None);
         };
         if ids.len() != parts.len() {
@@ -78,6 +117,7 @@ impl CachedBlockStore {
         for (id, part) in ids.iter().zip(parts) {
             self.stage_pending(id, part.as_ref());
         }
+        self.complete_put(inflight);
         Ok(Some(ids))
     }
 

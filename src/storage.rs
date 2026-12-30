@@ -998,10 +998,25 @@ impl BlockFlushTarget {
     }
 }
 
+/// A block barrier that also flushed the metadata store and checked its
+/// exact writer token. Only the same open metadata instance can accept it.
+/// Never cache or reuse a completion across syncs.
+pub struct FencedBlockFlush {
+    pub target: BlockFlushTarget,
+    pub lease: WriterLease,
+}
+
 /// A metadata store that can check the exact live writer token and flush
 /// the underlying file in one transaction without extending the lease.
 #[async_trait]
 pub trait FencedMetadataFlush: Send + Sync {
+    /// Did this very block flush also perform this instance's metadata
+    /// barrier and validate the exact live token? A wrapper that has
+    /// additional work to do must leave this disabled.
+    fn confirms_flush(&self, _completed: &FencedBlockFlush, _lease: &WriterLease) -> bool {
+        false
+    }
+
     /// Return true only after the same durability checks and barrier as
     /// `MetadataStore::flush`, with the owner, fence and expiry still valid.
     /// Return false for a stale token so the coordinator can renew or
@@ -1368,6 +1383,20 @@ pub trait SharedBlockWriter: Send + Sync {
         false
     }
 
+    /// Optionally verify the current physical backing before uploading
+    /// these complete blocks, in the same operation. A successful return
+    /// of IDs has the same ordering and durability rules as try_put_batch.
+    /// None means no blocks were submitted and the caller still needs to
+    /// check the backing before using ordinary puts. Never retry a partial
+    /// batch this way after an error.
+    async fn try_put_verified_batch(
+        &self,
+        _expected: ConcurrentBackingId,
+        _parts: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        Ok(None)
+    }
+
     /// Optionally submit multiple complete blocks together. Return one
     /// durable ID per input in order, or None before submitting anything
     /// to let the caller use separate puts. On error some blocks may be
@@ -1428,6 +1457,22 @@ pub trait BlockStore: Send + Sync {
     /// without additional work, error handling or instrumentation.
     fn flush_target(&self) -> Option<BlockFlushTarget> {
         None
+    }
+
+    /// Run the full block flush, then verify the backing if requested.
+    /// A store with a paired metadata provider may include the result of
+    /// its fenced metadata barrier, performed last. Returning None after
+    /// a successful flush leaves that separate barrier to the caller.
+    /// Never return success on an unconfirmed block or identity check.
+    async fn flush_for_commit(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+    ) -> Result<Option<FencedBlockFlush>> {
+        self.flush().await?;
+        if let Some(expected) = expected {
+            self.verify_concurrent_backing(expected).await?;
+        }
+        Ok(None)
     }
 
     /// Optional support for sharing the caller's immutable allocation.

@@ -32,6 +32,8 @@ struct Backing {
     failed: Arc<AtomicBool>,
     mismatched: Arc<AtomicBool>,
     flush_failed: Arc<AtomicBool>,
+    unbind_on_flush: Arc<AtomicBool>,
+    unbound: Arc<AtomicBool>,
     started: Arc<AtomicUsize>,
     changed_during_upload: Arc<AtomicBool>,
 }
@@ -45,6 +47,8 @@ impl Backing {
             failed: Arc::default(),
             mismatched: Arc::default(),
             flush_failed: Arc::default(),
+            unbind_on_flush: Arc::default(),
+            unbound: Arc::default(),
             started: Arc::default(),
             changed_during_upload: Arc::default(),
         }
@@ -71,6 +75,7 @@ impl BlockStore for Backing {
     }
     async fn verify_concurrent_backing(&self, expected: ConcurrentBackingId) -> Result<()> {
         if expected != authority()
+            || self.unbound.load(Ordering::SeqCst)
             || (self.changed_during_upload.load(Ordering::SeqCst)
                 && self.started.load(Ordering::SeqCst) > 0)
         {
@@ -108,6 +113,9 @@ impl BlockStore for Backing {
             .ok_or_else(|| FsError::new(ErrorCode::Enoent))
     }
     async fn flush(&self) -> Result<()> {
+        if self.unbind_on_flush.load(Ordering::SeqCst) {
+            self.unbound.store(true, Ordering::SeqCst);
+        }
         if self.flush_failed.load(Ordering::SeqCst) {
             return Err(FsError::new(ErrorCode::Eio));
         }
@@ -158,6 +166,52 @@ async fn wait_for(check: impl Fn() -> bool) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_clean_queue_still_checks_identity_after_the_explicit_barrier() {
+    let backing = Backing::new();
+    let store = open(&backing, options()).await;
+    let wrong = ConcurrentBackingId::from_bytes([7; 16]).unwrap();
+    assert!(matches!(store.flush_for_commit(Some(wrong)).await, Err(e) if e.is(ErrorCode::Estale)));
+    assert!(store.flush_for_commit(None).await.unwrap().is_none());
+    backing.unbind_on_flush.store(true, Ordering::SeqCst);
+    assert!(matches!(store.flush_for_commit(None).await, Err(e) if e.is(ErrorCode::Estale)));
+    assert!(backing.unbound.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn flush_and_full_budget_interrupt_coalescing_without_skipping_uploads() {
+    let backing = Backing::new();
+    let store = open(
+        &backing,
+        WritebackOptions {
+            max_dirty_bytes: 260,
+            coalesce: Duration::from_secs(600),
+            upload_concurrency: 1,
+            ..options()
+        },
+    )
+    .await;
+    store.put(b"abcd").await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(backing.started.load(Ordering::SeqCst), 0);
+    timeout(DEADLINE, store.put(b"efgh"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(backing.has(b"abcd"));
+    assert_eq!(store.status().pending_blocks, 1);
+    tokio::task::yield_now().await;
+    timeout(DEADLINE, store.flush()).await.unwrap().unwrap();
+    assert!(backing.has(b"efgh"));
+    // This barrier arrives before the worker first sees the new block.
+    // Its watermark must work even if no one was listening to the wakeup.
+    store.put(b"ijkl").await.unwrap();
+    timeout(DEADLINE, store.flush()).await.unwrap().unwrap();
+    assert!(backing.has(b"ijkl"));
+    assert_eq!(store.status().pending_blocks, 0);
+    assert_eq!(store.status().uploaded_blocks, 3);
 }
 
 #[tokio::test]

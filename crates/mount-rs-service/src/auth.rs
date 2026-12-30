@@ -637,6 +637,31 @@ impl CachedPolicy {
 pub trait OidcKeySource: Send + Sync {
     async fn fetch(&self, issuer: &str, audiences: &[String]) -> Result<OidcVerifier, AuthError>;
 }
+/// Public signing keys pinned to exact issuer URLs by the trusted listener
+/// configuration. There is no discovery fallback for other issuers. Reopen
+/// the listener to replace the key set. All token and grant checks still run.
+pub struct PinnedIssuers(std::collections::BTreeMap<String, String>);
+
+impl PinnedIssuers {
+    pub fn new(documents: std::collections::BTreeMap<String, String>) -> Result<Self, AuthError> {
+        if documents.is_empty() || documents.len() > 100 {
+            return Err(AuthError("invalid number of pinned issuers"));
+        }
+        for (issuer, document) in &documents {
+            OidcVerifier::from_jwks_json(issuer, &["check".to_owned()], document)?;
+        }
+        Ok(Self(documents))
+    }
+}
+
+#[async_trait::async_trait]
+impl OidcKeySource for PinnedIssuers {
+    async fn fetch(&self, issuer: &str, audiences: &[String]) -> Result<OidcVerifier, AuthError> {
+        let document = self.0.get(issuer).ok_or(AuthError("issuer not pinned"))?;
+        OidcVerifier::from_jwks_json(issuer, audiences, document)
+    }
+}
+
 struct DiscoveryKeySource;
 #[async_trait::async_trait]
 impl OidcKeySource for DiscoveryKeySource {

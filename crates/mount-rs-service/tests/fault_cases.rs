@@ -209,6 +209,18 @@ async fn rejects_unsupported_version_and_malformed_handshake_frame() {
 }
 
 #[tokio::test]
+async fn idle_expired_session_is_closed_without_a_new_operation() {
+    let fixture = Fixture::new().await;
+    let expired = fixture.connect().await;
+    assert!(matches!(
+        hello(&expired, PROTOCOL_VERSION, "expired").await,
+        Ok(Message::ServerHello { .. })
+    ));
+    closed(&expired).await;
+    fixture.server.close().await;
+}
+
+#[tokio::test]
 async fn invalid_request_id_closes_session_and_expired_identity_denies_operation() {
     let fixture = Fixture::new().await;
     let invalid_id = fixture.connect().await;

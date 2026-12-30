@@ -20,7 +20,7 @@ use async_trait::async_trait;
 pub use journal::JournalGuard;
 use mount_rs_core::storage::{
     BlockExtent, BlockId, BlockRead, BlockReconcileReport, BlockStore, ConcurrentBackingId,
-    NamespaceWriteback, SharedBlock, SharedBlockWriter, copy_block_range,
+    FencedBlockFlush, NamespaceWriteback, SharedBlock, SharedBlockWriter, copy_block_range,
 };
 use mount_rs_core::{ErrorCode, FsError, Result};
 use queue::{Queue, Workers};
@@ -52,7 +52,8 @@ pub struct WritebackOptions {
     /// A single larger block still fits if it passes the dirty byte budget.
     pub max_batch_bytes: usize,
     pub max_batch_blocks: usize,
-    /// Allow nearby writes to join an immutable object pack.
+    /// Allow nearby writes to join an immutable object pack. An explicit
+    /// flush or a full dirty budget ends the delay for pending blocks.
     pub coalesce: Duration,
     /// Timeout for each provider attempt, excluding rate limiting.
     pub upload_timeout: Duration,
@@ -310,6 +311,18 @@ impl<B: BlockStore + 'static> BlockStore for WritebackStore<B> {
     }
 
     async fn flush(&self) -> Result<()> {
+        self.queue.flush().await.map(drop)
+    }
+
+    async fn flush_for_commit(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+    ) -> Result<Option<FencedBlockFlush>> {
+        if expected.is_some_and(|id| id != self.queue.authority) {
+            return Err(FsError::new(ErrorCode::Estale));
+        }
+        // The queue always drains its captured prefix before asking the
+        // backing for a barrier and a fresh identity check.
         self.queue.flush().await
     }
 

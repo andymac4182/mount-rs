@@ -688,7 +688,7 @@ impl MountState {
     fn discarded_release(&self, opcode: u32, reply: &[u8], error: &FuseTransportError) -> bool {
         matches!(opcode, crate::FUSE_RELEASE | crate::FUSE_RELEASEDIR)
             && error.kind == FuseTransportErrorKind::Write
-            && error.raw_os_error == Some(libc::ENOENT)
+            && matches!(error.raw_os_error, Some(libc::ENOENT | libc::ENODEV))
             && reply.get(4..8) == Some(0i32.to_le_bytes().as_slice())
             && self.lifecycle.borrow().unmount == UnmountPhase::Running
     }
@@ -1465,18 +1465,44 @@ async fn run_session_loop(
             continue;
         }
         let opcode = request.header.opcode;
-        let reply = tokio::select! {
-            _ = state.stop.wait() => break,
-            result = session.handle_request(request) => match result {
-                Ok(reply) => reply,
-                Err(error) => {
-                    failure = Some(FuseTransportError::from_message(
-                        FuseTransportErrorKind::Protocol,
-                        error.to_string(),
-                    ));
-                    break;
+        let result = {
+            let dispatch = session.handle_request(request);
+            tokio::pin!(dispatch);
+            tokio::select! {
+                biased;
+                _ = state.stop.wait() => {
+                    // Linux need not wait for RELEASE before unmounting.
+                    // RELEASE and FORGET can remove the last handle or
+                    // replacement pin before awaiting its close. destroy()
+                    // cannot recover that handle, and cancelling a remote
+                    // close can poison the connection needed for handoff.
+                    if !matches!(opcode, crate::FUSE_RELEASE | crate::constants::FUSE_FORGET | crate::FUSE_BATCH_FORGET) {
+                        break;
+                    }
+                    let limit = (state.options.unmount_timeout / 3).min(READ_TASK_DRAIN_TIMEOUT);
+                    match tokio::time::timeout(limit, dispatch).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            failure = Some(FuseTransportError::from_message(
+                                FuseTransportErrorKind::Task,
+                                "timed out draining a FUSE handle close".to_owned(),
+                            ));
+                            break;
+                        }
+                    }
                 }
-            },
+                result = &mut dispatch => result,
+            }
+        };
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(error) => {
+                failure = Some(FuseTransportError::from_message(
+                    FuseTransportErrorKind::Protocol,
+                    error.to_string(),
+                ));
+                break;
+            }
         };
         if let Some(reply) = reply {
             // Dispatch has finished borrowing the request. Only this loop
@@ -2399,6 +2425,7 @@ mod tests {
         );
         state.mark_serving();
         let disconnected = io::Error::from_raw_os_error(libc::ENODEV);
+        let detached = FuseTransportError::from_io(FuseTransportErrorKind::Write, &disconnected);
         let missing = FuseTransportError::from_io(
             FuseTransportErrorKind::Write,
             &io::Error::from_raw_os_error(libc::ENOENT),
@@ -2415,6 +2442,7 @@ mod tests {
         let check_active = || {
             assert!(!state.device_disconnected(&disconnected));
             assert!(!state.discarded_release(crate::FUSE_RELEASE, &reply, &missing));
+            assert!(!state.discarded_release(crate::FUSE_RELEASE, &reply, &detached));
         };
         check_active();
         state
@@ -2424,9 +2452,11 @@ mod tests {
         assert!(!state.device_disconnected(&io::Error::from_raw_os_error(libc::ECONNABORTED)));
         for opcode in [crate::FUSE_RELEASE, crate::FUSE_RELEASEDIR] {
             assert!(state.discarded_release(opcode, &reply, &missing));
+            assert!(state.discarded_release(opcode, &reply, &detached));
             assert!(!state.discarded_release(opcode, &reply, &failed));
             let error = crate::error_reply(7, ErrorCode::Eio);
             assert!(!state.discarded_release(opcode, &error, &missing));
+            assert!(!state.discarded_release(opcode, &error, &detached));
         }
         for opcode in [
             crate::FUSE_FLUSH,
@@ -2435,6 +2465,7 @@ mod tests {
             crate::FUSE_WRITE,
         ] {
             assert!(!state.discarded_release(opcode, &reply, &missing));
+            assert!(!state.discarded_release(opcode, &reply, &detached));
         }
         state
             .lifecycle
@@ -3061,8 +3092,18 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct CloseProbe {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+        completed: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(target_os = "linux")]
     struct BlockingCloseHandle {
         inner: Arc<dyn mount_rs_core::FileHandle>,
+        probe: Arc<CloseProbe>,
     }
 
     #[cfg(target_os = "linux")]
@@ -3105,13 +3146,20 @@ mod tests {
         }
 
         async fn close(&self) -> mount_rs_core::Result<()> {
-            std::future::pending().await
+            if self.probe.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.probe.entered.notify_one();
+                self.probe.resume.notified().await;
+            }
+            self.inner.close().await?;
+            self.probe.completed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
     }
 
     #[cfg(target_os = "linux")]
     struct BlockingCloseDriver {
         inner: Arc<mount_rs_memfs::MemoryFs>,
+        probe: Arc<CloseProbe>,
     }
 
     #[cfg(target_os = "linux")]
@@ -3136,7 +3184,10 @@ mod tests {
             mode: u32,
         ) -> mount_rs_core::Result<Arc<dyn mount_rs_core::FileHandle>> {
             let inner = self.inner.open(path, flags, mode).await?;
-            Ok(Arc::new(BlockingCloseHandle { inner }))
+            Ok(Arc::new(BlockingCloseHandle {
+                inner,
+                probe: Arc::clone(&self.probe),
+            }))
         }
     }
 
@@ -3149,7 +3200,10 @@ mod tests {
         let inner = Arc::new(mount_rs_memfs::MemoryFs::empty());
         let file = inner.open("/file", "w", 0o644).await.expect("create file");
         file.close().await.expect("close seed file");
-        let driver = Arc::new(BlockingCloseDriver { inner });
+        let driver = Arc::new(BlockingCloseDriver {
+            inner,
+            probe: Arc::default(),
+        });
 
         let (device_stream, mut peer) = message_socket_pair();
         let standard = device_stream.into_std().expect("standard Unix stream");
@@ -3833,6 +3887,51 @@ mod tests {
         })
         .await
         .expect("independent writes should enter the backend together");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_drains_a_started_release_before_session_cleanup() {
+        for stalled in [false, true] {
+            let inner = Arc::new(mount_rs_memfs::MemoryFs::empty());
+            inner
+                .open("/file", "w", 0o600)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            let probe = Arc::new(CloseProbe::default());
+            let driver = Arc::new(BlockingCloseDriver {
+                inner,
+                probe: probe.clone(),
+            });
+            let (session, h) = write_test_session(driver, &[("file", 0), ("file", 2)]).await;
+            let mut body = [0u8; 24];
+            body[..8].copy_from_slice(&h[0].1.to_le_bytes());
+            let frames = [test_frame(crate::FUSE_RELEASE, 10, h[0].0, &body)];
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (mut peer, state, task) = queued_session(session, &frames).await;
+                probe.entered.notified().await;
+                state.request_stop();
+                tokio::task::yield_now().await;
+                if !stalled {
+                    probe.resume.notify_one();
+                }
+                task.await.unwrap();
+                // The released handle has left the table. Only the second
+                // handle can be closed by the final session.destroy().
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+                assert_eq!(
+                    probe.completed.load(Ordering::SeqCst),
+                    if stalled { 1 } else { 2 }
+                );
+                assert_eq!(state.transport_error.get().is_some(), stalled);
+                assert_eq!(read_test_reply_or_eof(&mut peer).await, None);
+            })
+            .await
+            .expect("a stalled release must stay within the teardown budget");
+        }
     }
 
     #[cfg(target_os = "linux")]

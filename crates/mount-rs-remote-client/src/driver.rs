@@ -26,8 +26,11 @@ pub struct RemoteFsDriver {
     guarded_reads: bool,
     guarded_mutations: bool,
     stable_inode_ids: bool,
+    detached_attributes: bool,
     utimens: bool,
     inline_file_io: bool,
+    exclusive_session: bool,
+    clean_read_close: bool,
 }
 
 impl RemoteFsDriver {
@@ -56,11 +59,19 @@ impl RemoteFsDriver {
             .get("stable_inode_ids")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let detached_attributes = value
+            .get("detached_handle_attributes")
+            .and_then(Value::as_bool)
+            == Some(true);
         let utimens = value
             .get("utimens")
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let inline_file_io = value.get("inline_file_io").and_then(Value::as_bool) == Some(true);
+        let exclusive_session =
+            value.get("exclusive_session").and_then(Value::as_bool) == Some(true);
+        let clean_read_close = exclusive_session
+            && value.get("clean_read_close").and_then(Value::as_bool) == Some(true);
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
@@ -69,9 +80,17 @@ impl RemoteFsDriver {
             guarded_reads,
             guarded_mutations,
             stable_inode_ids,
+            detached_attributes,
             utimens,
             inline_file_io,
+            exclusive_session,
+            clean_read_close,
         })
+    }
+
+    /// The server reserves this Drive for the lifetime of this connection.
+    pub fn exclusive_session(&self) -> bool {
+        self.exclusive_session
     }
 
     async fn call<T: DeserializeOwned>(
@@ -131,7 +150,7 @@ async fn call<T: DeserializeOwned>(
     serde_json::from_value(value).map_err(|_| FsError::new(ErrorCode::Eproto))
 }
 
-fn fs_error(error: ClientError) -> FsError {
+pub(crate) fn fs_error(error: ClientError) -> FsError {
     let code = match error {
         ClientError::Remote(code) => match code.as_str() {
             "EPERM" => ErrorCode::Eperm,
@@ -272,6 +291,9 @@ impl FsDriver for RemoteFsDriver {
     fn capabilities(&self) -> Capabilities {
         self.capabilities
     }
+    fn supports_clean_read_close(&self) -> bool {
+        self.clean_read_close
+    }
     fn supports_guarded_reads(&self) -> bool {
         self.guarded_reads
     }
@@ -280,6 +302,9 @@ impl FsDriver for RemoteFsDriver {
     }
     fn stable_inode_ids(&self) -> bool {
         self.stable_inode_ids
+    }
+    fn supports_detached_handle_attributes(&self) -> bool {
+        self.detached_attributes
     }
 
     async fn guarded_read(&self, request: GuardedRead) -> mount_rs_core::Result<GuardedReadResult> {
@@ -549,6 +574,7 @@ mod tests {
     struct FakeTransport {
         seen: Mutex<Vec<Operation>>,
         guards: bool,
+        hosting: Option<(bool, bool)>,
         inline: Option<Value>,
         open_reply: Option<Value>,
         bad_write_reply: bool,
@@ -580,6 +606,10 @@ mod tests {
                     }
                     if self.inline.is_some() {
                         value["inline_file_io"] = json!(true);
+                    }
+                    if let Some((exclusive, clean)) = self.hosting {
+                        value["exclusive_session"] = json!(exclusive);
+                        value["clean_read_close"] = json!(clean);
                     }
                     value
                 }
@@ -855,6 +885,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clean_read_close_requires_both_an_exclusive_session_and_explicit_opt_in() {
+        for exclusive in [false, true] {
+            for clean in [false, true] {
+                let transport = Arc::new(FakeTransport {
+                    hosting: Some((exclusive, clean)),
+                    ..Default::default()
+                });
+                let driver = RemoteFsDriver::new(
+                    RemoteConnection::from_transport(transport),
+                    "drive".into(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(driver.exclusive_session(), exclusive);
+                assert_eq!(driver.supports_clean_read_close(), exclusive && clean);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn forwards_stat_and_keeps_guard_claims_false() {
         let transport = Arc::new(FakeTransport::default());
         let connection = RemoteConnection::from_transport(transport.clone());
@@ -863,6 +913,7 @@ mod tests {
             .unwrap();
         assert!(!driver.supports_guarded_reads());
         assert!(!driver.supports_guarded_mutations());
+        assert!(!driver.supports_clean_read_close());
         assert!(!driver.stable_inode_ids());
         assert_eq!(driver.stat("/hello").await.unwrap().ino, 2);
         let seen = transport.seen.lock().unwrap();

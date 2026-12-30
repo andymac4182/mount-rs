@@ -6,6 +6,7 @@ rust-version = "1.95"
 license = "Apache-2.0"
 
 [features]
+branches = ["dep:mount-rs-core"]
 io-profiling = ["dep:mount-rs-core"]
 
 [dependencies]

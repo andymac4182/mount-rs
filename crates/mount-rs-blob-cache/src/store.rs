@@ -321,17 +321,18 @@ pub struct CachedBlockStore {
     distributed: Option<Arc<DistributedRuntime>>,
     metrics: Arc<CacheMetrics>,
     pending: crate::pending::PendingList<PendingBlob>,
+    /// A verified repository can publish successful immutable PUTs immediately
+    /// if its backing acknowledges them only after the persistence barrier.
+    barrier_on_put: bool,
     /// Puts between entry and return, cancelled ones excluded.
     inflight: AtomicUsize,
     /// Counts puts as they enter, after `inflight` has counted them.
     put_gen: AtomicU64,
-    /// The highest `put_gen` a successful backing flush is known to cover:
-    /// one read by a flush that then saw no put in flight, so every put
-    /// counted in it had returned before the barrier was asked for.
+    /// The highest contiguous generation covered by successful barriers.
     flushed_gen: AtomicU64,
 }
 /// Counts one put in `inflight` until it returns or is cancelled.
-struct InflightPut<'a>(&'a AtomicUsize);
+struct InflightPut<'a>(&'a AtomicUsize, u64);
 impl Drop for InflightPut<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
@@ -442,6 +443,7 @@ impl CachedBlockStore {
             distributed: None,
             metrics: Arc::new(CacheMetrics::default()),
             pending: crate::pending::PendingList::new(),
+            barrier_on_put: false,
             inflight: AtomicUsize::new(0),
             put_gen: AtomicU64::new(0),
             flushed_gen: AtomicU64::new(0),
@@ -483,21 +485,59 @@ impl CachedBlockStore {
         // has returned. The guard also leaves on cancellation, after which
         // the count it added keeps the store dirty until a later flush.
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        let guard = InflightPut(&self.inflight);
-        self.put_gen.fetch_add(1, Ordering::SeqCst);
-        guard
+        InflightPut(&self.inflight, self.put_gen.fetch_add(1, Ordering::SeqCst))
+    }
+    fn complete_put(&self, put: InflightPut<'_>) {
+        if self.barrier_on_put {
+            // Never skip an earlier cancelled, failed or still running PUT.
+            // An out-of-order completion leaves the miss path conservative
+            // until a normal explicit flush covers the gap.
+            let _ = self.flushed_gen.compare_exchange(
+                put.1,
+                put.1.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
     }
     fn stage_pending(&self, id: &BlockId, bytes: &[u8]) {
         if let Some(scope) = self.current()
             && let Some(reservation) = self.cache.reserve_pending(bytes.len())
             && self.policy.verify(id, bytes).is_ok()
         {
-            self.pending.push(PendingBlob {
+            let blob = PendingBlob {
                 scope,
                 id: id.clone(),
                 bytes: Arc::from(bytes),
                 _reservation: Arc::new(reservation),
-            });
+            };
+            if self.barrier_on_put {
+                self.publish_blob(blob);
+            } else {
+                self.pending.push(blob);
+            }
+        }
+    }
+    fn publish_blob(&self, blob: PendingBlob) {
+        if self
+            .current()
+            .is_some_and(|s| s.backing == blob.scope.backing)
+        {
+            self.fill(
+                &blob.scope,
+                &blob.id,
+                &mut FillBytes::Shared(blob.bytes.clone()),
+                Some(blob._reservation.clone()),
+            );
+            if let Some(d) = &self.distributed {
+                d.enqueue_reserved(
+                    blob.scope,
+                    blob.id,
+                    blob.bytes,
+                    blob._reservation,
+                    &self.metrics,
+                );
+            }
         }
     }
     fn current(&self) -> Option<Arc<CacheScope>> {
@@ -550,6 +590,34 @@ impl CachedBlockStore {
             self.cache.unregister_scope(&previous.0);
         }
         self.pending.clear();
+    }
+    async fn flush_covering<T>(
+        &self,
+        barrier: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        // A flush does not wait for puts and puts do not wait for it. The
+        // count is read before the in-flight number: every put counted in
+        // `covered` entered `inflight` first, so if none is in flight now,
+        // each of them has returned and the barrier below covers it. If one
+        // is, this flush proves nothing about the count and leaves the store
+        // dirty for a later flush to clear.
+        let covered = self.put_gen.load(Ordering::SeqCst);
+        let quiet = self.inflight.load(Ordering::SeqCst) == 0;
+        // Take the batch before the barrier: a block is queued only after
+        // its backing put returned, so everything taken here is covered, and
+        // puts that finish later wait for a later flush. Flushes may overlap
+        // each other, here and in the cache fills below: a block's id is
+        // checked against its bytes before it is queued, so the same id
+        // always carries the same bytes.
+        let pending = self.pending.take();
+        let completed = barrier.await?;
+        if quiet {
+            self.flushed_gen.fetch_max(covered, Ordering::SeqCst);
+        }
+        for blob in pending {
+            self.publish_blob(blob);
+        }
+        Ok(completed)
     }
     async fn disk_get(&self, key: &CacheKey, id: &BlockId) -> Option<Vec<u8>> {
         let read = self.cache.disk_read(*key)?;
@@ -827,9 +895,10 @@ impl BlockStore for CachedBlockStore {
         self.backing.get_for_migration(id).await
     }
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        let _inflight = self.begin_put();
+        let inflight = self.begin_put();
         let id = self.backing.put(bytes).await?;
         self.stage_pending(&id, bytes);
+        self.complete_put(inflight);
         Ok(id)
     }
     fn get<'life0, 'life1, 'async_trait>(
@@ -867,48 +936,7 @@ impl BlockStore for CachedBlockStore {
         .await
     }
     async fn flush(&self) -> Result<()> {
-        // A flush does not wait for puts and puts do not wait for it. The
-        // count is read before the in-flight number: every put counted in
-        // `covered` entered `inflight` first, so if none is in flight now,
-        // each of them has returned and the barrier below covers it. If one
-        // is, this flush proves nothing about the count and leaves the store
-        // dirty for a later flush to clear.
-        let covered = self.put_gen.load(Ordering::SeqCst);
-        let quiet = self.inflight.load(Ordering::SeqCst) == 0;
-        // Take the batch before the barrier: a block is queued only after
-        // its backing put returned, so everything taken here is covered, and
-        // puts that finish later wait for a later flush. Flushes may overlap
-        // each other, here and in the cache fills below: a block's id is
-        // checked against its bytes before it is queued, so the same id
-        // always carries the same bytes.
-        let pending = self.pending.take();
-        self.backing.flush().await?;
-        if quiet {
-            self.flushed_gen.fetch_max(covered, Ordering::SeqCst);
-        }
-        for blob in pending {
-            if self
-                .current()
-                .is_some_and(|s| s.backing == blob.scope.backing)
-            {
-                self.fill(
-                    &blob.scope,
-                    &blob.id,
-                    &mut FillBytes::Shared(blob.bytes.clone()),
-                    Some(blob._reservation.clone()),
-                );
-                if let Some(d) = &self.distributed {
-                    d.enqueue_reserved(
-                        blob.scope,
-                        blob.id,
-                        blob.bytes,
-                        blob._reservation,
-                        &self.metrics,
-                    );
-                }
-            }
-        }
-        Ok(())
+        self.flush_covering(self.backing.flush()).await
     }
     async fn delete(&self, id: &BlockId) -> Result<()> {
         self.backing.delete(id).await?;
@@ -959,6 +987,7 @@ mod tests {
         gets: AtomicU64,
         flushes: AtomicU64,
         fail_flush: AtomicBool,
+        barrier_on_put: bool,
     }
     impl Backing {
         fn new() -> Arc<Self> {
@@ -967,11 +996,15 @@ mod tests {
                 gets: AtomicU64::new(0),
                 flushes: AtomicU64::new(0),
                 fail_flush: AtomicBool::new(false),
+                barrier_on_put: false,
             })
         }
     }
     #[async_trait]
     impl BlockStore for Backing {
+        fn put_includes_flush_barrier(&self) -> bool {
+            self.barrier_on_put
+        }
         fn durable(&self) -> bool {
             true
         }
@@ -1052,6 +1085,66 @@ mod tests {
         let first = fill.share();
         assert_eq!(&first[..], b"payload");
         assert!(Arc::ptr_eq(&first, &fill.share()));
+    }
+
+    #[tokio::test]
+    async fn repository_cache_respects_the_backings_publication_boundary() {
+        for ready in [false, true] {
+            let mut backing = Backing::new();
+            Arc::get_mut(&mut backing).unwrap().barrier_on_put = ready;
+            let (_dir, cache, ordinary) = fixture(backing.clone());
+            let repo = crate::RepositoryCache::open(
+                backing.clone(),
+                cache,
+                CacheScope {
+                    identity: ordinary.identity.clone(),
+                    backing: ConcurrentBackingId::from_bytes([1; 16]).unwrap(),
+                },
+                IntegrityPolicy::Sha256Prefixed,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(repo.put_includes_flush_barrier(), ready);
+            assert!(!ordinary.put_includes_flush_barrier());
+            let id = repo.put(b"durable payload").await.unwrap();
+            assert_eq!(repo.get(&id).await.unwrap(), b"durable payload");
+            assert_eq!(backing.gets.load(Ordering::Relaxed), u64::from(!ready));
+            assert_eq!(backing.flushes.load(Ordering::Relaxed), 0);
+            // A successful PUT must never suppress a later explicit fsync error.
+            backing.fail_flush.store(true, Ordering::Relaxed);
+            assert!(repo.flush().await.is_err());
+            assert_eq!(backing.flushes.load(Ordering::Relaxed), 1);
+            let expected = ConcurrentBackingId::from_bytes([1; 16]).unwrap();
+            let sibling = repo.clone();
+            assert!(repo.flush_for_commit(Some(expected)).await.is_err());
+            assert_eq!(backing.flushes.load(Ordering::Relaxed), 2);
+            // Either the flush or its identity check may have failed. A
+            // sibling with a warm entry must no longer serve that scope.
+            assert!(sibling.get(&id).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_receipt_does_not_clear_a_cancelled_or_inflight_put() {
+        let mut backing = Backing::new();
+        Arc::get_mut(&mut backing).unwrap().barrier_on_put = true;
+        let (_dir, _, mut store) = fixture(backing);
+        let store = Arc::get_mut(&mut store).unwrap();
+        store.identity.drive = format!("{}test", repository::TAG);
+        store
+            .bind_repository(ConcurrentBackingId::from_bytes([1; 16]).unwrap())
+            .await
+            .unwrap();
+        let unfinished = store.begin_put();
+        store.put(b"later").await.unwrap();
+        assert!(store.dirty());
+        drop(unfinished);
+        store.put(b"after cancel").await.unwrap();
+        assert!(store.dirty());
+        store.flush().await.unwrap();
+        store.put(b"last").await.unwrap();
+        assert!(!store.dirty());
     }
 
     #[tokio::test]

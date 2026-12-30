@@ -20,6 +20,39 @@ use crate::credentials::{CredentialSource, SecretToken};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RENEW_MARGIN_SECONDS: i64 = 60;
+// Stay below the server's data allowance. Leave room for a dropped
+// speculative read that has not yet finished on the other end. Token
+// renewals have independent transport credit and never take a permit.
+const REQUEST_SLOTS: usize = mount_rs_remote_protocol::MAX_DATA_STREAMS * 3 / 4;
+
+fn request_weight(operation: &Operation) -> u32 {
+    let units = match operation.name {
+        // These operations can each produce a full generic JSON response.
+        OperationName::Readlink
+        | OperationName::ReaddirBounded
+        | OperationName::GuardedRead
+        | OperationName::ReleaseSession
+        | OperationName::BranchControl => REQUEST_SLOTS,
+        OperationName::BranchWorker => match operation.body["op"].as_str() {
+            Some("get") => 2,
+            Some("put") => operation.body["blocks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::len)
+                .sum::<usize>()
+                .div_ceil(256 * 1024),
+            Some("publish") => operation.body["data"]
+                .as_str()
+                .map_or(0, str::len)
+                .div_ceil(256 * 1024),
+            _ => 1,
+        },
+        _ => 1,
+    };
+    units.clamp(1, REQUEST_SLOTS) as u32
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -168,7 +201,12 @@ pub struct RemoteConnection {
     transport: Arc<dyn Transport>,
     credentials: Option<CredentialSource>,
     expires_at: AtomicI64,
+    // A valid token can have a lifetime shorter than our refresh margin.
+    // Share one successful refresh across concurrent foreground operations.
+    refresh_after: AtomicI64,
     renew_lock: TurnGate,
+    renewal: OnceLock<tokio::task::AbortHandle>,
+    slots: tokio::sync::Semaphore,
     next_id: AtomicU64,
     cleanup_runtime: tokio::runtime::Handle,
     dropped_handles: OnceLock<HandleCleanup>,
@@ -219,11 +257,15 @@ impl RemoteConnection {
     }
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
+            if let Some(renewal) = self.renewal.get() {
+                renewal.abort();
+            }
             if let Some(cleanup) = self.dropped_handles.get() {
                 // No close can be sent on a terminal session. Release queued
                 // drive names and any outstanding wait on the old connection.
                 cleanup.worker.abort();
             }
+            self.slots.close();
             self.transport.close();
         }
     }
@@ -326,6 +368,7 @@ impl RemoteConnection {
         windows.stream_receive_window((512 * 1024_u32).into());
         windows.receive_window((4 * 1024 * 1024_u32).into());
         windows.send_window(1024 * 1024);
+        windows.keep_alive_interval(Some(Duration::from_secs(10)));
         windows.max_concurrent_bidi_streams(0_u32.into());
         windows.max_concurrent_uni_streams(0_u32.into());
         config.transport_config(Arc::new(windows));
@@ -373,16 +416,67 @@ impl RemoteConnection {
             Ok(Ok(Message::ServerHello { version, .. })) if version == transport.version() => {}
             _ => return Err(ClientError::Authentication),
         }
-        Ok(Arc::new(Self {
+        let client = Arc::new(Self {
             transport,
             credentials: Some(credentials),
             expires_at: AtomicI64::new(token_exp(&token)),
+            refresh_after: AtomicI64::new(0),
             renew_lock: TurnGate::new(),
+            renewal: OnceLock::new(),
+            slots: tokio::sync::Semaphore::new(REQUEST_SLOTS),
             next_id: AtomicU64::new(0),
             cleanup_runtime: tokio::runtime::Handle::current(),
             dropped_handles: OnceLock::new(),
             closed: AtomicBool::new(false),
-        }))
+        });
+        client.start_renewal();
+        Ok(client)
+    }
+
+    // An idle kernel mount can outlive many short-lived credentials. Check
+    // for rotation even without file requests. The timer must neither keep
+    // that session alive nor accumulate tasks after unmount.
+    fn start_renewal(self: &Arc<Self>) {
+        let session = Arc::downgrade(self);
+        self.renewal.get_or_init(|| {
+            self.cleanup_runtime
+                .spawn(async move {
+                    loop {
+                        let Some(client) = session.upgrade() else {
+                            break;
+                        };
+                        if client.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let expires = client.expires_at.load(Ordering::Acquire);
+                        // A pluggable authenticator may issue tokens without
+                        // a scheduling hint. Keep foreground renewal in that
+                        // case and leave expiry enforcement to the server.
+                        if expires == 0 {
+                            break;
+                        }
+                        let remaining = expires.saturating_sub(now_seconds());
+                        if remaining <= 0 {
+                            client.close();
+                            break;
+                        }
+                        // Retry promptly if the issuer has not rotated the file yet.
+                        // A deadline change is also observed by foreground renewals.
+                        let delay = if remaining <= RENEW_MARGIN_SECONDS {
+                            renewal_retry(remaining)
+                        } else {
+                            (remaining - RENEW_MARGIN_SECONDS).min(30)
+                        };
+                        drop(client);
+                        tokio::time::sleep(Duration::from_secs(delay as u64)).await;
+                        let Some(client) = session.upgrade() else {
+                            break;
+                        };
+                        let _ = client.renew_if_needed().await;
+                    }
+                })
+                .abort_handle()
+        });
     }
 
     #[cfg(test)]
@@ -391,7 +485,10 @@ impl RemoteConnection {
             transport,
             credentials: None,
             expires_at: AtomicI64::new(i64::MAX),
+            refresh_after: AtomicI64::new(0),
             renew_lock: TurnGate::new(),
+            renewal: OnceLock::new(),
+            slots: tokio::sync::Semaphore::new(REQUEST_SLOTS),
             next_id: AtomicU64::new(0),
             cleanup_runtime: tokio::runtime::Handle::current(),
             dropped_handles: OnceLock::new(),
@@ -419,11 +516,54 @@ impl RemoteConnection {
         result
     }
 
+    /// Run a command on a dedicated branch control Drive. The coordinator
+    /// authenticates this connection and checks grants for every operand.
+    /// A missing reply has unknown outcome. Inspect the head before retrying.
+    pub async fn branch_command(&self, control: &str, body: Value) -> Result<Value, ClientError> {
+        self.request(
+            control,
+            Operation {
+                name: OperationName::BranchControl,
+                body,
+            },
+        )
+        .await
+    }
+
+    /// Call after unmounting all exclusive Drives on this connection.
+    /// Success acknowledges the server-side barrier and release of all
+    /// claims. A lost answer is ambiguous and must never be replayed.
+    pub async fn release_session(&self, drive: &str) -> Result<(), ClientError> {
+        // Finish any active renewal before stopping the idle timer. The
+        // terminal request still performs its own foreground renewal.
+        {
+            let _guard = self.renew_lock.lock().await;
+            if let Some(timer) = self.renewal.get() {
+                timer.abort();
+            }
+        }
+        let result = self
+            .request(
+                drive,
+                Operation {
+                    name: OperationName::ReleaseSession,
+                    body: Value::Null,
+                },
+            )
+            .await;
+        self.close();
+        match result? {
+            Value::Bool(true) => Ok(()),
+            _ => Err(ClientError::Protocol),
+        }
+    }
+
     pub async fn request(
         &self,
         drive_id: &str,
         operation: Operation,
     ) -> Result<Value, ClientError> {
+        let _permit = self.admit(request_weight(&operation)).await?;
         let request_id = self.request_id().await?;
         // Even read-only opens allocate a handle, and sequential reads
         // advance its cursor. Only stateless operations can be abandoned.
@@ -437,6 +577,11 @@ impl RemoteConnection {
             | OperationName::GuardedRead
             | OperationName::HandleStat => false,
             OperationName::HandleRead => operation.body["position"].as_u64().is_none(),
+            // Cache hits can cancel hedged reads without abandoning a writer.
+            OperationName::BranchWorker => !matches!(
+                operation.body.get("op").and_then(Value::as_str),
+                Some("get" | "describe")
+            ),
             _ => true,
         };
         let message = Message::Request {
@@ -462,6 +607,15 @@ impl RemoteConnection {
         }
     }
 
+    // Queue before opening a stream or creating the cancellation guard.
+    // A caller cancelled here has sent nothing and cannot retire the owner.
+    async fn admit(&self, weight: u32) -> Result<tokio::sync::SemaphorePermit<'_>, ClientError> {
+        tokio::time::timeout(REQUEST_TIMEOUT, self.slots.acquire_many(weight))
+            .await
+            .map_err(|_| ClientError::Remote("EAGAIN".into()))?
+            .map_err(|_| ClientError::Transport)
+    }
+
     async fn request_id(&self) -> Result<u64, ClientError> {
         self.renew_if_needed().await?;
         self.next_id
@@ -479,6 +633,7 @@ impl RemoteConnection {
         if buffer.len() > binary::MAX_IO_BYTES {
             return Err(ClientError::Protocol);
         }
+        let _permit = self.admit(1).await?;
         let id = self.request_id().await?;
         let request = IoRequest {
             drive_id,
@@ -503,6 +658,7 @@ impl RemoteConnection {
         if data.len() > binary::MAX_IO_BYTES {
             return Err(ClientError::Protocol);
         }
+        let _permit = self.admit(1).await?;
         let id = self.request_id().await?;
         let request = IoRequest {
             drive_id,
@@ -522,6 +678,14 @@ impl RemoteConnection {
         Ok(count)
     }
 
+    fn renewal_due(&self) -> bool {
+        let now = now_seconds();
+        let expires = self.expires_at.load(Ordering::Acquire);
+        expires <= now
+            || (expires <= now + RENEW_MARGIN_SECONDS
+                && self.refresh_after.load(Ordering::Acquire) <= now)
+    }
+
     async fn renew_if_needed(&self) -> Result<(), ClientError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(ClientError::Transport);
@@ -529,14 +693,14 @@ impl RemoteConnection {
         let Some(credentials) = &self.credentials else {
             return Ok(());
         };
-        if self.expires_at.load(Ordering::Acquire) > now_seconds() + RENEW_MARGIN_SECONDS {
+        if !self.renewal_due() {
             return Ok(());
         }
         let _guard = self.renew_lock.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(ClientError::Transport);
         }
-        if self.expires_at.load(Ordering::Acquire) > now_seconds() + RENEW_MARGIN_SECONDS {
+        if !self.renewal_due() {
             return Ok(());
         }
         let token = credentials
@@ -554,7 +718,12 @@ impl RemoteConnection {
             .map_err(|_| ClientError::Transport)?;
         match response {
             Message::ServerHello { version, .. } if version == self.transport.version() => {
-                self.expires_at.store(token_exp(&token), Ordering::Release);
+                let expires = token_exp(&token);
+                let now = now_seconds();
+                let retry = now + renewal_retry(expires.saturating_sub(now));
+                self.refresh_after
+                    .store(retry.min(expires), Ordering::Release);
+                self.expires_at.store(expires, Ordering::Release);
                 Ok(())
             }
             _ => {
@@ -563,6 +732,10 @@ impl RemoteConnection {
             }
         }
     }
+}
+
+fn renewal_retry(remaining: i64) -> i64 {
+    (remaining / 3).clamp(1, 5)
 }
 
 fn now_seconds() -> i64 {
@@ -606,6 +779,44 @@ mod tests {
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_queued_write_does_not_send_or_retire_the_session() {
+        let transport = Arc::new(FakeTransport {
+            calls: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            response: Message::Response {
+                request_id: 1,
+                result: Ok(Value::Null),
+            },
+        });
+        let connection = RemoteConnection::from_transport(transport.clone());
+        let all = connection.admit(REQUEST_SLOTS as u32).await.unwrap();
+        {
+            let queued = connection.write("data", 1, Some(0), b"queued");
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                result=&mut queued=>panic!("overcommitted request slots: {result:?}"),
+                _=tokio::task::yield_now()=>{}
+            }
+        }
+        assert_eq!(connection.next_id.load(Ordering::Relaxed), 0);
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 0);
+        assert!(!transport.closed.load(Ordering::Acquire));
+        drop(all);
+        connection
+            .request(
+                "data",
+                Operation {
+                    name: OperationName::Syncfs,
+                    body: Value::Null,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(transport.calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -894,6 +1105,82 @@ mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn short_lived_credentials_do_not_require_a_renewal_per_block() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token");
+        let expires = now_seconds() + 45;
+        tokio::fs::write(&path, token_expiring(expires))
+            .await
+            .unwrap();
+        let server = Arc::new(RenewingServer {
+            believes: AtomicI64::new(0),
+            renewals: AtomicUsize::new(0),
+            first_arrived: tokio::sync::Semaphore::new(0),
+            answer_first: tokio::sync::Semaphore::new(1),
+        });
+        let mut connection = RemoteConnection::from_transport(server.clone());
+        Arc::get_mut(&mut connection).unwrap().credentials =
+            Some(CredentialSource::File(path.clone()));
+        connection.expires_at.store(expires, Ordering::Release);
+        for _ in 0..256 {
+            connection.renew_if_needed().await.unwrap();
+        }
+        assert_eq!(server.renewals.load(Ordering::SeqCst), 1);
+        // A retry deadline can never override expiry.
+        connection
+            .expires_at
+            .store(now_seconds(), Ordering::Release);
+        tokio::fs::write(&path, token_expiring(expires + 60))
+            .await
+            .unwrap();
+        connection.renew_if_needed().await.unwrap();
+        assert_eq!(server.renewals.load(Ordering::SeqCst), 2);
+        assert_eq!(server.believes.load(Ordering::SeqCst), expires + 60);
+    }
+
+    #[tokio::test]
+    async fn idle_mount_renews_from_rotated_file_without_pinning_a_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("token");
+        let later = now_seconds() + 7200;
+        tokio::fs::write(&path, token_expiring(later))
+            .await
+            .unwrap();
+        let server = Arc::new(RenewingServer {
+            believes: AtomicI64::new(0),
+            renewals: AtomicUsize::new(0),
+            first_arrived: tokio::sync::Semaphore::new(0),
+            answer_first: tokio::sync::Semaphore::new(1),
+        });
+        let mut connection = RemoteConnection::from_transport(server.clone());
+        Arc::get_mut(&mut connection).unwrap().credentials = Some(CredentialSource::File(path));
+        connection
+            .expires_at
+            .store(now_seconds() + 5, Ordering::Release);
+        connection.start_renewal();
+        let timer = connection.renewal.get().unwrap().clone();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while connection.expires_at.load(Ordering::Acquire) != later {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(server.believes.load(Ordering::SeqCst), later);
+        assert_eq!(server.renewals.load(Ordering::SeqCst), 1);
+        let weak = Arc::downgrade(&connection);
+        drop(connection);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !timer.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+
     /// Two callers find the token due. The first one's renewal reaches the
     /// server and its answer is slow; meanwhile the credential source hands
     /// out a token that expires sooner. A second renewal sent now would
@@ -928,7 +1215,10 @@ mod tests {
             transport: server.clone(),
             credentials: Some(CredentialSource::File(path.clone())),
             expires_at: AtomicI64::new(0),
+            refresh_after: AtomicI64::new(0),
             renew_lock: TurnGate::new(),
+            renewal: OnceLock::new(),
+            slots: tokio::sync::Semaphore::new(REQUEST_SLOTS),
             next_id: AtomicU64::new(0),
             cleanup_runtime: tokio::runtime::Handle::current(),
             dropped_handles: OnceLock::new(),

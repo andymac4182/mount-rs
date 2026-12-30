@@ -2,7 +2,7 @@ use crate::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
-use mount_rs_core::turn_gate::TurnGate;
+use mount_rs_core::turn_gate::TurnLock;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +10,12 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::Semaphore,
+    time::{Instant, timeout},
+};
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+const PEER_CLOSE_GRACE: Duration = Duration::from_secs(1);
 const MAX_HEADER_BYTES: usize = 25 + 4 * 1024;
 fn peer_transfer_charge(max: usize) -> Result<u32> {
     max.checked_add(MAX_HEADER_BYTES)
@@ -89,17 +94,70 @@ pub struct QuicPeerConfig {
 /// `live` and takes no lock; `dial` only keeps callers that find it missing
 /// or closed from each opening their own.
 struct PeerLink {
-    live: ArcSwapOption<quinn::Connection>,
-    dial: TurnGate,
+    live: ArcSwapOption<LivePeer>,
+    // A failed or timed out handshake must not stall every subsequent
+    // block on a sequential scan. Only cold dials take this turn.
+    dial: TurnLock<Option<Instant>>,
 }
 impl PeerLink {
-    fn open(&self) -> Option<quinn::Connection> {
-        let live = self.live.load();
-        let connection = live.as_deref()?;
-        connection
-            .close_reason()
-            .is_none()
-            .then(|| connection.clone())
+    fn open(&self) -> Option<Arc<LivePeer>> {
+        self.live
+            .load_full()
+            .filter(|peer| peer.quic.close_reason().is_none())
+    }
+}
+
+// An established QUIC connection can remain live well past the cache
+// lookup deadline if the peer is suspended. Keep the retry window on
+// this specific connection so an old stream cannot suppress a new dial.
+struct LivePeer {
+    quic: quinn::Connection,
+    retry: ArcSwapOption<Instant>,
+}
+
+struct PeerAttempt<'a> {
+    peer: &'a LivePeer,
+    slow_after: Option<Instant>,
+}
+
+impl LivePeer {
+    fn attempt(&self, budget: Duration) -> Option<PeerAttempt<'_>> {
+        let now = Instant::now();
+        if self
+            .retry
+            .load()
+            .as_deref()
+            .is_some_and(|until| now < *until)
+        {
+            return None;
+        }
+        Some(PeerAttempt {
+            peer: self,
+            // Discovery can cancel this stream just before our timeout.
+            // Losing an early hedge must not penalize a responsive peer.
+            slow_after: Some(now + budget * 3 / 4),
+        })
+    }
+}
+
+impl PeerAttempt<'_> {
+    fn answered(mut self) {
+        self.slow_after = None;
+        if self.peer.retry.load().is_some() {
+            self.peer.retry.store(None);
+        }
+    }
+}
+
+impl Drop for PeerAttempt<'_> {
+    fn drop(&mut self) {
+        if let Some(slow_after) = self.slow_after
+            && Instant::now() >= slow_after
+        {
+            self.peer
+                .retry
+                .store(Some(Arc::new(Instant::now() + RETRY_DELAY)));
+        }
     }
 }
 pub struct QuicPeerTransport {
@@ -197,7 +255,7 @@ impl QuicPeerTransport {
                     peer.clone(),
                     PeerLink {
                         live: ArcSwapOption::empty(),
-                        dial: TurnGate::new(),
+                        dial: TurnLock::default(),
                     },
                 )
             })
@@ -220,7 +278,28 @@ impl QuicPeerTransport {
         let mut stopping = result.stop.subscribe();
         tokio::spawn(async move {
             loop {
-                tokio::select! {incoming=endpoint.accept()=>{let Some(incoming)=incoming else{break};let Some(service)=weak.upgrade()else{break};let Ok(permit)=service.inbound.clone().try_acquire_owned()else{incoming.refuse();continue};tokio::spawn(async move{let _permit=permit;let _=service.accept(incoming).await;});},_=stopping.changed()=>break}
+                let incoming = tokio::select! {
+                    biased;
+                    _ = stopping.changed() => break,
+                    incoming = endpoint.accept() => incoming,
+                };
+                let Some(incoming) = incoming else { break };
+                let Some(service) = weak.upgrade() else { break };
+                let Ok(permit) = service.inbound.clone().try_acquire_owned() else {
+                    incoming.refuse();
+                    continue;
+                };
+                // Clone the listener's observed version before spawning. A
+                // shutdown racing an accepted handshake must wake it too.
+                let mut closing = stopping.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    tokio::select! {
+                        biased;
+                        _ = closing.changed() => {},
+                        _ = service.accept(incoming) => {},
+                    }
+                });
             }
         });
         Ok(result)
@@ -229,9 +308,24 @@ impl QuicPeerTransport {
         self.endpoint.local_addr().map_err(|_| error())
     }
     pub async fn shutdown(&self) {
-        let _ = self.stop.send(true);
+        let _ = self.shutdown_and_check_idle().await;
+    }
+
+    /// Close the peer endpoint and report whether every listener and QUIC
+    /// connection retired within the grace period. This concerns optional
+    /// cache traffic only. It provides no backing store flush guarantee.
+    pub async fn shutdown_and_check_idle(&self) -> bool {
+        self.stop.send_replace(true);
         self.endpoint.close(0u32.into(), b"shutdown");
-        self.endpoint.wait_idle().await;
+        // A placement handshake can race a rejected writer's startup. The
+        // peer endpoint carries only disposable copies. Do not make writer
+        // admission wait for the QUIC idle timeout of an unreachable peer.
+        timeout(PEER_CLOSE_GRACE, async {
+            self.stop.closed().await;
+            self.endpoint.wait_idle().await;
+        })
+        .await
+        .is_ok()
     }
     fn authenticated(&self, c: &quinn::Connection) -> Result<PeerId> {
         let certs = c
@@ -248,18 +342,27 @@ impl QuicPeerTransport {
             .map(|(id, _)| id.clone())
             .ok_or_else(error)
     }
-    async fn connection(&self, id: &PeerId) -> Result<quinn::Connection> {
+    async fn connection(&self, id: &PeerId) -> Result<Option<Arc<LivePeer>>> {
         let peer = self.config.trusted.get(id).ok_or_else(error)?;
         let link = self.connections.get(id).ok_or_else(error)?;
         if let Some(connection) = link.open() {
-            return Ok(connection);
+            return Ok(Some(connection));
         }
         // Only the holder of the dial turn stores a connection, so whoever
         // waited here finds the one the previous holder opened.
-        let _turn = link.dial.lock().await;
+        let mut retry = link.dial.lock().await;
         if let Some(connection) = link.open() {
-            return Ok(connection);
+            return Ok(Some(connection));
         }
+        let now = tokio::time::Instant::now();
+        if retry.is_some_and(|until| now < until) {
+            // No bytes to serve, and a placement must not be advertised.
+            return Ok(None);
+        }
+        // Arm before awaiting. The outer read budget can cancel a handshake
+        // before Quinn reports its timeout. The timer is per peer, bounded
+        // and never changes trust or the result of a backing operation.
+        *retry = Some(now + self.config.deadline + RETRY_DELAY);
         let connection = self
             .endpoint
             .connect(peer.address, &peer.server_name)
@@ -270,8 +373,13 @@ impl QuicPeerTransport {
             connection.close(1u32.into(), b"untrusted peer");
             return Err(error());
         }
-        link.live.store(Some(Arc::new(connection.clone())));
-        Ok(connection)
+        let connection = Arc::new(LivePeer {
+            quic: connection,
+            retry: ArcSwapOption::empty(),
+        });
+        link.live.store(Some(connection.clone()));
+        *retry = None;
+        Ok(Some(connection))
     }
     async fn accept(self: Arc<Self>, incoming: quinn::Incoming) -> Result<()> {
         let connection = timeout(self.config.deadline, incoming)
@@ -285,6 +393,13 @@ impl QuicPeerTransport {
                 return Err(error);
             }
         };
+        // A previously absent peer is online. Allow its next independent
+        // outbound handshake immediately, including during host handoff.
+        if let Some(link) = self.connections.get(&id)
+            && let Some(mut retry) = link.dial.try_lock()
+        {
+            *retry = None;
+        }
         let mut workers = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
@@ -374,6 +489,9 @@ impl QuicPeerTransport {
         id: &BlockId,
         bytes: Option<PeerPayload<'_>>,
     ) -> Result<Option<Bytes>> {
+        if *self.stop.borrow() {
+            return Err(error());
+        }
         let p = self.config.trusted.get(peer).ok_or_else(error)?;
         if !p.partitions.contains(&scope.identity.partition) {
             return Err(error());
@@ -397,8 +515,13 @@ impl QuicPeerTransport {
                     .await
                     .map_err(|_| error())?,
             );
-            let connection = self.connection(peer).await?;
-            let (mut send, mut recv) = connection.open_bi().await.map_err(|_| error())?;
+            let Some(connection) = self.connection(peer).await? else {
+                return Ok(None);
+            };
+            let Some(attempt) = connection.attempt(self.config.deadline) else {
+                return Ok(None);
+            };
+            let (mut send, mut recv) = connection.quic.open_bi().await.map_err(|_| error())?;
             let header = encode_header(
                 scope,
                 id,
@@ -421,6 +544,7 @@ impl QuicPeerTransport {
                 })
                 .await
                 .map_err(|_| error())?;
+            attempt.answered();
             match status[0] {
                 0 => Ok(None),
                 1 => Ok(Some(Bytes::from_owner(ChargedPayload {
@@ -871,8 +995,21 @@ mod tests {
         while let Some(result) = readers.join_next().await {
             assert_eq!(result.unwrap().unwrap(), Some(b"binary\0bytes".to_vec()));
         }
-        let connection = a.connection(&peer).await.unwrap();
-        let (mut stalled_send, mut stalled_recv) = connection.open_bi().await.unwrap();
+        let connection = a.connection(&peer).await.unwrap().unwrap();
+        // Cancellation of a losing hedge is different from giving up on
+        // a request that has used its budget. A response already in flight
+        // restores availability without waiting for the timer.
+        drop(connection.attempt(Duration::from_secs(60)).unwrap());
+        let responsive = connection.attempt(Duration::from_secs(60)).unwrap();
+        drop(connection.attempt(Duration::ZERO).unwrap());
+        assert!(a.get(&peer, &s, &id).await.unwrap().is_none());
+        assert!(a.put(&peer, &s, &id, b"not sent").await.is_err());
+        responsive.answered();
+        assert_eq!(
+            a.get(&peer, &s, &id).await.unwrap(),
+            Some(b"binary\0bytes".to_vec())
+        );
+        let (mut stalled_send, mut stalled_recv) = connection.quic.open_bi().await.unwrap();
         stalled_send
             .write_all(&encode(&s, &id, None, 1024).unwrap())
             .await
@@ -891,25 +1028,49 @@ mod tests {
         let transport = a.clone();
         let failed_scope = s.clone();
         let failed_id = id.clone();
+        let target = failed_peer.clone();
         let failed =
-            tokio::spawn(
-                async move { transport.get(&failed_peer, &failed_scope, &failed_id).await },
-            );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::spawn(async move { transport.get(&target, &failed_scope, &failed_id).await });
+        let link = &a.connections[&failed_peer];
+        timeout(Duration::from_secs(1), async {
+            while link.dial.try_lock().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("failed dial did not start");
         let start = std::time::Instant::now();
         let healthy = a.get(&peer, &s, &id).await;
         let latency = start.elapsed();
         failed.abort();
         let _ = failed.await;
+        // A cancelled dial must not cause a new dial and a full timeout on
+        // each subsequent miss, or a false positive placement receipt.
+        let retry = link.dial.lock().await.expect("failed peer backoff");
+        assert!(retry > tokio::time::Instant::now());
+        for _ in 0..8 {
+            assert!(a.get(&failed_peer, &s, &id).await.unwrap().is_none());
+        }
+        assert!(a.put(&failed_peer, &s, &id, b"data").await.is_err());
+        assert_eq!(*link.dial.lock().await, Some(retry));
         assert_eq!(healthy.unwrap(), Some(b"binary\0bytes".to_vec()));
         assert!(
             latency < Duration::from_millis(200),
             "failed peer handshake blocked a healthy persistent connection: {latency:?}"
         );
-        let mut denied = s;
+        let mut denied = s.clone();
         denied.identity.partition = "other".into();
         assert!(a.get(&peer, &denied, &id).await.is_err());
-        a.shutdown().await;
+        // Keep a receiver alive to model a connection still closing. A peer
+        // that has not retired must not delay the next owner indefinitely.
+        let mut delayed = a.stop.subscribe();
+        let idle = timeout(PEER_CLOSE_GRACE * 3, a.shutdown_and_check_idle())
+            .await
+            .expect("peer shutdown exceeded the close grace");
+        assert!(!idle, "the delayed receiver is still active");
+        assert!(*delayed.borrow_and_update());
+        assert!(a.get(&peer, &s, &id).await.is_err());
+        drop(delayed);
         b.shutdown().await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1007,9 +1168,9 @@ mod tests {
                 let barrier = barrier.clone();
                 callers.spawn(async move {
                     barrier.wait().await;
-                    let connection = a.connection(&peer).await.unwrap();
+                    let connection = a.connection(&peer).await.unwrap().unwrap();
                     assert!(a.get(&peer, &scope, &id).await.unwrap().is_none());
-                    connection.stable_id()
+                    connection.quic.stable_id()
                 });
             }
             let mut ids = BTreeSet::new();
@@ -1025,12 +1186,14 @@ mod tests {
         a.connection(&peer)
             .await
             .unwrap()
+            .unwrap()
+            .quic
             .close(0u32.into(), b"test");
         let replaced = round().await;
         assert_eq!(replaced.len(), 1, "a closed connection was replaced twice");
         assert_ne!(replaced, first, "a closed connection was handed out");
         assert_eq!(
-            a.connections[&peer].open().map(|c| c.stable_id()),
+            a.connections[&peer].open().map(|c| c.quic.stable_id()),
             replaced.first().copied()
         );
         a.shutdown().await;

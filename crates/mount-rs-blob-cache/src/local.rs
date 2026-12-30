@@ -343,6 +343,7 @@ pub struct LocalCache {
     files: mount_rs_core::drain_gate::DrainGate,
     /// Orders uses for eviction; see `Stamp`.
     tick: AtomicU64,
+    disk_integrity_failures: AtomicU64,
     stamps: Arc<Slab>,
     epoch: std::time::Instant,
     /// Read for every inbound peer stream; replaced whole, by
@@ -504,6 +505,7 @@ impl LocalCache {
             state: ArcSwap::from_pointee(state),
             files: mount_rs_core::drain_gate::DrainGate::new(),
             tick: AtomicU64::new(tick),
+            disk_integrity_failures: AtomicU64::new(0),
             stamps,
             epoch: std::time::Instant::now(),
             scopes: ArcSwap::from_pointee(Scopes::new()),
@@ -595,6 +597,14 @@ impl LocalCache {
     pub fn max_blob_bytes(&self) -> usize {
         self.config.max_blob_bytes
     }
+
+    /// Indexed generations discarded on a size, checksum or block-ID
+    /// mismatch, including reads served to peers. A missing or evicted
+    /// file is a miss. Count each damaged generation at most once.
+    pub fn disk_integrity_failures(&self) -> u64 {
+        self.disk_integrity_failures.load(Ordering::Relaxed)
+    }
+
     pub async fn io_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
         self.io_permits
             .clone()
@@ -786,15 +796,17 @@ impl LocalCache {
             size,
             generation,
         } = read;
-        let bytes = read_checked(
+        let (bytes, corrupt) = match read_checked(
             &self.root,
             block_name(&mut [0; 85], &key, Some(generation)),
             &key,
             size,
             self.config.max_blob_bytes,
-        )
-        .ok()
-        .filter(|b| policy.verify(id, b).is_ok());
+        ) {
+            Ok(Some(bytes)) if policy.verify(id, &bytes).is_ok() => (Some(bytes), false),
+            Ok(_) => (None, true),
+            Err(_) => (None, false),
+        };
         let replaced = |state: &State| {
             state
                 .entries
@@ -836,6 +848,11 @@ impl LocalCache {
                     None
                 }
             });
+            // Only the thread that actually unindexed this generation
+            // reports it. The step closure can be retried under contention.
+            if corrupt && doomed.is_some() {
+                self.disk_integrity_failures.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = self.settle(doomed.into_iter().collect());
         }
         bytes
@@ -1415,26 +1432,27 @@ fn unlink_relative(root: &File, name: &str) -> Result<()> {
         Ok(())
     }
 }
+// A verified mismatch is distinct from an I/O error or an eviction race.
 fn read_checked(
     root: &File,
     name: &str,
     key: &CacheKey,
     size: usize,
     max: usize,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let mut f = open_relative(root, name, false, false)?;
     let m = f.metadata().map_err(|_| error())?;
     if !m.is_file() || m.len() != size as u64 + 32 || size > max {
-        return Err(error());
+        return Ok(None);
     }
     let mut sum = [0; 32];
     f.read_exact(&mut sum).map_err(|_| error())?;
     let mut bytes = vec![0; size];
     f.read_exact(&mut bytes).map_err(|_| error())?;
     if checksum(key, &bytes)[..] != sum {
-        return Err(error());
+        return Ok(None);
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 fn checksum(key: &CacheKey, bytes: &[u8]) -> CacheKey {
     let mut hash = Sha256::new();
@@ -2606,6 +2624,14 @@ mod tests {
         );
         fs::write(path, b"XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXoops").unwrap();
         assert_eq!(c.get(&s, &id, IntegrityPolicy::Opaque), None);
+        assert_eq!(c.disk_integrity_failures(), 1);
+        assert_eq!(c.get(&s, &id, IntegrityPolicy::Opaque), None);
+        assert_eq!(c.disk_integrity_failures(), 1);
+        c.insert(&s, &id, b"fixed", IntegrityPolicy::Opaque)
+            .unwrap();
+        fs::remove_file(c.path_for(&s, &id)).unwrap();
+        assert_eq!(c.get(&s, &id, IntegrityPolicy::Opaque), None);
+        assert_eq!(c.disk_integrity_failures(), 1);
     }
     #[test]
     fn rejects_foreign_directory_and_duplicate_owner() {

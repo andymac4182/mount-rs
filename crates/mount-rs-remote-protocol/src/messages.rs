@@ -124,6 +124,10 @@ impl Operation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationName {
+    /// Authenticated control commands on an operator Drive.
+    BranchControl,
+    /// Storage workers provide their own dedicated credentials and Drive.
+    BranchWorker,
     Capabilities,
     Stat,
     Lstat,
@@ -159,6 +163,9 @@ pub enum OperationName {
     Mknod,
     GuardedMutation,
     Syncfs,
+    /// Seal this exclusive connection and acknowledge only after its
+    /// outstanding operations, handle closes and Drive barriers finish.
+    ReleaseSession,
 }
 
 impl OperationName {
@@ -176,7 +183,9 @@ impl OperationName {
             | Self::HandleRead
             | Self::HandleStat
             | Self::HandleClose => Permission::Read,
-            Self::Open
+            Self::BranchControl
+            | Self::BranchWorker
+            | Self::Open
             | Self::HandleWrite
             | Self::HandleTruncate
             | Self::HandleSync
@@ -197,7 +206,8 @@ impl OperationName {
             | Self::Lutimes
             | Self::Mknod
             | Self::GuardedMutation
-            | Self::Syncfs => Permission::Write,
+            | Self::Syncfs
+            | Self::ReleaseSession => Permission::Write,
         }
     }
 }

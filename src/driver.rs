@@ -419,6 +419,15 @@ pub trait TaggedFileWriter: Send + Sync {
 pub trait FsDriver: Send + Sync {
     fn capabilities(&self) -> Capabilities;
 
+    /// Can a kernel skip its implicit close-time flush for a plain
+    /// read-only open? Reads must leave no pending data, attributes or lock
+    /// work that needs a flush. The transport still retires every handle
+    /// and must honor explicit sync requests, even on read-only handles.
+    /// Wrappers with their own close-time work must leave this disabled.
+    fn supports_clean_read_close(&self) -> bool {
+        false
+    }
+
     /// Can this driver's handles attest a live path and return exactly the
     /// metadata that [`Self::lstat`] would report? Wrappers which expose
     /// another driver's handles must leave this off unless they preserve

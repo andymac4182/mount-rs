@@ -21,6 +21,10 @@ use crate::auth::MatchingGrants;
 use crate::catalog::{CatalogSnapshot, CatalogStore, Permission};
 use crate::request_metadata::{AuditRecord, policy_matches, write_audit};
 
+mod coordinator;
+mod exclusive;
+use exclusive::{RegisteredDrive, SessionAccess};
+
 #[derive(Debug, Clone)]
 pub struct SessionIdentity {
     pub partition_id: String,
@@ -43,6 +47,7 @@ pub struct SessionIdentity {
 /// atomic swap, and only the caller whose swap removed it closes the handle.
 #[derive(Default)]
 pub struct SessionHandles {
+    worker: OnceLock<coordinator::WorkerSession>,
     /// The last id handed out.
     next: AtomicU64,
     /// Handles admitted: published entries plus inserts still publishing.
@@ -51,11 +56,13 @@ pub struct SessionHandles {
     /// The catalog revision plus one; zero until the first refresh.
     revision: AtomicU64,
     /// Allocated by the first insert, so a session that opens no handle
-    /// allocates nothing.
+    /// needs no slot table.
     slots: OnceLock<Box<[ArcSwapOption<Entry>]>>,
     /// Only cancellation and session teardown touch this list. A removed
     /// handle is no longer visible to a sweep of the slots.
     interrupted: TurnCell<Vec<CloseWork>>,
+    /// Most connections never request a single-host Drive.
+    exclusive: OnceLock<Box<SessionAccess>>,
 }
 
 // Charge capacity before a provider can create or truncate a file. A
@@ -83,12 +90,14 @@ struct PendingClose<'a> {
 impl Drop for PendingClose<'_> {
     fn drop(&mut self) {
         if let Some(work) = self.work.take() {
-            // Disconnect aborts all stream tasks before the final close_all.
+            // Disconnect joins all stream tasks before the final close_all.
             // Resume the very same future, including any unstarted tail
             // of a revision sweep. A second close need not be idempotent.
             self.session.closed.store(true, Ordering::SeqCst);
             if !std::thread::panicking() {
                 self.session.interrupted.lock_recovered().push(work);
+            } else {
+                self.session.close_failed();
             }
         }
     }
@@ -178,6 +187,9 @@ impl SessionHandles {
         };
         let result = pending.work.as_mut().expect("new close").await;
         pending.work = None;
+        if result.is_err() {
+            self.close_failed();
+        }
         result
     }
 
@@ -188,10 +200,12 @@ impl SessionHandles {
 
     fn close_removed(handles: Vec<Arc<dyn FileHandle>>) -> CloseWork {
         Box::pin(async move {
+            let mut result = Ok(());
             for handle in handles {
-                let _ = handle.close().await;
+                // A failure bars an exclusive handoff. Still close the tail.
+                result = result.and(handle.close().await);
             }
-            Ok(())
+            result
         })
     }
 
@@ -372,6 +386,14 @@ impl SessionHandles {
         if self.revision.fetch_max(stored, Ordering::SeqCst) >= stored {
             return;
         }
+        // An exclusive client must remount after a catalog change. Draining
+        // the whole session also releases a revoked owner's reservation.
+        if let Some(session) = self.exclusive.get()
+            && session.revision < revision
+        {
+            self.close_all().await;
+            return;
+        }
         let stale = self.sweep(Some(revision));
         if !stale.is_empty() {
             let _ = self.finish(Self::close_removed(stale)).await;
@@ -382,8 +404,34 @@ impl SessionHandles {
         self.closed.load(Ordering::SeqCst)
     }
 
+    fn close_failed(&self) {
+        if let Some(session) = self.exclusive.get() {
+            session.quarantine();
+        }
+    }
+
+    /// Stop new requests before deciding how to drain outstanding streams.
+    pub(crate) fn disconnect(&self) -> bool {
+        self.closed.store(true, Ordering::SeqCst);
+        // Also cover the first handshake between publishing the ownership
+        // token and recording its writer for the final flush.
+        self.exclusive.get().is_some()
+    }
+
+    /// Permanently retire this session. An exclusive Drive is available for
+    /// handoff only after in-flight operations, closes and final sync finish.
     pub async fn close_all(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Some(session) = self.exclusive.get() {
+            let _drain = session.drain.write().await;
+            self.close_entries().await;
+            session.release(self).await;
+        } else {
+            self.close_entries().await;
+        }
+    }
+
+    async fn close_entries(&self) {
         let mut interrupted = std::mem::take(&mut *self.interrupted.lock_recovered());
         let removed = self.sweep(None);
         if !removed.is_empty() {
@@ -404,15 +452,12 @@ impl SessionHandles {
             .collect();
         std::future::poll_fn(|cx| {
             pending.retain_mut(|job| {
-                if job
-                    .work
-                    .as_mut()
-                    .expect("pending close")
-                    .as_mut()
-                    .poll(cx)
-                    .is_pending()
-                {
+                let result = job.work.as_mut().expect("pending close").as_mut().poll(cx);
+                let std::task::Poll::Ready(outcome) = result else {
                     return true;
+                };
+                if outcome.is_err() {
+                    self.close_failed();
                 }
                 job.work = None;
                 false
@@ -558,9 +603,11 @@ impl GrantIndex {
 }
 
 pub struct DriveDispatcher {
+    coordinators: coordinator::Routes,
     catalog: Arc<dyn CatalogStore>,
     grant_index: ArcSwapOption<GrantIndex>,
-    drives: BTreeMap<String, BTreeMap<String, Arc<dyn FsDriver>>>,
+    drives: BTreeMap<String, BTreeMap<String, RegisteredDrive>>,
+    has_exclusive: bool,
     definitions: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
@@ -571,6 +618,8 @@ impl DriveDispatcher {
             catalog,
             grant_index: ArcSwapOption::empty(),
             drives: BTreeMap::new(),
+            coordinators: BTreeMap::new(),
+            has_exclusive: false,
             definitions: BTreeMap::new(),
         }
     }
@@ -583,6 +632,10 @@ impl DriveDispatcher {
         self.drives
             .get(partition_id)
             .is_some_and(|drives| drives.contains_key(drive_id))
+            || self
+                .coordinators
+                .get(partition_id)
+                .is_some_and(|drives| drives.contains_key(drive_id))
     }
 
     fn index_for(&self, catalog: &Arc<CatalogSnapshot>) -> Option<Arc<GrantIndex>> {
@@ -611,11 +664,20 @@ impl DriveDispatcher {
         drive_id: &str,
         driver: Arc<dyn FsDriver>,
     ) -> Result<(), &'static str> {
-        let partition = self.drives.entry(partition_id.to_owned()).or_default();
-        if partition.contains_key(drive_id) {
+        if self.has_exclusive
+            && self
+                .drives
+                .values()
+                .flat_map(BTreeMap::values)
+                .any(|entry| entry.exclusive() && Arc::ptr_eq(&entry.driver, &driver))
+        {
+            return Err("exclusive Drive already registered");
+        }
+        if self.registered(partition_id, drive_id) {
             return Err("duplicate Drive registration");
         }
-        partition.insert(drive_id.to_owned(), driver);
+        let partition = self.drives.entry(partition_id.to_owned()).or_default();
+        partition.insert(drive_id.to_owned(), RegisteredDrive::new(driver));
         Ok(())
     }
 
@@ -800,12 +862,71 @@ impl DriveDispatcher {
         {
             return Err(error("ESTALE"));
         }
-        let driver = self
+        if let Some(session) = handles.exclusive.get()
+            && session.revision != catalog.revision
+        {
+            return Err(error("ESTALE"));
+        }
+        let audit = |result: &Result<Value, WireError>| {
+            if request_id != 0 {
+                let _audit_profile = Span::new(Event::Audit);
+                let record = AuditRecord {
+                    event: "remote_access",
+                    partition_id: &identity.partition_id,
+                    drive_id,
+                    grant_ids: grants,
+                    operation: operation.name,
+                    request_id,
+                    outcome: result
+                        .as_ref()
+                        .map(|_| "ok")
+                        .unwrap_or_else(|error| &error.code),
+                };
+                write_audit(&mut std::io::stderr().lock(), &record)
+                    .expect("remote audit output failed");
+            }
+        };
+        if matches!(
+            operation.name,
+            OperationName::BranchControl | OperationName::BranchWorker
+        ) {
+            drop(authorization_profile);
+            let result = self
+                .coordinate(&catalog, identity, drive_id, operation, handles)
+                .await;
+            audit(&result);
+            return result;
+        }
+        let registered = self
             .drives
             .get(identity.partition_id.as_str())
             .and_then(|partition| partition.get(drive_id))
             .ok_or_else(|| error("EACCES"))?;
+        if operation.name == OperationName::ReleaseSession && !operation.body.is_null() {
+            return Err(error("EINVAL"));
+        }
+        let admission =
+            registered.admit(handles, identity, catalog.revision, permission, operation)?;
+        let driver = &registered.driver;
         drop(authorization_profile);
+        if operation.name == OperationName::ReleaseSession {
+            // Only an existing owner can reach this path. Drop our own read
+            // guard before taking the exclusive drain. Any request admitted
+            // before the seal must finish before a successor can take over.
+            admission.ok_or_else(|| error("ENOTSUP"))?.complete();
+            handles.close_all().await;
+            let result = if handles
+                .exclusive
+                .get()
+                .is_some_and(|session| session.released())
+            {
+                Ok(Value::Bool(true))
+            } else {
+                Err(error("EIO"))
+            };
+            audit(&result);
+            return result;
+        }
         let body = &operation.body;
         let result = async {
             match operation.name {
@@ -816,8 +937,14 @@ impl DriveDispatcher {
                     value["guarded_reads"] = Value::Bool(driver.supports_guarded_reads());
                     value["guarded_mutations"] = Value::Bool(driver.supports_guarded_mutations());
                     value["stable_inode_ids"] = Value::Bool(driver.stable_inode_ids());
+                    value["detached_handle_attributes"] =
+                        Value::Bool(driver.supports_detached_handle_attributes());
                     value["utimens"] = Value::Bool(driver.has_utimens());
                     value["inline_file_io"] = Value::Bool(driver.write_file_is_atomic());
+                    if registered.exclusive() {
+                        value["exclusive_session"] = Value::Bool(true);
+                        value["clean_read_close"] = Value::Bool(driver.supports_clean_read_close());
+                    }
                     Ok(value)
                 }
                 OperationName::GuardedRead => {
@@ -1125,6 +1252,9 @@ impl DriveDispatcher {
                         .map_err(fs_error)?;
                     Ok(Value::Null)
                 }
+                OperationName::BranchControl
+                | OperationName::BranchWorker
+                | OperationName::ReleaseSession => Err(error("EACCES")),
                 OperationName::Syncfs => {
                     driver.syncfs().await.map_err(fs_error)?;
                     Ok(Value::Null)
@@ -1132,23 +1262,20 @@ impl DriveDispatcher {
             }
         }
         .await;
-        if request_id != 0 {
-            let _audit_profile = Span::new(Event::Audit);
-            let record = AuditRecord {
-                event: "remote_access",
-                partition_id: &identity.partition_id,
-                drive_id,
-                grant_ids: grants,
-                operation: operation.name,
-                request_id,
-                outcome: result
-                    .as_ref()
-                    .map(|_| "ok")
-                    .unwrap_or_else(|error| &error.code),
-            };
-            write_audit(&mut std::io::stderr().lock(), &record)
-                .expect("remote audit output failed");
+        if result.is_ok()
+            && registered.needs_barrier(operation)
+            && let Err(err) = driver.syncfs().await
+        {
+            // Keep the mutation guard armed. The new name may already be
+            // visible locally but the durable commit has unknown outcome.
+            let failed = Err(fs_error(err));
+            audit(&failed);
+            return failed;
         }
+        if let Some(admission) = admission {
+            admission.complete();
+        }
+        audit(&result);
         result
     }
 }

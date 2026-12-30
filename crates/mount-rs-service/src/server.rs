@@ -16,8 +16,14 @@ use crate::transfer::{Admission, Budgets, ResponseBuffer, ResponseReservation, c
 
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |time| time.as_secs() as i64)
+}
+
 const ALPN: &[u8] = b"mount-rs/2";
-const MAX_DATA_STREAMS: usize = 32;
+use mount_rs_remote_protocol::MAX_DATA_STREAMS;
 // Quinn batches MAX_STREAMS updates after more than 1/8 of the window is
 // freed. Eight extra credits leave control room even with five pending credits.
 const TRANSPORT_STREAMS: u32 = 40;
@@ -309,7 +315,29 @@ async fn serve_connection(
     let identity = Arc::new(arc_swap::ArcSwap::from_pointee(identity));
     let handles = Arc::new(SessionHandles::default());
     let mut tasks = tokio::task::JoinSet::new();
-    while let Ok((send, recv)) = connection.accept_bi().await {
+    let mut expired_deadline = None;
+    loop {
+        // Transport keepalives do not renew the authenticated identity. An
+        // idle client must not hold a database checkout past its credential
+        // lifetime. Re-read the identity after a renewal or clock change.
+        let lifetime = identity.load().expires_at.saturating_sub(unix_seconds());
+        let now = tokio::time::Instant::now();
+        let check = if lifetime <= 0 {
+            // Permit a final denial to reach a caller racing expiry. No
+            // operation or renewal can extend this delivery interval.
+            *expired_deadline.get_or_insert(now + std::time::Duration::from_secs(1))
+        } else {
+            now + std::time::Duration::from_secs(lifetime.min(30) as u64)
+        };
+        if now >= check {
+            connection.close(1_u32.into(), b"identity expired");
+            break;
+        }
+        let (send, recv) = match tokio::time::timeout_at(check, connection.accept_bi()).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(_)) => break,
+            Err(_) => continue,
+        };
         let identity = Arc::clone(&identity);
         let dispatcher = Arc::clone(&dispatcher);
         let authenticator = Arc::clone(&authenticator);
@@ -332,6 +360,16 @@ async fn serve_connection(
             )
             .await;
         });
+    }
+    // Dropping a database mutation midway can leave provider work running.
+    // Stop new admissions, let accepted operations finish, then close handles
+    // and flush before another client can acquire this same checkout. Keep
+    // the immediate disconnect path for ordinary sessions.
+    if handles.disconnect() {
+        let _ = tokio::time::timeout(OPERATION_TIMEOUT, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await;
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -500,7 +538,10 @@ async fn serve_stream(
                 connection.close(1_u32.into(), b"identity changed");
                 denied()
             } else {
-                if handles.is_closed().await {
+                if handles.is_closed().await
+                    || current.expires_at <= unix_seconds()
+                    || next.expires_at <= unix_seconds()
+                {
                     connection.close(1_u32.into(), b"session invalidated");
                     return;
                 }

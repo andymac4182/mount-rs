@@ -36,7 +36,7 @@ use mount_rs_core::path::{is_path_inside, normalize_path, normalize_path_cow, sp
 use mount_rs_core::storage::{
     BlockExtent, BlockFlushTarget, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest,
     ConcurrentBackingId, ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DirectoryGrant,
-    FencedMetadataFlush, FileLayout, InodeId, InodeVersion, MetadataStore,
+    FencedBlockFlush, FencedMetadataFlush, FileLayout, InodeId, InodeVersion, MetadataStore,
     NAMESPACE_FORMAT_VERSION, Namespace, NodeData, NodeMetadata, WriterLease,
 };
 use mount_rs_core::turn_gate::TurnGate;
@@ -63,13 +63,16 @@ const LEASE_RENEWAL_MARGIN: Duration = Duration::from_secs(5);
 const HEARTBEAT_RENEWAL_FLOOR: Duration = Duration::from_secs(5);
 
 /// How long the owner heartbeat waits for one renewal before it fails the
-/// volume closed. Half the heartbeat window, but never less than
-/// [`HEARTBEAT_RENEWAL_FLOOR`] unless that is more than half the lease: the
-/// heartbeat is scheduled every half window, at most an eighth of the lease.
+/// volume closed. Allow at least half the heartbeat window and the requested
+/// renewal wait, with an absolute ceiling of half the lease. The heartbeat
+/// is scheduled every half window, at most an eighth of the lease.
 /// This only budgets how long to await the reply. A slow renewal never
 /// extends read trust before confirmation or relaxes publication fencing.
-fn heartbeat_renewal_limit(window: Duration, lease_ttl: Duration) -> Duration {
-    (window / 2).max(HEARTBEAT_RENEWAL_FLOOR.min(lease_ttl / 2))
+fn heartbeat_renewal_limit(window: Duration, lease_ttl: Duration, wait: Duration) -> Duration {
+    (window / 2)
+        .max(HEARTBEAT_RENEWAL_FLOOR)
+        .max(wait)
+        .min(lease_ttl / 2)
 }
 const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_PENDING_MUTATIONS: usize = 1024;
@@ -183,12 +186,12 @@ pub struct ChunkedOptions {
     /// Opt-in background heartbeat window for an idle exclusive owner. Zero
     /// (the default) disables it. When set it must be at least 20 ms and at
     /// most a quarter of `lease_ttl`; the provider lease is renewed every
-    /// half window so an idle owner keeps its fence. A renewal that takes
-    /// longer than half the window, or one second where that is longer and
-    /// no more than half the lease, fails the volume closed, because its
-    /// outcome is then unknown. While it is set, path
-    /// and handle stats trust the cached lease exactly as reads do instead
-    /// of forcing a provider lease check per call.
+    /// half window so an idle owner keeps its fence. The default renewal
+    /// timeout is half the window with a five-second floor, capped at half
+    /// the lease. A timeout fails the volume closed because the outcome
+    /// is then unknown. While set, all cached lease decisions
+    /// expire within this window of starting the last successful renewal,
+    /// even if a remote provider's wall clock runs ahead of this host.
     pub read_lease_cache_window: Duration,
 }
 
@@ -1922,9 +1925,30 @@ async fn concurrent_cas_backoff(attempt: usize, owner: &str) {
     async_io::Timer::after(delay).await;
 }
 
-/// The lease the lock-free paths may trust: a fence and the wall-clock
-/// millisecond before which it needs no provider round trip. Either the pair
-/// is trusted or neither value means anything.
+/// Take both readings before sending a renewal. Wall time includes suspend
+/// on systems where Instant stops. Elapsed time also bounds the trust window
+/// if the host's wall clock is subsequently moved backwards.
+struct RenewalStart {
+    wall: u64,
+    ticks: u64,
+}
+
+fn lease_ticks_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let since = START.get_or_init(std::time::Instant::now).elapsed();
+    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl RenewalStart {
+    fn now() -> Self {
+        Self {
+            ticks: lease_ticks_ms(),
+            wall: u64::try_from(now_ms()).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+/// The lease the lock-free paths may trust, with both clock deadlines.
 ///
 /// One writer at a time publishes or withdraws (the lease gate). Readers take
 /// no lock, so `fence` reads the fence on both sides of the deadline and
@@ -1936,16 +1960,18 @@ struct LeaseTrust {
     /// Expiry minus the renewal margin. Zero means "take the serialized
     /// path".
     until_ms: std::sync::atomic::AtomicU64,
+    until_ticks: std::sync::atomic::AtomicU64,
 }
 
 impl LeaseTrust {
-    fn publish(&self, fence: u64, until_ms: u64) {
+    fn publish(&self, fence: u64, until_ms: u64, until_ticks: u64) {
         // Withdraw the old deadline before the fence changes, so a deadline
         // is only ever stored beside the fence it was published for.
         if self.fence.load(Ordering::Acquire) != fence {
             self.until_ms.store(0, Ordering::Release);
             self.fence.store(fence, Ordering::Release);
         }
+        self.until_ticks.store(until_ticks, Ordering::Release);
         self.until_ms.store(until_ms, Ordering::Release);
     }
 
@@ -1956,6 +1982,7 @@ impl LeaseTrust {
 
     fn is_trusted(&self, now_ms: u64) -> bool {
         self.until_ms.load(Ordering::Acquire) > now_ms
+            && self.until_ticks.load(Ordering::Acquire) > lease_ticks_ms()
     }
 
     /// The trusted fence at `now_ms`, or `None` when the caller must take the
@@ -2060,7 +2087,6 @@ where
     /// Replaced only under `lease_gate`; read without any lock.
     lease: arc_swap::ArcSwapOption<WriterLease>,
     lease_gate: mount_rs_core::turn_gate::TurnLock<PendingRenewal>,
-    lease_renewed: AtomicBool,
     /// What the lock-free paths may trust about `lease`. Written only while
     /// `lease` is updated.
     lease_trust: LeaseTrust,
@@ -2132,6 +2158,11 @@ impl StreamedWrites {
             live.extend(extents.iter().map(|extent| extent.block.clone()));
         }
     }
+}
+
+enum BlockBarrier {
+    Pending(BlockFlushTarget),
+    Complete(Option<FencedBlockFlush>),
 }
 
 /// Optional proof, checked before a reopened volume is exposed, that the
@@ -2296,7 +2327,6 @@ where
                 options,
                 lease: arc_swap::ArcSwapOption::empty(),
                 lease_gate: Default::default(),
-                lease_renewed: AtomicBool::new(false),
                 lease_trust: LeaseTrust::default(),
                 preparing_mutations: Arc::new(AtomicUsize::new(0)),
                 streamed: StreamedWrites::default(),
@@ -2628,7 +2658,14 @@ where
     /// protocol. An empty metadata store is initialized with an empty root
     /// directory through the selected publication path.
     pub async fn open(metadata: M, blocks: B, options: ChunkedOptions) -> Result<Self> {
-        Self::open_inner(metadata, blocks, options, StartupBlocks::Unchecked).await
+        Self::open_inner(
+            metadata,
+            blocks,
+            options,
+            StartupBlocks::Unchecked,
+            Duration::ZERO,
+        )
+        .await
     }
 
     /// Open a volume whose authoritative block store is known to be empty,
@@ -2639,7 +2676,14 @@ where
         blocks: B,
         options: ChunkedOptions,
     ) -> Result<Self> {
-        Self::open_inner(metadata, blocks, options, StartupBlocks::Empty).await
+        Self::open_inner(
+            metadata,
+            blocks,
+            options,
+            StartupBlocks::Empty,
+            Duration::ZERO,
+        )
+        .await
     }
 
     /// Check one committed extent directly against the authoritative store
@@ -2651,11 +2695,33 @@ where
         options: ChunkedOptions,
         authoritative: &dyn BlockStore,
     ) -> Result<Self> {
+        Self::open_with_backing_probe_and_renewal_wait(
+            metadata,
+            blocks,
+            options,
+            authoritative,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// Probe the backing as in [`Self::open_with_backing_probe`], allowing
+    /// a longer wait for an outstanding heartbeat on a remote link. The wait
+    /// is capped at half the lease. It never extends cached access, changes
+    /// the renewal interval or allows acknowledgment before a fenced commit.
+    pub async fn open_with_backing_probe_and_renewal_wait(
+        metadata: M,
+        blocks: B,
+        options: ChunkedOptions,
+        authoritative: &dyn BlockStore,
+        renewal_wait: Duration,
+    ) -> Result<Self> {
         Self::open_inner(
             metadata,
             blocks,
             options,
             StartupBlocks::Probe(authoritative),
+            renewal_wait,
         )
         .await
     }
@@ -2665,6 +2731,7 @@ where
         blocks: B,
         options: ChunkedOptions,
         startup_blocks: StartupBlocks<'_>,
+        renewal_wait: Duration,
     ) -> Result<Self> {
         let checked_startup = !matches!(startup_blocks, StartupBlocks::Unchecked);
         if (checked_startup || !options.read_lease_cache_window.is_zero())
@@ -2874,7 +2941,6 @@ where
                         options,
                         lease: arc_swap::ArcSwapOption::empty(),
                         lease_gate: Default::default(),
-                        lease_renewed: AtomicBool::new(false),
                         lease_trust: LeaseTrust::default(),
                         preparing_mutations: Arc::new(AtomicUsize::new(0)),
                         streamed: StreamedWrites::default(),
@@ -2978,7 +3044,6 @@ where
                 options,
                 lease: arc_swap::ArcSwapOption::from_pointee(lease.clone()),
                 lease_gate: Default::default(),
-                lease_renewed: AtomicBool::new(false),
                 lease_trust: LeaseTrust::default(),
                 preparing_mutations: Arc::new(AtomicUsize::new(0)),
                 streamed: StreamedWrites::default(),
@@ -3004,7 +3069,7 @@ where
             }
             return Err(error);
         }
-        filesystem.start_lease_worker();
+        filesystem.start_lease_worker(renewal_wait);
         filesystem.start_writeback_worker();
         Ok(filesystem)
     }
@@ -3048,12 +3113,13 @@ where
     /// Keep an idle exclusive owner's provider lease alive. Each renewal is
     /// serialized with publication through `lease_gate`, so the heartbeat
     /// never swaps the token between a publication's validation and commit.
-    fn start_lease_worker(&self) {
+    fn start_lease_worker(&self, renewal_wait: Duration) {
         let window = self.inner.options.read_lease_cache_window;
         if window.is_zero() {
             return;
         }
-        let renewal_limit = heartbeat_renewal_limit(window, self.inner.options.lease_ttl);
+        let ttl = self.inner.options.lease_ttl;
+        let renewal_limit = heartbeat_renewal_limit(window, ttl, renewal_wait);
         let weak = Arc::downgrade(&self.inner);
         let task = tokio::spawn(async move {
             loop {
@@ -3464,11 +3530,10 @@ where
         self.inner.lease.load_full()
     }
 
-    fn confirm_lease(&self, lease: WriterLease) -> Arc<WriterLease> {
+    fn confirm_lease(&self, lease: WriterLease, start: RenewalStart) -> Arc<WriterLease> {
         let lease = Arc::new(lease);
         self.inner.lease.store(Some(Arc::clone(&lease)));
-        self.inner.lease_renewed.store(true, Ordering::Release);
-        self.cache_lease_deadline(Some(&lease));
+        self.cache_lease_deadline(Some((&lease, start)));
         lease
     }
 
@@ -4256,33 +4321,45 @@ where
     /// Publish (or revoke) the instant up to which `lease_is_cached` may
     /// answer without `lease_gate`. Callers hold `lease_gate` or are the only
     /// task able to change the lease.
-    fn cache_lease_deadline(&self, lease: Option<&WriterLease>) {
+    fn cache_lease_deadline(&self, lease: Option<(&WriterLease, RenewalStart)>) {
         match lease {
-            Some(lease) => {
+            Some((lease, start)) => {
                 let margin = self.inner.options.lease_ttl.min(LEASE_RENEWAL_MARGIN);
                 let margin_ms = u64::try_from(margin.as_millis()).unwrap_or(u64::MAX);
-                self.inner
-                    .lease_trust
-                    .publish(lease.fence, lease.expires_at_ms.saturating_sub(margin_ms));
+                let ttl =
+                    u64::try_from(self.inner.options.lease_ttl.as_millis()).unwrap_or(u64::MAX);
+                let mut until = lease
+                    .expires_at_ms
+                    .min(start.wall.saturating_add(ttl))
+                    .saturating_sub(margin_ms);
+                let window = self.inner.options.read_lease_cache_window;
+                if !window.is_zero() {
+                    // Charge time in transit to this window. Never rewrite
+                    // the provider's exact token to express local trust.
+                    let ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+                    until = until.min(start.wall.saturating_add(ms));
+                }
+                let ticks = start.ticks.saturating_add(until.saturating_sub(start.wall));
+                self.inner.lease_trust.publish(lease.fence, until, ticks);
             }
             None => self.inner.lease_trust.withdraw(),
         }
     }
 
-    /// The cached lease deadline checked by `renew_lease_inner`, as
-    /// one atomic load. A renewal in flight does not shorten the
+    /// The cached lease deadlines checked by `renew_lease_inner`.
+    /// A renewal in flight does not shorten the
     /// previous deadline. Only a confirmed renewal extends it.
     fn lease_is_cached(&self) -> bool {
         self.inner
             .lease_trust
-            .is_trusted(u64::try_from(now_ms()).unwrap_or(0))
+            .is_trusted(u64::try_from(now_ms()).unwrap_or(u64::MAX))
     }
 
     /// The fence of the cached lease, if it needs no provider round trip.
     fn trusted_fence(&self) -> Option<u64> {
         self.inner
             .lease_trust
-            .fence(u64::try_from(now_ms()).unwrap_or(0))
+            .fence(u64::try_from(now_ms()).unwrap_or(u64::MAX))
     }
 
     /// Exclusive, non-delegated owners publish every namespace change by
@@ -4501,18 +4578,12 @@ where
         // window. Publication still carries the provider-enforced owner,
         // fence and expiry predicates, so a clock-skewed or fenced lease
         // fails closed at the durable boundary.
-        let margin = self.inner.options.lease_ttl.min(LEASE_RENEWAL_MARGIN);
-        let margin_ms = u64::try_from(margin.as_millis()).unwrap_or(u64::MAX);
-        let now = u64::try_from(now_ms()).unwrap_or(0);
-        if !force
-            && pending.is_none()
-            && self.inner.lease_renewed.load(Ordering::Acquire)
-            && current.expires_at_ms > now.saturating_add(margin_ms)
-        {
+        if !force && pending.is_none() && self.lease_is_cached() {
             return Ok(current);
         }
         loop {
             let resuming = pending.is_some();
+            let started = RenewalStart::now();
             let renewal = pending.get_or_insert_with(|| {
                 // Only the slow path needs an owned future. The provider
                 // and token must outlive the caller, without the future
@@ -4543,7 +4614,7 @@ where
             *pending = None;
             let renewed = result.map_err(|error| self.fail_closed(error))?;
             if !resuming {
-                return Ok(self.confirm_lease(renewed));
+                return Ok(self.confirm_lease(renewed, started));
             }
             // A reply left by a cancelled caller could already be stale.
             // Carry its exact expiry into a fresh validation. Never extend
@@ -4760,9 +4831,9 @@ where
         } else {
             None
         };
-        // Immutable block flushing does not publish references or require
-        // writer authority. The durable path forces a provider lease check
-        // after flushing, immediately before its fenced metadata publication.
+        // After the payload barrier, the provider checks the exact writer
+        // inside its atomic metadata publication. A separate renewal is
+        // needed if the local window expired during the drain.
         self.publish_namespace_durable(persisted, namespace, false, &NO_REMOVALS)
             .await
             .map_err(|error| self.fail_closed(error))?;
@@ -4965,15 +5036,20 @@ where
             trace.finish(format_args!("revision={revision}"));
             return Ok(revision);
         }
-        if self.inner.options.writeback {
-            self.validate_lease().await?;
-        }
         // The provider compares the exact token, expiry included. Hold the
         // lease gate from validation through commit so the idle-owner
         // heartbeat cannot renew (and so replace) the token in between, which
         // would fail a healthy owner closed with a stale fence.
         let mut pending = self.inner.lease_gate.lock().await;
-        let lease = self.renew_lease_inner(&mut pending, false).await?;
+        // Heartbeat owners using an atomic, durable, fenced provider can
+        // validate in the publication transaction itself. Avoid a second
+        // FULL transaction on every writeback sync. All other writeback
+        // providers retain their explicit post-drain lease check.
+        let force = self.inner.options.writeback
+            && (self.inner.options.read_lease_cache_window.is_zero()
+                || !self.inner.metadata.publish_includes_flush_barrier()
+                || self.inner.metadata.fenced_flush().is_none());
+        let lease = self.renew_lease_inner(&mut pending, force).await?;
         let mut publication = PublicationGuard::new(&self.inner.state);
         let candidate = namespace.clone();
         let revision = match self
@@ -6504,7 +6580,7 @@ where
         &self,
         syscall: &str,
         flush: &dyn FencedMetadataFlush,
-        blocks: Option<BlockFlushTarget>,
+        blocks: BlockBarrier,
     ) -> Result<bool> {
         let pending = self.inner.lease_gate.lock().await;
         self.check_inode_runtime()?;
@@ -6515,8 +6591,11 @@ where
             return Ok(false);
         };
         match blocks {
-            Some(target) => flush.flush_pair_if_current(lease, target).await,
-            None => flush.flush_if_current(lease).await,
+            BlockBarrier::Pending(target) => flush.flush_pair_if_current(lease, target).await,
+            BlockBarrier::Complete(Some(completed)) if flush.confirms_flush(&completed, &lease) => {
+                Ok(true)
+            }
+            BlockBarrier::Complete(_) => flush.flush_if_current(lease).await,
         }
         .map_err(|error| self.fail_closed(with_context(error, syscall, None)))
     }
@@ -6542,7 +6621,11 @@ where
             return Ok(());
         }
         self.flush_pending_atime().await?;
-        let fenced = if self.lock_free_reads() && !self.inner.options.writeback {
+        // A dirty writeback returned from drain_writeback above. With no
+        // namespace pending, the ordinary fenced barrier is sufficient for
+        // an exclusive writer too. Journal retirement is restricted to the
+        // dirty publication path and never skipped by a clean flush.
+        let fenced = if self.lock_free_reads() {
             self.inner.metadata.fenced_flush()
         } else {
             None
@@ -6550,22 +6633,38 @@ where
         // A local journal owns both handles. When they match, the same
         // worker can run both barriers without another queue round trip.
         if let Some(flush) = fenced
+            && self.inner.blocks.namespace_writeback().is_none()
             && let Some(target) = self.inner.blocks.flush_target()
-            && self.try_fenced_flush(syscall, flush, Some(target)).await?
+            && self
+                .try_fenced_flush(syscall, flush, BlockBarrier::Pending(target))
+                .await?
         {
+            if let Some(barrier) = &mut barrier {
+                barrier.disarm();
+            }
             return Ok(());
         }
-        self.inner.blocks.flush().await.map_err(|error| {
-            let error = with_context(error, syscall, None);
-            if self.inner.options.writeback {
-                self.fail_closed(error)
-            } else {
-                error
-            }
-        })?;
+        let completed = self
+            .inner
+            .blocks
+            .flush_for_commit(None)
+            .await
+            .map_err(|error| {
+                let error = with_context(error, syscall, None);
+                if self.inner.options.writeback {
+                    self.fail_closed(error)
+                } else {
+                    error
+                }
+            })?;
         if let Some(flush) = fenced
-            && self.try_fenced_flush(syscall, flush, None).await?
+            && self
+                .try_fenced_flush(syscall, flush, BlockBarrier::Complete(completed))
+                .await?
         {
+            if let Some(barrier) = &mut barrier {
+                barrier.disarm();
+            }
             return Ok(());
         }
         self.validate_lease().await?;
@@ -8300,6 +8399,12 @@ where
                 Ok(GuardedMutationResult::Applied)
             }
         }
+    }
+
+    fn supports_clean_read_close(&self) -> bool {
+        self.lock_free_reads()
+            && self.inner.options.atime_policy == AtimePolicy::NoAtime
+            && !self.inner.options.read_lease_cache_window.is_zero()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -10251,23 +10356,53 @@ fn with_context(error: FsError, syscall: &str, path: Option<&str>) -> FsError {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn clock_skew_and_in_flight_renewal_time_cannot_extend_the_read_window() {
+        let fs = ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            MemoryBlockStore::new(),
+            options("clock-test").with_read_lease_cache_window(Duration::from_secs(2)),
+        )
+        .await
+        .unwrap();
+        let mut ahead = (*fs.current_lease().unwrap()).clone();
+        ahead.expires_at_ms = 3_600_000;
+        let start = || super::RenewalStart {
+            wall: 1000,
+            ticks: super::lease_ticks_ms(),
+        };
+        fs.cache_lease_deadline(Some((&ahead, start())));
+        assert_eq!(fs.inner.lease_trust.fence(2999), Some(ahead.fence));
+        assert_eq!(fs.inner.lease_trust.fence(3000), None);
+        // The provider expiry minus the five-second safety margin wins
+        // if it is shorter than the allowed local interval.
+        ahead.expires_at_ms = 6300;
+        fs.cache_lease_deadline(Some((&ahead, start())));
+        assert_eq!(fs.inner.lease_trust.fence(1299), Some(ahead.fence));
+        assert_eq!(fs.inner.lease_trust.fence(1300), None);
+        fs.shutdown().await.unwrap();
+    }
+
     #[test]
     fn lease_trust_never_pairs_a_fence_with_another_leases_deadline() {
         let trust = super::LeaseTrust::default();
         assert_eq!(trust.fence(0), None);
 
-        trust.publish(7, 100);
+        // Even if wall time moves back, a spent monotonic budget is final.
+        trust.publish(7, 100, super::lease_ticks_ms());
+        assert_eq!(trust.fence(0), None);
+        trust.publish(7, 100, u64::MAX);
         assert_eq!(trust.fence(99), Some(7));
         assert_eq!(trust.fence(100), None, "the deadline itself is not trusted");
 
         // A renewal keeps the fence and moves the deadline.
-        trust.publish(7, 200);
+        trust.publish(7, 200, u64::MAX);
         assert_eq!(trust.fence(150), Some(7));
 
         // A reader that loaded fence 7 and then stalled past a reacquire sees
         // the new deadline; the second fence load is what rejects the pair.
         let stale = trust.fence.load(std::sync::atomic::Ordering::Acquire);
-        trust.publish(8, 400);
+        trust.publish(8, 400, u64::MAX);
         assert!(trust.is_trusted(300));
         assert_ne!(
             trust.fence.load(std::sync::atomic::Ordering::Acquire),
@@ -13129,15 +13264,33 @@ mod tests {
     fn heartbeat_renewal_limit_has_a_floor_below_the_lease() {
         let ms = Duration::from_millis;
         // A short window does not make the limit shorter than a stall.
-        assert_eq!(heartbeat_renewal_limit(ms(500), ms(2_000)), ms(1_000));
-        assert_eq!(heartbeat_renewal_limit(ms(20), ms(80)), ms(40));
+        assert_eq!(
+            heartbeat_renewal_limit(ms(500), ms(2_000), ms(0)),
+            ms(1_000)
+        );
+        assert_eq!(heartbeat_renewal_limit(ms(20), ms(80), ms(0)), ms(40));
         // Crash recovery uses an eight-second lease. The first heartbeat
         // can wait out a multi-second writer stall without losing its token.
-        assert_eq!(heartbeat_renewal_limit(ms(2_000), ms(8_000)), ms(4_000));
-        assert_eq!(heartbeat_renewal_limit(ms(2_000), ms(60_000)), ms(5_000));
+        assert_eq!(
+            heartbeat_renewal_limit(ms(2_000), ms(8_000), ms(0)),
+            ms(4_000)
+        );
+        assert_eq!(
+            heartbeat_renewal_limit(ms(2_000), ms(60_000), ms(0)),
+            ms(5_000)
+        );
+        // A worker may wait longer for its reply, within half the TTL.
+        assert_eq!(
+            heartbeat_renewal_limit(ms(2_000), ms(30_000), ms(9_000)),
+            ms(9_000)
+        );
+        assert_eq!(
+            heartbeat_renewal_limit(ms(2_000), ms(30_000), Duration::MAX),
+            ms(15_000)
+        );
         // The default window keeps half of itself.
         assert_eq!(
-            heartbeat_renewal_limit(Duration::from_secs(60), Duration::from_secs(240)),
+            heartbeat_renewal_limit(Duration::from_secs(60), Duration::from_secs(240), ms(0)),
             Duration::from_secs(30)
         );
     }

@@ -199,8 +199,8 @@ use mount_rs_blob_cache::{
 use mount_rs_core::{Result, storage::BlockStore};
 use mount_rs_sdk::{BlockStoreDecorator, StoreConfig};
 use std::sync::Arc;
-// Added to once per drive opened and read once at shutdown, so each insert
-// replaces the map with a copy.
+// Added to once per drive opened. Periodic reports and shutdown can
+// snapshot these counters without waiting for the peer or an upload.
 type DriveMetrics =
     Arc<ArcSwap<BTreeMap<(String, String), Arc<mount_rs_blob_cache::CacheMetrics>>>>;
 
@@ -292,6 +292,40 @@ fn roots(path: &Path) -> std::result::Result<rustls::RootCertStore, CliError> {
     Ok(roots)
 }
 impl ServerCache {
+    pub(crate) async fn repository(
+        &self,
+        partition: &str,
+        repository: &str,
+        drive: &str,
+        authority: mount_rs_core::storage::ConcurrentBackingId,
+        backing: Arc<dyn BlockStore>,
+    ) -> Result<mount_rs_blob_cache::RepositoryCache> {
+        let scope = mount_rs_blob_cache::CacheScope {
+            identity: ScopeIdentity {
+                cluster: self.cluster.clone(),
+                partition: partition.to_owned(),
+                drive: repository.to_owned(),
+            },
+            backing: authority,
+        };
+        let cache = mount_rs_blob_cache::RepositoryCache::open(
+            backing,
+            self.local.clone(),
+            scope,
+            IntegrityPolicy::Sha256Prefixed,
+            Some(self.runtime.clone()),
+        )
+        .await?;
+        let name = (partition.to_owned(), drive.to_owned());
+        let stats = cache.metrics();
+        self.metrics.rcu(|metrics| {
+            let mut metrics = BTreeMap::clone(metrics);
+            metrics.insert(name.clone(), stats.clone());
+            metrics
+        });
+        Ok(cache)
+    }
+
     pub(crate) fn start(
         config: &CacheServiceConfig,
         path: &Path,
@@ -435,18 +469,42 @@ impl ServerCache {
             metrics: self.metrics.clone(),
         }
     }
+    fn counters(metrics: &mount_rs_blob_cache::CacheMetrics) -> serde_json::Value {
+        let stats = metrics.snapshot();
+        serde_json::json!({
+            "local_hits": stats.local_hits,
+            "peer_hits": stats.peer_hits,
+            "backing_fetches": stats.backing_fetches,
+            "hit_bytes": stats.hit_bytes,
+            "cache_errors": stats.cache_errors,
+            "maintenance_dropped": stats.maintenance_dropped,
+        })
+    }
+
+    pub(crate) fn drive_counters(&self, partition: &str, drive: &str) -> Option<serde_json::Value> {
+        let metrics = self.metrics.load();
+        let counters = metrics.get(&(partition.to_owned(), drive.to_owned()))?;
+        Some(Self::counters(counters))
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.runtime.shutdown().await;
-        self.peers.shutdown().await;
+        if !self.peers.shutdown_and_check_idle().await {
+            eprintln!(r#"{{"event":"blob_cache_peer_close","idle":false}}"#);
+        }
         self.local.shutdown().await;
+        // All Drives and incoming peer requests share this disk index.
+        eprintln!(
+            "blob_cache_disk {}",
+            serde_json::json!({"integrity_failures": self.local.disk_integrity_failures()})
+        );
         {
             let metrics = self.metrics.load_full();
             for ((partition, drive), metrics) in metrics.iter() {
-                let stats = metrics.snapshot();
-                eprintln!(
-                    "blob_cache {}",
-                    serde_json::json!({"partition":partition,"drive":drive,"local_hits":stats.local_hits,"peer_hits":stats.peer_hits,"backing_fetches":stats.backing_fetches,"hit_bytes":stats.hit_bytes,"cache_errors":stats.cache_errors,"maintenance_dropped":stats.maintenance_dropped})
-                );
+                let mut stats = Self::counters(metrics);
+                stats["partition"] = partition.as_str().into();
+                stats["drive"] = drive.as_str().into();
+                eprintln!("blob_cache {stats}");
             }
         }
     }

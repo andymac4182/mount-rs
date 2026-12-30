@@ -64,6 +64,7 @@ enum Action {
     Help,
     Init {
         fastcdc: bool,
+        block_bytes: usize,
     },
     List,
     Status(String),
@@ -128,14 +129,14 @@ enum Mutation {
     Move(String),
 }
 
-fn fs_options(fastcdc: bool) -> Result<ChunkedOptions, CliError> {
+fn fs_options(fastcdc: bool, block_bytes: usize) -> Result<ChunkedOptions, CliError> {
     const MIB: usize = 1024 * 1024;
     let owner = unique_default_owner();
     let (uid, gid) = effective_identity();
     let options = if fastcdc {
         ChunkedOptions::fastcdc(owner, MIB / 4, MIB, MIB * 4)?
     } else {
-        ChunkedOptions::fixed(owner, MIB)?
+        ChunkedOptions::fixed(owner, block_bytes)?
     };
     Ok(options
         .with_identity(uid, gid, 0o022)
@@ -182,7 +183,10 @@ pub(crate) async fn run(command: BranchCommand) -> Result<(), CliError> {
     }
     let repo = expand_path(&repo);
     let initial = match action {
-        Action::Init { fastcdc } => Some(fs_options(fastcdc)?),
+        Action::Init {
+            fastcdc,
+            block_bytes,
+        } => Some(fs_options(fastcdc, block_bytes)?),
         _ => None,
     };
     // Reject a malformed receipt before opening the backing store.
@@ -287,7 +291,9 @@ async fn execute<B: BlockStore + Clone + 'static>(
             let selector = format!("{}#{}", head.name, head.id);
             let revision = repository.head(&format!("@{}", head.revision)).await?;
             let journal = repository.writeback_status(&selector).await?;
-            output(&json!({"head":head,"revision":revision,"writeback":journal}))
+            output(
+                &json!({"head":head,"revision":revision,"writeback":journal,"repository_id":repository.repository_id(),"authority":repository.authority().to_hex()}),
+            )
         }
         Action::History(name, limit) => output(&repository.history(&name, limit).await?),
         Action::Snapshot(source, name) => output(&repository.snapshot(&source, &name).await?),
@@ -423,7 +429,8 @@ impl<B: BlockStore + Clone + 'static> Writer<B> {
         name: &str,
         writeback: Option<WritebackOptions>,
     ) -> Result<Self, CliError> {
-        let options = fs_options(false)?.with_read_lease_cache_window(Duration::from_secs(1));
+        let options =
+            fs_options(false, 1024 * 1024)?.with_read_lease_cache_window(Duration::from_secs(1));
         if let Some(writeback) = writeback {
             let writer = repository
                 .checkout_with_writeback(name, options, writeback)

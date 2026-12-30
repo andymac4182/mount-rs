@@ -848,6 +848,9 @@ pub struct Nfs3Session {
     /// regular filehandle we expose so an unlink can detach the namespace name
     /// without destroying the object a client is still holding.
     retained_handles: Arc<RetainedHandles>,
+    // Exclusive native mount only. The single kernel client gives a file
+    // it still has open a temporary name before removing its last link.
+    kernel_lifetimes: bool,
     stats: SharedStats,
     destroyed: Arc<AtomicBool>,
     path_lock: Arc<mount_rs_core::drain_gate::DrainGate<8>>,
@@ -1941,11 +1944,17 @@ impl Nfs3Session {
             mounts: Arc::new(ArcSwap::from_pointee(Vec::new())),
             exclusive_creates: Arc::new(ExclusiveCreateTable::default()),
             retained_handles,
+            kernel_lifetimes: false,
             stats: shared.stats.clone(),
             destroyed: Arc::new(AtomicBool::new(false)),
             path_lock: Arc::clone(&shared.path_lock),
             hooks,
         }
+    }
+
+    pub(crate) fn with_kernel_lifetimes(mut self) -> Self {
+        self.kernel_lifetimes = true;
+        self
     }
 
     pub(crate) fn with_hooks(mut self, hooks: NfsSessionHooks) -> Self {
@@ -2304,7 +2313,10 @@ impl Nfs3Session {
         // GETATTR and LOOKUP can run together. Never bind the name from a
         // GETATTR snapshot: a later LOOKUP may already have replaced it.
         // A best-effort open can only pin this existing id.
-        if stats.is_file() && !self.retained_handles.by_id.load().contains_key(&entry.id) {
+        if !self.kernel_lifetimes
+            && stats.is_file()
+            && !self.retained_handles.by_id.load().contains_key(&entry.id)
+        {
             let _ = self.ensure_retained_handle(entry, path).await;
         }
         Ok(fattr_of(&stats, entry.fileid))
@@ -2356,14 +2368,14 @@ impl Nfs3Session {
             BindSource::Observed
         };
         let (entry, active) = loop {
-            let active = if stats.is_file() {
+            let active = if stats.is_file() && !self.kernel_lifetimes {
                 Some(self.begin_retention()?)
             } else {
                 None
             };
             match self
                 .handles
-                .bind_observed(path, &stats, stats.is_file(), source)
+                .bind_observed(path, &stats, active.is_some(), source)
             {
                 Ok(entry) => break (entry, active),
                 Err(id) if matches!(source, BindSource::Observed) => {
@@ -2375,20 +2387,14 @@ impl Nfs3Session {
                 Err(_) => return Err(FsError::new(ErrorCode::Estale)),
             }
         };
-        if stats.is_file() {
+        if let Some(active) = active {
             // Best effort: a lookup must still be able to report attributes for
             // a read-only/special backend that cannot create a second handle.
             // The normal regular-file path can retain a descriptor, which is
             // what makes NFSv3's synthetic client-side OPEN survive unlink.
             let pin = ProvisionalRetainedPin::new(&self.handles, entry.id);
             if let Err(error) = self
-                .ensure_retained_handle_with_pin(
-                    &entry,
-                    path,
-                    pin,
-                    active.expect("regular file has active retention"),
-                    None,
-                )
+                .ensure_retained_handle_with_pin(&entry, path, pin, active, None)
                 .await
                 && self.options.shared_concurrent_view
                 && error.code == ErrorCode::Estale
@@ -3665,6 +3671,44 @@ impl Nfs3Session {
             self.record_error();
             return Ok(ReadReply::failure(xid, NFS3ERR_STALE, None));
         };
+        if self.kernel_lifetimes {
+            let result = async {
+                let path = path
+                    .as_deref()
+                    .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+                let offset = Self::offset(request_offset, "read")?;
+                let _active = self.begin_retention()?;
+                let handle = self
+                    .driver
+                    .open_flags(path, OpenFlags::READ_ONLY, 0)
+                    .await?;
+                // The provisional owner schedules exactly one close even if
+                // validation fails, this RPC is cancelled, or destroy starts.
+                let mut opened =
+                    ProvisionalOpenedHandle::new(handle, Arc::clone(&self.retained_handles));
+                let identity = self
+                    .check_retained_open(&entry, path, opened.as_ref())
+                    .await?;
+                self.check_ungated_open(&entry, path, identity)?;
+                let mut reply = ReadReply::new(count);
+                let (len, attributes, eof) = self
+                    .read_at_with_attributes(
+                        &entry,
+                        opened.as_ref(),
+                        Some(path),
+                        reply.payload_mut(),
+                        offset,
+                    )
+                    .await?;
+                opened.close().await;
+                Ok::<_, FsError>(reply.finish(xid, len, attributes.as_ref(), eof))
+            }
+            .await;
+            return Ok(result.unwrap_or_else(|error| {
+                self.record_error();
+                ReadReply::failure(xid, Self::status(&error), None)
+            }));
+        }
         let handle = match path.as_deref() {
             Some(path) => self.retained_for(&entry, path, Some(&entry)).await,
             None => self.retained_handle(entry.id).ok_or_else(|| {
@@ -4609,7 +4653,7 @@ impl Nfs3Session {
             let path = Self::join_path(&parent, &request.name);
             dir = Some(parent.clone());
             before = self.pre_op(&parent).await;
-            let target = if directory {
+            let target = if directory || self.kernel_lifetimes {
                 None
             } else {
                 self.stat_of(&path).await.ok()
@@ -4644,7 +4688,7 @@ impl Nfs3Session {
                 self.driver.unlink(&path).await?;
             }
             if !self.options.shared_concurrent_view {
-                if directory {
+                if directory || self.kernel_lifetimes {
                     self.handles.forget(&path);
                 } else {
                     self.handles.orphan(&path);
@@ -5820,7 +5864,28 @@ mod tests {
 
     #[tokio::test]
     async fn mount_lookup_create_write_read_and_remove_are_filesystem_backed() {
-        let session = session().await;
+        file_roundtrip(&session().await).await;
+    }
+
+    #[tokio::test]
+    async fn native_database_roundtrip_releases_read_handles() {
+        let session = session().await.with_kernel_lifetimes();
+        file_roundtrip(&session).await;
+        assert!(session.retained_handles.by_id.load().is_empty());
+        for i in 0..1100 {
+            let path = format!("/db-{i}");
+            session.driver.write_file(&path, b"x").await.unwrap();
+            let (entry, _, _) = session
+                .describe_stats(&path, session.stat_of(&path).await.unwrap())
+                .await
+                .unwrap();
+            assert!(session.retained_handle(entry.id).is_none());
+        }
+        assert!(session.retained_handles.by_id.load().is_empty());
+        assert!(session.destroy().await);
+    }
+
+    async fn file_roundtrip(session: &Nfs3Session) {
         let mount_call = crate::rpc::encode_call(
             1,
             MOUNT_PROGRAM,

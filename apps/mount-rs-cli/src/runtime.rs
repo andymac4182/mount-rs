@@ -914,6 +914,7 @@ where
             startup_future(|| sdk_self_test_command(config.as_deref(), reopen)).await
         }
         Command::ServeHttp(path) => startup_future(|| serve_http_command(&path)).await,
+        Command::BranchRemote(path) => startup_future(|| crate::remote::control(&path)).await,
         Command::ServeRemote(path) => startup_future(|| crate::remote::serve(&path)).await,
         Command::MountRemote(path) => startup_future(|| crate::remote::mount(&path)).await,
         Command::CatalogApply(path) => startup_future(|| crate::remote::apply(&path)).await,

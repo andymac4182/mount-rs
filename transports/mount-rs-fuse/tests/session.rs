@@ -385,6 +385,95 @@ async fn init_accepts_exact_page_write_frame_capacity() {
     );
 }
 
+struct ReadCloseDriver {
+    inner: Arc<MemoryFs>,
+    clean: bool,
+}
+
+#[async_trait]
+impl FsDriver for ReadCloseDriver {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            durable_writes: true,
+            ..self.inner.capabilities()
+        }
+    }
+
+    fn supports_clean_read_close(&self) -> bool {
+        self.clean
+    }
+
+    async fn stat(&self, path: &str) -> Result<Stats> {
+        self.inner.stat(path).await
+    }
+
+    async fn readdir(&self, path: &str) -> Result<Vec<DirEntry>> {
+        self.inner.readdir(path).await
+    }
+
+    async fn open(&self, path: &str, flags: &str, mode: u32) -> Result<Arc<dyn FileHandle>> {
+        self.inner.open(path, flags, mode).await
+    }
+
+    async fn open_flags(
+        &self,
+        path: &str,
+        flags: mount_rs_core::OpenFlags,
+        mode: u32,
+    ) -> Result<Arc<dyn FileHandle>> {
+        self.inner.open_flags(path, flags, mode).await
+    }
+}
+
+#[tokio::test]
+async fn only_plain_reads_on_opted_in_drivers_can_skip_the_kernel_close_flush() {
+    use mount_rs_fuse::constants::{
+        FOPEN_NOFLUSH, FUSE_FLOCK_LOCKS, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE,
+    };
+    let fs = Arc::new(MemoryFs::empty());
+    fs.write_file("/probe", b"read").await.unwrap();
+    let no_flush =
+        |body: &[u8]| u32::from_le_bytes(body[8..12].try_into().unwrap()) & FOPEN_NOFLUSH != 0;
+    for clean in [false, true] {
+        let mut session = FuseSession::new(Arc::new(ReadCloseDriver {
+            inner: fs.clone(),
+            clean,
+        }));
+        let inode = number(&request(&mut session, FUSE_LOOKUP, 1, b"probe\0").await, 0);
+        let read = request(&mut session, FUSE_OPEN, inode, &[0; 8]).await;
+        assert_eq!(no_flush(&read), clean);
+        for bits in [1u64, 2, 0o1001] {
+            let write = request(&mut session, FUSE_OPEN, inode, &bits.to_le_bytes()).await;
+            assert!(!no_flush(&write));
+        }
+        // An explicit synchronization still goes through the file handle.
+        let mut sync = [0; 16];
+        sync[..8].copy_from_slice(&read[..8]);
+        request(&mut session, 20, inode, &sync).await;
+        sync[8] = 1;
+        request(&mut session, 20, inode, &sync).await;
+        let mut create = vec![0; 16];
+        create[..4].copy_from_slice(&0o102u32.to_le_bytes());
+        create[4..8].copy_from_slice(&0o640u32.to_le_bytes());
+        create.extend(format!("second-{clean}\0").as_bytes());
+        let created = request(&mut session, 35, 1, &create).await;
+        assert!(!no_flush(&created[128..]));
+        for flags in [FUSE_FLOCK_LOCKS, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE] {
+            session.negotiated.as_mut().unwrap().flags = flags;
+            assert!(!no_flush(
+                &request(&mut session, FUSE_OPEN, inode, &[0; 8]).await
+            ));
+        }
+        let negotiated = session.negotiated.as_mut().unwrap();
+        negotiated.flags = 0;
+        negotiated.minor = 34;
+        assert!(!no_flush(
+            &request(&mut session, FUSE_OPEN, inode, &[0; 8]).await
+        ));
+        session.destroy().await;
+    }
+}
+
 struct NoMknodDriver {
     inner: Arc<MemoryFs>,
 }

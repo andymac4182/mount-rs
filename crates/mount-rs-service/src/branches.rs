@@ -449,6 +449,25 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
             .load_shared_current()
             .await
             .map_err(|_| denied())?;
+        self.execute_as(&catalog, &session, command).await
+    }
+
+    pub(crate) fn control_partition(
+        &self,
+        catalog: &Arc<dyn CatalogStore>,
+    ) -> std::result::Result<String, &'static str> {
+        if !Arc::ptr_eq(&self.catalog, catalog) {
+            return Err("branch control requires the service catalog");
+        }
+        Ok(self.partition_id.clone())
+    }
+
+    pub(crate) async fn execute_as(
+        &self,
+        catalog: &CatalogSnapshot,
+        session: &SessionIdentity,
+        command: BranchCommand,
+    ) -> Result<Value> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| denied())?;
@@ -457,17 +476,17 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
             || !catalog
                 .issuer_policies
                 .get(&session.policy_id)
-                .is_some_and(|policy| policy_matches(policy, &session))
+                .is_some_and(|policy| policy_matches(policy, session))
         {
             return Err(denied());
         }
-        let scope = self.scope(&catalog);
+        let scope = self.scope(catalog);
         let read = |drive: &str| {
-            scope.require(&session, drive, Permission::Read)?;
+            scope.require(session, drive, Permission::Read)?;
             scope.selector(drive)
         };
         let write = |drive: &str| {
-            scope.require(&session, drive, Permission::Write)?;
+            scope.require(session, drive, Permission::Write)?;
             scope.selector(drive)
         };
         let repo = &self.repository;
@@ -511,7 +530,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
             BranchCommand::Status { drive } => {
                 let selector = read(&drive)?;
                 let mut data = encode(repo.named_head(&selector).await.map_err(fs_error)?)?;
-                if scope.require(&session, &drive, Permission::Write).is_ok() {
+                if scope.require(session, &drive, Permission::Write).is_ok() {
                     data["writeback"] = self.writeback_status(&selector).await?;
                 }
                 Ok(data)
@@ -540,7 +559,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 source,
                 name,
             } => {
-                scope.control(&session, &control, Permission::Write)?;
+                scope.control(session, &control, Permission::Write)?;
                 if !named(&name) {
                     return Err(error("EINVAL"));
                 }
@@ -551,7 +570,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 source,
                 name,
             } => {
-                scope.control(&session, &control, Permission::Write)?;
+                scope.control(session, &control, Permission::Write)?;
                 if !named(&name) {
                     return Err(error("EINVAL"));
                 }
@@ -647,7 +666,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 Ok(json!({"revision": revision.id}))
             }
             BranchCommand::Delete { control, drive } => {
-                scope.control(&session, &control, Permission::Write)?;
+                scope.control(session, &control, Permission::Write)?;
                 repo.delete(&write(&drive)?).await.map_err(fs_error)?;
                 Ok(Value::Null)
             }
@@ -656,7 +675,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 drive,
                 limit,
             } => {
-                scope.control(&session, &control, Permission::Read)?;
+                scope.control(session, &control, Permission::Read)?;
                 if !(1..=1024).contains(&limit) {
                     return Err(error("EINVAL"));
                 }
@@ -667,7 +686,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 )
             }
             BranchCommand::Gc { control } => {
-                scope.control(&session, &control, Permission::Write)?;
+                scope.control(session, &control, Permission::Write)?;
                 encode(repo.gc().await.map_err(fs_error)?)
             }
         }

@@ -193,6 +193,7 @@ pub enum Command {
     Branch(Box<crate::BranchCommand>),
     ServeHttp(PathBuf),
     ServeRemote(PathBuf),
+    BranchRemote(PathBuf),
     MountRemote(PathBuf),
     CatalogApply(PathBuf),
     Probe,
@@ -587,7 +588,7 @@ where
         if first_argument
             && matches!(
                 raw.as_str(),
-                "serve-http" | "serve-remote" | "mount-remote" | "catalog-apply"
+                "serve-http" | "serve-remote" | "mount-remote" | "catalog-apply" | "branch-remote"
             )
         {
             let service_command = raw.clone();
@@ -598,14 +599,18 @@ where
                     return Ok(Command::Help);
                 }
                 let Some(name) = raw.strip_prefix("--") else {
-                    return Err(ParseError::new("serve-http accepts only --config <path>"));
+                    return Err(ParseError::new(format!(
+                        "{service_command} accepts only --config <path>"
+                    )));
                 };
                 let (name, inline_value) = match name.split_once('=') {
                     Some((name, value)) => (name, Some(value.to_owned())),
                     None => (name, None),
                 };
                 if name != "config" {
-                    return Err(ParseError::new("serve-http accepts only --config <path>"));
+                    return Err(ParseError::new(format!(
+                        "{service_command} accepts only --config <path>"
+                    )));
                 }
                 if config_path.is_some() {
                     return Err(ParseError::new(
@@ -617,11 +622,14 @@ where
             return config_path
                 .map(|path| match service_command.as_str() {
                     "serve-remote" => Command::ServeRemote(path),
+                    "branch-remote" => Command::BranchRemote(path),
                     "mount-remote" => Command::MountRemote(path),
                     "catalog-apply" => Command::CatalogApply(path),
                     _ => Command::ServeHttp(path),
                 })
-                .ok_or_else(|| ParseError::new("serve-http requires --config <path>"));
+                .ok_or_else(|| {
+                    ParseError::new(format!("{service_command} requires --config <path>"))
+                });
         }
         if first_argument && raw == "mount" {
             first_argument = false;
@@ -892,7 +900,7 @@ pub fn help_text(color: Color) -> String {
     let b = |text: &str| color.bold(text).to_string();
     let d = |text: &str| color.dim(text).to_string();
     let output = format!(
-        "\n{} {}\n\n{}  mount-rs [mountpoint] [options]\n       mount-rs mount [mountpoint] [options]\n       mount-rs serve-http --config <path>\n       mount-rs serve-remote --config <path>\n       mount-rs mount-remote --config <path>\n       mount-rs catalog-apply --config <path>\n       mount-rs sdk-self-test [--config <path>] [--reopen]\n       mount-rs enroll-directory-ownership --config <path> --expected-revision <u64>\n       mount-rs directory-ownership-status --config <path>\n       mount-rs recover-directory-ownership --config <path> --root-inode <u64> --expected-fence <u64>\n\n{}\n  -m, --mountpoint {}  where to mount {}\n      --also-mountpoint <path>  add another NFS view of this filesystem (repeatable)\n  -t, --transport {}   auto | fuse | 9p | nfs {}\n      --sqlite-single-host  use the single-host SQLite NFS profile (nfs or auto)\n  -q, --quiet              do not log filesystem requests\n  -v, --verbose            log metadata polls too {}\n  -r, --read-only          mount read-only\n      --empty              start without the memory README\n      --allow-other        let other users see the FUSE mount\n      --fuse-uncached      bypass kernel caches (requires --transport fuse)\n      --driver {}    memory | host | sqlite | splitstore | remote {}\n      --root {}      host driver root {}\n      --database {}  SQLite state/metadata database\n      --blocks {}    splitstore block database\n      --probe              print transport availability without mounting\n  -h, --help               this\n  -V, --version            print the version\n\n{}\n{}\n",
+        "\n{} {}\n\n{}  mount-rs [mountpoint] [options]\n       mount-rs mount [mountpoint] [options]\n       mount-rs serve-http --config <path>\n       mount-rs serve-remote --config <path>\n       mount-rs mount-remote --config <path>\n       mount-rs branch-remote --config <path> < command.json\n       mount-rs catalog-apply --config <path>\n       mount-rs sdk-self-test [--config <path>] [--reopen]\n       mount-rs enroll-directory-ownership --config <path> --expected-revision <u64>\n       mount-rs directory-ownership-status --config <path>\n       mount-rs recover-directory-ownership --config <path> --root-inode <u64> --expected-fence <u64>\n\n{}\n  -m, --mountpoint {}  where to mount {}\n      --also-mountpoint <path>  add another NFS view of this filesystem (repeatable)\n  -t, --transport {}   auto | fuse | 9p | nfs {}\n      --sqlite-single-host  use the single-host SQLite NFS profile (nfs or auto)\n  -q, --quiet              do not log filesystem requests\n  -v, --verbose            log metadata polls too {}\n  -r, --read-only          mount read-only\n      --empty              start without the memory README\n      --allow-other        let other users see the FUSE mount\n      --fuse-uncached      bypass kernel caches (requires --transport fuse)\n      --driver {}    memory | host | sqlite | splitstore | remote {}\n      --root {}      host driver root {}\n      --database {}  SQLite state/metadata database\n      --blocks {}    splitstore block database\n      --probe              print transport availability without mounting\n  -h, --help               this\n  -V, --version            print the version\n\n{}\n{}\n",
         b("mount-rs"),
         d("— mount a selected filesystem driver and watch kernel requests"),
         b("Usage:"),

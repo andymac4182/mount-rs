@@ -12,7 +12,8 @@ use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{
         BlockExtent, BlockId, BlockInput, BlockRead, BlockReconcileReport, BlockStore,
-        ConcurrentBackingId, NodeData, NodeMetadata, SharedBlockWriter, validate_node_kind,
+        ConcurrentBackingId, FencedBlockFlush, NodeData, NodeMetadata, SharedBlockWriter,
+        validate_node_kind,
     },
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -171,6 +172,10 @@ impl BlockStore for RepositoryCache {
         self.store.durable()
     }
 
+    fn put_includes_flush_barrier(&self) -> bool {
+        self.store.repository_put_barrier()
+    }
+
     async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
         let id = self.scope.backing;
         self.verify_concurrent_backing(id).await?;
@@ -206,6 +211,16 @@ impl BlockStore for RepositoryCache {
         self.checked()?.flush().await
     }
 
+    async fn flush_for_commit(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+    ) -> Result<Option<FencedBlockFlush>> {
+        if expected.is_some_and(|id| id != self.scope.backing) {
+            return Err(FsError::new(ErrorCode::Estale).with_syscall("repository cache"));
+        }
+        self.checked()?.flush_repository(expected).await
+    }
+
     async fn delete(&self, id: &BlockId) -> Result<()> {
         self.checked()?.delete(id).await
     }
@@ -238,7 +253,20 @@ impl SharedBlockWriter for RepositoryCache {
     }
 
     async fn try_put_batch(&self, parts: &[BlockInput<'_>]) -> Result<Option<Vec<BlockId>>> {
-        self.checked()?.repository_put_batch(parts).await
+        self.checked()?.repository_put_batch(parts, None).await
+    }
+
+    async fn try_put_verified_batch(
+        &self,
+        expected: ConcurrentBackingId,
+        parts: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        if expected != self.scope.backing {
+            return Err(FsError::new(ErrorCode::Estale).with_syscall("repository cache"));
+        }
+        self.checked()?
+            .repository_put_batch(parts, Some(expected))
+            .await
     }
 }
 

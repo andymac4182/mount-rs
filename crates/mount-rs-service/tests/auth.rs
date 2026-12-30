@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 #[path = "support/oidc.rs"]
 mod oidc;
 use mount_rs_service::auth::{
-    Jwk, OidcVerifier, authorize_drive, is_safe_public_https_url, validated_jwks_uri,
+    Jwk, OidcKeySource, OidcVerifier, PinnedIssuers, authorize_drive, is_safe_public_https_url,
+    validated_jwks_uri,
 };
 use mount_rs_service::catalog::{
     CatalogSnapshot, DriveDefinition, GrantDefinition, PartitionDefinition, Permission,
@@ -193,6 +194,35 @@ fn standard_jwks_accepts_only_supported_signing_keys() {
     )
     .unwrap();
     assert_eq!(verifier.keys().len(), 1);
+}
+
+#[tokio::test]
+async fn pinned_listener_keeps_exact_issuer_and_catalog_audience_checks() {
+    let issuer = "https://issuer.example.com/hosting";
+    let now = 1_800_000_000;
+    let (token, key) = signed_token(json!({
+        "iss":issuer, "aud":"mount-rs", "sub":"worker", "iat":now, "exp":now + 300
+    }));
+    let Jwk::EcP256 { kid, x, y } = key else {
+        panic!("expected EC key")
+    };
+    let document = json!({"keys":[{"kty":"EC", "kid":kid, "crv":"P-256",
+                                    "x":x, "y":y, "alg":"ES256"}]})
+    .to_string();
+    assert!(PinnedIssuers::new(BTreeMap::new()).is_err());
+    assert!(PinnedIssuers::new(BTreeMap::from([(issuer.into(), "{}".into())])).is_err());
+    let keys = PinnedIssuers::new(BTreeMap::from([(issuer.into(), document)])).unwrap();
+    let audience = ["mount-rs".to_owned()];
+    assert!(
+        keys.fetch(&format!("{issuer}/other"), &audience)
+            .await
+            .is_err()
+    );
+    let verifier = keys.fetch(issuer, &audience).await.unwrap();
+    assert_eq!(verifier.verify(&token, now).unwrap().subject, "worker");
+    assert!(verifier.verify(&token, now + 400).is_err());
+    let other = keys.fetch(issuer, &["other".into()]).await.unwrap();
+    assert!(other.verify(&token, now).is_err());
 }
 
 #[test]

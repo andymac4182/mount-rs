@@ -274,7 +274,25 @@ impl ResponseReservation {
         let mut charge = json_charge(wire);
         if let Message::Request { operation, .. } = message {
             match operation.name {
-                OperationName::ReaddirBounded
+                OperationName::BranchWorker => {
+                    // Only these replies contain a (single) large base64 string.
+                    // A PUT responds with at most MAX_BATCH 65-byte IDs. Reserving
+                    // a full arbitrary JSON tree for every PUT prevents even two
+                    // concurrent block writes with the default data budget.
+                    use mount_rs_remote_protocol::worker::{MAX_BLOCK_BYTES, PART_BYTES};
+                    let payload = match operation.body.get("op").and_then(serde_json::Value::as_str)
+                    {
+                        Some("get") => MAX_BLOCK_BYTES,
+                        Some("load" | "continue") => PART_BYTES,
+                        _ => 0,
+                    };
+                    let encoded = payload.div_ceil(3) * 4;
+                    wire += encoded;
+                    // Decoded data, encoding, Value and serializer growth.
+                    charge += 8 * encoded;
+                }
+                OperationName::BranchControl
+                | OperationName::ReaddirBounded
                 | OperationName::Readlink
                 | OperationName::GuardedRead => {
                     wire = binary::MAX_CONTROL_BYTES;
@@ -641,6 +659,36 @@ mod tests {
         // A full prefix plus JSON metadata and header fit the response
         // reservation made before opening the handle.
         assert!(wire < SMALL_CONTROL_BYTES);
+    }
+
+    #[test]
+    fn worker_replies_fit_parallel_writes_and_full_block_reads() {
+        use mount_rs_remote_protocol::{
+            Operation,
+            worker::{MAX_BATCH, MAX_BLOCK_BYTES},
+        };
+        let limits = RemoteTransferLimits::default();
+        let reservation = |op: &str| {
+            ResponseReservation::message(&Message::Request {
+                request_id: 1,
+                drive_id: "worker".into(),
+                operation: Operation {
+                    name: OperationName::BranchWorker,
+                    body: serde_json::json!({"op": op}),
+                },
+            })
+        };
+        let stored = reservation("put");
+        assert!(stored.wire_limit > MAX_BATCH * 68 + 1024);
+        assert!(stored.charge * limits.active_data_operations <= limits.data_bytes);
+        let block = reservation("get");
+        assert!(block.wire_limit > MAX_BLOCK_BYTES.div_ceil(3) * 4 + 1024);
+        assert!(block.charge * 16 <= limits.data_bytes);
+        assert!(reservation("load").wire_limit > stored.wire_limit);
+        assert_eq!(
+            reservation("load").wire_limit,
+            reservation("continue").wire_limit
+        );
     }
 
     #[test]

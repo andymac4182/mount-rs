@@ -517,7 +517,7 @@ impl FuseSession {
         body[32..36].copy_from_slice(&timeout.subsec_nanos().to_le_bytes());
     }
 
-    fn open_flags(&self) -> u32 {
+    fn open_flags(&self, plain_read: bool) -> u32 {
         let mut flags = if self.session_options.direct_io {
             FOPEN_DIRECT_IO
         } else if self.session_options.keep_cache {
@@ -525,7 +525,22 @@ impl FuseSession {
         } else {
             0
         };
-        if self.session_options.flush_mechanism == FuseFlushMechanism::Noflush
+        // This is only a kernel close hint. Older clients and any explicit
+        // FLUSH, FSYNC, FDATASYNC or SYNCFS keep their usual barriers.
+        let no_flush = match self.session_options.flush_mechanism {
+            FuseFlushMechanism::Noflush => true,
+            FuseFlushMechanism::Sync => {
+                use crate::constants::{FUSE_FLOCK_LOCKS, FUSE_POSIX_LOCKS, FUSE_WRITEBACK_CACHE};
+                plain_read
+                    && self.driver.supports_clean_read_close()
+                    && self.negotiated.as_ref().is_some_and(|reply| {
+                        reply.flags & (FUSE_FLOCK_LOCKS | FUSE_POSIX_LOCKS | FUSE_WRITEBACK_CACHE)
+                            == 0
+                    })
+            }
+            FuseFlushMechanism::Enosys => false,
+        };
+        if no_flush
             && self.driver.capabilities().durable_writes
             && self
                 .negotiated
@@ -1453,7 +1468,7 @@ impl FuseSession {
                 self.next_handle += 1;
                 self.register_handle(id, u64_at(&body, 0)?, Some(handle));
                 body.extend(id.to_le_bytes());
-                body.extend(self.open_flags().to_le_bytes());
+                body.extend(self.open_flags(false).to_le_bytes());
                 body.extend([0; 4]);
                 Ok(body)
             }
@@ -1598,10 +1613,11 @@ impl FuseSession {
                 };
                 let id = self.next_handle;
                 self.next_handle += 1;
+                let plain_read = flags == OpenFlags::READ_ONLY && handle.is_some();
                 self.register_handle(id, r.header.nodeid, handle);
                 let mut body = vec![0; 16];
                 body[..8].copy_from_slice(&id.to_le_bytes());
-                body[8..12].copy_from_slice(&self.open_flags().to_le_bytes());
+                body[8..12].copy_from_slice(&self.open_flags(plain_read).to_le_bytes());
                 Ok(body)
             }
             15 | 16 => {

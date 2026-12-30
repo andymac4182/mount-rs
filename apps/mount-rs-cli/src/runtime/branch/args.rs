@@ -13,7 +13,7 @@ pub(super) const HELP: &str = r#"Usage
   mount-rs branch --repo DIR ACTION [ARGUMENTS]
 
 Repository and revision operations
-  init [--fastcdc]                    Create a local repository with a main branch
+  init [--fastcdc | --block-bytes N]  Create main (fixed power of two, 4096 to 4194304)
   list                               Show branches and snapshots
   status [REF]                       Show the selected revision (default main)
   history REF [--limit COUNT]        List revisions (default 100)
@@ -133,8 +133,25 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         .split_first()
         .ok_or_else(|| usage("missing branch action"))?;
     let action = match (cmd.as_str(), rest) {
-        ("init", []) => Action::Init { fastcdc: false },
-        ("init", [option]) if option == "--fastcdc" => Action::Init { fastcdc: true },
+        ("init", []) => Action::Init {
+            fastcdc: false,
+            block_bytes: 1024 * 1024,
+        },
+        ("init", [option]) if option == "--fastcdc" => Action::Init {
+            fastcdc: true,
+            block_bytes: 1024 * 1024,
+        },
+        ("init", [flag, size]) if flag == "--block-bytes" => {
+            let block_bytes = size
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (4096..=4194304).contains(n) && n.is_power_of_two())
+                .ok_or_else(|| usage("invalid fixed block size"))?;
+            Action::Init {
+                fastcdc: false,
+                block_bytes,
+            }
+        }
         ("list", []) => Action::List,
         ("status", []) => Action::Status("main".into()),
         ("status", [name]) => Action::Status(reference(name)?),

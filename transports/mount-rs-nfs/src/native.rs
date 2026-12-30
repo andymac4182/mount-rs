@@ -32,6 +32,7 @@ const DEFAULT_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 // profile can be added without breaking downstream struct literals. It is
 // consumed by `nfs_mount_options` and is never passed to mount(8).
 const SQLITE_SINGLE_HOST_PROFILE: &str = "mount-rs-sqlite-single-host";
+const NATIVE_DATABASE_PROFILE: &str = "mount-rs-native-database";
 const LINUX_HELPERS: &[&str] = &[
     "/sbin/mount.nfs",
     "/usr/sbin/mount.nfs",
@@ -224,6 +225,18 @@ impl Default for NfsMountOptions {
 }
 
 impl NfsMountOptions {
+    /// One exclusive database client on a kernel that keeps an open file
+    /// named until final close (NFS silly rename). Do not use for exports
+    /// shared with other clients or namespaces changed outside this mount.
+    /// The server can then release read descriptors after each request.
+    pub fn database_single_host() -> Self {
+        let mut options = Self::sqlite_single_host();
+        options
+            .mount_options
+            .push(NATIVE_DATABASE_PROFILE.to_owned());
+        options
+    }
+
     /// Build a conservative profile for SQLite hosted through this process's
     /// loopback NFS server and one host kernel client.
     ///
@@ -358,7 +371,9 @@ pub fn nfs_mount_options(
         options
             .mount_options
             .iter()
-            .filter(|option| *option != SQLITE_SINGLE_HOST_PROFILE)
+            .filter(|option| {
+                *option != SQLITE_SINGLE_HOST_PROFILE && *option != NATIVE_DATABASE_PROFILE
+            })
             .cloned(),
     );
     Ok(parts.join(","))
@@ -968,7 +983,34 @@ where
         )));
     }
 
-    let server = create_nfs_server_with_hooks(driver, options.server_options.clone(), hooks);
+    let server = if options
+        .mount_options
+        .iter()
+        .any(|o| o == NATIVE_DATABASE_PROFILE)
+    {
+        let server = &options.server_options;
+        if !options
+            .mount_options
+            .iter()
+            .any(|o| o == SQLITE_SINGLE_HOST_PROFILE)
+            || !options.hard
+            || options.version != NfsVersion::V3
+            || server.allow_remote
+            || !server.bind.ip().is_loopback()
+            || server.session.shared_concurrent_view
+            || !server.session.use_driver_ino
+            || !driver.stable_inode_ids()
+        {
+            return Err(NfsMountError::InvalidOptions(
+                "database mounts require exclusive loopback NFSv3 with stable inode IDs".into(),
+            ));
+        }
+        let session =
+            crate::Nfs3Session::new(driver, server.session.clone()).with_kernel_lifetimes();
+        NfsServer::from_session_with_hooks(session, server.clone(), hooks)
+    } else {
+        create_nfs_server_with_hooks(driver, options.server_options.clone(), hooks)
+    };
     let address = server.listen().await.map_err(NfsMountError::Server)?;
     let port = address.port();
     let source = format!(
@@ -1059,6 +1101,17 @@ mod tests {
             nfs_mount_options(2049, &options, NfsPlatform::Macos).expect("macOS options"),
             "vers=3,proto=tcp,port=2049,mountport=2049,locallocks,hard,timeo=50,retrans=2,nobrowse"
         );
+    }
+
+    #[test]
+    fn database_profile_leaves_private_options_off_the_kernel_command_line() {
+        for system in [NfsPlatform::Macos, NfsPlatform::Linux] {
+            let database = NfsMountOptions::database_single_host();
+            assert_eq!(
+                nfs_mount_options(2049, &database, system).unwrap(),
+                nfs_mount_options(2049, &NfsMountOptions::sqlite_single_host(), system).unwrap()
+            );
+        }
     }
 
     #[test]

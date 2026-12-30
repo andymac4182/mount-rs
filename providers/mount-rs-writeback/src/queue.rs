@@ -6,7 +6,8 @@ use super::{
 };
 use mount_rs_core::park_cell::{ParkCell, ParkCellGuard};
 use mount_rs_core::storage::{
-    BlockId, BlockInput, BlockStore, ConcurrentBackingId, checked_buffer_reservation,
+    BlockId, BlockInput, BlockStore, ConcurrentBackingId, FencedBlockFlush,
+    checked_buffer_reservation,
 };
 use mount_rs_core::turn_cell::TurnCell;
 use mount_rs_core::turn_gate::{OwnedTurnLockGuard, TurnLock};
@@ -47,6 +48,7 @@ pub(super) struct Queue<B> {
     admission: Arc<TurnLock<()>>,
     state: ParkCell<State>,
     work: Arc<Notify>,
+    expedite: Arc<Notify>,
     progress: Notify,
     next_upload: TurnCell<Instant>,
 }
@@ -61,6 +63,9 @@ struct Item {
 #[derive(Default)]
 struct State {
     latest: u64,
+    // A waiting barrier or a full dirty budget ends coalescing for this
+    // prefix, even if a worker has not started its timer yet.
+    expedite_through: u64,
     worker_lost: bool,
     pending: BTreeMap<BlockId, Item>,
     order: BTreeMap<u64, BlockId>,
@@ -197,6 +202,7 @@ impl<B: BlockStore + 'static> Queue<B> {
             namespace_gate: Arc::default(),
             state: ParkCell::new(state),
             work: Arc::default(),
+            expedite: Arc::default(),
             progress: Notify::new(),
             next_upload: TurnCell::new(Instant::now()),
         }))
@@ -209,6 +215,7 @@ impl<B: BlockStore + 'static> Queue<B> {
             // first poll, including when no uploads were active yet.
             let lifetime = WorkerLifetime(Arc::downgrade(self));
             let work = Arc::clone(&self.work);
+            let expedite = Arc::clone(&self.expedite);
             let coalesce = self.options.coalesce;
             let task = tokio::spawn(async move {
                 let worker = lifetime;
@@ -216,17 +223,27 @@ impl<B: BlockStore + 'static> Queue<B> {
                     // Register before checking state so an insertion or
                     // retry cannot race us into an indefinite sleep.
                     let ready = work.notified();
+                    let urgent = expedite.notified();
                     let Some(queue) = worker.0.upgrade() else {
                         return;
                     };
-                    let has_work = queue.lock().ready();
+                    let (has_work, delay) = {
+                        let state = queue.lock();
+                        (
+                            state.ready(),
+                            state
+                                .order
+                                .first_key_value()
+                                .is_some_and(|(&seq, _)| seq > state.expedite_through),
+                        )
+                    };
                     drop(queue);
                     if !has_work {
                         ready.await;
                         continue;
                     }
-                    if !coalesce.is_zero() {
-                        sleep(coalesce).await;
+                    if delay && !coalesce.is_zero() {
+                        let _ = timeout(coalesce, urgent).await;
                     }
                     let Some(queue) = worker.0.upgrade() else {
                         return;
@@ -306,7 +323,9 @@ impl<B: BlockStore + 'static> Queue<B> {
                     break None;
                 }
                 state.status.backpressure_waits = state.status.backpressure_waits.saturating_add(1);
+                state.expedite_through = state.latest;
             }
+            self.expedite.notify_waiters();
             progress.await;
         };
         let seq = if let Some(seq) = duplicate {
@@ -361,13 +380,18 @@ impl<B: BlockStore + 'static> Queue<B> {
         }
     }
 
-    pub async fn flush(&self) -> Result<()> {
-        let through = self.lock().latest;
+    pub async fn flush(&self) -> Result<Option<FencedBlockFlush>> {
+        let through = {
+            let mut state = self.lock();
+            state.expedite_through = state.latest;
+            state.latest
+        };
+        self.expedite.notify_waiters();
         self.drain(through).await?;
-        timeout(self.options.upload_timeout, async {
-            self.backing.flush().await?;
-            self.backing.verify_concurrent_backing(self.authority).await
-        })
+        timeout(
+            self.options.upload_timeout,
+            self.backing.flush_for_commit(Some(self.authority)),
+        )
         .await
         .map_err(|_| FsError::backend("remote flush timed out"))?
     }
@@ -445,27 +469,37 @@ impl<B: BlockStore + 'static> Queue<B> {
     }
 
     async fn send(&self, items: &[Item]) -> Result<()> {
-        self.backing
-            .verify_concurrent_backing(self.authority)
-            .await?;
-        let mut grouped = false;
-        if items.len() > 1
-            && let Some(writer) = self.backing.shared_writer()
-            && writer.accepts_batches()
-        {
-            let parts: Vec<_> = items
+        let writer = self.backing.shared_writer().filter(|w| w.accepts_batches());
+        let parts: Vec<_> = if writer.is_some() {
+            items
                 .iter()
                 .map(|item| BlockInput::Shared(Arc::clone(&item.bytes)))
-                .collect();
-            if let Some(ids) = writer.try_put_batch(&parts).await? {
-                if ids.iter().ne(items.iter().map(|item| &item.id)) {
-                    return Err(FsError::new(ErrorCode::Estale)
-                        .with_message("unexpected block IDs in upload batch"));
-                }
-                grouped = true;
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut batch = None;
+        if let Some(writer) = writer {
+            batch = writer
+                .try_put_verified_batch(self.authority, &parts)
+                .await?;
+        }
+        if batch.is_none() {
+            self.backing
+                .verify_concurrent_backing(self.authority)
+                .await?;
+            if items.len() > 1
+                && let Some(writer) = writer
+            {
+                batch = writer.try_put_batch(&parts).await?;
             }
         }
-        if !grouped {
+        if let Some(ids) = batch {
+            if ids.iter().ne(items.iter().map(|item| &item.id)) {
+                return Err(FsError::new(ErrorCode::Estale)
+                    .with_message("unexpected block IDs in upload batch"));
+            }
+        } else {
             for item in items {
                 let id = match self.backing.shared_writer() {
                     Some(writer) => writer.put_shared(&item.bytes).await?,

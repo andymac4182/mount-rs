@@ -1,4 +1,5 @@
 //! Remote service bootstrap and provider configuration.
+mod hosting;
 use crate::{
     CliError,
     config::parse_config_str,
@@ -34,6 +35,14 @@ struct ServiceConfig {
     sqlite_wal: bool,
     #[serde(default)]
     cache: Option<crate::server_cache::CacheServiceConfig>,
+    #[serde(default)]
+    pinned_jwks: Option<std::collections::BTreeMap<String, PathBuf>>,
+    #[serde(default)]
+    branch_repositories: Vec<hosting::RepositoryConfig>,
+    #[serde(default)]
+    branch_workers: Vec<hosting::WorkerConfig>,
+    #[serde(default)]
+    branch_worker_report_seconds: Option<std::num::NonZeroU16>,
 }
 fn default_connection_limit() -> usize {
     mount_rs_service::server::RemoteServerOptions::default().max_connections
@@ -60,6 +69,8 @@ struct MountConfig {
     read_only: bool,
     #[serde(default)]
     allow_other: bool,
+    #[serde(default)]
+    database: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +136,18 @@ fn validate_mount(config: &MountConfig) -> Result<(), CliError> {
     {
         return Err(CliError::usage("invalid remote provider"));
     }
+    if config.database
+        && (config.read_only
+            || config.allow_other
+            || !matches!(
+                config.transport.as_deref(),
+                None | Some("auto" | "nfs" | "fuse")
+            ))
+    {
+        return Err(CliError::usage(
+            "a database mount requires a private writable NFS or FUSE client",
+        ));
+    }
     let mut drives = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for mount in &provider.mounts {
@@ -155,6 +178,9 @@ pub(crate) async fn apply(path: &Path) -> Result<(), CliError> {
     // Reuse the normal CLI backend parser for every independent Drive.
     for partition in document.partitions.values_mut() {
         for drive in partition.drives.values_mut() {
+            if hosting::is_branch(&drive.driver)? {
+                continue;
+            }
             // Validate the original strings before joining them to the
             // document directory. An empty path must never select that directory.
             let spec = parse_config_str(
@@ -214,6 +240,9 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
     let mut databases = 0;
     for (partition_id, partition) in &snapshot.partitions {
         for (drive_id, drive) in &partition.drives {
+            if hosting::is_branch(&drive.driver)? {
+                continue;
+            }
             let spec = parse_config_str(
                 &serde_json::json!({"version":1,"driver":drive.driver}).to_string(),
                 path.parent().unwrap_or(Path::new(".")),
@@ -223,12 +252,14 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         }
     }
     let sqlite_pool = drive_sqlite_pool(databases, config.sqlite_workers, config.sqlite_wal)?;
+    let authenticator = hosting::authenticator(path, &config, catalog.clone())?;
     let cache = config
         .cache
         .as_ref()
         .map(|cache| crate::server_cache::ServerCache::start(cache, path))
         .transpose()?;
     let mut runtimes = Vec::new();
+    let mut hosted = hosting::Hosted::default();
     let result = async {
         let mut dispatcher = mount_rs_service::dispatch::DriveDispatcher::new(catalog.clone());
         for (partition_id, drive_id, drive, spec) in drives {
@@ -267,9 +298,24 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
                 .map_err(CliError::usage)?;
             runtimes.push(runtime);
         }
-        let authenticator = Arc::new(mount_rs_service::auth::CatalogAuthenticator::new(
-            catalog.clone(),
-        ));
+        hosted
+            .register(hosting::Startup {
+                config: &config,
+                path,
+                catalog: catalog.clone(),
+                snapshot: &snapshot,
+                cache: cache.as_ref(),
+                authenticator: authenticator.clone(),
+                dispatcher: &mut dispatcher,
+            })
+            .await?;
+        let live = catalog
+            .load_shared_current()
+            .await
+            .map_err(|_| CliError::runtime("cannot verify service catalog"))?;
+        if live.revision != snapshot.revision {
+            return Err(CliError::runtime("catalog changed during server startup"));
+        }
         let mut signal = CtrlCHandler::install().await?;
         let server = mount_rs_service::server::RemoteServer::bind_with_options(
             config.listen,
@@ -282,12 +328,18 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         .await
         .map_err(|_| CliError::runtime("cannot start remote service"))?;
         println!("remote listening at {}", server.local_addr());
-        let result = signal.wait().await;
+        let result = hosted
+            .wait_for_stop(
+                &mut signal,
+                config.branch_worker_report_seconds,
+                cache.as_ref(),
+            )
+            .await;
         server.close().await;
         result
     }
     .await;
-    let mut shutdown_error = None;
+    let mut shutdown_error = hosted.shutdown().await.err();
     for runtime in runtimes.iter().rev() {
         if let Err(error) = runtime.shutdown().await {
             shutdown_error.get_or_insert_with(|| CliError::from(error));
@@ -297,6 +349,48 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         cache.shutdown().await;
     }
     result.and(shutdown_error.map_or(Ok(()), Err))
+}
+
+pub(crate) use hosting::control;
+async fn connect(
+    path: &Path,
+    endpoint: SocketAddr,
+    server_name: &str,
+    partition: &str,
+    credentials: &Credentials,
+    ca_certificate: &Option<PathBuf>,
+) -> Result<Arc<mount_rs_remote_client::connection::RemoteConnection>, CliError> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca) = ca_certificate {
+        let bytes = std::fs::read(relative(path, ca))
+            .map_err(|_| CliError::runtime("cannot read CA certificate"))?;
+        for cert in rustls_pemfile::certs(&mut bytes.as_slice()) {
+            roots
+                .add(cert.map_err(|_| CliError::usage("invalid CA certificate"))?)
+                .map_err(|_| CliError::usage("invalid CA certificate"))?;
+        }
+    }
+    let credentials = match credentials {
+        Credentials::File(file) => {
+            mount_rs_remote_client::credentials::CredentialSource::File(relative(path, file))
+        }
+        Credentials::Command(argv) => {
+            mount_rs_remote_client::credentials::CredentialSource::Command(
+                argv.iter().map(OsString::from).collect(),
+            )
+        }
+    };
+    let connection = mount_rs_remote_client::connection::RemoteConnection::connect(
+        endpoint,
+        server_name,
+        roots,
+        partition.to_owned(),
+        credentials,
+    )
+    .await
+    .map_err(|_| CliError::runtime("remote connection failed"))?;
+    Ok(connection)
 }
 
 pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
@@ -309,36 +403,15 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         "9p" => mount_rs_auto::AutoTransport::P9,
         _ => return Err(CliError::usage("invalid mount transport")),
     };
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(ca) = &config.driver.ca_certificate {
-        let bytes = std::fs::read(relative(path, ca))
-            .map_err(|_| CliError::runtime("cannot read CA certificate"))?;
-        for cert in rustls_pemfile::certs(&mut bytes.as_slice()) {
-            roots
-                .add(cert.map_err(|_| CliError::usage("invalid CA certificate"))?)
-                .map_err(|_| CliError::usage("invalid CA certificate"))?;
-        }
-    }
-    let credentials = match &config.driver.credentials {
-        Credentials::File(file) => {
-            mount_rs_remote_client::credentials::CredentialSource::File(relative(path, file))
-        }
-        Credentials::Command(argv) => {
-            mount_rs_remote_client::credentials::CredentialSource::Command(
-                argv.iter().map(OsString::from).collect(),
-            )
-        }
-    };
-    let connection = mount_rs_remote_client::connection::RemoteConnection::connect(
+    let connection = connect(
+        path,
         config.driver.endpoint,
         &config.driver.server_name,
-        roots,
-        config.driver.partition.clone(),
-        credentials,
+        &config.driver.partition,
+        &config.driver.credentials,
+        &config.driver.ca_certificate,
     )
-    .await
-    .map_err(|_| CliError::runtime("remote connection failed"))?;
+    .await?;
     let mut drivers = Vec::new();
     let mut paths = Vec::new();
     // Preflight every Drive before creating any native mounts.
@@ -349,6 +422,18 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         )
         .await
         .map_err(|_| CliError::runtime("remote Drive authorization failed"))?;
+        if config.database && (!driver.exclusive_session() || driver.capabilities().read_only) {
+            connection.close();
+            return Err(CliError::runtime(
+                "database mount requires an exclusive writable Drive",
+            ));
+        }
+        if driver.exclusive_session() && !config.database {
+            connection.close();
+            return Err(CliError::usage(
+                "exclusive database Drive requires database=true",
+            ));
+        }
         drivers.push(driver);
         paths.push(relative(path, &mount.mountpoint));
     }
@@ -359,10 +444,19 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
     };
     prepare_mountpoints_before_driver(&options, &paths, false).await?;
     let mut signal = CtrlCHandler::install().await?;
+    let transport = match (config.database, transport) {
+        (true, mount_rs_auto::AutoTransport::Auto) if cfg!(target_os = "linux") => {
+            mount_rs_auto::AutoTransport::Fuse
+        }
+        (true, mount_rs_auto::AutoTransport::Auto) => mount_rs_auto::AutoTransport::Nfs,
+        (_, transport) => transport,
+    };
     let mut mounted = Vec::new();
     for (driver, mountpoint) in drivers.into_iter().zip(&paths) {
         let options = mount_rs_auto::AutoMountOptions {
             transport,
+            nfs: (config.database && transport == mount_rs_auto::AutoTransport::Nfs)
+                .then(mount_rs_auto::NfsMountOptions::database_single_host),
             read_only: Some(config.read_only || driver.capabilities().read_only),
             fuse: Some(mount_rs_auto::MountOptions {
                 allow_other: config.allow_other,
@@ -384,7 +478,15 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         }
     }
     wait_for_multiple_nfs_shutdown(&mounted, &mut signal).await;
-    connection.close();
+    if config.database {
+        // All mounts on this connection are private writable checkouts.
+        // The server releases the entire session in one acknowledged drain.
+        connection.release_session(&config.driver.mounts[0].drive).await.map_err(|_| {
+            CliError::runtime("database session release unconfirmed, inspect the owner and published head before handoff")
+        })?;
+    } else {
+        connection.close();
+    }
     Ok(())
 }
 
@@ -439,11 +541,18 @@ mod tests {
         assert_eq!(config.max_connections, 128);
         assert_eq!(config.sqlite_workers, 8);
         assert!(!config.sqlite_wal);
+        assert!(config.branch_worker_report_seconds.is_none());
+        for invalid in [0, -1, 65536] {
+            value["branch_worker_report_seconds"] = invalid.into();
+            assert!(serde_json::from_value::<ServiceConfig>(value.clone()).is_err());
+        }
+        value["branch_worker_report_seconds"] = 5.into();
         value["max_connections"] = serde_json::json!(1024);
         value["sqlite_workers"] = 4.into();
         value["sqlite_wal"] = true.into();
         let config: ServiceConfig = serde_json::from_value(value).unwrap();
         assert_eq!(config.max_connections, 1024);
+        assert_eq!(config.branch_worker_report_seconds.unwrap().get(), 5);
         assert_eq!(config.sqlite_workers, 4);
         assert!(config.sqlite_wal);
     }
@@ -486,6 +595,57 @@ mod tests {
             .push(serde_json::json!({"drive":"logs","mountpoint":"logs"}));
         let config: MountConfig = serde_json::from_value(value).unwrap();
         assert!(validate_mount(&config).is_ok());
+    }
+
+    #[test]
+    fn database_clients_are_private_writable_and_have_one_mount_per_drive() {
+        let mut value = valid();
+        value["database"] = true.into();
+        for transport in ["auto", "nfs", "fuse"] {
+            value["transport"] = transport.into();
+            assert!(validate_mount(&serde_json::from_value(value.clone()).unwrap()).is_ok());
+        }
+        for (key, setting) in [
+            ("allow_other", true.into()),
+            ("read_only", true.into()),
+            ("transport", "9p".into()),
+        ] {
+            let mut bad = value.clone();
+            bad[key] = setting;
+            assert!(validate_mount(&serde_json::from_value(bad).unwrap()).is_err());
+        }
+        let mut duplicate = value["driver"]["mounts"][0].clone();
+        duplicate["mountpoint"] = "another".into();
+        value["driver"]["mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(duplicate);
+        assert!(validate_mount(&serde_json::from_value(value).unwrap()).is_err());
+    }
+
+    #[test]
+    fn catalog_branch_bindings_are_incarnation_only() {
+        use serde_json::json;
+        assert!(!hosting::is_branch(&json!({"kind":"memory"})).unwrap());
+        let control = json!({"kind":"branch_control","repository":"repo"});
+        assert!(hosting::is_branch(&control).unwrap());
+        for kind in ["branch", "branch_worker"] {
+            let base = json!({"kind":kind,"repository":"repo","name":"main","id":1});
+            assert!(hosting::is_branch(&base).unwrap());
+            for (field, value) in [
+                ("path", json!("/tmp/other")),
+                ("id", json!(0)),
+                ("id", json!(u64::MAX)),
+                ("name", json!("main#2")),
+                ("name", json!("../main")),
+                ("repository", json!("")),
+                ("credentials", json!({"file":"token"})),
+            ] {
+                let mut bad = base.clone();
+                bad[field] = value;
+                assert!(hosting::is_branch(&bad).is_err());
+            }
+        }
     }
     #[test]
     fn drive_cannot_override_partition() {
