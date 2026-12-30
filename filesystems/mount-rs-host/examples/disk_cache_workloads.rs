@@ -3,7 +3,8 @@
 //! CACHE_STREAM to synchronize just the start. CACHE_SIZE filters cases,
 //! CACHE_KEYS sets the wide or fill capacity and CACHE_BLOCK_BYTES overrides
 //! the 4 KiB case size for threshold and compaction experiments.
-//! CACHE_SEGMENT_BYTES overrides the hybrid segment target.
+//! CACHE_SEGMENT_BYTES overrides the hybrid segment target. On Linux,
+//! CACHE_COLD_BYTES sets the single-pass read size after page eviction advice.
 //! Select `fill` explicitly to request distinct misses including insertion
 //! and eviction, or `duplicate` for mixed reads and repeated successful
 //! puts of one resident ID. The default `miss` shares each key across clients.
@@ -113,7 +114,10 @@ async fn main() {
     let repeat = std::env::var("CACHE_REPEAT").map_or(1, |v| v.parse::<usize>().unwrap());
     let block_bytes =
         std::env::var("CACHE_BLOCK_BYTES").map_or(4096, |v| v.parse::<usize>().unwrap());
+    let cold_bytes =
+        std::env::var("CACHE_COLD_BYTES").map_or(1 << 20, |v| v.parse::<usize>().unwrap());
     assert!((8..=16 << 20).contains(&block_bytes));
+    assert!((8..=16 << 20).contains(&cold_bytes));
     let barrier_rounds = std::env::var_os("CACHE_STREAM").is_none();
     assert!((1..=64).contains(&clients) && repeat > 0);
     let selected = std::env::args().nth(2);
@@ -125,7 +129,7 @@ async fn main() {
         ("miss", block_bytes, 80),
         ("fill", block_bytes, 80),
         ("duplicate", block_bytes, 80),
-        ("cold-advice", 1048576, 4),
+        ("cold-advice", cold_bytes, 4),
     ] {
         if case == "warm" && block_bytes == 1048576 && rounds == 400 {
             continue;

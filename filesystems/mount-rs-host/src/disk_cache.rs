@@ -494,6 +494,15 @@ fn elapsed_ns(start: std::time::Instant) -> u64 {
 }
 
 impl Reader {
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    fn ring_for(&self, size: usize) -> Option<&ring::Ring> {
+        // Stay on the admitted worker for a batch of short reads. A ring
+        // round trip per record costs more than the measured warm file I/O.
+        self.ring
+            .as_ref()
+            .filter(|_| size > dispatch::MAX_BATCH_PAYLOAD)
+    }
+
     fn read(
         &self,
         file: File,
@@ -511,12 +520,8 @@ impl Reader {
         }
         let size = metadata.len() as usize - HEADER;
         let load = || -> std::io::Result<_> {
-            // A warm 4 KiB readv costs less than either thread handoff.
-            // Keep these reads on the worker that already owns the file.
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
-            if size > 4096
-                && let Some(ring) = &self.ring
-            {
+            if let Some(ring) = self.ring_for(size) {
                 return ring.read(file, size, 0, true);
             }
             let mut file = file;
@@ -2425,6 +2430,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
         let budget = DiskCacheBudget::default().with_io_uring().unwrap();
+        assert!(budget.reader.ring_for(64 << 10).is_none());
+        assert!(budget.reader.ring_for((64 << 10) + 1).is_some());
         let cache = DiskCachedBlockStore::open_with_budget(
             backing.clone(),
             root.path(),
@@ -2474,11 +2481,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let a = cache.put(&[1; 8192]).await.unwrap();
-        let b = cache.put(&[2; 8192]).await.unwrap();
+        // Exercise two neighboring offsets above the small-read bypass.
+        let left = vec![1; (64 << 10) + 1];
+        let right = vec![2; 128 << 10];
+        let a = cache.put(&left).await.unwrap();
+        let b = cache.put(&right).await.unwrap();
         let (x, y) = tokio::join!(cache.get(&a), cache.get(&b));
-        assert_eq!(x.unwrap(), [1; 8192]);
-        assert_eq!(y.unwrap(), [2; 8192]);
+        assert_eq!(x.unwrap(), left);
+        assert_eq!(y.unwrap(), right);
         assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
     }
 

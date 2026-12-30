@@ -408,9 +408,7 @@ impl Reader {
         let size = entry.size as usize - HEADER;
         let load = || -> io::Result<_> {
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
-            if size > 4096
-                && let Some(ring) = &self.ring
-            {
+            if let Some(ring) = self.ring_for(size) {
                 return ring.read(file.try_clone()?, size, offset, standalone);
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
