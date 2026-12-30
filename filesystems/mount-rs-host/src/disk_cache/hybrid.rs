@@ -214,8 +214,8 @@ impl Database {
     pub fn relocate(&self, moved: Vec<(String, [u8; 32])>) -> io::Result<()> {
         self.change(Change::Relocate(moved))
     }
-    pub fn put(&self, key: &str, data: Vec<u8>) -> io::Result<()> {
-        self.change(Change::Put(key.into(), data, vec![]))
+    pub fn put(&self, key: &str, data: Vec<u8>, victims: Vec<String>) -> io::Result<()> {
+        self.change(Change::Put(key.into(), data, victims))
     }
     pub async fn fill(
         &self,

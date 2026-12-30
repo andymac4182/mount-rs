@@ -853,6 +853,7 @@ fn fill(
     let mut writer = index.segments.as_ref().map(|s| s.writer.lock_recovered());
     let mut finish = Some(finish);
     let size = bytes.map(|bytes| (HEADER + bytes.len()) as u64);
+    let mut victims = Vec::new();
     let reserved = with_disk(disk, |disk| {
         let reserved = match size {
             Some(size) => disk.reserve(&key, size),
@@ -861,6 +862,11 @@ fn fill(
                 false
             }
         };
+        // The segment writer excludes other reservations until this append
+        // commits. Delete victims alongside its locator in one transaction.
+        if reserved && index.db.is_some() {
+            victims = std::mem::take(&mut disk.evicted);
+        }
         if !reserved && let Some(finish) = finish.take() {
             finish(disk);
         }
@@ -870,7 +876,7 @@ fn fill(
         return Ok(());
     };
     if let Some(writer) = writer.as_mut() {
-        let result = writer.append(root, &key, &encode_header(&key, bytes), bytes);
+        let result = writer.append(root, &key, &encode_header(&key, bytes), bytes, victims);
         return with_disk(disk, |disk| {
             disk.commit_location(key, size, result.map(|loc| Source::from_file(Some(loc))));
             finish(disk);
@@ -1903,7 +1909,7 @@ mod tests {
             let key = digest(b"another key");
             let mut other = encode_header(&key, b"wrong").to_vec();
             other.extend_from_slice(b"wrong");
-            db.put(&key, other).unwrap();
+            db.put(&key, other, Vec::new()).unwrap();
         })
         .await
         .unwrap();
@@ -1913,6 +1919,39 @@ mod tests {
         let stats = cache.stats().await.unwrap();
         assert_eq!((stats.corruptions, stats.hot_hits), (1, 1));
         assert_eq!(backing.gets.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn inserting_a_segment_persists_all_inline_and_segment_evictions() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let open = |bytes| {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "replace",
+                bytes,
+                8,
+                DiskCacheBudget::default().with_hybrid(true),
+            )
+        };
+        let cache = open((HEADER + 40 * 1024) as u64).await.unwrap();
+        let small = cache.put(&[1; 4096]).await.unwrap();
+        let large = cache.put(&[2; hybrid::INLINE + 1]).await.unwrap();
+        let replacement = cache.put(&[3; 40 * 1024]).await.unwrap();
+        let stats = cache.stats().await.unwrap();
+        assert_eq!((stats.evictions, stats.resident_entries), (2, 1));
+        drop(cache);
+
+        // Reopen with room for all three. Recovery must not hide stale rows
+        // through another round of capacity eviction.
+        let cache = open(1 << 20).await.unwrap();
+        assert_eq!(cache.stats().await.unwrap().resident_entries, 1);
+        assert_eq!(cache.get(&replacement).await.unwrap(), [3; 40 * 1024]);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.get(&small).await.unwrap(), [1; 4096]);
+        assert_eq!(cache.get(&large).await.unwrap(), [2; hybrid::INLINE + 1]);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
@@ -1971,7 +2010,7 @@ mod tests {
         let id = cache.put(b"hello").await.unwrap();
         let key = digest(id.0.as_bytes());
         let db = cache.index.db.clone().unwrap();
-        tokio::task::spawn_blocking(move || db.put(&key, vec![0; HEADER + 5]))
+        tokio::task::spawn_blocking(move || db.put(&key, vec![0; HEADER + 5], Vec::new()))
             .await
             .unwrap()
             .unwrap();

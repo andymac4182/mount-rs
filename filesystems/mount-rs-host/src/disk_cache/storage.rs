@@ -246,11 +246,12 @@ impl Writer {
         key: &str,
         header: &[u8],
         bytes: &[u8],
+        victims: Vec<String>,
     ) -> io::Result<Arc<Location>> {
         let loc = self.write_data(root, header, bytes)?;
         let pointer = loc.encode();
         if let Some(db) = &self.db {
-            db.put(key, pointer.to_vec())?;
+            db.put(key, pointer.to_vec(), victims)?;
         } else {
             let mut tmp = tempfile::Builder::new()
                 .prefix(".cache-tmp-")
@@ -310,7 +311,7 @@ impl Writer {
                         }
                         new
                     } else {
-                        self.append(root, key, &data[..HEADER], &data[HEADER..])?
+                        self.append(root, key, &data[..HEADER], &data[HEADER..], Vec::new())?
                     };
                     // Both files stay readable until all locator updates commit.
                     pointer.store(new);
