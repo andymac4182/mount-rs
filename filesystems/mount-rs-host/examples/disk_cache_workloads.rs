@@ -1,9 +1,11 @@
 //! Component diagnostic. Run in release mode on an otherwise idle test volume.
 //! CACHE_CLIENTS and CACHE_REPEAT control concurrency and duration. Set
 //! CACHE_STREAM to synchronize just the start. CACHE_SIZE filters cases,
-//! CACHE_KEYS sets the wide working set and CACHE_BLOCK_BYTES overrides
+//! CACHE_KEYS sets the wide or fill capacity and CACHE_BLOCK_BYTES overrides
 //! the 4 KiB case size for threshold and compaction experiments.
 //! CACHE_SEGMENT_BYTES overrides the hybrid segment target.
+//! Select `fill` explicitly to request distinct misses including insertion
+//! and eviction. The default `miss` workload shares each key across clients.
 use async_trait::async_trait;
 use mount_rs_core::{
     Result,
@@ -111,18 +113,23 @@ async fn main() {
     assert!((8..=16 << 20).contains(&block_bytes));
     let barrier_rounds = std::env::var_os("CACHE_STREAM").is_none();
     assert!((1..=64).contains(&clients) && repeat > 0);
+    let selected = std::env::args().nth(2);
     for (case, size, rounds) in [
         ("wide", block_bytes, 400),
         ("warm", block_bytes, 400),
         ("warm", 1048576, 40),
         ("mixed", block_bytes, 80),
         ("miss", block_bytes, 80),
+        ("fill", block_bytes, 80),
         ("cold-advice", 1048576, 4),
     ] {
         if case == "warm" && block_bytes == 1048576 && rounds == 400 {
             continue;
         }
-        if std::env::args().nth(2).is_some_and(|only| only != case) {
+        if selected
+            .as_deref()
+            .map_or(case == "fill", |only| only != case)
+        {
             continue;
         }
         if backend == "background" && case != "miss" {
@@ -144,6 +151,8 @@ async fn main() {
         });
         let capacity = if case == "wide" {
             std::env::var("CACHE_KEYS").map_or(1024, |v| v.parse::<usize>().unwrap())
+        } else if case == "fill" {
+            std::env::var("CACHE_KEYS").map_or(64, |v| v.parse::<usize>().unwrap())
         } else if case == "cold-advice" {
             clients * rounds
         } else {
@@ -163,7 +172,7 @@ async fn main() {
         let key = |i| BlockId(format!("read-{i}"));
         let preload = match case {
             "wide" => capacity,
-            "miss" => 0,
+            "miss" | "fill" => 0,
             "cold-advice" => clients * rounds,
             _ => clients,
         };
@@ -186,7 +195,7 @@ async fn main() {
                     let number = match case {
                         "miss" => round,
                         "wide" => ((round * clients + client) * 619) % capacity,
-                        "cold-advice" => round * clients + client,
+                        "cold-advice" | "fill" => round * clients + client,
                         _ => client,
                     };
                     let id = key(number);
@@ -234,6 +243,9 @@ async fn main() {
         assert!(!after.disabled && after.io_failures == 0 && after.corruptions == 0);
         if matches!(case, "wide" | "warm" | "cold-advice") {
             assert_eq!(gets, 0)
+        } else if case == "fill" {
+            assert_eq!(gets, count);
+            assert_eq!(after.fill_attempts - before.fill_attempts, count as u64);
         }
         if backend.starts_with("packed") && case == "mixed" && clients == 25 && barrier_rounds {
             assert!(after.compactions > 0);

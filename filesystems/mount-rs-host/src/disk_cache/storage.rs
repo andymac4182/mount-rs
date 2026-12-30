@@ -320,7 +320,7 @@ impl Writer {
                     }
                     let new = if let Some(db) = &db {
                         let new = self.write_data(root, &data[..HEADER], &data[HEADER..])?;
-                        moved.push((key.clone(), new.encode()));
+                        moved.push((key.to_string(), new.encode()));
                         if moved.len() == 64 {
                             db.relocate(std::mem::take(&mut moved))?;
                         }

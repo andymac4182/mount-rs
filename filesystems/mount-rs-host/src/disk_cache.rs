@@ -179,7 +179,7 @@ impl Default for DiskCacheBudget {
 // maintenance updates index membership, under the disk writer lock.
 #[derive(Default)]
 struct ReadIndex {
-    entries: arc_swap::ArcSwap<im::OrdMap<String, Arc<Entry>>>,
+    entries: arc_swap::ArcSwap<im::HashMap<Arc<str>, Arc<Entry>>>,
     segments: Option<Segments>,
     db: Option<Arc<hybrid::Database>>,
     hot_hits: AtomicU64,
@@ -206,11 +206,13 @@ impl ReadIndex {
             .expect("disk cache sequence exhausted")
             + 1
     }
+    // Persistent snapshots copy paths through the tree on each membership
+    // change. Share the key bytes when those paths are copied.
     fn update(&self, key: &str, sequence: Option<(u64, u64, Source)>) {
         let mut entries = (**self.entries.load()).clone();
         if let Some((sequence, size, source)) = sequence {
             entries.insert(
-                key.to_owned(),
+                Arc::from(key),
                 Arc::new(Entry {
                     touched: AtomicU64::new(sequence),
                     size,
@@ -723,7 +725,7 @@ impl Disk {
             // Hits publish recency without a writer. Repair stale recency order
             // lazily when this entry reaches the eviction frontier.
             let entry = self.entries.get_mut(&key).expect("indexed entry");
-            let touched = self.index.entries.load()[&key]
+            let touched = self.index.entries.load()[key.as_str()]
                 .touched
                 .load(Ordering::Relaxed);
             if touched > entry.1 && entry.1 < cutoff {
@@ -1195,7 +1197,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                     started.duration_since(admitted).as_nanos() as u64,
                     Ordering::Relaxed,
                 );
-                let entry = index.entries.load().get(&key).cloned();
+                let entry = index.entries.load().get(key.as_str()).cloned();
                 let mut hit = None;
                 if let Some(entry) = entry
                     && !index.disabled.load(Ordering::Acquire)
@@ -1779,7 +1781,7 @@ mod tests {
         .await
         .unwrap();
         let id = cache.put(&bytes).await.unwrap();
-        let loc = cache.index.entries.load()[&digest(id.0.as_bytes())].segment();
+        let loc = cache.index.entries.load()[digest(id.0.as_bytes()).as_str()].segment();
         OpenOptions::new()
             .write(true)
             .open(&loc.segment.path)
@@ -2219,7 +2221,7 @@ mod tests {
         assert_eq!(cache.stats().await.unwrap().resident_entries, keys.len());
         let data = backing.data.lock().unwrap().clone();
         for (id, bytes) in data {
-            if keys.contains_key(&digest(id.as_bytes())) {
+            if keys.contains_key(digest(id.as_bytes()).as_str()) {
                 assert_eq!(cache.get(&BlockId(id)).await.unwrap(), bytes);
             }
         }
@@ -2466,7 +2468,7 @@ mod tests {
         let cache = open().await.unwrap();
         assert_eq!(cache.get(&hot).await.unwrap(), b"h");
         assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
-        let loc = cache.index.entries.load()[&digest(hot.0.as_bytes())].segment();
+        let loc = cache.index.entries.load()[digest(hot.0.as_bytes()).as_str()].segment();
         use std::os::unix::fs::FileExt;
         let file = OpenOptions::new()
             .write(true)
@@ -2501,7 +2503,7 @@ mod tests {
         let cache = open().await.unwrap();
         let a = cache.put(b"a").await.unwrap();
         let b = cache.put(b"b").await.unwrap();
-        let loc = cache.index.entries.load()[&digest(b.0.as_bytes())].segment();
+        let loc = cache.index.entries.load()[digest(b.0.as_bytes()).as_str()].segment();
         drop(cache);
         OpenOptions::new()
             .write(true)
@@ -2884,7 +2886,7 @@ mod tests {
         let mut disk = Disk::open(root.path(), "scope", 1024, 1).unwrap();
         let key = digest(b"one");
         disk.insert(key.clone(), b"original");
-        let original = disk.index.entries.load()[&key].clone();
+        let original = disk.index.entries.load()[key.as_str()].clone();
         let opened = regular_options().open(disk.root.join(&key)).unwrap();
         disk.insert(digest(b"two"), b"evicts original");
         assert_eq!(read_file(opened, &key).unwrap(), b"original");
