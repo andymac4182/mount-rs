@@ -14,12 +14,13 @@ use mount_rs_pglite::{PgliteBlockStore, PgliteMetadataStore, PgliteStorageOption
 use std::fs;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 const RUN_ENV: &str = "MOUNT_RS_RUN_PGLITE_SERVER_LIFECYCLE";
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+// Match the cold WebAssembly startup budget in scripts/test-pglite.sh.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 const PAYLOAD: &[u8] = b"graceful-pglite-restart-payload";
@@ -41,6 +42,21 @@ struct PgliteServer {
 
 impl PgliteServer {
     async fn start(data_dir: &Path) -> Result<Self, String> {
+        // Both tests can enter here together on separate Tokio runtimes.
+        // Concurrent cold starts exceeded 30 s on Intel macOS. Only serialize
+        // startup through readiness or cleanup, leaving database operations
+        // and graceful shutdown independent. Give the next child its full
+        // startup budget even if the preceding child needs to be killed.
+        static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let queued = Instant::now();
+        let _startup = tokio::time::timeout(STARTUP_TIMEOUT * 2, STARTING.lock())
+            .await
+            .map_err(|_| {
+                format!(
+                    "PGlite startup slot unavailable after {:?}",
+                    queued.elapsed()
+                )
+            })?;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
             .map_err(|error| format!("reserve PGlite TCP port: {error}"))?;
         let port = listener
@@ -56,6 +72,12 @@ impl PgliteServer {
                 script.display()
             ));
         }
+        let endpoint = format!("127.0.0.1:{port}");
+        eprintln!(
+            "Starting disk-backed PGlite on {endpoint} after {:?} in queue",
+            queued.elapsed()
+        );
+        let started = Instant::now();
         let mut child = Command::new("node")
             .arg(&script)
             .env("PGLITE_PORT", port.to_string())
@@ -67,10 +89,10 @@ impl PgliteServer {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| format!("start PGlite server: {error}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "PGlite server did not expose a readiness stdout pipe".to_owned())?;
+        let Some(stdout) = child.stdout.take() else {
+            terminate_child(&mut child).await;
+            return Err("PGlite server did not expose a readiness stdout pipe".to_owned());
+        };
         let mut stdout = BufReader::new(stdout);
         let ready = tokio::time::timeout(STARTUP_TIMEOUT, async {
             let mut line = String::new();
@@ -83,7 +105,10 @@ impl PgliteServer {
                 if length == 0 {
                     return Err("PGlite server exited before PGLITE_READY".to_owned());
                 }
-                if line.starts_with("PGLITE_READY ") {
+                if let Some(announced) = line.strip_prefix("PGLITE_READY ") {
+                    if announced.trim_end() != endpoint {
+                        return Err(format!("PGlite readiness did not match {endpoint}"));
+                    }
                     return Ok(());
                 }
             }
@@ -91,15 +116,15 @@ impl PgliteServer {
         .await;
         drop(stdout);
         match ready {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => eprintln!("PGlite ready on {endpoint} after {:?}", started.elapsed()),
             Ok(Err(error)) => {
                 terminate_child(&mut child).await;
                 return Err(error);
             }
-            Err(error) => {
+            Err(_) => {
                 terminate_child(&mut child).await;
                 return Err(format!(
-                    "PGlite server startup exceeded {STARTUP_TIMEOUT:?}: {error}"
+                    "PGlite server startup exceeded {STARTUP_TIMEOUT:?} waiting for PGLITE_READY {endpoint}"
                 ));
             }
         }
@@ -107,7 +132,7 @@ impl PgliteServer {
         Ok(Self {
             child,
             connection_string: format!(
-                "postgresql://postgres:postgres@127.0.0.1:{port}/postgres?sslmode=disable"
+                "postgresql://postgres:postgres@{endpoint}/postgres?sslmode=disable"
             ),
         })
     }
@@ -176,7 +201,11 @@ impl PgliteServer {
 
 async fn terminate_child(child: &mut Child) {
     let _ = child.start_kill();
-    let _ = tokio::time::timeout(SIGNAL_TIMEOUT, child.wait()).await;
+    match tokio::time::timeout(SIGNAL_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => eprintln!("PGlite cleanup reaped the server with {status}"),
+        Ok(Err(error)) => eprintln!("Failed to reap PGlite server during cleanup: {error}"),
+        Err(_) => eprintln!("Reaping PGlite server exceeded {SIGNAL_TIMEOUT:?}"),
+    }
 }
 
 fn chunked_options(owner: &str) -> ChunkedOptions {

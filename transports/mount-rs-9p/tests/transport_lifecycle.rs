@@ -704,6 +704,29 @@ async fn close_stops_accept_loop_with_an_active_connection() {
 }
 
 #[tokio::test]
+async fn shutdown_handle_wakes_connections_after_multiple_request_turns() {
+    let server = P9Server::new(MemoryFs::empty(), P9ServerOptions::default());
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let (stream, mut client) = tokio::io::duplex(4096);
+        let link = server.attach(stream, P9AttachOptions::default()).unwrap();
+        handshake(&mut client).await;
+        clients.push((link, client));
+    }
+    // Use the notification alone so a persistent shutdown flag cannot
+    // hide a lost wake when a read or write wins the select.
+    server.shutdown_handle().notify_waiters();
+    timeout(Duration::from_secs(2), async {
+        for (link, _) in &clients {
+            link.wait_closed().await;
+        }
+    })
+    .await
+    .expect("all live links observed the broadcast");
+    assert_eq!(server.connection_count().unwrap(), 0);
+}
+
+#[tokio::test]
 async fn shutdown_broadcasts_to_all_attached_connections() {
     let server = Arc::new(P9Server::new(MemoryFs::empty(), P9ServerOptions::default()));
     let mut connections = Vec::new();

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       capacity:
-        description: Verify 20,000 live TCP clients at 10,000 GETATTR replies per second
+        description: Verify 20,000 live clients at 10,000 replies/s for 9P and HTTP/3 separately
         type: boolean
         default: false
   push:
@@ -46,7 +46,7 @@ permissions:
 jobs:
   native-9p:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ inputs.capacity && 30 || 10 }}
+    timeout-minutes: ${{ inputs.capacity && 40 || 10 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
@@ -62,18 +62,49 @@ jobs:
           test -x "$native_test"
           sudo env MOUNT_RS_9P_NATIVE_TEST=1 timeout 180s "$native_test" --ignored --nocapture
 
-      - name: Check each second of sustained TCP capacity
+      - name: Fetch the shared Agent Uplink cost sampler
+        if: github.event_name == 'workflow_dispatch' && inputs.capacity
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: andymac4182/agentuplink
+          ref: cb29feae24ba5ccdb805b625d3b636e8c054bbb3
+          path: capacity-sampler
+          persist-credentials: false
+          sparse-checkout: scripts/peer-connection-cost.py
+          sparse-checkout-cone-mode: false
+      - name: Measure sustained 9P and peer capacity on the same host
         if: github.event_name == 'workflow_dispatch' && inputs.capacity
         shell: bash
         env:
           TOKIO_WORKER_THREADS: '4'
+          PEER_RPS: '12000'
         run: |
           set -euo pipefail
           ulimit -Sn "$(ulimit -Hn)"
           nproc
-          ./scripts/cargo-shared test --locked --release -p mount-rs-9p --test protocol_integration \
-            -- --exact capacity::tcp_capacity --ignored --nocapture | tee "$RUNNER_TEMP/9p-capacity.log"
-          grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/9p-capacity.log"
+          uname -rm
+          lscpu | grep 'Model name'
+          measure() {
+            local protocol=$1 package=$2 target=$3 binary
+            ./scripts/cargo-shared test --locked --release --no-run -p "$package" --test "$target" \
+              --message-format=json-render-diagnostics > "$RUNNER_TEMP/build-$protocol.jsonl"
+            binary=$(jq -ers --arg target "$target" '
+              [.[] | select(.target.name == $target and .executable) | .executable]
+              | if length == 1 then .[0] else error("expected one test executable") end
+            ' "$RUNNER_TEMP/build-$protocol.jsonl")
+            python3 -IB capacity-sampler/scripts/peer-connection-cost.py --capacity "$protocol" "$binary" \
+              | tee "$RUNNER_TEMP/cost-$protocol.jsonl"
+          }
+          measure 9p mount-rs-9p protocol_integration
+          measure peer tunnel-transport peer_stalls
+      - name: Retain connection cost measurements
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.capacity
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: connection-cost-${{ github.sha }}
+          path: ${{ runner.temp }}/cost-*.jsonl
+          retention-days: 14
+          if-no-files-found: error
 
   upstream-9p:
     name: Pinned upstream 9P conformance

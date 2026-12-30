@@ -336,11 +336,6 @@ impl ConnectionRegistry {
     }
 }
 
-trait P9Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T> P9Duplex for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
-
-type BoxedP9Stream = Box<dyn P9Duplex + 'static>;
-
 enum P9Listener {
     Tcp(TcpListener),
     #[cfg(unix)]
@@ -735,7 +730,7 @@ impl P9Server {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        self.attach_boxed(Box::new(stream), options)
+        self.attach_halves(tokio::io::split(stream), options)
     }
 
     async fn bind_tcp_listener(&self) -> io::Result<()> {
@@ -828,8 +823,8 @@ impl P9Server {
                         ));
                         continue;
                     }
-                    if let Err(error) = self.attach_boxed(
-                        Box::new(stream),
+                    if let Err(error) = self.attach_halves(
+                        stream.into_split(),
                         P9AttachOptions { peer: Some(peer.to_string()), own: true },
                     ) {
                         self.report(P9TransportError::from_io(
@@ -872,8 +867,8 @@ impl P9Server {
                     if self.shutdown_requested.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    if let Err(error) = self.attach_boxed(
-                        Box::new(stream),
+                    if let Err(error) = self.attach_halves(
+                        stream.into_split(),
                         P9AttachOptions {
                             peer: self.unix_path().map(|path| path.display().to_string()),
                             own: true,
@@ -904,11 +899,17 @@ impl P9Server {
         }
     }
 
-    fn attach_boxed(
+    // Accepted sockets have native halves. Only arbitrary attached
+    // streams need Tokio's generic synchronized split.
+    fn attach_halves<R, W>(
         &self,
-        stream: BoxedP9Stream,
+        (mut reader, mut writer): (R, W),
         attach: P9AttachOptions,
-    ) -> io::Result<P9Connection> {
+    ) -> io::Result<P9Connection>
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
         if self.closed.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -944,8 +945,7 @@ impl P9Server {
             connection: connection.clone(),
             registry: Arc::clone(&self.connections),
         };
-        tokio::spawn(run_connection(ConnectionRuntime {
-            stream,
+        let runtime = ConnectionRuntime {
             exit,
             server_shutdown: Arc::clone(&self.shutdown),
             server_shutdown_requested: Arc::clone(&self.shutdown_requested),
@@ -954,7 +954,8 @@ impl P9Server {
             own: attach.own,
             max_frame: self.options.max_frame,
             max_in_flight: self.options.max_in_flight.max(1),
-        }));
+        };
+        tokio::spawn(async move { run_connection(runtime, &mut reader, &mut writer).await });
         Ok(connection)
     }
 }
@@ -991,7 +992,6 @@ impl Drop for ConnectionExit {
 }
 
 struct ConnectionRuntime {
-    stream: BoxedP9Stream,
     exit: ConnectionExit,
     server_shutdown: Arc<Notify>,
     server_shutdown_requested: Arc<AtomicBool>,
@@ -1059,7 +1059,10 @@ impl Replies {
         }
     }
 
-    async fn write_next(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<bool> {
+    async fn write_next(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin + ?Sized),
+    ) -> io::Result<bool> {
         let reply = self.queue.front().expect("write requires a queued reply");
         if let Some(bytes) = &reply.bytes {
             while self.offset < bytes.len() {
@@ -1159,7 +1162,7 @@ fn discard_prior_calls_for_version(
 }
 
 async fn read_chunk(
-    reader: &mut (impl AsyncRead + Unpin),
+    reader: &mut (impl AsyncRead + Unpin + ?Sized),
     buffer: &mut Vec<u8>,
 ) -> io::Result<usize> {
     let count = reader.read(buffer).await?;
@@ -1176,9 +1179,12 @@ async fn read_chunk(
     Ok(count)
 }
 
-async fn run_connection(runtime: ConnectionRuntime) {
+async fn run_connection(
+    runtime: ConnectionRuntime,
+    reader: &mut (dyn AsyncRead + Send + Unpin),
+    writer: &mut (dyn AsyncWrite + Send + Unpin),
+) {
     let ConnectionRuntime {
-        stream,
         exit,
         server_shutdown,
         server_shutdown_requested,
@@ -1191,7 +1197,6 @@ async fn run_connection(runtime: ConnectionRuntime) {
     let connection = &exit.connection;
     let control = &connection.control;
     let session = connection.session.clone();
-    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut assembler = match P9FrameAssembler::new(max_frame.max(P9_HDRSZ)) {
         Ok(assembler) => assembler,
         Err(error) => {
@@ -1230,6 +1235,16 @@ async fn run_connection(runtime: ConnectionRuntime) {
     let mut version_running = false;
     let mut version_aborting = false;
     let mut resume_frames = false;
+
+    // Both notifications terminate the connection. Keep their waiters
+    // registered across reads, request completions and partial writes.
+    // In particular, an unrelated request must not remove and reinsert
+    // this connection in the server-wide shutdown wait list.
+    let server_shutdown_notified = server_shutdown.notified();
+    let connection_stopped = control.shutdown.notified();
+    tokio::pin!(server_shutdown_notified, connection_stopped);
+    server_shutdown_notified.as_mut().enable();
+    connection_stopped.as_mut().enable();
 
     loop {
         if server_shutdown_requested.load(Ordering::Acquire) {
@@ -1341,17 +1356,11 @@ async fn run_connection(runtime: ConnectionRuntime) {
                 }
             }
         }
-        let server_shutdown_notified = server_shutdown.notified();
-        tokio::pin!(server_shutdown_notified);
-        server_shutdown_notified.as_mut().enable();
-        if server_shutdown_requested.load(Ordering::Acquire) {
-            break;
-        }
         tokio::select! {
-            _ = control.shutdown.notified() => break,
-            _ = server_shutdown_notified => break,
+            _ = &mut connection_stopped => break,
+            _ = &mut server_shutdown_notified => break,
             _ = tokio::task::yield_now(), if scan_again => {},
-            written = replies.write_next(&mut writer), if !replies.queue.is_empty() => {
+            written = replies.write_next(writer), if !replies.queue.is_empty() => {
                 match written {
                     Ok(false) => {}
                     Ok(true) => {
@@ -1442,7 +1451,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                 });
                 replies.running.push((task.id(), tag));
             }
-            read = read_chunk(&mut reader, &mut buffer) => {
+            read = read_chunk(reader, &mut buffer) => {
                 let count = match read {
                     Ok(count) => count,
                     Err(error) => {

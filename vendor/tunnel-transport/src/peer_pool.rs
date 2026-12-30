@@ -2,20 +2,17 @@
 //! that readers load and writers replace with a compare-and-swap, so no
 //! caller ever waits behind another one's turn.
 //!
-//! Every table here is small and bounded (by `max_destinations`,
-//! `max_connections` or [`super::MAX_ROTATION_DRAINING_CONNECTIONS`]) and is
-//! written only when a connection is dialled, replaced or closed, so copying
-//! it on a write costs less than the handshake that caused the write.
+//! Destination and dial directories can hold tens of thousands of links.
+//! Persistent maps share untouched branches across snapshots, so publishing
+//! one connection does not clone all existing entries. The much smaller
+//! rotation drain list remains a bounded vector.
 use super::{ClientConnection, PeerDestination, PeerTransportError};
 use arc_swap::ArcSwap;
+use im::HashMap;
 use mount_rs_core::turn_gate::TurnLock;
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 
-// Publishing one destination copies the table, not every existing server
-// name. A lookup still borrows a plain PeerDestination without allocating.
+// A lookup borrows a plain PeerDestination without allocating.
 type Directory<C> = HashMap<Arc<PeerDestination>, Arc<C>>;
 
 /// The pooled connection of each destination.  Checkout is one load.
@@ -114,7 +111,7 @@ impl<C> PublishedPool<C> {
         loop {
             let current = self.directory.load_full();
             let mut removed = Vec::new();
-            let mut next = HashMap::with_capacity(current.len());
+            let mut next = HashMap::new();
             for (destination, connection) in current.iter() {
                 if predicate(connection) {
                     removed.push(Arc::clone(connection));
@@ -309,54 +306,6 @@ impl<C> DrainSet<C> {
     }
 }
 
-/// Add one entry to a bounded id-keyed table, first dropping entries that
-/// `finished` accepts.  Returns `None` when the table is still full.
-///
-/// `create` runs at most once however often the publication is retried, so
-/// an id it allocates is allocated once.
-pub(super) fn register_bounded<V>(
-    table: &ArcSwap<HashMap<usize, Arc<V>>>,
-    max: usize,
-    finished: impl Fn(&V) -> bool,
-    create: impl FnOnce() -> (usize, Arc<V>),
-) -> Option<Arc<V>> {
-    let mut create = Some(create);
-    let mut created: Option<(usize, Arc<V>)> = None;
-    loop {
-        let current = table.load_full();
-        let mut next: HashMap<usize, Arc<V>> = current
-            .iter()
-            .filter(|(_, value)| !finished(value))
-            .map(|(id, value)| (*id, Arc::clone(value)))
-            .collect();
-        if next.len() >= max {
-            return None;
-        }
-        if created.is_none() {
-            created = create.take().map(|create| create());
-        }
-        let (id, value) = created.as_ref()?;
-        next.insert(*id, Arc::clone(value));
-        let previous = table.compare_and_swap(&current, Arc::new(next));
-        if Arc::ptr_eq(&previous, &current) {
-            return Some(Arc::clone(value));
-        }
-    }
-}
-
-/// Remove one entry from an id-keyed table.
-pub(super) fn unregister<V>(table: &ArcSwap<HashMap<usize, Arc<V>>>, id: usize) {
-    table.rcu(|current| {
-        if current.contains_key(&id) {
-            let mut next = HashMap::clone(current);
-            next.remove(&id);
-            Arc::new(next)
-        } else {
-            Arc::clone(current)
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -371,6 +320,29 @@ mod tests {
             std::net::SocketAddr::from(([127, 0, 0, 1], port)),
             "peer.test",
         )
+    }
+
+    #[test]
+    fn one_new_destination_shares_the_rest_of_a_large_snapshot() {
+        let pool = PublishedPool::default();
+        let cancel = CancellationToken::new();
+        for port in 1..=2048 {
+            pool.insert(&Arc::new(destination(port)), Arc::new(port), &cancel)
+                .unwrap();
+        }
+        let old = pool.directory.load_full();
+        let next = Arc::new(destination(2049));
+        pool.insert(&next, Arc::new(2049), &cancel).unwrap();
+        assert_eq!(old.len(), 2048);
+        assert!(!old.contains_key(next.as_ref()));
+        assert_eq!(pool.inspect(&next, |value| *value), Some(2049));
+        // A full table clone would retain every old value a second time.
+        // Changes to a trie branch may retain a few of its neighbours.
+        let shared = old.values().filter(|v| Arc::strong_count(v) == 1).count();
+        assert!(shared > old.len() / 2);
+        assert_eq!(pool.remove_matching(|port| *port % 2 == 0).len(), 1024);
+        assert_eq!(pool.values().len(), 1025);
+        assert_eq!(old.len(), 2048);
     }
 
     #[test]
@@ -690,74 +662,6 @@ mod tests {
             retired.extend(set.retire_before(2).into_iter().map(|c| *c));
             // Every successful admission is retired exactly once.
             assert_eq!(retired.len(), added.load(Ordering::SeqCst));
-        }
-    }
-
-    /// The table never exceeds its maximum and `create` runs once per
-    /// successful registration even when the publication is retried.
-    #[test]
-    fn a_bounded_table_keeps_its_maximum_and_creates_each_entry_once() {
-        const MAX: usize = 5;
-        for _ in 0..300 {
-            let table: ArcSwap<HashMap<usize, Arc<AtomicBool>>> = ArcSwap::default();
-            let next_id = AtomicUsize::new(1);
-            let created = AtomicUsize::new(0);
-            let over = AtomicBool::new(false);
-            let barrier = Barrier::new(8);
-            let registered: usize = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..8)
-                    .map(|_| {
-                        let (table, next_id, created, over, barrier) =
-                            (&table, &next_id, &created, &over, &barrier);
-                        scope.spawn(move || {
-                            barrier.wait();
-                            let mut registered = 0;
-                            for step in 0..40 {
-                                let mut id = 0;
-                                let mut calls = 0;
-                                let entry = register_bounded(
-                                    table,
-                                    MAX,
-                                    |closed: &AtomicBool| closed.load(Ordering::SeqCst),
-                                    || {
-                                        calls += 1;
-                                        created.fetch_add(1, Ordering::SeqCst);
-                                        id = next_id.fetch_add(1, Ordering::SeqCst);
-                                        (id, Arc::new(AtomicBool::new(false)))
-                                    },
-                                );
-                                assert!(calls <= 1, "create ran {calls} times");
-                                if table.load().len() > MAX {
-                                    over.store(true, Ordering::SeqCst);
-                                }
-                                if let Some(entry) = entry {
-                                    assert_eq!(calls, 1);
-                                    registered += 1;
-                                    assert!(table.load().contains_key(&id));
-                                    if step % 2 == 0 {
-                                        unregister(table, id);
-                                    } else {
-                                        entry.store(true, Ordering::SeqCst);
-                                    }
-                                }
-                            }
-                            registered
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().unwrap())
-                    .sum()
-            });
-            assert!(!over.load(Ordering::SeqCst), "more than {MAX} entries");
-            // A retry that finds the table full after creating leaves an
-            // unused id; an id is never handed out twice.
-            assert!(created.load(Ordering::SeqCst) >= registered);
-            assert_eq!(
-                next_id.load(Ordering::SeqCst) - 1,
-                created.load(Ordering::SeqCst)
-            );
         }
     }
 }

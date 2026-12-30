@@ -6,10 +6,9 @@
 //! is evaluated after the peer certificate has been verified and before a
 //! request body is admitted.
 
-use arc_swap::ArcSwap;
+use arc_swap::ArcSwapOption;
 use mount_rs_core::take_cell::TakeCell;
 use std::{
-    collections::HashMap,
     future::Future,
     net::SocketAddr,
     pin::Pin,
@@ -17,6 +16,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 
@@ -27,7 +27,7 @@ use mesh_transport::h3_body;
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -2704,7 +2704,7 @@ where
     limits: PeerTransportLimits,
     policy: Arc<P>,
     handler: Arc<H>,
-    diagnostics: Arc<PeerServerDiagnostics>,
+    slots: PeerServerSlots,
 }
 
 /// A bounded snapshot of one authenticated incoming peer connection.
@@ -2795,36 +2795,116 @@ struct PeerServerConnectionDiagnostics {
     forced_stream_cancellation: AtomicBool,
     forced_connection_close: AtomicBool,
     drain_join_incomplete: AtomicBool,
+    closed: Arc<CloseMarker>,
+}
+
+/// Save the next registration number at close. A registration that preceded
+/// the close must not hide the final drain counters. Quinn can wake the
+/// waiter from inside its driver, so this callback only touches atomics.
+struct CloseMarker {
+    next_id: Arc<AtomicUsize>,
+    at_close: AtomicUsize,
+}
+
+impl Wake for CloseMarker {
+    fn wake(self: Arc<Self>) {
+        self.at_close
+            .store(self.next_id.load(Ordering::Acquire), Ordering::Release);
+    }
+}
+
+impl CloseMarker {
+    fn listen(next_id: &Arc<AtomicUsize>, closed: Pin<&mut impl Future>) -> Arc<Self> {
+        let marker = Arc::new(Self {
+            next_id: next_id.clone(),
+            at_close: AtomicUsize::new(0),
+        });
+        // Quinn's closed() is a one-shot notification. The serving task
+        // keeps the waiter pinned, with no extra task to schedule or join.
+        let waker = Waker::from(marker.clone());
+        if closed.poll(&mut Context::from_waker(&waker)).is_ready() {
+            waker.wake();
+        }
+        marker
+    }
+
+    fn superseded(&self, connection: &quinn::Connection) -> bool {
+        let at_close = self.at_close.load(Ordering::Acquire);
+        // A wake alone is never evidence that a live connection has ended.
+        at_close != 0
+            && at_close != self.next_id.load(Ordering::Acquire)
+            && connection.close_reason().is_some()
+    }
 }
 
 /// In-process, bounded target-side peer diagnostics.
 ///
-/// This is intentionally a library-owned observation point instead of an
-/// unauthenticated endpoint.  At most `max_connections` entries are retained;
-/// completed connection entries are removed when a replacement is registered.
+/// Each admitted connection owns one cell through handshake and drain.
+/// A closed connection stops appearing after the next registration or
+/// when its task ends. At most `max_connections` entries are retained.
 pub struct PeerServerDiagnostics {
-    max_connections: usize,
-    next_connection_id: AtomicUsize,
-    connections: ArcSwap<HashMap<usize, Arc<PeerServerConnectionDiagnostics>>>,
+    next_connection_id: Arc<AtomicUsize>,
+    cells: Box<[ArcSwapOption<PeerServerConnectionDiagnostics>]>,
+    returned: mpsc::Sender<usize>,
 }
 
-impl PeerServerDiagnostics {
-    fn new(max_connections: usize) -> Arc<Self> {
-        Arc::new(Self {
-            max_connections,
-            next_connection_id: AtomicUsize::new(1),
-            connections: ArcSwap::default(),
+/// The listener alone allocates connection permits. Each permit is the
+/// exclusive lease of a diagnostics cell, even during the handshake.
+struct PeerServerSlots {
+    diagnostics: Arc<PeerServerDiagnostics>,
+    free: mpsc::Receiver<usize>,
+    next_unused: usize,
+}
+
+impl PeerServerSlots {
+    fn new(max_connections: usize) -> Result<Self, PeerTransportError> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&max_connections) {
+            return Err(PeerTransportError::InvalidLimits);
+        }
+        let mut cells = Vec::new();
+        cells
+            .try_reserve_exact(max_connections)
+            .map_err(|_| PeerTransportError::InvalidLimits)?;
+        cells.resize_with(max_connections, ArcSwapOption::empty);
+        let (returned, free) = mpsc::channel(max_connections);
+        Ok(Self {
+            diagnostics: Arc::new(PeerServerDiagnostics {
+                next_connection_id: Arc::new(AtomicUsize::new(1)),
+                cells: cells.into_boxed_slice(),
+                returned,
+            }),
+            free,
+            next_unused: 0,
         })
     }
 
+    fn try_acquire(&mut self) -> Option<PeerServerSlot> {
+        let index = if let Ok(index) = self.free.try_recv() {
+            index
+        } else if self.next_unused < self.diagnostics.cells.len() {
+            let index = self.next_unused;
+            self.next_unused += 1;
+            index
+        } else {
+            return None;
+        };
+        Some(PeerServerSlot {
+            diagnostics: self.diagnostics.clone(),
+            index,
+        })
+    }
+}
+
+impl PeerServerDiagnostics {
     /// Return a bounded snapshot without exposing request payloads.
     pub fn snapshot(&self) -> PeerServerStats {
         // The quinn statistics read below takes that connection's own
         // mutex; nothing here is held while it does.
         let connections = self
-            .connections
-            .load()
-            .values()
+            .cells
+            .iter()
+            .filter_map(ArcSwapOption::load_full)
+            .filter(|entry| !entry.closed.superseded(&entry.connection))
             .map(|connection| {
                 let stats = connection.connection.stats();
                 let requests = connection.requests.snapshot();
@@ -2861,44 +2941,50 @@ impl PeerServerDiagnostics {
             .collect();
         PeerServerStats { connections }
     }
+}
 
+struct PeerServerSlot {
+    diagnostics: Arc<PeerServerDiagnostics>,
+    index: usize,
+}
+
+impl PeerServerSlot {
+    /// Publish only after the handshake and peer verification have succeeded.
     fn register(
         &self,
         peer_node_id: &str,
         connection: &quinn::Connection,
+        closed: Pin<&mut impl Future>,
         stream_permits: Arc<Semaphore>,
         max_stream_permits: usize,
-    ) -> Option<Arc<PeerServerConnectionDiagnostics>> {
-        peer_pool::register_bounded(
-            &self.connections,
-            self.max_connections,
-            |entry| entry.connection.close_reason().is_some(),
-            || {
-                // Monotonic and non-zero: zero is the callers' "no
-                // connection" sentinel, and a slab-indexed QUIC stable id
-                // could be reused by a later connection while an earlier
-                // entry is still being drained.
-                let connection_id = self.next_connection_id.fetch_add(1, Ordering::AcqRel);
-                let observation = Arc::new(PeerServerConnectionDiagnostics {
-                    peer_node_id: peer_node_id.to_owned(),
-                    observed_server_name: observed_server_name(connection),
-                    connection_id,
-                    connection: connection.clone(),
-                    stream_permits,
-                    max_stream_permits,
-                    requests: RequestCounters::default(),
-                    planned_goaway_sent: AtomicBool::new(false),
-                    forced_stream_cancellation: AtomicBool::new(false),
-                    forced_connection_close: AtomicBool::new(false),
-                    drain_join_incomplete: AtomicBool::new(false),
-                });
-                (connection_id, observation)
-            },
-        )
+    ) -> Arc<PeerServerConnectionDiagnostics> {
+        let next_id = &self.diagnostics.next_connection_id;
+        let observation = Arc::new(PeerServerConnectionDiagnostics {
+            peer_node_id: peer_node_id.to_owned(),
+            observed_server_name: observed_server_name(connection),
+            // Never expose a reusable cell index or QUIC stable id.
+            connection_id: next_id.fetch_add(1, Ordering::AcqRel),
+            connection: connection.clone(),
+            stream_permits,
+            max_stream_permits,
+            requests: RequestCounters::default(),
+            planned_goaway_sent: AtomicBool::new(false),
+            forced_stream_cancellation: AtomicBool::new(false),
+            forced_connection_close: AtomicBool::new(false),
+            drain_join_incomplete: AtomicBool::new(false),
+            closed: CloseMarker::listen(next_id, closed),
+        });
+        self.diagnostics.cells[self.index].store(Some(observation.clone()));
+        observation
     }
+}
 
-    fn unregister(&self, connection_id: usize) {
-        peer_pool::unregister(&self.connections, connection_id);
+impl Drop for PeerServerSlot {
+    fn drop(&mut self) {
+        // Clear before returning capacity, including a cancelled handshake.
+        // There is room for every index. Only listener shutdown closes it.
+        self.diagnostics.cells[self.index].store(None);
+        let _ = self.diagnostics.returned.try_send(self.index);
     }
 }
 
@@ -2914,17 +3000,6 @@ fn observed_server_name(connection: &quinn::Connection) -> Option<String> {
         .downcast::<quinn::crypto::rustls::HandshakeData>()
         .ok()?
         .server_name
-}
-
-struct PeerServerDiagnosticsGuard {
-    diagnostics: Arc<PeerServerDiagnostics>,
-    connection_id: usize,
-}
-
-impl Drop for PeerServerDiagnosticsGuard {
-    fn drop(&mut self) {
-        self.diagnostics.unregister(self.connection_id);
-    }
 }
 
 impl<P, H> PeerServer<P, H>
@@ -2963,13 +3038,13 @@ where
             limits,
             policy: Arc::new(policy),
             handler: Arc::new(handler),
-            diagnostics: PeerServerDiagnostics::new(max_connections),
+            slots: PeerServerSlots::new(max_connections)?,
         })
     }
 
     /// Return the bounded in-process target-side diagnostics view.
     pub fn diagnostics(&self) -> Arc<PeerServerDiagnostics> {
-        self.diagnostics.clone()
+        self.slots.diagnostics.clone()
     }
 
     /// Run until cancellation, then close the endpoint and join all
@@ -3007,7 +3082,7 @@ where
             self.limits,
             self.policy,
             self.handler,
-            self.diagnostics,
+            self.slots,
             emergency,
             PeerShutdownMode::PlannedDrain,
             Some(planned),
@@ -3026,7 +3101,7 @@ where
             self.limits,
             self.policy,
             self.handler,
-            self.diagnostics,
+            self.slots,
             cancel,
             mode,
             None,
@@ -3053,6 +3128,35 @@ where
         .await
 }
 
+enum ServerEvent<T> {
+    Cancelled,
+    Planned,
+    Finished(Result<Result<(), PeerTransportError>, tokio::task::JoinError>),
+    Incoming(T),
+}
+
+/// Both the listener and each connection may always have another arrival.
+/// Give shutdown signals priority, then collect a finished task before
+/// admitting more work so a busy peer cannot retain completed tasks.
+async fn next_server_event<T>(
+    cancel: &CancellationToken,
+    planned: Option<&CancellationToken>,
+    tasks: &mut JoinSet<Result<(), PeerTransportError>>,
+    incoming: impl Future<Output = T>,
+) -> ServerEvent<T> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => ServerEvent::Cancelled,
+        () = async {
+            if let Some(token) = planned {
+                token.cancelled().await;
+            }
+        }, if planned.is_some() => ServerEvent::Planned,
+        Some(result) = tasks.join_next() => ServerEvent::Finished(result),
+        accepted = incoming => ServerEvent::Incoming(accepted),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_peer_inner<P, H>(
     endpoint: quinn::Endpoint,
@@ -3060,7 +3164,7 @@ async fn serve_peer_inner<P, H>(
     limits: PeerTransportLimits,
     policy: Arc<P>,
     handler: Arc<H>,
-    diagnostics: Arc<PeerServerDiagnostics>,
+    mut slots: PeerServerSlots,
     cancel: CancellationToken,
     mode: PeerShutdownMode,
     planned_cancel: Option<CancellationToken>,
@@ -3069,7 +3173,6 @@ where
     P: PeerRequestPolicy,
     H: PeerRequestHandler,
 {
-    let permits = Arc::new(Semaphore::new(limits.max_connections));
     let mut tasks = JoinSet::new();
     let child_cancel = cancel.child_token();
     let planned = PlannedDrainSignal::new();
@@ -3078,9 +3181,15 @@ where
     let mut supervisor_error = None;
 
     loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
+        match next_server_event(
+            &cancel,
+            planned_cancel.as_ref(),
+            &mut tasks,
+            endpoint.accept(),
+        )
+        .await
+        {
+            ServerEvent::Cancelled => {
                 // With the dual-signal API this is the emergency path. The
                 // legacy PlannedDrain API has no second token, so its caller
                 // cancellation remains the planned signal.
@@ -3091,27 +3200,27 @@ where
                 };
                 break;
             }
-            _ = async {
-                if let Some(token) = &planned_cancel {
-                    token.cancelled().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if planned_cancel_enabled => {
+            ServerEvent::Planned => {
                 requested_mode = PeerShutdownMode::PlannedDrain;
                 break;
             }
-            incoming = endpoint.accept() => {
+            ServerEvent::Finished(result) => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer connection closed"),
+                Err(error) => {
+                    supervisor_error = Some(PeerTransportError::Task(error));
+                    break;
+                }
+            },
+            ServerEvent::Incoming(incoming) => {
                 let Some(incoming) = incoming else { break };
-                let permit = match permits.clone().try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => continue,
+                let Some(slot) = slots.try_acquire() else {
+                    continue;
                 };
                 let pin_provider = pin_provider.clone();
                 let limits = limits.clone();
                 let policy = policy.clone();
                 let handler = handler.clone();
-                let diagnostics = diagnostics.clone();
                 // In planned mode the caller cancellation is the drain
                 // request itself.  Keep established connection/stream
                 // cancellation independent so admitted handlers survive
@@ -3132,7 +3241,6 @@ where
                 };
                 let planned = planned.clone();
                 tasks.spawn(async move {
-                    let _permit = permit;
                     let handshake_cancel = connection_cancel.clone();
                     let handshake_planned = planned.clone();
                     let connection = tokio::select! {
@@ -3155,23 +3263,13 @@ where
                         &limits,
                         policy,
                         handler,
-                        diagnostics,
+                        slot,
                         connection_cancel,
                         mode,
                         planned,
                     )
                     .await
                 });
-            }
-            Some(result) = tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer connection closed"),
-                    Err(error) => {
-                        supervisor_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -3227,7 +3325,7 @@ async fn serve_incoming_connection<P, H>(
     limits: &PeerTransportLimits,
     policy: Arc<P>,
     handler: Arc<H>,
-    diagnostics: Arc<PeerServerDiagnostics>,
+    slot: PeerServerSlot,
     cancel: CancellationToken,
     mode: PeerShutdownMode,
     planned: PlannedDrainSignal,
@@ -3252,29 +3350,33 @@ where
         .map_err(|error| PeerTransportError::H3(error.to_string()))?;
     let pin_watcher = spawn_pin_watcher(&identity, pin_provider, &connection, cancel.clone());
     let stream_permits = Arc::new(Semaphore::new(limits.max_streams_per_connection));
-    let connection_diagnostics = diagnostics.register(
+    // Drop the cell lease before detaching the close waiter.
+    let closed = std::pin::pin!(connection.closed());
+    let lease = slot;
+    let connection_diagnostics = lease.register(
         identity.role_id(),
         &connection,
+        closed,
         stream_permits.clone(),
         limits.max_streams_per_connection,
     );
-    let _diagnostics_guard =
-        connection_diagnostics
-            .as_ref()
-            .map(|observation| PeerServerDiagnosticsGuard {
-                diagnostics: diagnostics.clone(),
-                connection_id: observation.connection_id,
-            });
     let connection_bytes = Arc::new(AtomicUsize::new(0));
     let mut stream_tasks = JoinSet::new();
     let stream_cancel = cancel.child_token();
     let mut connection_error = None;
     let mut planned_requested = false;
 
+    let planned_stop = (mode == PeerShutdownMode::PlannedDrain).then_some(&planned.token);
     loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
+        match next_server_event(
+            &cancel,
+            planned_stop,
+            &mut stream_tasks,
+            h3_connection.accept(),
+        )
+        .await
+        {
+            ServerEvent::Cancelled => {
                 // A pin revocation or connection-local emergency wins if it
                 // races the listener's planned signal.  If the planned
                 // signal was already published, the deadline selection below
@@ -3282,11 +3384,19 @@ where
                 // close path.
                 break;
             }
-            _ = planned.token.cancelled(), if mode == PeerShutdownMode::PlannedDrain => {
+            ServerEvent::Planned => {
                 planned_requested = true;
                 break;
             }
-            result = h3_connection.accept() => {
+            ServerEvent::Finished(result) => match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
+                Err(error) => {
+                    connection_error = Some(PeerTransportError::Task(error));
+                    break;
+                }
+            },
+            ServerEvent::Incoming(result) => {
                 let resolver = match result {
                     Ok(Some(resolver)) => resolver,
                     Ok(None) => break,
@@ -3295,15 +3405,11 @@ where
                         break;
                     }
                 };
-                if let Some(connection_diagnostics) = &connection_diagnostics {
-                    connection_diagnostics.requests.record_accepted();
-                }
+                connection_diagnostics.requests.record_accepted();
                 let permit = match stream_permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
-                        if let Some(connection_diagnostics) = &connection_diagnostics {
-                            connection_diagnostics.requests.record_refused();
-                        }
+                        connection_diagnostics.requests.record_refused();
                         resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
                         continue;
                     }
@@ -3331,22 +3437,12 @@ where
                         limits,
                         connection_bytes,
                         permit,
-                        connection_diagnostics,
+                        Some(connection_diagnostics),
                         stream_cancel,
                         planned,
                     )
                     .await
                 });
-            }
-            Some(result) = stream_tasks.join_next() => {
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => tracing::debug!(?error, "HTTP/3 peer stream closed"),
-                    Err(error) => {
-                        connection_error = Some(PeerTransportError::Task(error));
-                        break;
-                    }
-                }
             }
         }
     }
@@ -3387,11 +3483,9 @@ where
             }
         };
         if goaway_sent {
-            if let Some(connection_diagnostics) = &connection_diagnostics {
-                connection_diagnostics
-                    .planned_goaway_sent
-                    .store(true, Ordering::Release);
-            }
+            connection_diagnostics
+                .planned_goaway_sent
+                .store(true, Ordering::Release);
         } else {
             connection.close(quinn::VarInt::from_u32(0), b"peer planned drain failure");
             connection_closed = true;
@@ -3527,17 +3621,15 @@ where
         forced_stream_cancellation |= stream_drain.forced;
         drain_join_incomplete |= stream_drain.incomplete;
         forced_connection_close |= stream_drain.forced || stream_drain.incomplete;
-        if let Some(connection_diagnostics) = &connection_diagnostics {
-            connection_diagnostics
-                .forced_stream_cancellation
-                .store(forced_stream_cancellation, Ordering::Release);
-            connection_diagnostics
-                .forced_connection_close
-                .store(forced_connection_close, Ordering::Release);
-            connection_diagnostics
-                .drain_join_incomplete
-                .store(drain_join_incomplete, Ordering::Release);
-        }
+        connection_diagnostics
+            .forced_stream_cancellation
+            .store(forced_stream_cancellation, Ordering::Release);
+        connection_diagnostics
+            .forced_connection_close
+            .store(forced_connection_close, Ordering::Release);
+        connection_diagnostics
+            .drain_join_incomplete
+            .store(drain_join_incomplete, Ordering::Release);
         // This is the terminal action after GOAWAY/accepted-stream draining,
         // or the explicit forced-close action at the shared deadline.
         if !connection_closed {
@@ -3570,8 +3662,7 @@ where
             "peer-streams",
         )
         .await;
-        if planned_deadline_published && let Some(connection_diagnostics) = &connection_diagnostics
-        {
+        if planned_deadline_published {
             connection_diagnostics
                 .forced_stream_cancellation
                 .store(stream_drain.forced, Ordering::Release);
@@ -3597,9 +3688,7 @@ where
         None => {
             tracing::warn!("peer pin watcher exceeded drain timeout");
             connection_error.get_or_insert(PeerTransportError::Timeout);
-            if (planned_requested || planned_deadline_published)
-                && let Some(connection_diagnostics) = &connection_diagnostics
-            {
+            if planned_requested || planned_deadline_published {
                 connection_diagnostics
                     .drain_join_incomplete
                     .store(true, Ordering::Release);
@@ -3751,6 +3840,65 @@ mod resolver_lifecycle_tests;
 mod tests {
     use super::peer_pool::acquire_dial_entry;
     use super::*;
+
+    #[tokio::test]
+    async fn server_prioritizes_shutdown_then_finished_tasks_over_ready_arrivals() {
+        use std::future::ready;
+
+        let open = CancellationToken::new();
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let mut tasks = JoinSet::new();
+        let finished = tasks.spawn(async { Ok(()) });
+        timeout(Duration::from_secs(5), async {
+            while !finished.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("task completed before selecting");
+
+        assert!(matches!(
+            next_server_event(&stopped, Some(&stopped), &mut tasks, ready(())).await,
+            ServerEvent::Cancelled
+        ));
+        assert!(matches!(
+            next_server_event(&open, Some(&stopped), &mut tasks, ready(())).await,
+            ServerEvent::Planned
+        ));
+        assert!(matches!(
+            next_server_event(&open, Some(&open), &mut tasks, ready(())).await,
+            ServerEvent::Finished(Ok(Ok(())))
+        ));
+        assert!(matches!(
+            next_server_event(&open, None, &mut tasks, ready(())).await,
+            ServerEvent::Incoming(())
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn diagnostics_slots_return_capacity_on_handshake_abort() {
+        const LIMIT: usize = 16;
+        let mut slots = PeerServerSlots::new(LIMIT).unwrap();
+        for _ in 0..8 {
+            let mut handshakes = JoinSet::new();
+            let mut held = [false; LIMIT];
+            for _ in 0..LIMIT {
+                let slot = slots.try_acquire().expect("available slot");
+                assert!(!std::mem::replace(&mut held[slot.index], true));
+                handshakes.spawn(async move {
+                    let _slot = slot;
+                    std::future::pending::<()>().await;
+                });
+            }
+            assert!(slots.try_acquire().is_none());
+            assert!(slots.diagnostics.snapshot().connections.is_empty());
+            handshakes.abort_all();
+            while let Some(result) = handshakes.join_next().await {
+                assert!(result.unwrap_err().is_cancelled());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn goaway_between_select_branches_returns_the_raced_grant() {

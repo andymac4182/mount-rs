@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mount_rs_core::path::{is_path_inside, join_path, normalize_path};
+use mount_rs_core::path::{is_path_inside, join_path, normalize_path, normalize_path_cow};
 use mount_rs_core::{ErrorCode, FileHandle, FsError, Result, Stats};
 
 use crate::constants::{P9_NOFID, P9_QTDIR, P9_QTFILE, P9_QTSYMLINK};
@@ -102,7 +102,7 @@ impl Fid {
 #[derive(Clone)]
 struct QidIdentity {
     id: u64,
-    key: Option<String>,
+    key: Option<(u64, u64)>,
     paths: Vec<String>,
 }
 
@@ -111,7 +111,7 @@ pub struct FidTable {
     fids: HashMap<u32, Fid>,
     order: Vec<u32>,
     qid_by_path: HashMap<String, QidIdentity>,
-    qid_by_key: HashMap<String, u64>,
+    qid_by_key: HashMap<(u64, u64), u64>,
     next_qid_path: u64,
 }
 
@@ -288,49 +288,47 @@ impl FidTable {
     }
 
     pub fn qid_for(&mut self, stats: &Stats, path: impl AsRef<str>) -> P9Qid {
-        let path = normalize_path(path.as_ref());
-        let key = if self.use_driver_ino && stats.ino > 0 {
-            Some(format!("{}:{}", stats.dev, stats.ino))
-        } else {
-            None
-        };
-        let previous = self.qid_by_path.get(&path).cloned();
-        let by_key = key
-            .as_ref()
-            .and_then(|key| self.qid_by_key.get(key))
-            .and_then(|id| {
-                self.qid_by_path
-                    .values()
-                    .find(|identity| identity.id == *id)
-            })
-            .cloned();
-        let same_file = previous
-            .as_ref()
-            .is_some_and(|identity| identity.key.is_none() || identity.key == key);
-        let mut identity = by_key.or_else(|| previous.clone().filter(|_| same_file));
-        if identity.is_none() {
-            identity = Some(QidIdentity {
-                id: self.next_qid_path,
-                key: key.clone(),
-                paths: Vec::new(),
-            });
-            self.next_qid_path = self.next_qid_path.saturating_add(1);
-        }
-        let mut identity = identity.expect("identity was created");
-        if let Some(previous) = previous
-            && previous.id != identity.id
-        {
-            self.detach_qid(&previous, &path);
-        }
-        if identity.key.is_none() && key.is_some() {
-            identity.key = key.clone();
-        }
-        self.attach_qid(identity.clone(), &path);
-        P9Qid {
+        let path = normalize_path_cow(path.as_ref());
+        let key = (self.use_driver_ino && stats.ino > 0).then_some((stats.dev, stats.ino));
+        let previous = self.qid_by_path.get(path.as_ref());
+        let known_id = key.and_then(|key| self.qid_by_key.get(&key).copied());
+        let qid = |id| P9Qid {
             type_: qid_type(stats.mode),
             version: qid_version(stats),
-            path: identity.id,
+            path: id,
+        };
+
+        // A fresh stat of an unchanged path needs no identity scan or alias
+        // rewrites. Still derive type and version from this stat every time.
+        if let Some(identity) = previous
+            && identity.key == key
+            && (key.is_none() || known_id == Some(identity.id))
+        {
+            return qid(identity.id);
         }
+
+        let mut identity = known_id
+            .and_then(|id| self.qid_by_path.values().find(|identity| identity.id == id))
+            .or_else(|| previous.filter(|identity| identity.key.is_none() || identity.key == key))
+            .cloned()
+            .unwrap_or_else(|| {
+                let id = self.next_qid_path;
+                self.next_qid_path = self.next_qid_path.saturating_add(1);
+                QidIdentity {
+                    id,
+                    key,
+                    paths: Vec::new(),
+                }
+            });
+        if let Some(previous) = previous.filter(|old| old.id != identity.id).cloned() {
+            self.detach_qid(&previous, &path);
+        }
+        if identity.key.is_none() {
+            identity.key = key;
+        }
+        let id = identity.id;
+        self.attach_qid(identity, &path);
+        qid(id)
     }
 
     pub fn release(&mut self, path: impl AsRef<str>) {
@@ -344,8 +342,8 @@ impl FidTable {
         if !identity.paths.iter().any(|bound| bound == path) {
             identity.paths.push(path.to_owned());
         }
-        if let Some(key) = &identity.key {
-            self.qid_by_key.insert(key.clone(), identity.id);
+        if let Some(key) = identity.key {
+            self.qid_by_key.insert(key, identity.id);
         }
         // Every path entry carries the same complete identity snapshot. If a
         // hard link is added after the first path, keeping only the new path's
@@ -451,6 +449,52 @@ mod tests {
             ctime_ms: 0,
             birthtime_ms: 0,
         }
+    }
+
+    #[test]
+    fn repeated_qid_uses_fresh_attributes_for_the_same_normalized_path() {
+        let mut table = FidTable::new(true);
+        let mut metadata = stats(42);
+        let first = table.qid_for(&metadata, "/dir/file");
+        assert_eq!(table.qid_for(&metadata, "/alias").path, first.path);
+
+        metadata.mode = 0o040755;
+        metadata.mtime_ms = 1234;
+        assert_eq!(
+            table.qid_for(&metadata, "/dir/./file"),
+            P9Qid {
+                type_: P9_QTDIR,
+                version: 1234,
+                path: first.path,
+            }
+        );
+        assert_eq!(table.qid_path_count(), 2);
+    }
+
+    #[test]
+    fn qid_tracks_new_and_replaced_inodes_without_rebinding_other_links() {
+        let mut table = FidTable::new(true);
+        let unresolved = table.qid_for(&stats(0), "/file").path;
+        assert_eq!(table.qid_for(&stats(42), "/file").path, unresolved);
+        assert_eq!(table.qid_for(&stats(42), "/alias").path, unresolved);
+
+        let mut replacement = stats(42);
+        replacement.dev += 1;
+        let replaced = table.qid_for(&replacement, "/file").path;
+        assert_ne!(replaced, unresolved);
+        assert_eq!(table.qid_for(&stats(42), "/alias").path, unresolved);
+        replacement.ino += 1;
+        assert_ne!(table.qid_for(&replacement, "/file").path, replaced);
+        assert_eq!(table.qid_for(&stats(42), "/file").path, unresolved);
+        assert_eq!(table.qid_path_count(), 2);
+    }
+
+    #[test]
+    fn qid_ignores_inode_changes_when_driver_identity_is_disabled() {
+        let mut table = FidTable::new(false);
+        let first = table.qid_for(&stats(42), "/file").path;
+        assert_eq!(table.qid_for(&stats(43), "/file").path, first);
+        assert_ne!(table.qid_for(&stats(43), "/alias").path, first);
     }
 
     #[test]
