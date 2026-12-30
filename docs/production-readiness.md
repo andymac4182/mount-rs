@@ -385,10 +385,10 @@ nothing a cheaper primitive could not guard was removed.
 | SQLite VFS: name registry, WAL region map | An atomic pointer to a map replaced whole, with retired entries kept on a push-only list |
 | NFS: client table, mount table, exclusive-create table, provisional handles | Atomic maps replaced whole (changed per connection or mount, not per call) and per-entry compare-and-swap |
 | NFS handle verifier and stable-inode flag | A plain field and an atomic |
-| 9P: in-flight request table, taken twice per request | A two-level table of atomic slots indexed by tag |
+| 9P: in-flight request table, taken twice per request | A sparse three-level table of atomic slots indexed by tag |
 | 9P: negotiated message size, generation and destroyed flag | Atomics, so a request no longer takes the session cell to read them |
 | 9P: byte-range lock table | An atomic client counter and an atomic persistent map of per-path lock lists; a lock or unlock rewrites one path, not the map |
-| 9P: server connection registry | An atomic map; an empty slot means closed, so an insert cannot land after close |
+| 9P: server connection registry | An atomic persistent map. An empty slot means closed, so an insert cannot land after close |
 | 9P: unmount lock | Merged into the release lock that was always taken with it |
 | WebDAV: method counters | 64 write-once slots with atomic counts; counting no longer allocates |
 | WebDAV: connection task registry | A watched generation: each connection subscribes before it is spawned, and abort-all bumps it |

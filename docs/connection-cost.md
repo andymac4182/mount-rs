@@ -201,3 +201,83 @@ Median paired throughput changed by −1.41% and CPU per operation by −0.23%.
 Throughput changes ranged from −57% to +70% on the shared Mac. These trials
 support a memory saving. They cannot establish throughput parity or a
 speedup. They do not measure sustained bulk writes.
+
+## Sustained 9P TCP capacity
+
+The manual capacity test holds 20,000 independent TCP sessions on one
+listener. It requires at least 10,000 verified root GETATTR replies in
+**each of 60 consecutive one-second windows**. The client and the server
+share one process, one Tokio runtime and a loopback interface. Set
+`TOKIO_WORKER_THREADS` to control the runtime size. The setup line records
+the number of workers.
+The server uses the regular 9P2000.L protocol path and an empty MemoryFs.
+This measures metadata traffic. Results for a kernel mount, a remote
+backend or real network links will depend on those systems.
+
+Run on an otherwise quiet host. The test needs two sockets per session
+plus the listener and runtime descriptors. Check that both the process
+and the host have room for more than 40,000 open files. The load generator
+binds available IPv4 loopback source ports starting at 16,384, skipping
+ports already in use. This lets it exceed macOS's default automatic port
+range without changing system settings.
+
+```sh
+ulimit -n
+TOKIO_WORKER_THREADS=2 ./scripts/cargo-shared test --release --locked -p mount-rs-9p \
+  --test protocol_integration -- --ignored --exact capacity::tcp_capacity --nocapture
+```
+
+For a smaller rehearsal set `P9_CAPACITY_LINKS=512 P9_CAPACITY_SECONDS=5`.
+For the same gate on Linux, run the **Native 9P** workflow with the
+`capacity` input selected. The Ubuntu job runs the release test with
+four Tokio workers and raises only its own descriptor limit. The log
+includes the counts for all 60 seconds and the measured worker count.
+
+The test accepts 64 to 20,000 clients, 2 to 300 measured seconds and
+`P9_CAPACITY_IDLE_SECONDS` from 1 to 300. The throughput threshold stays
+the same. Only the default scale and duration qualify for the full gate.
+
+1. Each client negotiates the protocol, attaches its own root fid and
+   completes a GETATTR. The test reports setup time, settles for 500 ms
+   and prints `cost idle`. The default idle period is five seconds.
+2. At `cost warmup`, 64 groups begin rotating through their clients at
+   200 requests per second each. The first two seconds are excluded.
+   The offered rate is 12,800 requests per second, with at most one
+   outstanding request per group.
+3. At `cost active`, the test counts replies by completion time. It
+   checks the response type, request tag, basic attribute mask, root
+   identity and directory bit. Every client must complete a measured
+   request. No client reconnects. The server's live count is checked
+   every second. Latency includes delay from the scheduled send time.
+4. At `cost done`, all sockets are still open. The server closes and
+   drains them, then the test reports p50 and p99 latency, per-second
+   counts, mean and minimum rates, and drain time. Replies outside the
+   measurement window receive no credit.
+
+For cost measurements, sample the release test executable directly.
+Use `cost idle` to `cost warmup` for idle samples and `cost active` to
+`cost done` for active samples. The physical footprint includes both
+ends of each link and the load generator's timing samples. Kernel
+socket buffers are outside the process.
+
+### What changed for large client counts
+
+The live registry uses a persistent map. A connection or disconnect
+copies the affected path and shares other client records. Closing still
+takes the entire registry in one atomic operation. The connection loop
+counts running requests and unsent replies together against the
+in-flight limit. It keeps the write offset across partial writes, so
+a slow reader can still send a version reset or close. The connection
+needs no second writer task, reply channel or per-reply acknowledgement
+channel. A version reset can run while one partial response finishes.
+Only a flush that overlaps its target needs a completion signal to keep
+the two replies in order.
+
+The server allocates groups of tag slots and message counters on first
+use. With 64-bit pointers and 16-byte `OnceLock<Box<_>>` entries, the tag
+table for `NOTAG` and tags 0 through 63 takes 2,560 bytes including its
+allocated groups and pages. The previous layout used 8,192 bytes. The
+message counter table for VERSION, ATTACH and GETATTR takes 512 bytes
+instead of 2,048. These are data structure sizes before allocator
+overhead. Sessions using additional tag ranges or message types allocate
+more pages, which stay live until teardown.

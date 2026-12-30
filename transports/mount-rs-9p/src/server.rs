@@ -20,12 +20,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{Notify, oneshot};
+use tokio::task::{Id, JoinHandle, JoinSet};
 
-use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_HDRSZ, P9_TVERSION};
+use crate::constants::{P9_DEFAULT_MAX_FRAME, P9_HDRSZ, P9_TFLUSH, P9_TVERSION};
 use crate::locks::P9LockTable;
-use crate::protocol::{P9FrameAssembler, P9VersionScan, decode_message_as, read_tversion};
+use crate::protocol::{
+    P9FrameAssembler, P9VersionScan, decode_message_as, read_tflush, read_tversion,
+};
 use crate::session::{P9Session, P9SessionHooks, P9SessionOptions};
 use crate::wire::P9Error;
 
@@ -249,13 +251,17 @@ impl P9Connection {
     }
 }
 
-/// The live connections of one server, replaced whole on each change.
+// Updating a persistent map copies just the affected path. Share the entries
+// too, so connecting one client need not clone other clients' peer strings.
+type LiveConnections = im::HashMap<u64, Arc<P9Connection>>;
+
+/// The live connections of one server, published as atomic snapshots.
 ///
 /// `None` means the server closed: `close` takes the map and leaves `None`
 /// in one swap, so there is no moment at which a connection can be added
 /// that close will not see.
 struct ConnectionRegistry {
-    live: ArcSwapOption<HashMap<u64, P9Connection>>,
+    live: ArcSwapOption<LiveConnections>,
     // Only failed tasks reach this map. They are no longer live clients,
     // but a server close still owns their unfinished provider cleanup.
     interrupted: ParkCell<HashMap<u64, P9Connection>>,
@@ -264,20 +270,19 @@ struct ConnectionRegistry {
 impl ConnectionRegistry {
     fn new() -> Self {
         Self {
-            live: ArcSwapOption::from_pointee(HashMap::new()),
+            live: ArcSwapOption::from_pointee(LiveConnections::new()),
             interrupted: ParkCell::new(HashMap::new()),
         }
     }
 
     /// Add a connection. `false` once the server has closed.
     fn insert(&self, connection: &P9Connection) -> bool {
+        let connection = Arc::new(connection.clone());
         self.live
             .rcu(|current| {
-                current.as_ref().map(|current| {
-                    let mut next = HashMap::clone(current);
-                    next.insert(connection.id, connection.clone());
-                    Arc::new(next)
-                })
+                current
+                    .as_ref()
+                    .map(|map| Arc::new(map.update(connection.id, Arc::clone(&connection))))
             })
             .is_some()
     }
@@ -286,9 +291,7 @@ impl ConnectionRegistry {
         self.live
             .rcu(|current| match current {
                 Some(connections) if connections.contains_key(&id) => {
-                    let mut next = HashMap::clone(connections);
-                    next.remove(&id);
-                    Some(Arc::new(next))
+                    Some(Arc::new(connections.without(&id)))
                 }
                 unchanged => unchanged.clone(),
             })
@@ -310,7 +313,7 @@ impl ConnectionRegistry {
         let mut clients: Vec<_> = self
             .live
             .swap(None)
-            .map(|connections| connections.values().cloned().collect())
+            .map(|connections| connections.values().map(Arc::as_ref).cloned().collect())
             .unwrap_or_default();
         let interrupted = std::mem::take(&mut *self.interrupted.lock_recovered());
         clients.extend(interrupted.into_values());
@@ -321,7 +324,7 @@ impl ConnectionRegistry {
         self.live
             .load()
             .as_ref()
-            .map(|connections| connections.values().cloned().collect())
+            .map(|connections| connections.values().map(Arc::as_ref).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -1004,17 +1007,75 @@ enum PendingFrame {
     Version(Vec<u8>),
 }
 
-enum FrameTaskOutcome {
-    Request,
-    Version,
-    WriteFailed,
+struct Reply {
+    bytes: Option<Vec<u8>>,
+    version: bool,
 }
 
-struct ReplyWrite {
-    bytes: Vec<u8>,
-    epoch: u64,
-    version: bool,
-    done: oneshot::Sender<bool>,
+/// The connection owns the only writer. Completed replies still consume an
+/// in-flight slot until flushed. A blocked write must not prevent reading
+/// EOF or a Tversion, so keep the progress outside the select future.
+#[derive(Default)]
+struct Replies {
+    queue: VecDeque<Reply>,
+    offset: usize,
+    running: Vec<(Id, u16)>,
+    flush_waiters: Vec<(Id, oneshot::Sender<()>)>,
+}
+
+impl Replies {
+    fn discard_unsent(&mut self) {
+        // Preserve only a reply whose prefix is already on the wire.
+        self.queue.truncate(usize::from(self.offset != 0));
+        self.running.clear();
+        self.flush_waiters.clear();
+    }
+
+    // Tflush may run before the request task registers its tag, or wake
+    // before we join that task. In both cases the original reply must
+    // enter the FIFO first. Only a flush that overlaps an earlier task
+    // needs a channel. Use the task identity so later tag reuse is safe.
+    fn flush_fence(&mut self, frame: &[u8]) -> Option<oneshot::Receiver<()>> {
+        if frame[4] != P9_TFLUSH {
+            return None;
+        }
+        let (_, flush) = decode_message_as(frame, read_tflush).ok()?;
+        let &(id, _) = self.running.iter().find(|(_, tag)| *tag == flush.oldtag)?;
+        let (ordered, wait) = oneshot::channel();
+        self.flush_waiters.push((id, ordered));
+        Some(wait)
+    }
+
+    fn publish(&mut self, id: Id, reply: Reply) {
+        self.queue.push_back(reply);
+        let index = self
+            .running
+            .iter()
+            .position(|(task, _)| *task == id)
+            .expect("completed an admitted request");
+        self.running.swap_remove(index);
+        for (_, signal) in self.flush_waiters.extract_if(.., |(task, _)| *task == id) {
+            let _ = signal.send(());
+        }
+    }
+
+    async fn write_next(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> io::Result<bool> {
+        let reply = self.queue.front().expect("write requires a queued reply");
+        if let Some(bytes) = &reply.bytes {
+            while self.offset < bytes.len() {
+                let n = writer.write(&bytes[self.offset..]).await?;
+                if n == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                self.offset += n;
+            }
+            writer.flush().await?;
+        }
+        let version = reply.version;
+        self.queue.pop_front();
+        self.offset = 0;
+        Ok(version)
+    }
 }
 
 const MAX_FRAMES_PER_PARSE: usize = 4_096;
@@ -1083,8 +1144,8 @@ fn enqueue_frames(
 fn discard_prior_calls_for_version(
     pending_frames: &mut VecDeque<PendingFrame>,
     pending_bytes: &mut usize,
-    tasks: &mut JoinSet<FrameTaskOutcome>,
-    reply_epoch: &AtomicU64,
+    tasks: &mut JoinSet<Reply>,
+    replies: &mut Replies,
 ) {
     // Tversion aborts outstanding I/O and releases fids. Earlier requests
     // still in the queue must not start in the new session generation.
@@ -1093,8 +1154,8 @@ fn discard_prior_calls_for_version(
             *pending_bytes = pending_bytes.saturating_sub(frame.len());
         }
     }
-    reply_epoch.fetch_add(1, Ordering::AcqRel);
     tasks.abort_all();
+    replies.discard_unsent();
 }
 
 async fn read_chunk(
@@ -1131,7 +1192,6 @@ async fn run_connection(runtime: ConnectionRuntime) {
     let control = &connection.control;
     let session = connection.session.clone();
     let (mut reader, mut writer) = tokio::io::split(stream);
-    let permits = Arc::new(Semaphore::new(max_in_flight));
     let mut assembler = match P9FrameAssembler::new(max_frame.max(P9_HDRSZ)) {
         Ok(assembler) => assembler,
         Err(error) => {
@@ -1148,63 +1208,8 @@ async fn run_connection(runtime: ConnectionRuntime) {
             return;
         }
     };
-    let mut tasks = JoinSet::<FrameTaskOutcome>::new();
-    let reply_epoch = Arc::new(AtomicU64::new(0));
-    let (reply_sender, mut reply_receiver) = mpsc::channel::<ReplyWrite>(max_in_flight.max(1));
-    let write_control = Arc::clone(control);
-    let write_hooks = hooks.clone();
-    let write_reported = Arc::clone(&reported);
-    let write_peer = connection.peer.clone();
-    let write_epoch = Arc::clone(&reply_epoch);
-    // The writer task owns the write half and is its only user. It hands the
-    // half back when told to stop, so the connection can shut it down.
-    let (stop_writer, writer_stopped) = oneshot::channel::<()>();
-    let writer_task = tokio::spawn(async move {
-        let replies_writer = &mut writer;
-        let write_replies = async move {
-            let writer = replies_writer;
-            while let Some(reply) = reply_receiver.recv().await {
-                // Requests completed before renegotiation may be queued here.
-                // A write already in progress finishes before the new Rversion.
-                if !reply.version && reply.epoch != write_epoch.load(Ordering::Acquire) {
-                    let _ = reply.done.send(true);
-                    continue;
-                }
-                let result = match writer.write_all(&reply.bytes).await {
-                    Ok(()) => writer.flush().await,
-                    Err(error) => Err(error),
-                };
-                let failed = if let Err(error) = result {
-                    if !is_expected_disconnect(&error) {
-                        report_once(
-                            &write_hooks,
-                            &write_reported,
-                            P9TransportError::from_io(
-                                P9TransportErrorKind::Write,
-                                write_peer.clone(),
-                                &error,
-                            ),
-                        );
-                    }
-                    write_control.stop();
-                    true
-                } else {
-                    false
-                };
-                let _ = reply.done.send(!failed);
-                if failed {
-                    break;
-                }
-            }
-        };
-        // Stopping abandons a write in progress, as a blocked peer would
-        // otherwise hold the connection open.
-        tokio::select! {
-            () = write_replies => {}
-            _ = writer_stopped => {}
-        }
-        writer
-    });
+    let mut tasks = JoinSet::<Reply>::new();
+    let mut replies = Replies::default();
     // Keep metadata-only connections small. Queue bounds still allow a
     // full bulk read, independent of when the first large request arrives.
     let mut buffer = vec![0_u8; INITIAL_READ];
@@ -1251,7 +1256,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                             &mut pending_frames,
                             &mut pending_bytes,
                             &mut tasks,
-                            &reply_epoch,
+                            &mut replies,
                         );
                         version_aborting = true;
                     }
@@ -1282,7 +1287,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                         &mut pending_frames,
                         &mut pending_bytes,
                         &mut tasks,
-                        &reply_epoch,
+                        &mut replies,
                     );
                     version_aborting = true;
                     match enqueue_frames(
@@ -1346,9 +1351,10 @@ async fn run_connection(runtime: ConnectionRuntime) {
             _ = control.shutdown.notified() => break,
             _ = server_shutdown_notified => break,
             _ = tokio::task::yield_now(), if scan_again => {},
-            completed = tasks.join_next(), if !tasks.is_empty() => {
-                match completed {
-                    Some(Ok(FrameTaskOutcome::Version)) => {
+            written = replies.write_next(&mut writer), if !replies.queue.is_empty() => {
+                match written {
+                    Ok(false) => {}
+                    Ok(true) => {
                         version_running = false;
                         version_fenced = false;
                         version_aborting = false;
@@ -1367,8 +1373,30 @@ async fn run_connection(runtime: ConnectionRuntime) {
                         }
                         resume_frames = true;
                     }
-                    Some(Ok(FrameTaskOutcome::Request)) | None => {}
-                    Some(Ok(FrameTaskOutcome::WriteFailed)) => break,
+                    Err(error) => {
+                        if !is_expected_disconnect(&error) {
+                            report_once(
+                                &hooks,
+                                &reported,
+                                P9TransportError::from_io(
+                                    P9TransportErrorKind::Write,
+                                    connection.peer.clone(),
+                                    &error,
+                                ),
+                            );
+                        }
+                        control.stop();
+                        break;
+                    }
+                }
+            }
+            completed = tasks.join_next_with_id(), if !tasks.is_empty() => {
+                match completed {
+                    // An old task may already have completed when abort_all
+                    // ran. Join every old task before starting Tversion.
+                    Some(Ok(_)) if version_aborting && !version_running => {}
+                    Some(Ok((id, reply))) => replies.publish(id, reply),
+                    None => {}
                     Some(Err(error)) if error.is_cancelled() && version_aborting && !version_running => {}
                     Some(Err(error)) => {
                         report_once(
@@ -1384,15 +1412,16 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     }
                 }
             }
-            permit = permits.clone().acquire_owned(), if !scan_again && !pending_frames.is_empty()
-                && !version_running
-                && (!matches!(pending_frames.front(), Some(PendingFrame::Version(_))) || tasks.is_empty()) => {
-                let permit = match permit {
-                    Ok(permit) => permit,
-                    Err(_) => break,
-                };
+            // A valid Tversion can reset fids while one old reply is
+            // finishing. Its own response queues behind that write.
+            () = std::future::ready(()), if !scan_again && !version_running
+                && match pending_frames.front() {
+                    Some(PendingFrame::Version(_)) => tasks.is_empty()
+                        && (version_aborting || replies.queue.is_empty()),
+                    Some(PendingFrame::Request(_)) => tasks.len() + replies.queue.len() < max_in_flight,
+                    None => false,
+                } => {
                 let Some(frame) = pending_frames.pop_front() else {
-                    drop(permit);
                     continue;
                 };
                 pending_bytes = pending_bytes.saturating_sub(frame.len());
@@ -1401,36 +1430,17 @@ async fn run_connection(runtime: ConnectionRuntime) {
                     version_running = true;
                 }
                 let session = session.clone();
-                let reply_sender = reply_sender.clone();
-                let request_epoch = reply_epoch.load(Ordering::Acquire);
-                let control = Arc::clone(control);
-                tasks.spawn(async move {
-                    let frame = match frame {
-                        PendingFrame::Request(frame) | PendingFrame::Version(frame) => frame,
-                    };
-                    let reply = session.handle_call(&frame).await;
-                    if let Some(reply) = reply {
-                        let (done, written) = oneshot::channel();
-                        let queued = reply_sender
-                            .send(ReplyWrite {
-                                bytes: reply,
-                                epoch: request_epoch,
-                                version: is_version,
-                                done,
-                            })
-                            .await;
-                        if queued.is_err() || !written.await.unwrap_or(false) {
-                            control.stop();
-                            return FrameTaskOutcome::WriteFailed;
-                        }
+                let (PendingFrame::Request(frame) | PendingFrame::Version(frame)) = frame;
+                let tag = u16::from_le_bytes([frame[5], frame[6]]);
+                let fence = replies.flush_fence(&frame);
+                let task = tasks.spawn(async move {
+                    let bytes = session.handle_call(&frame).await;
+                    if let Some(ordered) = fence {
+                        let _ = ordered.await;
                     }
-                    drop(permit);
-                    if is_version {
-                        FrameTaskOutcome::Version
-                    } else {
-                        FrameTaskOutcome::Request
-                    }
+                    Reply { bytes, version: is_version }
                 });
+                replies.running.push((task.id(), tag));
             }
             read = read_chunk(&mut reader, &mut buffer) => {
                 let count = match read {
@@ -1513,7 +1523,7 @@ async fn run_connection(runtime: ConnectionRuntime) {
                                 &mut pending_frames,
                                 &mut pending_bytes,
                                 &mut tasks,
-                                &reply_epoch,
+                                &mut replies,
                             );
                             version_aborting = true;
                         }
@@ -1550,10 +1560,8 @@ async fn run_connection(runtime: ConnectionRuntime) {
             );
         }
     }
-    drop(stop_writer);
-    if let Ok(mut writer) = writer_task.await
-        && own
-    {
+    drop(replies);
+    if own {
         let _ = writer.shutdown().await;
     }
     session.finish_destroy().await;
@@ -1630,6 +1638,92 @@ fn bind_address(host: &str, port: u16) -> String {
 mod tests {
     use super::*;
     use crate::constants::P9_TCLUNK;
+
+    #[tokio::test]
+    async fn version_can_discard_a_write_that_accepted_no_bytes() {
+        let (mut tx, mut rx) = tokio::io::duplex(1);
+        tx.write_all(b"a").await.unwrap();
+        let mut replies = Replies::default();
+        replies.queue.push_back(Reply {
+            bytes: Some(b"b".to_vec()),
+            version: false,
+        });
+        tokio::select! {
+            biased;
+            written = replies.write_next(&mut tx) => panic!("unexpected completion: {written:?}"),
+            () = std::future::ready(()) => {}
+        }
+        replies.discard_unsent();
+        assert!(replies.queue.is_empty());
+        assert_eq!(rx.read_u8().await.unwrap(), b'a');
+    }
+
+    #[tokio::test]
+    async fn flush_waits_only_for_the_target_to_enter_the_fifo() {
+        use crate::protocol::{Tflush, encode_message, write_tflush};
+        let mut replies = Replies::default();
+        let old = tokio::spawn(async {});
+        let other = tokio::spawn(async {});
+        replies.running.extend([(old.id(), 7), (other.id(), 8)]);
+        let flush = encode_message(P9_TFLUSH, 9, 32, |w| {
+            write_tflush(w, Tflush { oldtag: 7 });
+            Ok(())
+        })
+        .unwrap();
+        let mut wait = replies.flush_fence(&flush).unwrap();
+        assert_eq!(wait.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        replies.publish(
+            old.id(),
+            Reply {
+                bytes: Some(vec![7]),
+                version: false,
+            },
+        );
+        assert_eq!(wait.try_recv(), Ok(()));
+        assert_eq!(
+            replies.queue.front().unwrap().bytes.as_deref(),
+            Some(&[7][..])
+        );
+        assert_eq!(replies.running, [(other.id(), 8)]);
+        assert!(replies.flush_fence(&flush).is_none());
+        old.await.unwrap();
+        other.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_resumes_at_prefix_and_version_discards_only_unsent_replies() {
+        let (mut tx, mut rx) = tokio::io::duplex(2);
+        let mut replies = Replies::default();
+        for bytes in [b"abcd", b"skip"] {
+            replies.queue.push_back(Reply {
+                bytes: Some(bytes.to_vec()),
+                version: false,
+            });
+        }
+        // The read arm of the connection loop can win after a short write.
+        tokio::select! {
+            biased;
+            written = replies.write_next(&mut tx) => panic!("unexpected completion: {written:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(replies.offset, 2);
+        replies.discard_unsent();
+        assert_eq!(replies.queue.len(), 1);
+        replies.queue.push_back(Reply {
+            bytes: Some(b"ok".to_vec()),
+            version: true,
+        });
+        let mut pair = [0; 2];
+        rx.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"ab");
+        assert!(!replies.write_next(&mut tx).await.unwrap());
+        rx.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"cd");
+        assert!(replies.write_next(&mut tx).await.unwrap());
+        rx.read_exact(&mut pair).await.unwrap();
+        assert_eq!(&pair, b"ok");
+        assert!(replies.queue.is_empty());
+    }
 
     #[tokio::test]
     async fn read_buffer_grows_in_stages_and_preserves_each_chunk() {
