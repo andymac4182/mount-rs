@@ -515,6 +515,12 @@ jq -c '.paired[]' docs/benchmarks/host-capacity-20261230-streams.json \
 
 ### Compare peer certificates and shared crates
 
+The [six-order Linux comparison](benchmarks/peer-20261230/README.md)
+kept 20,000 HTTP/3 links open at 12,000 scheduled echoes/s. Even the
+slowest second of the updated build completed 11,980. The shorter chain
+accounted for almost all of the 1.23% idle and 1.25% active RSS saving.
+Uncapped throughput held steady, though p99 rose in five of six orders.
+
 Dispatch [Native 9P](../.github/workflows/native-9p.yml) with
 `peer_cost=true` and `peer_baseline=certificates` to compare
 `0d1d91ca` (original peer chain), `cc13cf98` (omit self-signed issuers)
