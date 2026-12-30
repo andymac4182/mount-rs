@@ -512,3 +512,30 @@ To reproduce the Linux workload, run
 jq -c '.paired[]' docs/benchmarks/host-capacity-20261230-streams.json \
   | python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py"
 ```
+
+### Compare peer certificates and shared crates
+
+Dispatch [Native 9P](../.github/workflows/native-9p.yml) with
+`peer_cost=true` and `peer_baseline=certificates` to compare
+`0d1d91ca` (original peer chain), `cc13cf98` (omit self-signed issuers)
+and the selected revision (including the shared crate update).
+The default comparison still measures stream permits. Enable `capacity`
+to run the separate 9P and HTTP/3 capacity checks as well.
+
+The workflow builds three release binaries with isolated targets. It
+checks that the peer workload and the shared capacity scheduler are
+byte-identical and that all three Git revisions and binary digests differ.
+Each binary runs in all six orderings. Each 60-second HTTP/3 window uses
+20,000 live links, 256 slots, four Tokio workers and an offered
+12,000 1 KiB echoes/s. Every second must have at least 10,000 verified
+replies. Uncapped throughput uses those same binaries, two pinned CPUs
+and 500 echoes on each of 256 links. Both endpoints share the process.
+
+The connection-cost artifact includes the per-second counts, resource
+samples and build identities. Recompute the two summaries with Agent
+Uplink at `adc644b67` from the extracted artifact directory.
+
+```sh
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --revisions < cost-revisions.jsonl
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --saturation < cost-saturation.jsonl
+```
