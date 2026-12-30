@@ -1,0 +1,150 @@
+//! Repository-only bulk paths. Keep the ordinary drive's admission and
+//! publication rules, including the same in-flight counters for every put.
+use super::*;
+use mount_rs_core::storage::{BlockInput, BlockRead, SharedBlockWriter};
+
+impl CachedBlockStore {
+    pub(crate) async fn bind_repository(&self, expected: ConcurrentBackingId) -> Result<()> {
+        if !self.identity.drive.starts_with(repository::TAG) {
+            return Err(error());
+        }
+        self.backing.verify_concurrent_backing(expected).await?;
+        self.activate_verified(expected)
+    }
+    pub(crate) async fn recheck_repository(&self, expected: ConcurrentBackingId) -> Result<()> {
+        if let Err(e) = self.backing.verify_concurrent_backing(expected).await {
+            self.deactivate();
+            return Err(e);
+        }
+        self.check_repository(expected)
+    }
+    pub(crate) fn check_repository(&self, expected: ConcurrentBackingId) -> Result<()> {
+        if self
+            .scope
+            .load()
+            .as_ref()
+            .is_some_and(|s| s.0.backing == expected)
+        {
+            Ok(())
+        } else {
+            Err(FsError::new(ErrorCode::Estale).with_syscall("repository cache"))
+        }
+    }
+    /// Reuse the demand fill path (including peer checks, flights and the
+    /// dirty-write barrier) without allocating a disposable output buffer.
+    pub(crate) async fn warm(&self, id: &BlockId) -> Result<Option<usize>> {
+        let (scope, fingerprint) = self.current_hashed().ok_or_else(error)?;
+        let key = LocalCache::key_hashed(&fingerprint, id);
+        if let Some(bytes) = self.cache.get_memory_shared_hashed(&key) {
+            return Ok(Some(bytes.len()));
+        }
+        if self.dirty() {
+            return Ok(None);
+        }
+        self.read_miss(scope, key, id, |bytes| Ok(Some(bytes.len())))
+            .await
+    }
+    pub(crate) fn repository_writer(&self) -> Option<&dyn SharedBlockWriter> {
+        self.backing.shared_writer()
+    }
+
+    pub(crate) async fn repository_put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+        let Some(writer) = self.repository_writer() else {
+            return self.put(bytes).await;
+        };
+        let _inflight = self.begin_put();
+        let id = writer.put_shared(bytes).await?;
+        self.stage_pending(&id, bytes);
+        Ok(id)
+    }
+
+    pub(crate) async fn repository_put_batch(
+        &self,
+        parts: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        let Some(writer) = self.repository_writer() else {
+            return Ok(None);
+        };
+        if !writer.accepts_batches() {
+            return Ok(None);
+        }
+        let _inflight = self.begin_put();
+        let Some(ids) = writer.try_put_batch(parts).await? else {
+            return Ok(None);
+        };
+        if ids.len() != parts.len() {
+            return Err(error());
+        }
+        for (id, part) in ids.iter().zip(parts) {
+            self.stage_pending(id, part.as_ref());
+        }
+        Ok(Some(ids))
+    }
+
+    pub(crate) fn repository_batch_size(&self) -> usize {
+        // Preserve distributed request budgets and peer discovery. Only a
+        // content digest lets us prove that a range spans the full block.
+        if self.distributed.is_none()
+            && self.backing.uses_sha256_block_ids()
+            && matches!(
+                self.policy,
+                IntegrityPolicy::Sha256Prefixed | IntegrityPolicy::ObjectStoreSha256OrOpaque
+            )
+        {
+            self.backing.read_batch_size().clamp(1, 128)
+        } else {
+            1
+        }
+    }
+
+    pub(crate) async fn repository_read_batch(&self, reads: &mut [BlockRead<'_>]) -> Result<()> {
+        let size = self.repository_batch_size();
+        for group in reads.chunks_mut(size) {
+            if group.len() == 1 || self.dirty() {
+                for read in group {
+                    self.read_into(read.id, read.offset, read.buffer).await?;
+                }
+                continue;
+            }
+            let (scope, fingerprint) = self.current_hashed().ok_or_else(error)?;
+            let mut misses = Vec::with_capacity(group.len());
+            for read in group {
+                let key = LocalCache::key_hashed(&fingerprint, read.id);
+                if let Some(bytes) = self.memory_hit(&scope, read.id, &key) {
+                    copy_block_range(&bytes, read.offset, read.buffer)?;
+                } else if read.offset != 0
+                    || read.id.0.len() != 65
+                    || self.cache.disk_read(key).is_some()
+                {
+                    self.read_into(read.id, read.offset, read.buffer).await?;
+                } else {
+                    misses.push(BlockRead {
+                        id: read.id,
+                        offset: 0,
+                        buffer: read.buffer,
+                    });
+                }
+            }
+            if misses.is_empty() {
+                continue;
+            }
+            self.metrics
+                .backing_fetches
+                .fetch_add(misses.len() as u64, Ordering::Relaxed);
+            self.backing.read_batch(&mut misses).await?;
+            for read in misses {
+                // A read at zero may be just a prefix. In that case use the
+                // ordinary full-block path, which also catches corrupt data.
+                if IntegrityPolicy::Sha256Prefixed
+                    .verify(read.id, read.buffer)
+                    .is_err()
+                {
+                    self.read_into(read.id, 0, read.buffer).await?;
+                } else if !self.dirty() && self.current().is_some() {
+                    self.fill(&scope, read.id, &mut FillBytes::Borrowed(read.buffer), None);
+                }
+            }
+        }
+        Ok(())
+    }
+}

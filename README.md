@@ -20,10 +20,18 @@ acceptance and operations records.
 For a native NFS mount and its exact Finder path on macOS, see the
 [macOS usage guide](docs/macos-usage.md).
 
+## Writable branches and snapshots
+
+Use [branch repositories](docs/branches.md) for a shared base with a separate
+writable filesystem per worker. A fork retains an immutable revision without
+reading or uploading file data. Inspect changes, resolve conflicts and land
+work on a target branch with the [CLI](apps/mount-rs-cli/README.md#local-branch-repositories).
+The revision catalog lives on one host, even when the payload is stored in S3.
+
 ## Backends
 
 - `ChunkedFs` — composes independently selected metadata and immutable block
-  providers with persisted fixed-size chunking, coordinated writers and ordered
+  providers with persisted [fixed or content-defined chunking](docs/content-chunking.md), coordinated writers and ordered
   durability barriers. Memory, SQLite and PGlite implement both provider roles;
   SlateDB provides single-writer metadata, while R2, RustFS and AWS S3 provide
   block storage. Each provider and filesystem has its own

@@ -36,22 +36,27 @@ http = "1"
 mount-rs-cluster = { path = "../../crates/mount-rs-cluster", features = ["http3"] }
 async-trait = "0.1"
 mount-rs-auto = { path = "../../transports/mount-rs-auto" }
+mount-rs-aws-s3 = { path = "../../providers/mount-rs-aws-s3" }
 mount-rs-core = { path = "../..", features = ["aws-lc-provider"] }
 mount-rs-blob-cache = { path = "../../crates/mount-rs-blob-cache" }
+mount-rs-branches = { path = "../../filesystems/mount-rs-branches" }
+mount-rs-chunked = { path = "../../filesystems/mount-rs-chunked" }
 mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", optional = true }
 mount-rs-http = { path = "../../transports/mount-rs-http" }
 mount-rs-observability = { path = "../../crates/mount-rs-observability", optional = true }
 mount-rs-nfs = { path = "../../transports/mount-rs-nfs" }
+mount-rs-packed-blocks = { path = "../../providers/mount-rs-packed-blocks" }
 mount-rs-sdk = { path = "../../crates/mount-rs-sdk" }
 mount-rs-service = { path = "../../crates/mount-rs-service" }
 mount-rs-remote-client = { path = "../../crates/mount-rs-remote-client" }
 mount-rs-remote = { path = "../../crates/mount-rs-remote" }
+mount-rs-writeback = { path = "../../providers/mount-rs-writeback" }
 serde = { version = "1", features = ["derive"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rustls-pemfile = "2"
 webpki-roots = "1"
 serde_json = "1"
-tokio = { version = "1", default-features = false, features = ["macros", "process", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", default-features = false, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

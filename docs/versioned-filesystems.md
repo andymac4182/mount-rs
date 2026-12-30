@@ -1,6 +1,8 @@
 # Versioned filesystems design checkpoint
 
-Status: proposal for review. This document does not change the core, provider, N-API, SQLite-VFS, just-bash, or Mastra implementations. It defines the smallest correctness boundary those implementations should target.
+Historical design proposal. See [branch repositories](branches.md) for the implemented shared-storage path, including the distinction between standalone copying forks and shared repository forks.
+
+This document does not change the core, provider, N-API, SQLite-VFS, just-bash, or Mastra implementations. It defines the smallest correctness boundary those implementations should target.
 
 ## Decision summary
 

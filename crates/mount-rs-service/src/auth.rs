@@ -511,7 +511,12 @@ impl MatchingGrants<'_> {
     }
 }
 
-fn applies(grant: &GrantDefinition, partition_id: &str, policy_id: &str, claims: &Value) -> bool {
+pub(crate) fn applies(
+    grant: &GrantDefinition,
+    partition_id: &str,
+    policy_id: &str,
+    claims: &Value,
+) -> bool {
     grant_matches(
         &grant.partition_id,
         partition_id,

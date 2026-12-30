@@ -59,7 +59,7 @@ enum FilesystemInner {
     Sqlite(Arc<SqliteFs>),
     Split(
         Arc<ChunkedFs<ErasedMetadataStore, ErasedBlockStore>>,
-        StorageResources,
+        Arc<StorageResources>,
     ),
 }
 
@@ -284,7 +284,7 @@ impl Filesystem {
                     return Err(error);
                 }
                 Ok(Self {
-                    inner: FilesystemInner::Split(Arc::new(driver), resources),
+                    inner: FilesystemInner::Split(Arc::new(driver), Arc::new(resources)),
                 })
             }
             Err(error) => {

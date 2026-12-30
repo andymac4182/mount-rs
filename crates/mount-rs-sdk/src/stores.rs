@@ -585,6 +585,18 @@ impl ErasedBlockStore {
 
 #[async_trait]
 impl BlockStore for ErasedBlockStore {
+    fn repository_id(&self) -> Option<&str> {
+        self.inner.repository_id()
+    }
+
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.inner.uses_sha256_block_ids()
+    }
+
+    fn namespace_writeback(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+        self.inner.namespace_writeback()
+    }
+
     fn flush_target(&self) -> Option<BlockFlushTarget> {
         #[cfg(feature = "observability")]
         if self.telemetry.is_enabled() {
@@ -824,7 +836,43 @@ mod tests {
     struct IdentityProbeBlockStore(ConcurrentBackingId);
 
     #[async_trait]
+    impl mount_rs_core::storage::NamespaceWriteback for IdentityProbeBlockStore {
+        fn publication_interval(&self) -> Option<Duration> {
+            Some(Duration::from_secs(7))
+        }
+
+        async fn recover(
+            &self,
+            _: &dyn MetadataStore,
+            _: &mut WriterLease,
+            _: Duration,
+        ) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn stage(&self, _: u64, _: &Namespace) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn retire(&self, _: u64, _: &Namespace) -> Result<()> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait]
     impl BlockStore for IdentityProbeBlockStore {
+        fn repository_id(&self) -> Option<&str> {
+            Some("test-repository")
+        }
+
+        fn uses_sha256_block_ids(&self) -> bool {
+            true
+        }
+
+        fn namespace_writeback(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+            Some(self)
+        }
+
         fn durable(&self) -> bool {
             true
         }
@@ -870,6 +918,12 @@ mod tests {
         let erased = ErasedBlockStore::new(inner, Telemetry::disabled());
         #[cfg(not(feature = "observability"))]
         let erased = ErasedBlockStore::new(inner);
+        assert_eq!(erased.repository_id(), Some("test-repository"));
+        assert!(erased.uses_sha256_block_ids());
+        assert_eq!(
+            erased.namespace_writeback().unwrap().publication_interval(),
+            Some(Duration::from_secs(7))
+        );
         assert!(!erased.put_includes_flush_barrier());
         assert_eq!(erased.prepare_concurrent_backing().await.unwrap(), id);
         erased.verify_concurrent_backing(id).await.unwrap();

@@ -74,6 +74,7 @@ impl SqliteStore {
         connection
             .busy_timeout(storage::DEFAULT_BUSY_TIMEOUT)
             .map_err(backend_error)?;
+        storage::private::check_mode(&connection, false)?;
         if let Some(pool) = pool {
             pool.configure(&connection)?;
         }

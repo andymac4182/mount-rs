@@ -307,6 +307,10 @@ impl RustFsBlockStore {
 
 #[async_trait]
 impl BlockStore for RustFsBlockStore {
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.blocks.uses_sha256_block_ids()
+    }
+
     fn shared_writer(&self) -> Option<&dyn mount_rs_core::storage::SharedBlockWriter> {
         self.blocks.shared_writer()
     }
@@ -399,6 +403,7 @@ impl BlockStore for RustFsBlockStore {
 async fn range_reads_preserve_the_provider_limit_and_bounds_checks() {
     use object_store::memory::InMemory;
     let store = RustFsBlockStore::new(Arc::new(InMemory::new()), "unit/blocks", false).unwrap();
+    assert!(store.uses_sha256_block_ids());
     assert_eq!(store.read_batch_size(), store.blocks.read_batch_size());
     let id = store.put(b"abc").await.unwrap();
     let mut bytes = [7; 2];

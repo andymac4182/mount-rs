@@ -22,6 +22,10 @@ members = [
     "providers/mount-rs-foundationdb",
     "providers/mount-rs-tidb",
     "filesystems/mount-rs-versioned",
+    "filesystems/mount-rs-branches",
+    "crates/mount-rs-merge",
+    "providers/mount-rs-writeback",
+    "providers/mount-rs-packed-blocks",
     "bindings/mount-rs-sqlite-vfs",
     "bindings/mount-rs-napi",
     "crates/mount-rs-observability",
@@ -66,6 +70,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 aws-lc-provider = ["dep:rustls"]
 
 [dependencies]
+fastcdc = { version = "=5.0.0", default-features = false }
 rustls = { version = "0.23.49", optional = true, default-features = false, features = ["aws_lc_rs", "std"] }
 async-trait = "0.1"
 atomic-waker = "1.1"

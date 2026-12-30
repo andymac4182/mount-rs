@@ -988,6 +988,18 @@ impl<B: BlockStore + ?Sized> mount_rs_core::storage::SharedBlockWriter for Cache
 
 #[async_trait]
 impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
+    fn repository_id(&self) -> Option<&str> {
+        self.backing.repository_id()
+    }
+
+    fn uses_sha256_block_ids(&self) -> bool {
+        self.backing.uses_sha256_block_ids()
+    }
+
+    fn namespace_writeback(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+        self.backing.namespace_writeback()
+    }
+
     fn flush_target(&self) -> Option<mount_rs_core::storage::BlockFlushTarget> {
         self.backing.flush_target()
     }
