@@ -1,28 +1,40 @@
 # Disk cache layout experiments
 
-See the [latest macOS and Linux results](results.md) and the
-[comparison of grouped and individual writes](write-batching.md).
-
-See the [hybrid follow-up](hybrid.md) for the integrated SQLite and segment cache.
-
-Based on `afa65fa2` plus the local cache changes. The original per-block
-layout and zero retained read descriptors remain the defaults. See
-[server configuration](../../serve-http-runbook.md#disk-cache-scheduling).
-
 ## Recommendation
 
-Keep the defaults for general workloads. Trial packed segments on read-heavy
-drives with many small blocks. In the portable runs, packing improved median
+Start with the [macOS and Linux comparison](results.md) and
+[server settings](../../serve-http-runbook.md#disk-cache-scheduling).
+The file layout remains the default and can reuse existing cache scopes.
+For many small blocks, try hybrid on a **new, private local scope** for
+one immutable backing generation. Measure it with the application RAM
+tier off first. That isolates the benefit of SQLite and the segments.
+Operating system and SQLite page caches can still serve the reads.
+
+| Question | Evidence |
+|---|---|
+| Why did small reads slow down? | [Scheduling and contention](queues.md), [waiting for new worker slots](fairness.md) and [Linux ring handoff](initial-results.md#small-requests-with-io_uring-enabled) |
+| Should one drive use several SQLite files? | [One, two and four scopes under the same worker budget](scopes.md) |
+| How much does SQLite read at startup? | [Time through the first sweep](results.md#reopening-a-populated-cache) and [page size, index and WAL measurements](catalog.md) |
+| What happens when the working set outgrows RAM? | [Promotion and eviction trials](promotions.md) |
+| How much does writing cost? | [Grouped writes, distinct fills and segment cleanup](write-batching.md) |
+| Which other designs were tested? | [SQLite and segments](hybrid.md) and [worker, cursor and buffer comparisons](performance.md) |
+
+## Earlier comparison of files and packed segments
+
+The following results are from `afa65fa2` plus the layout prototypes.
+They predate the hybrid layout and the queue changes. The per-block
+file layout in these trials retained zero descriptors by default.
+
+In these earlier portable runs, packing improved median
 4 KiB throughput by 28% on the hot set and 35% on the wide set. With mixed
 traffic it lost 39% and p99 rose from 4.98 to 12.18 ms. That workload recorded
-a median of ten compactions per packed run. Check the effect of maintenance
-before expanding a trial.
+a median of ten compactions per packed run.
 
 The 128-descriptor cache reused files on 9,975 of 10,000 hot reads and zero
 wide reads. The packed layout reused a descriptor on 9,999 reads in each.
 For hot reads the median run's mean file time fell from 15.9 to 6.0 µs with
-packing, while mean worker admission still took about 816 µs. Worker queueing
-deserves investigation before further filesystem tuning. The shared host
+packing, while mean worker admission still took about 816 µs. This led to the
+[scheduling trials](queues.md). The shared host
 also introduces noise. At 4 KiB the ring and corresponding portable modes
 use the same read path in the standard build, so differences between those
 columns give a sense of run-to-run variation.
