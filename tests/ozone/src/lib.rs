@@ -300,7 +300,9 @@ async fn real_ozone_gateway_failure_is_bounded() {
     assert_timeout(async {
         let config = local_config();
         let prefix = test_prefix();
-        let object_store = config.build_store().unwrap();
+        // The harness has confirmed the gateway is stopped. The data client's
+        // randomized retries may outlast the entire fault window.
+        let object_store = config.build_health_check_store().unwrap();
         let fixture = std::fs::read_to_string(fixture_path())
             .expect("restart fixture must exist during the gateway fault window");
         let restart_id = fixture.lines().next().expect("restart fixture block ID");

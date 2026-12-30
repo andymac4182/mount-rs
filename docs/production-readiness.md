@@ -295,11 +295,13 @@ therefore says nothing about TiDB with any block store other than Ozone.
 
 ### Still open for TiDB
 
-- The `ozone-tidb` job can fail in its Ozone-only phase. The block store
-  client stops retrying after 12 s but lets the last attempt run for up to
-  8 s, so `real_ozone_gateway_failure_is_bounded`, which allows 15 s, can
-  exceed its limit on a slow runner. Seen once in the runs above; the test
-  and the client were not changed.
+- The Ozone-only phase hit its 15 s limit in the run above and again in
+  [ozone-foundationdb](https://github.com/andymac4182/mount-rs/actions/runs/52730608989/job/163199494768).
+  The stopped-gateway HEAD used the data client's randomized retries, which
+  can outlast that limit. It now uses one signed health check with a 3 s
+  connect timeout and an 8 s request timeout. The outer 15 s guard still
+  requires an error and rejects a successful response or `NotFound`.
+  Data reads and the concurrent-writer qualification keep their retry policies.
 - Power loss and host fsync are not tested. The crash tests above use
   SIGKILL, which leaves the page cache and the disks alone, so data a TiKV,
   PD or the host had written but not yet fsynced survives them. Testing

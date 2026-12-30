@@ -130,14 +130,26 @@ impl R2Config {
     }
 
     pub fn build_store(&self) -> Result<Arc<dyn ObjectStore>> {
-        self.build_store_with_probe_limits(false)
+        self.build_store_with_probe_limits(None)
+    }
+
+    /// Build a signed client for a point-in-time gateway health check.
+    ///
+    /// A request gets one attempt with a three-second connect timeout and an
+    /// eight-second request timeout. Use [`Self::build_store`] for data I/O,
+    /// where retrying a transient failure is desirable.
+    pub fn build_health_check_store(&self) -> Result<Arc<dyn ObjectStore>> {
+        self.build_store_with_probe_limits(Some(0))
     }
 
     pub(crate) fn build_probe_store(&self) -> Result<Arc<dyn ObjectStore>> {
-        self.build_store_with_probe_limits(true)
+        self.build_store_with_probe_limits(Some(1))
     }
 
-    fn build_store_with_probe_limits(&self, probe: bool) -> Result<Arc<dyn ObjectStore>> {
+    fn build_store_with_probe_limits(
+        &self,
+        probe_retries: Option<usize>,
+    ) -> Result<Arc<dyn ObjectStore>> {
         self.validate()?;
         // `with_url` is a URL *parser* for a small set of AWS/R2 URL shapes;
         // it rejects ordinary HTTP endpoints used by local S3-compatible test
@@ -156,7 +168,7 @@ impl R2Config {
             .with_region("auto")
             .with_virtual_hosted_style_request(false)
             .with_conditional_put(S3ConditionalPut::ETagMatch);
-        if probe {
+        if let Some(max_retries) = probe_retries {
             builder = builder
                 .with_client_options(
                     ClientOptions::new()
@@ -164,7 +176,7 @@ impl R2Config {
                         .with_connect_timeout(Duration::from_secs(3)),
                 )
                 .with_retry(RetryConfig {
-                    max_retries: 1,
+                    max_retries,
                     retry_timeout: Duration::from_secs(12),
                     ..RetryConfig::default()
                 });
