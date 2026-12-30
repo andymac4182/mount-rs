@@ -748,10 +748,6 @@ fn classify_client_stream_error(error: h3::error::StreamError) -> PeerTransportE
     }
 }
 
-struct StreamLease {
-    _permit: OwnedSemaphorePermit,
-}
-
 impl From<h3_body::Error> for PeerTransportError {
     fn from(error: h3_body::Error) -> Self {
         match error {
@@ -851,7 +847,7 @@ fn configure_quic_connection(
 pub struct PeerServerStream {
     inner: Option<ServerStream>,
     budget: Arc<BodyBudget>,
-    lease: Arc<StreamLease>,
+    permit: OwnedSemaphorePermit,
     idle_timeout: Duration,
 }
 
@@ -859,13 +855,13 @@ impl PeerServerStream {
     fn new(
         inner: ServerStream,
         budget: Arc<BodyBudget>,
-        lease: Arc<StreamLease>,
+        permit: OwnedSemaphorePermit,
         idle_timeout: Duration,
     ) -> Self {
         Self {
             inner: Some(inner),
             budget,
-            lease,
+            permit,
             idle_timeout,
         }
     }
@@ -876,17 +872,20 @@ impl PeerServerStream {
     pub fn split(mut self) -> (PeerServerSend, PeerServerRecv) {
         let inner = self.inner.take().expect("peer server stream is present");
         let (send, recv) = inner.split();
+        // Only split streams need shared ownership. Retained chunks keep
+        // their byte budget independently of the last live stream half.
+        let permit = Arc::new(self.permit);
         (
             PeerServerSend {
                 inner: send,
                 budget: self.budget.clone(),
-                _lease: self.lease.clone(),
+                _permit: Arc::clone(&permit),
                 idle_timeout: self.idle_timeout,
             },
             PeerServerRecv {
                 inner: recv,
                 budget: self.budget,
-                _lease: self.lease,
+                _permit: permit,
                 idle_timeout: self.idle_timeout,
             },
         )
@@ -981,7 +980,7 @@ impl PeerServerStream {
 pub struct PeerServerSend {
     inner: ServerSendStream,
     budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    _permit: Arc<OwnedSemaphorePermit>,
     idle_timeout: Duration,
 }
 
@@ -1086,7 +1085,7 @@ impl PeerServerSend {
 pub struct PeerServerRecv {
     inner: ServerRecvStream,
     budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    _permit: Arc<OwnedSemaphorePermit>,
     idle_timeout: Duration,
 }
 
@@ -1149,7 +1148,7 @@ impl PeerServerRecv {
 pub struct PeerClientStream {
     inner: Option<ClientStream>,
     budget: Arc<BodyBudget>,
-    lease: Arc<StreamLease>,
+    permit: OwnedSemaphorePermit,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1166,18 +1165,21 @@ impl PeerClientStream {
     pub fn split(mut self) -> (PeerClientSend, PeerClientRecv) {
         let inner = self.inner.take().expect("peer client stream is present");
         let (send, recv) = inner.split();
+        // Only split streams need shared ownership. Retained chunks keep
+        // their byte budget independently of the last live stream half.
+        let permit = Arc::new(self.permit);
         (
             PeerClientSend {
                 inner: send,
                 budget: self.budget.clone(),
-                _lease: self.lease.clone(),
+                _permit: Arc::clone(&permit),
                 _connection: self._connection.clone(),
                 idle_timeout: self.idle_timeout,
             },
             PeerClientRecv {
                 inner: recv,
                 budget: self.budget,
-                _lease: self.lease,
+                _permit: permit,
                 _connection: self._connection,
                 idle_timeout: self.idle_timeout,
             },
@@ -1275,7 +1277,7 @@ impl PeerClientStream {
 pub struct PeerClientSend {
     inner: ClientSendStream,
     budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    _permit: Arc<OwnedSemaphorePermit>,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1367,7 +1369,7 @@ impl PeerClientSend {
 pub struct PeerClientRecv {
     inner: ClientRecvStream,
     budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    _permit: Arc<OwnedSemaphorePermit>,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1703,7 +1705,7 @@ impl ClientConnection {
         Ok(PeerClientStream {
             inner: Some(stream),
             budget,
-            lease: Arc::new(StreamLease { _permit: permit }),
+            permit,
             _connection: self.clone(),
             idle_timeout: self.limits.idle_timeout,
         })
@@ -3799,12 +3801,7 @@ where
             return Ok(());
         }
         let budget = body_budget(&limits, connection_bytes);
-        let stream = PeerServerStream::new(
-            stream,
-            budget,
-            Arc::new(StreamLease { _permit: permit }),
-            limits.idle_timeout,
-        );
+        let stream = PeerServerStream::new(stream, budget, permit, limits.idle_timeout);
         let handler_future = handler.handle(identity, request, stream);
         tokio::select! {
             biased;

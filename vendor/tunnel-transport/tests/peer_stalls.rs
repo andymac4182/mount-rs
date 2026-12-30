@@ -38,6 +38,7 @@ enum Case {
     DroppedHead,
     Dropped(bool),
     CancelledData(bool),
+    SplitLeases,
 }
 
 // The loopback fixture uses the same peer setup as m7_peer_goaway. Apply
@@ -730,6 +731,71 @@ async fn a_dropped_response_head_leaves_the_link_open() -> TestResult {
     run(Case::DroppedHead).await
 }
 
+#[tokio::test]
+async fn split_streams_release_one_permit_in_either_order_while_bytes_stay_charged() -> TestResult {
+    run(Case::SplitLeases).await
+}
+
+async fn split_leases(
+    client: &PeerClient,
+    link: &PeerConnectionHandle,
+    stats: &PeerServerDiagnostics,
+    accepted: &mut mpsc::Receiver<PeerServerStream>,
+) -> TestResult {
+    let available = async || {
+        let pool = client.pool_stats().await;
+        (
+            pool.pooled_connections[0].available_stream_permits,
+            one_connection(stats).available_stream_permits,
+        )
+    };
+    // A stream used directly owns one permit until its handle is dropped.
+    let mut outgoing = link.open(post("stall")).await?;
+    outgoing.finish().await?;
+    let mut incoming = accepted.recv().await.ok_or("listener stopped")?;
+    assert!(incoming.recv_chunk().await?.is_none());
+    incoming.send_response(Response::new(())).await?;
+    incoming.finish().await?;
+    assert_eq!(outgoing.recv_response().await?.status(), StatusCode::OK);
+    assert!(outgoing.recv_chunk().await?.is_none());
+    assert_eq!(available().await, (0, 0));
+    drop(incoming);
+    assert_eq!(available().await, (0, 1));
+    drop(outgoing);
+    assert_eq!(available().await, (1, 1));
+
+    for send_first in [true, false] {
+        let (mut request, mut response) = link.open(post("stall")).await?.split();
+        request.finish().await?;
+        let (mut reply, mut body) = accepted.recv().await.ok_or("listener stopped")?.split();
+        assert!(body.recv_chunk().await?.is_none());
+        reply.send_response(Response::new(())).await?;
+        reply.send_chunk(Bytes::from_static(b"x")).await?;
+        reply.finish().await?;
+        assert_eq!(response.recv_response().await?.status(), StatusCode::OK);
+        let retained = response.recv_chunk().await?.ok_or("missing response")?;
+        assert!(response.recv_chunk().await?.is_none());
+
+        // FIN and EOF alone must not return a handle's stream permit.
+        assert_eq!(available().await, (0, 0));
+        if send_first {
+            drop((request, reply));
+            assert_eq!(available().await, (0, 0));
+            drop((response, body));
+        } else {
+            drop((response, body));
+            assert_eq!(available().await, (0, 0));
+            drop((request, reply));
+        }
+        assert_eq!(available().await, (1, 1));
+        assert_eq!(retained.as_bytes(), b"x");
+        assert_eq!(link.body_bytes_charged(), 1);
+        drop(retained);
+        assert_eq!(link.body_bytes_charged(), 0);
+    }
+    Ok(())
+}
+
 async fn run(case: Case) -> TestResult {
     let mut limits = PeerTransportLimits::default();
     assert_eq!(limits.max_streams_per_connection, UNREAD + 1);
@@ -739,6 +805,9 @@ async fn run(case: Case) -> TestResult {
     if matches!(case, Case::DroppedHead) {
         limits.max_chunk_bytes = 1024;
         limits.max_stream_body_bytes = 1024;
+    }
+    if matches!(case, Case::SplitLeases) {
+        limits.max_streams_per_connection = 1;
     }
     let mut client_limits = limits.clone();
     if let Case::CancelledData(response) = case {
@@ -803,6 +872,11 @@ async fn run(case: Case) -> TestResult {
         let link = client.connect(destination).await?;
         match case {
             Case::Timing(rtt) => measure(&link, rtt).await,
+            Case::SplitLeases => {
+                let result = split_leases(&client, &link, &stats, &mut accepted).await;
+                finished.cancel();
+                result
+            }
             Case::DroppedHead => {
                 let result = dropped_head(&link, &stats, &mut accepted).await;
                 finished.cancel();
