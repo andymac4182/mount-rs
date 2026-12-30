@@ -43,6 +43,42 @@ def cpu_seconds():
     return usage.ru_utime, usage.ru_stime
 
 
+def check_traffic(row, options):
+    """Reject faster runs that skipped inserts, evictions or backing writes."""
+    case = row["workload"]
+    reads, gets, puts, evictions = (
+        int(row[key]) for key in ("reads", "backing_gets", "puts", "evictions")
+    )
+    clients = int(row["clients"])
+    rounds = {
+        "warm": 40 if int(row["bytes"]) == 1 << 20 else 400,
+        "wide": 400,
+        "cold-advice": 4,
+    }.get(case, 80)
+    expected_reads = clients * rounds * options.get("REPEAT", 1)
+    if reads != expected_reads:
+        raise ValueError(f"{case} completed {reads} reads, expected {expected_reads}")
+    if case == "miss":
+        # Successive overlapping misses may share a backing request.
+        return
+    expected_gets = reads if case == "fill" else 0
+    expected_puts = 0
+    expected_evictions = 0
+    if case == "fill":
+        expected_evictions = max(0, reads - options.get("KEYS", 64))
+    if case in ("mixed", "duplicate"):
+        expected_puts = reads // clients * ((clients + 4) // 5)
+        if case == "mixed":
+            expected_evictions = max(0, clients + expected_puts - 64)
+    actual = gets, puts, evictions
+    expected = expected_gets, expected_puts, expected_evictions
+    if actual != expected:
+        raise ValueError(
+            f"{row['backend']} {case} got {actual} backing reads, puts and evictions, "
+            f"expected {expected}"
+        )
+
+
 def collect(command, env, options, cpu):
     config = {f"CACHE_{k}": str(v) for k, v in options.items()}
     if cpu:
@@ -62,16 +98,13 @@ def collect(command, env, options, cpu):
     if not samples or (len(command) > 2 and len(samples) != 1):
         raise ValueError(f"unexpected number of cases from {command}")
     for row in samples:
-        if row["workload"] == "fill" and int(row["backing_gets"]) != int(row["reads"]):
-            raise ValueError(f"unexpected backing read count from {command}")
         if row["backend"] != command[1] or (len(command) > 2 and row["workload"] != command[2]):
             raise ValueError(f"wrong workload from {command}")
         if "SIZE" in options and int(row["bytes"]) != options["SIZE"]:
             raise ValueError(f"wrong payload size from {command}")
         if int(row["clients"]) != options.get("CLIENTS", 25):
             raise ValueError(f"wrong concurrency from {command}")
-        if row["workload"] in ("warm", "wide", "cold-advice", "duplicate") and int(row["backing_gets"]):
-            raise ValueError(f"unexpected backing reads from {command}")
+        check_traffic(row, options)
         if "compaction_bytes_written" not in row and row["backend"] == "portable":
             row["compaction_bytes_written"] = "0"
         yield {**row, **times}
@@ -143,8 +176,6 @@ def main():
                         **row,
                     }
                     if args.segments:
-                        if int(row["backing_gets"]) or int(row["puts"]) != 1200:
-                            raise ValueError(f"unexpected traffic from {command}")
                         sample = {
                             "layout": label,
                             "pass": n + 1,
