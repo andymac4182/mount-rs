@@ -1,0 +1,5 @@
+edit,chunker,logical_bytes,object_puts,object_gets,pack_written,index_written,pack_read,index_read,total_written,write_amplification
+insert_prefix,fixed-size,13,6,4,8388633,100921,0,0,8489554,653042.62
+insert_prefix,fastcdc-v2020,13,2,7,55723,15112,8332902,0,70835,5448.85
+overwrite,fixed-size,4096,2,4,65540,18516,65536,0,84056,20.52
+overwrite,fastcdc-v2020,4096,2,2,4100,15111,0,0,19211,4.69

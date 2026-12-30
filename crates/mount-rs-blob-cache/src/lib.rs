@@ -4,6 +4,7 @@ mod flights;
 mod local;
 mod peer;
 mod pending;
+mod repository;
 mod store;
 pub use distributed::*;
 pub use local::*;
@@ -13,6 +14,7 @@ use mount_rs_core::{
     storage::{BlockId, ConcurrentBackingId},
 };
 pub use peer::*;
+pub use repository::*;
 use sha2::{Digest, Sha256};
 pub use store::*;
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +34,17 @@ impl CacheScope {
     }
 
     fn raw_digest(&self) -> sha2::digest::Output<Sha256> {
+        if self.identity.drive.starts_with(repository::TAG) {
+            // Include a separate field so a legacy, untagged disk entry
+            // cannot match, even if an old drive had a reserved name.
+            return raw_digest(&[
+                b"mount-rs-repository-cache-v1",
+                self.identity.cluster.as_bytes(),
+                self.identity.partition.as_bytes(),
+                self.identity.drive.as_bytes(),
+                &self.backing.as_bytes(),
+            ]);
+        }
         raw_digest(&[
             self.identity.cluster.as_bytes(),
             self.identity.partition.as_bytes(),

@@ -1,0 +1,805 @@
+//! Branch operations for a server-owned repository.
+//!
+//! [`BranchService::execute`] authenticates each control request. Callers supply
+//! catalog **drive IDs**, never repository paths or arbitrary revision references.
+//! Each branch drive binds to a persisted repository ID, a name and its
+//! immutable head ID. Build the binding with [`BranchService::definition`].
+//! Create the branch first, then use the returned head to configure its drive.
+//! Deleting and recreating a name never gives the old grant the replacement.
+//! Reserve a separate drive using [`BranchService::control_definition`] for
+//! repository administration. A control grant alone cannot read files.
+//!
+//! At server startup, [`BranchService::register_checkout`] and
+//! [`BranchService::register_view`] bind ordinary drives for the existing QUIC
+//! protocol. Its dispatcher checks live grants, token expiry and driver definition
+//! on every file operation. Never hand a checkout directly to a remote caller.
+//! Stop serving and call [`BranchService::shutdown`] before landing onto a
+//! checked-out target. A pinned view stays at its original revision until the
+//! dispatcher is dropped.
+//!
+//! | Action | Required grants |
+//! | --- | --- |
+//! | List, status | Read on each returned name |
+//! | Diff, preview, review | Read on both names |
+//! | Fork, snapshot | Read on source and write on the control drive |
+//! | Land, land_reviewed, restore | Read on source and write on target |
+//! | Sync, overwrite | Write on the named drive |
+//! | Delete | Write on the named drive and control drive |
+//! | History | Read on the named drive and control drive |
+//! | GC | Write on the control drive |
+//!
+//! For example, route the following control request through `execute` with an
+//! authenticated bearer, then add a drive using [`BranchService::definition`]
+//! on the returned [`Head`] and grant the worker access using a catalog CAS.
+//! A fork reads the last published state. Sync a live writer first
+//! when pending changes must be included. The control API is a Rust entry point
+//! for the embedding server. File I/O uses the existing remote protocol.
+//!
+//! ```json
+//! {"action":"fork","control":"admin","source":"primary","name":"agent-1"}
+//! ```
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use mount_rs_branches::{
+    BranchFs, Head, LandMode, LandResult, MergeOptions, Repository, WritebackCheckout,
+};
+use mount_rs_chunked::ChunkedOptions;
+use mount_rs_core::turn_gate::TurnLock;
+use mount_rs_core::{FsDriver, storage::BlockStore};
+use mount_rs_remote_protocol::WireError;
+use mount_rs_writeback::WritebackOptions;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::auth::{applies, authorize_drive};
+use crate::catalog::{CatalogSnapshot, CatalogStore, DriveDefinition, Permission};
+use crate::dispatch::{
+    DriveDispatcher, MAX_WRITE_BYTES, SessionIdentity, checked_path, encode, error, fs_error,
+};
+use crate::request_metadata::policy_matches;
+use crate::server::Authenticator;
+
+type Result<T> = std::result::Result<T, WireError>;
+
+/// The token is always supplied separately to `execute`. It is never part of
+/// a serializable command. Source and target arguments are catalog drive IDs.
+/// Embedding servers should limit request bodies before deserializing them.
+/// Serde can buffer fields while finding the action in a tagged request.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BranchCommand {
+    /// List only currently granted names that exist in this repository.
+    List,
+    /// Return the published head. Writers also see writeback counters.
+    Status {
+        drive: String,
+    },
+    /// Flush this service's checkout if present, then the backing store.
+    /// Inspect `checkout_flushed` to distinguish a local queue barrier from
+    /// a backing-only flush. A journal owned elsewhere returns EBUSY.
+    Sync {
+        drive: String,
+    },
+    Fork {
+        control: String,
+        source: String,
+        name: String,
+    },
+    Snapshot {
+        control: String,
+        source: String,
+        name: String,
+    },
+    Diff {
+        base: String,
+        head: String,
+    },
+    Preview {
+        target: String,
+        source: String,
+        #[serde(default)]
+        options: MergeOptions,
+    },
+    /// Preview one integration mode and capture the exact revisions involved.
+    Review {
+        target: String,
+        source: String,
+        mode: LandMode,
+        #[serde(default)]
+        options: MergeOptions,
+    },
+    /// Use the same mode and options as Review. Both revision IDs are
+    /// preconditions, never grants. A changed head returns EAGAIN.
+    LandReviewed {
+        target: String,
+        source: String,
+        mode: LandMode,
+        #[serde(default)]
+        options: MergeOptions,
+        target_revision: u64,
+        source_revision: u64,
+    },
+    /// Edit an existing file on an idle branch at an exact published head.
+    /// The path and byte limit are shared with regular service writes.
+    Overwrite {
+        drive: String,
+        path: String,
+        offset: u64,
+        #[serde(deserialize_with = "bounded_bytes")]
+        bytes: Vec<u8>,
+        expected_revision: u64,
+    },
+    Land {
+        target: String,
+        source: String,
+        mode: LandMode,
+        #[serde(default)]
+        options: MergeOptions,
+    },
+    Restore {
+        target: String,
+        source: String,
+    },
+    /// Requires write permission on both the control drive and the named drive.
+    Delete {
+        control: String,
+        drive: String,
+    },
+    /// Revision history can include messages from other branches.
+    History {
+        control: String,
+        drive: String,
+        limit: usize,
+    },
+    Gc {
+        control: String,
+    },
+}
+
+// Control requests may contain arbitrary file data. Keep arguments out
+// of traces, including paths and per-file resolution policies.
+impl std::fmt::Debug for BranchCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let action = match self {
+            Self::List => "list",
+            Self::Status { .. } => "status",
+            Self::Sync { .. } => "sync",
+            Self::Fork { .. } => "fork",
+            Self::Snapshot { .. } => "snapshot",
+            Self::Diff { .. } => "diff",
+            Self::Preview { .. } => "preview",
+            Self::Review { .. } => "review",
+            Self::LandReviewed { .. } => "land_reviewed",
+            Self::Overwrite { .. } => "overwrite",
+            Self::Land { .. } => "land",
+            Self::Restore { .. } => "restore",
+            Self::Delete { .. } => "delete",
+            Self::History { .. } => "history",
+            Self::Gc { .. } => "gc",
+        };
+        f.debug_struct("BranchCommand")
+            .field("action", &action)
+            .finish_non_exhaustive()
+    }
+}
+
+// Bound the decoded Vec. A caller constructing a command directly must
+// pass the same limit in execute.
+fn bounded_bytes<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> std::result::Result<Vec<u8>, D::Error> {
+    struct Bytes;
+    impl<'de> serde::de::Visitor<'de> for Bytes {
+        type Value = Vec<u8>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "an array of up to {MAX_WRITE_BYTES} bytes")
+        }
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(
+            self,
+            mut input: S,
+        ) -> std::result::Result<Self::Value, S::Error> {
+            let mut bytes =
+                Vec::with_capacity(input.size_hint().unwrap_or_default().min(MAX_WRITE_BYTES));
+            while let Some(value) = input.next_element::<u8>()? {
+                if bytes.len() == MAX_WRITE_BYTES {
+                    return Err(serde::de::Error::invalid_length(bytes.len() + 1, &self));
+                }
+                bytes.push(value);
+            }
+            Ok(bytes)
+        }
+    }
+    decoder.deserialize_seq(Bytes)
+}
+
+fn landing(result: LandResult) -> Value {
+    json!({"revision": result.revision.map(|v| v.id), "conflicts": result.conflicts})
+}
+
+/// The repository object and the matching catalog namespace are chosen once
+/// by the server operator. No disk paths or backing credentials come from a request.
+pub struct BranchService<B: BlockStore + Clone + 'static> {
+    repository: Repository<B>,
+    partition_id: String,
+    catalog: Arc<dyn CatalogStore>,
+    authenticator: Arc<dyn Authenticator>,
+    writers: TurnLock<BTreeMap<String, Writer<B>>>,
+}
+
+enum Writer<B: BlockStore + Clone + 'static> {
+    Plain(Arc<BranchFs<B>>),
+    Buffered(Box<WritebackCheckout<B>>),
+}
+
+impl<B: BlockStore + Clone + 'static> Writer<B> {
+    fn driver(&self) -> Arc<dyn FsDriver> {
+        match self {
+            Self::Plain(fs) => fs.clone(),
+            Self::Buffered(owner) => Arc::new(owner.filesystem().clone()),
+        }
+    }
+
+    // Capture a driver clone before waiting so slow storage cannot delay
+    // status requests and syncs for unrelated checkouts.
+    fn sync(&self) -> impl Future<Output = mount_rs_core::Result<()>> + use<B> {
+        let fs = self.driver();
+        let blocked = match self {
+            Self::Buffered(owner) if owner.block_store().status().last_error.is_some() => {
+                Some(owner.block_store())
+            }
+            _ => None,
+        };
+        async move {
+            if let Some(queue) = blocked {
+                queue.retry().await?;
+            }
+            fs.syncfs().await
+        }
+    }
+
+    fn failed(&self) -> bool {
+        match self {
+            Self::Plain(fs) => fs.failed(),
+            Self::Buffered(owner) => owner.failed(),
+        }
+    }
+
+    async fn shutdown(self) -> mount_rs_core::Result<()> {
+        match self {
+            Self::Plain(fs) => fs.shutdown().await,
+            Self::Buffered(owner) => owner.shutdown().await,
+        }
+    }
+}
+
+fn named(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-' | b'_'))
+}
+
+struct Scope<'a> {
+    partition_id: &'a str,
+    repository_id: &'a str,
+    catalog: &'a CatalogSnapshot,
+}
+
+impl<'a> Scope<'a> {
+    fn definition(&self, drive: &str) -> Result<&'a DriveDefinition> {
+        self.catalog
+            .partitions
+            .get(self.partition_id)
+            .and_then(|partition| partition.drives.get(drive))
+            .filter(|definition| {
+                definition.driver.get("repository").and_then(Value::as_str)
+                    == Some(self.repository_id)
+            })
+            .ok_or_else(denied)
+    }
+
+    fn selector(&self, drive: &str) -> Result<String> {
+        let config = &self.definition(drive)?.driver;
+        if config.get("kind").and_then(Value::as_str) != Some("branch")
+            || config.as_object().is_none_or(|obj| obj.len() != 4)
+        {
+            return Err(denied());
+        }
+        let name = config
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| named(name))
+            .ok_or_else(denied)?;
+        let id = config
+            .get("id")
+            .and_then(Value::as_u64)
+            .filter(|id| *id != 0)
+            .ok_or_else(denied)?;
+        Ok(format!("{name}#{id}"))
+    }
+
+    fn require(&self, session: &SessionIdentity, drive: &str, required: Permission) -> Result<()> {
+        match authorize_drive(
+            self.catalog,
+            &session.policy_id,
+            &session.claims,
+            self.partition_id,
+            drive,
+        ) {
+            Some(Permission::Write) => Ok(()),
+            Some(Permission::Read) if required == Permission::Read => Ok(()),
+            _ => Err(denied()),
+        }
+    }
+
+    fn control(&self, session: &SessionIdentity, drive: &str, required: Permission) -> Result<()> {
+        self.require(session, drive, required)?;
+        let config = &self.definition(drive)?.driver;
+        if config.get("kind").and_then(Value::as_str) != Some("branch_control")
+            || config.as_object().is_none_or(|obj| obj.len() != 2)
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
+fn denied() -> WireError {
+    error("EACCES")
+}
+
+impl<B: BlockStore + Clone + 'static> BranchService<B> {
+    /// Use [`crate::auth::CatalogAuthenticator`] with this same catalog
+    /// for OIDC verification. A custom authenticator is a trusted component
+    /// and must return a verified identity bound to the requested partition.
+    #[must_use]
+    pub fn new(
+        repository: Repository<B>,
+        partition_id: &str,
+        catalog: Arc<dyn CatalogStore>,
+        authenticator: Arc<dyn Authenticator>,
+    ) -> Self {
+        Self {
+            repository,
+            partition_id: partition_id.to_owned(),
+            catalog,
+            authenticator,
+            writers: TurnLock::new(BTreeMap::new()),
+        }
+    }
+
+    /// Administrative access is always opt-in. Give this drive only to
+    /// operators allowed to manage names and collect unreferenced data.
+    #[must_use]
+    pub fn control_definition(&self) -> DriveDefinition {
+        DriveDefinition {
+            driver: json!({"kind":"branch_control", "repository":self.repository.repository_id()}),
+        }
+    }
+
+    /// Catalog definition for one existing branch or snapshot. The caller
+    /// chooses the drive ID and grants separately via catalog compare-and-swap.
+    #[must_use]
+    pub fn definition(&self, head: &Head) -> DriveDefinition {
+        DriveDefinition {
+            driver: json!({"kind":"branch", "repository":self.repository.repository_id(), "name":head.name, "id":head.id}),
+        }
+    }
+
+    fn scope<'a>(&'a self, catalog: &'a CatalogSnapshot) -> Scope<'a> {
+        Scope {
+            partition_id: &self.partition_id,
+            repository_id: self.repository.repository_id(),
+            catalog,
+        }
+    }
+
+    // Only writers may inspect unpublished changes. Return only counters
+    // and error codes so journal paths and provider details stay server-side.
+    async fn writeback_status(&self, selector: &str) -> Result<Value> {
+        if let Some(writer) = self.writers.lock().await.get(selector) {
+            return Ok(match writer {
+                Writer::Plain(_) => Value::Null,
+                Writer::Buffered(owner) => {
+                    let status = owner.block_store().status();
+                    json!({
+                        "source": "live",
+                        "pending_blocks": status.pending_blocks,
+                        "pending_bytes": status.pending_bytes,
+                        "pending_namespace": status.pending_namespace,
+                        "uploaded_bytes": status.uploaded_bytes,
+                        "retries": status.retries,
+                        "backpressure_waits": status.backpressure_waits,
+                        "last_error": status.last_error.map(|err| err.code.as_str())
+                    })
+                }
+            });
+        }
+        let offline = self
+            .repository
+            .writeback_status(selector)
+            .await
+            .map_err(fs_error)?;
+        Ok(offline.map_or(Value::Null, |status| {
+            json!({
+                "source": "journal",
+                "locked": status.locked,
+                "pending_blocks": status.pending_blocks,
+                "pending_bytes": status.pending_bytes,
+                "pending_namespace": status.pending_namespace,
+            })
+        }))
+    }
+
+    /// Authenticate the request and evaluate all participating grants against
+    /// one current catalog snapshot before touching the repository.
+    pub async fn execute(&self, bearer: &str, command: BranchCommand) -> Result<Value> {
+        let session = self
+            .authenticator
+            .authenticate(bearer, &self.partition_id)
+            .await
+            .map_err(|_| denied())?;
+        let catalog = self
+            .catalog
+            .load_shared_current()
+            .await
+            .map_err(|_| denied())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| denied())?;
+        if session.partition_id != self.partition_id
+            || session.expires_at <= now.as_secs() as i64
+            || !catalog
+                .issuer_policies
+                .get(&session.policy_id)
+                .is_some_and(|policy| policy_matches(policy, &session))
+        {
+            return Err(denied());
+        }
+        let scope = self.scope(&catalog);
+        let read = |drive: &str| {
+            scope.require(&session, drive, Permission::Read)?;
+            scope.selector(drive)
+        };
+        let write = |drive: &str| {
+            scope.require(&session, drive, Permission::Write)?;
+            scope.selector(drive)
+        };
+        let repo = &self.repository;
+        match command {
+            BranchCommand::List => {
+                // Resolve claim conditions once per grant, not once for every
+                // combination of drive and grant in a large catalog.
+                let allowed: BTreeMap<_, _> = catalog
+                    .grants
+                    .values()
+                    .filter(|grant| {
+                        applies(
+                            grant,
+                            &self.partition_id,
+                            &session.policy_id,
+                            &session.claims,
+                        )
+                    })
+                    .flat_map(|grant| grant.drives.keys())
+                    .filter_map(|id| scope.selector(id).ok().map(|selector| (id, selector)))
+                    .collect();
+                if allowed.is_empty() {
+                    return Err(denied());
+                }
+                let heads = repo.list().await.map_err(fs_error)?;
+                let index: BTreeMap<_, _> = heads
+                    .iter()
+                    .map(|head| (format!("{}#{}", head.name, head.id), head))
+                    .collect();
+                Ok(Value::Array(
+                    allowed
+                        .into_iter()
+                        .filter_map(|(drive, name)| {
+                            index
+                                .get(&name)
+                                .map(|head| json!({"drive": drive, "head": head}))
+                        })
+                        .collect(),
+                ))
+            }
+            BranchCommand::Status { drive } => {
+                let selector = read(&drive)?;
+                let mut data = encode(repo.named_head(&selector).await.map_err(fs_error)?)?;
+                if scope.require(&session, &drive, Permission::Write).is_ok() {
+                    data["writeback"] = self.writeback_status(&selector).await?;
+                }
+                Ok(data)
+            }
+            BranchCommand::Sync { drive } => {
+                let selector = write(&drive)?;
+                let sync = self.writers.lock().await.get(&selector).map(Writer::sync);
+                let mounted = sync.is_some();
+                if let Some(flush) = sync {
+                    flush.await.map_err(fs_error)?;
+                } else if repo
+                    .writeback_status(&selector)
+                    .await
+                    .map_err(fs_error)?
+                    .is_some()
+                {
+                    // Flushing the backing provider cannot drain another
+                    // owner's queue or replay a reserved local journal.
+                    return Err(error("EBUSY"));
+                }
+                repo.sync().await.map_err(fs_error)?;
+                Ok(json!({"checkout_flushed": mounted}))
+            }
+            BranchCommand::Fork {
+                control,
+                source,
+                name,
+            } => {
+                scope.control(&session, &control, Permission::Write)?;
+                if !named(&name) {
+                    return Err(error("EINVAL"));
+                }
+                encode(repo.fork(&read(&source)?, &name).await.map_err(fs_error)?)
+            }
+            BranchCommand::Snapshot {
+                control,
+                source,
+                name,
+            } => {
+                scope.control(&session, &control, Permission::Write)?;
+                if !named(&name) {
+                    return Err(error("EINVAL"));
+                }
+                encode(
+                    repo.snapshot(&read(&source)?, &name)
+                        .await
+                        .map_err(fs_error)?,
+                )
+            }
+            BranchCommand::Diff { base, head } => encode(
+                repo.diff(&read(&base)?, &read(&head)?)
+                    .await
+                    .map_err(fs_error)?,
+            ),
+            BranchCommand::Preview {
+                target,
+                source,
+                options,
+            } => encode(
+                repo.preview(&read(&target)?, &read(&source)?, &options)
+                    .await
+                    .map_err(fs_error)?,
+            ),
+            BranchCommand::Review {
+                target,
+                source,
+                mode,
+                options,
+            } => encode(
+                repo.review(&read(&target)?, &read(&source)?, mode, &options)
+                    .await
+                    .map_err(fs_error)?,
+            ),
+            BranchCommand::LandReviewed {
+                target,
+                source,
+                mode,
+                options,
+                target_revision,
+                source_revision,
+            } => {
+                let result = repo
+                    .land_reviewed(
+                        &write(&target)?,
+                        &read(&source)?,
+                        mode,
+                        &options,
+                        target_revision,
+                        source_revision,
+                    )
+                    .await
+                    .map_err(fs_error)?;
+                Ok(landing(result))
+            }
+            BranchCommand::Overwrite {
+                drive,
+                path,
+                offset,
+                bytes,
+                expected_revision,
+            } => {
+                let selector = write(&drive)?;
+                let path = checked_path(&path)?;
+                if bytes.len() > MAX_WRITE_BYTES {
+                    return Err(error("EINVAL"));
+                }
+                if offset.checked_add(bytes.len() as u64).is_none() {
+                    return Err(error("EFBIG"));
+                }
+                let result = repo
+                    .overwrite(&selector, path, offset, &bytes, Some(expected_revision))
+                    .await
+                    .map_err(fs_error)?;
+                Ok(json!({"revision": result.revision.id}))
+            }
+            BranchCommand::Land {
+                target,
+                source,
+                mode,
+                options,
+            } => {
+                let result = repo
+                    .land(&write(&target)?, &read(&source)?, mode, &options)
+                    .await
+                    .map_err(fs_error)?;
+                Ok(landing(result))
+            }
+            BranchCommand::Restore { target, source } => {
+                let revision = repo
+                    .restore(&write(&target)?, &read(&source)?)
+                    .await
+                    .map_err(fs_error)?;
+                Ok(json!({"revision": revision.id}))
+            }
+            BranchCommand::Delete { control, drive } => {
+                scope.control(&session, &control, Permission::Write)?;
+                repo.delete(&write(&drive)?).await.map_err(fs_error)?;
+                Ok(Value::Null)
+            }
+            BranchCommand::History {
+                control,
+                drive,
+                limit,
+            } => {
+                scope.control(&session, &control, Permission::Read)?;
+                if !(1..=1024).contains(&limit) {
+                    return Err(error("EINVAL"));
+                }
+                encode(
+                    repo.history(&read(&drive)?, limit)
+                        .await
+                        .map_err(fs_error)?,
+                )
+            }
+            BranchCommand::Gc { control } => {
+                scope.control(&session, &control, Permission::Write)?;
+                encode(repo.gc().await.map_err(fs_error)?)
+            }
+        }
+    }
+
+    /// Bind a writable branch to a file service. This is a trusted startup
+    /// operation. The dispatcher enforces individual clients' read/write grants.
+    pub async fn register_checkout(
+        &self,
+        dispatcher: &mut DriveDispatcher,
+        drive: &str,
+        options: ChunkedOptions,
+    ) -> Result<()> {
+        self.register_writer(dispatcher, drive, options, None).await
+    }
+
+    /// Enable payload writeback on a compatible content-addressed backing.
+    /// Journal paths and durability settings come only from trusted server
+    /// configuration. Keep the service alive and call shutdown after serving.
+    pub async fn register_writeback(
+        &self,
+        dispatcher: &mut DriveDispatcher,
+        drive: &str,
+        options: ChunkedOptions,
+        writeback: WritebackOptions,
+    ) -> Result<()> {
+        self.register_writer(dispatcher, drive, options, Some(writeback))
+            .await
+    }
+
+    async fn register_writer(
+        &self,
+        dispatcher: &mut DriveDispatcher,
+        drive: &str,
+        options: ChunkedOptions,
+        writeback: Option<WritebackOptions>,
+    ) -> Result<()> {
+        if !dispatcher.uses_catalog(&self.catalog) {
+            return Err(denied());
+        }
+        if dispatcher.registered(&self.partition_id, drive) {
+            return Err(error("EEXIST"));
+        }
+        let mut writers = self.writers.lock().await;
+        let catalog = self
+            .catalog
+            .load_shared_current()
+            .await
+            .map_err(|_| denied())?;
+        let scope = self.scope(&catalog);
+        let selector = scope.selector(drive)?;
+        let definition = &scope.definition(drive)?.driver;
+        if writers.contains_key(&selector) {
+            return Err(error("EBUSY"));
+        }
+        let writer = match writeback {
+            None => Writer::Plain(Arc::new(
+                self.repository
+                    .checkout(&selector, options)
+                    .await
+                    .map_err(fs_error)?,
+            )),
+            Some(settings) => Writer::Buffered(Box::new(
+                self.repository
+                    .checkout_with_writeback(&selector, options, settings)
+                    .await
+                    .map_err(fs_error)?,
+            )),
+        };
+        if dispatcher
+            .register_definition(
+                &self.partition_id,
+                drive,
+                definition.clone(),
+                writer.driver(),
+            )
+            .is_err()
+        {
+            writer.shutdown().await.map_err(fs_error)?;
+            return Err(error("EEXIST"));
+        }
+        writers.insert(selector, writer);
+        Ok(())
+    }
+
+    /// Register a read-only view pinned to the current head of a name.
+    pub async fn register_view(&self, dispatcher: &mut DriveDispatcher, drive: &str) -> Result<()> {
+        if !dispatcher.uses_catalog(&self.catalog) {
+            return Err(denied());
+        }
+        let catalog = self
+            .catalog
+            .load_shared_current()
+            .await
+            .map_err(|_| denied())?;
+        let scope = self.scope(&catalog);
+        let name = scope.selector(drive)?;
+        let definition = &scope.definition(drive)?.driver;
+        let view = self.repository.view(&name).await.map_err(fs_error)?;
+        dispatcher
+            .register_definition(
+                &self.partition_id,
+                drive,
+                definition.clone(),
+                Arc::new(view),
+            )
+            .map_err(|_| error("EEXIST"))
+    }
+
+    /// Stop serving and drop the dispatcher before shutdown. A failed sync
+    /// keeps a healthy writer for retry. Failed-closed checkouts and final
+    /// journal detach failures require reopening the reserved branch with
+    /// its original journal.
+    pub async fn shutdown(&self) -> Result<()> {
+        let mut writers = self.writers.lock().await;
+        let mut first_error = None;
+        let names: Vec<_> = writers.keys().cloned().collect();
+        for name in names {
+            if let Err(err) = writers[&name].sync().await {
+                first_error.get_or_insert_with(|| fs_error(err));
+                // A failed-closed coordinator cannot recover in place.
+                // Still release its writer lease and preserve the journal.
+                if !writers[&name].failed() {
+                    continue;
+                }
+            }
+            if let Some(writer) = writers.remove(&name)
+                && let Err(err) = writer.shutdown().await
+            {
+                first_error.get_or_insert_with(|| fs_error(err));
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}

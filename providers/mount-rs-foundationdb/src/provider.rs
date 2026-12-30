@@ -7,7 +7,7 @@ use foundationdb::api::{FdbApiBuilder, NetworkAutoStop};
 use foundationdb::options::TransactionOption;
 use foundationdb::{Database, FdbError, TransactOption, Transaction};
 use futures_util::TryStreamExt;
-use mount_rs_core::chunking::{ChunkerConfig, from_config};
+use mount_rs_core::chunking::ChunkerConfig;
 use mount_rs_core::delegation::{
     CheckoutRequest, DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState,
     DirectoryGrant,
@@ -148,24 +148,17 @@ impl FoundationDbLimits {
 /// value bound before opening or mutating a filesystem.
 ///
 /// The core chunker remains backend-independent. A caller composing it with
-/// FoundationDB must run this preflight so a fixed-size layout cannot select a
+/// FoundationDB must run this preflight so a layout cannot select a
 /// chunk larger than the block value limit and discover the incompatibility
 /// only after writing file data.
 pub fn validate_chunker_config(config: &ChunkerConfig, limits: FoundationDbLimits) -> Result<()> {
     let limits = limits.validate()?;
-    from_config(config)?;
-    if config.algorithm == "fixed-size" {
-        let size = config
-            .parameters
-            .get("chunk_size")
-            .and_then(|size| usize::try_from(*size).ok())
-            .ok_or_else(|| FsError::new(ErrorCode::Einval).with_message("invalid chunk_size"))?;
-        if size > limits.max_block_bytes {
-            return Err(FsError::new(ErrorCode::Efbig).with_message(format!(
-                "FoundationDB fixed-size chunk ({size} bytes) exceeds the {}-byte block limit",
-                limits.max_block_bytes
-            )));
-        }
+    let size = config.max_chunk_size()?;
+    if size > limits.max_block_bytes {
+        return Err(FsError::new(ErrorCode::Efbig).with_message(format!(
+            "FoundationDB {} chunk ({size} bytes) exceeds the {}-byte block limit",
+            config.algorithm, limits.max_block_bytes
+        )));
     }
     Ok(())
 }
@@ -4572,6 +4565,22 @@ mod tests {
                 })
                 .validate()
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn fastcdc_preflight_checks_the_maximum_even_when_the_average_fits() {
+        use mount_rs_core::chunking::{Chunker, FastCdcChunker};
+
+        let limits = FoundationDbLimits::default();
+        let fitting = FastCdcChunker::new(4096, 16_384, limits.max_block_bytes).unwrap();
+        validate_chunker_config(&fitting.config(), limits).unwrap();
+        let too_large = FastCdcChunker::new(4096, 16_384, limits.max_block_bytes + 2).unwrap();
+        assert_eq!(
+            validate_chunker_config(&too_large.config(), limits)
+                .unwrap_err()
+                .code,
+            ErrorCode::Efbig
         );
     }
 

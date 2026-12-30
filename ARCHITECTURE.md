@@ -19,13 +19,19 @@ Transport crates and the napi-rs/CLI frontends consume the filesystem contract.
 
 Metadata and blocks can use different providers or independent database files.
 Metadata contains inode attributes, directory entries and block references, not
-file bytes. Fixed-size chunk configuration is persisted in each file layout;
-changing runtime defaults does not reinterpret existing files. The chunker
-interface is extensible, but additional algorithms are not implemented yet.
+file bytes. Each file layout retains its [fixed-size or FastCDC configuration](docs/content-chunking.md).
+Changing runtime defaults cannot reinterpret an existing layout.
+
+[Branch repositories](docs/branches.md) compose a SQLite revision catalog
+with a common verified block provider. Branches on one host can use separate
+writer leases. The ordinary single-volume providers retain their existing
+coordination contracts. The packed block provider adds a conditional object
+index and range reads. Optional background writeback stages data per checkout
+and requires a journal reservation for local crash recovery.
 
 ## Write ordering and coordination
 
-Every chunked write finishes new immutable blocks and the block-store barrier
+In direct mode every chunked write finishes new immutable blocks and the block-store barrier
 before publishing metadata that references them. The metadata publication and
 its barrier complete before success is acknowledged. The driver serializes
 operations within one instance; the metadata provider coordinates independent
