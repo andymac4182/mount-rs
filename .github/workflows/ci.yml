@@ -681,7 +681,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: ./.github/actions/cache-rust-target
       - name: Install the actual Linux WebDAV client
         if: runner.os == 'Linux'
         run: |
@@ -703,11 +703,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # macOS also builds the FoundationDB and CLI fixtures. Its three
+    # runtime limits total 13 minutes, before cold builds and cache upload.
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 25 || 10 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: ./.github/actions/cache-rust-target
       - name: Install the actual Linux NFS client
         if: runner.os == 'Linux'
         run: |
@@ -761,7 +763,9 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: ./.github/actions/cache-rust-target
+      - name: Build the shared-mount fixture before the timed I/O checks
+        run: cargo test --locked -p mount-rs-cli --test native_two_process_sql --no-run
       - name: Verify local SQLite shared mounts and reject NFS hosted backing
         env:
           MOUNT_RS_CLI_NATIVE_NFS: '1'
@@ -1268,7 +1272,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@46817827a5bfabe028bf34e1cce71fd40e2ff697 # 1.95.0
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - uses: ./.github/actions/cache-rust-target
       - name: Run the locked observability qualification command set
         shell: bash
         run: |
