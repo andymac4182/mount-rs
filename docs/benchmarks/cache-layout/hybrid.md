@@ -1,7 +1,7 @@
 # SQLite and segment cache
 
-For the latest comparison with the published file cache, see the
-[read, write and compaction measurements](performance.md).
+See the [latest macOS and Linux results](results.md) and the
+[comparison of grouped and individual writes](write-batching.md).
 
 The target is 10× the original portable path on warm 4 KiB hits with 25
 clients. This measures a complete call to the Rust disk cache, including

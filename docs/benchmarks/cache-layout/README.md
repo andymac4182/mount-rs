@@ -1,7 +1,7 @@
 # Disk cache layout experiments
 
-For the latest comparison with the published file cache, see the
-[read, write and compaction measurements](performance.md).
+See the [latest macOS and Linux results](results.md) and the
+[comparison of grouped and individual writes](write-batching.md).
 
 See the [hybrid follow-up](hybrid.md) for the integrated SQLite and segment cache.
 

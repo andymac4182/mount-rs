@@ -1,5 +1,8 @@
 # Disk cache implementation experiments
 
+See the [latest macOS and Linux results](results.md) and the
+[comparison of grouped and individual writes](write-batching.md).
+
 The file cache in `5b97cd43` already includes the SHA-256 upgrade. This
 experiment holds the hash algorithm and toolchain fixed and compares it
 with the cache code in `748060ac`. The [64 KiB comparison](#default-64-kib-chunks)
@@ -408,7 +411,9 @@ See [eight records per segment](actor-capped.csv) and
 
 Median p99 rose at both segment sizes. The inline comparison shows
 the scheduling noise even when the write path did the same work.
-Segment appends remain on the blocking pool.
+This version kept segment appends on the blocking pool. A later
+[grouped write experiment](write-batching.md) removed the exclusive
+lease between medium appends and changed the decision through 64 KiB.
 
 ## Linux on ARM64
 
