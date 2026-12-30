@@ -22,7 +22,8 @@ use std::{
 
 use bytes::Bytes;
 use http::{Request, Response};
-use mesh_http::{Body, BodyBudget, Chunk, LimitExceeded, ReceivedChunk};
+use mesh_http::{Body, Chunk, LimitExceeded, ReceivedChunk};
+use mesh_transport::flow::StreamLease;
 use mesh_transport::h3_body;
 use mesh_transport::requests::{RequestCounters, RequestGuard, RequestOutcome};
 use thiserror::Error;
@@ -748,10 +749,6 @@ fn classify_client_stream_error(error: h3::error::StreamError) -> PeerTransportE
     }
 }
 
-struct StreamLease {
-    _permit: OwnedSemaphorePermit,
-}
-
 impl From<h3_body::Error> for PeerTransportError {
     fn from(error: h3_body::Error) -> Self {
         match error {
@@ -772,11 +769,15 @@ impl From<LimitExceeded> for PeerTransportError {
     }
 }
 
-fn body_budget(
+// Share the stream permit through the two body directions. A retained
+// chunk keeps its byte charge but cannot keep the stream slot occupied.
+fn stream_leases(
     limits: &PeerTransportLimits,
     connection_bytes: Arc<AtomicUsize>,
-) -> Arc<BodyBudget> {
-    BodyBudget::new(
+    permit: OwnedSemaphorePermit,
+) -> (StreamLease, StreamLease) {
+    StreamLease::pair(
+        permit,
         connection_bytes,
         limits.max_stream_body_bytes,
         limits.max_connection_body_bytes,
@@ -850,26 +851,12 @@ fn configure_quic_connection(
 /// long-lived HTTP/3 request stream.
 pub struct PeerServerStream {
     inner: Option<ServerStream>,
-    budget: Arc<BodyBudget>,
-    lease: Arc<StreamLease>,
+    send_lease: StreamLease,
+    recv_lease: StreamLease,
     idle_timeout: Duration,
 }
 
 impl PeerServerStream {
-    fn new(
-        inner: ServerStream,
-        budget: Arc<BodyBudget>,
-        lease: Arc<StreamLease>,
-        idle_timeout: Duration,
-    ) -> Self {
-        Self {
-            inner: Some(inner),
-            budget,
-            lease,
-            idle_timeout,
-        }
-    }
-
     /// Split request receive and response send directions so they can make
     /// progress concurrently.  This is required for response headers/body to
     /// be sent before the request body reaches request-end.
@@ -879,14 +866,12 @@ impl PeerServerStream {
         (
             PeerServerSend {
                 inner: send,
-                budget: self.budget.clone(),
-                _lease: self.lease.clone(),
+                lease: self.send_lease,
                 idle_timeout: self.idle_timeout,
             },
             PeerServerRecv {
                 inner: recv,
-                budget: self.budget,
-                _lease: self.lease,
+                lease: self.recv_lease,
                 idle_timeout: self.idle_timeout,
             },
         )
@@ -911,7 +896,7 @@ impl PeerServerStream {
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         h3_body::server::send_chunk_until(
             self.inner.as_mut().expect("peer server stream is present"),
-            &self.budget,
+            &self.send_lease,
             Instant::now() + self.idle_timeout,
             chunk,
         )
@@ -928,7 +913,7 @@ impl PeerServerStream {
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
         h3_body::server::send_body_until(
             self.inner.as_mut().expect("peer server stream is present"),
-            &self.budget,
+            &self.send_lease,
             Instant::now() + self.idle_timeout,
             Body::Borrowed(bytes),
         )
@@ -960,7 +945,7 @@ impl PeerServerStream {
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         h3_body::server::recv_chunk_until(
             self.inner.as_mut().expect("peer server stream is present"),
-            &self.budget,
+            &self.recv_lease,
             Instant::now() + self.idle_timeout,
         )
         .await
@@ -980,8 +965,7 @@ impl PeerServerStream {
 /// Server-side response sender returned by [`PeerServerStream::split`].
 pub struct PeerServerSend {
     inner: ServerSendStream,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    lease: StreamLease,
     idle_timeout: Duration,
 }
 
@@ -1005,7 +989,7 @@ impl PeerServerSend {
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         h3_body::server::send_chunk_until(
             &mut self.inner,
-            &self.budget,
+            &self.lease,
             Instant::now() + self.idle_timeout,
             chunk,
         )
@@ -1043,7 +1027,7 @@ impl PeerServerSend {
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        h3_body::server::send_body_until(&mut self.inner, &self.budget, deadline, body)
+        h3_body::server::send_body_until(&mut self.inner, &self.lease, deadline, body)
             .await
             .map_err(PeerTransportError::from)
     }
@@ -1085,8 +1069,7 @@ impl PeerServerSend {
 /// Server-side request body receiver returned by [`PeerServerStream::split`].
 pub struct PeerServerRecv {
     inner: ServerRecvStream,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    lease: StreamLease,
     idle_timeout: Duration,
 }
 
@@ -1101,7 +1084,7 @@ impl PeerServerRecv {
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         h3_body::server::recv_chunk_until(
             &mut self.inner,
-            &self.budget,
+            &self.lease,
             Instant::now() + self.idle_timeout,
         )
         .await
@@ -1114,7 +1097,7 @@ impl PeerServerRecv {
     pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         h3_body::server::recv_owned_chunk_until(
             &mut self.inner,
-            &self.budget,
+            &self.lease,
             Instant::now() + self.idle_timeout,
         )
         .await
@@ -1132,7 +1115,7 @@ impl PeerServerRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        h3_body::server::recv_chunk_until(&mut self.inner, &self.budget, deadline)
+        h3_body::server::recv_chunk_until(&mut self.inner, &self.lease, deadline)
             .await
             .map(|chunk| chunk.map(PeerBodyChunk))
             .map_err(PeerTransportError::from)
@@ -1148,8 +1131,8 @@ impl PeerServerRecv {
 /// Client-side request/response stream before splitting its directions.
 pub struct PeerClientStream {
     inner: Option<ClientStream>,
-    budget: Arc<BodyBudget>,
-    lease: Arc<StreamLease>,
+    send_lease: StreamLease,
+    recv_lease: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1169,15 +1152,13 @@ impl PeerClientStream {
         (
             PeerClientSend {
                 inner: send,
-                budget: self.budget.clone(),
-                _lease: self.lease.clone(),
+                lease: self.send_lease,
                 _connection: self._connection.clone(),
                 idle_timeout: self.idle_timeout,
             },
             PeerClientRecv {
                 inner: recv,
-                budget: self.budget,
-                _lease: self.lease,
+                lease: self.recv_lease,
                 _connection: self._connection,
                 idle_timeout: self.idle_timeout,
             },
@@ -1188,7 +1169,7 @@ impl PeerClientStream {
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         let result = h3_body::client::send_chunk_until(
             self.inner.as_mut().expect("peer client stream is present"),
-            &self.budget,
+            &self.send_lease,
             Instant::now() + self.idle_timeout,
             chunk,
         )
@@ -1206,7 +1187,7 @@ impl PeerClientStream {
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
         let result = h3_body::client::send_body_until(
             self.inner.as_mut().expect("peer client stream is present"),
-            &self.budget,
+            &self.send_lease,
             Instant::now() + self.idle_timeout,
             Body::Borrowed(bytes),
         )
@@ -1254,7 +1235,7 @@ impl PeerClientStream {
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = h3_body::client::recv_chunk_until(
             self.inner.as_mut().expect("peer client stream is present"),
-            &self.budget,
+            &self.recv_lease,
             Instant::now() + self.idle_timeout,
         )
         .await
@@ -1274,8 +1255,7 @@ impl PeerClientStream {
 /// Client-side request sender returned by [`PeerClientStream::split`].
 pub struct PeerClientSend {
     inner: ClientSendStream,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    lease: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1285,7 +1265,7 @@ impl PeerClientSend {
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         let result = h3_body::client::send_chunk_until(
             &mut self.inner,
-            &self.budget,
+            &self.lease,
             Instant::now() + self.idle_timeout,
             chunk,
         )
@@ -1328,10 +1308,9 @@ impl PeerClientSend {
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        let result =
-            h3_body::client::send_body_until(&mut self.inner, &self.budget, deadline, body)
-                .await
-                .map_err(PeerTransportError::from);
+        let result = h3_body::client::send_body_until(&mut self.inner, &self.lease, deadline, body)
+            .await
+            .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
     }
 
@@ -1366,8 +1345,7 @@ impl PeerClientSend {
 /// Client-side response receiver returned by [`PeerClientStream::split`].
 pub struct PeerClientRecv {
     inner: ClientRecvStream,
-    budget: Arc<BodyBudget>,
-    _lease: Arc<StreamLease>,
+    lease: StreamLease,
     _connection: Arc<ClientConnection>,
     idle_timeout: Duration,
 }
@@ -1390,7 +1368,7 @@ impl PeerClientRecv {
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
         let result = h3_body::client::recv_chunk_until(
             &mut self.inner,
-            &self.budget,
+            &self.lease,
             Instant::now() + self.idle_timeout,
         )
         .await
@@ -1406,7 +1384,7 @@ impl PeerClientRecv {
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         let result =
-            h3_body::client::recv_owned_chunk_until(&mut self.inner, &self.budget, deadline)
+            h3_body::client::recv_owned_chunk_until(&mut self.inner, &self.lease, deadline)
                 .await
                 .map_err(PeerTransportError::from);
         self._connection.observe_stream_result(result)
@@ -1427,7 +1405,7 @@ impl PeerClientRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        let result = h3_body::client::recv_chunk_until(&mut self.inner, &self.budget, deadline)
+        let result = h3_body::client::recv_chunk_until(&mut self.inner, &self.lease, deadline)
             .await
             .map(|chunk| chunk.map(PeerBodyChunk))
             .map_err(PeerTransportError::from);
@@ -1696,14 +1674,15 @@ impl ClientConnection {
             }
         }
 
-        let budget = body_budget(&self.limits, self.connection_bytes.clone());
+        let (send_lease, recv_lease) =
+            stream_leases(&self.limits, self.connection_bytes.clone(), permit);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::Complete);
         }
         Ok(PeerClientStream {
             inner: Some(stream),
-            budget,
-            lease: Arc::new(StreamLease { _permit: permit }),
+            send_lease,
+            recv_lease,
             _connection: self.clone(),
             idle_timeout: self.limits.idle_timeout,
         })
@@ -3798,13 +3777,13 @@ where
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
-        let budget = body_budget(&limits, connection_bytes);
-        let stream = PeerServerStream::new(
-            stream,
-            budget,
-            Arc::new(StreamLease { _permit: permit }),
-            limits.idle_timeout,
-        );
+        let (send_lease, recv_lease) = stream_leases(&limits, connection_bytes, permit);
+        let stream = PeerServerStream {
+            inner: Some(stream),
+            send_lease,
+            recv_lease,
+            idle_timeout: limits.idle_timeout,
+        };
         let handler_future = handler.handle(identity, request, stream);
         tokio::select! {
             biased;
@@ -3840,6 +3819,7 @@ mod resolver_lifecycle_tests;
 mod tests {
     use super::peer_pool::acquire_dial_entry;
     use super::*;
+    use mesh_http::BodyBudget;
 
     #[tokio::test]
     async fn server_prioritizes_shutdown_then_finished_tasks_over_ready_arrivals() {
