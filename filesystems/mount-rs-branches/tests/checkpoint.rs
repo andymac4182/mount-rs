@@ -518,3 +518,110 @@ async fn missing_directory_lookup_pages_prevent_checkpoint_publication() {
     assert!(removed > 0);
     assert!(repo.checkpoint().await.is_err());
 }
+
+#[tokio::test]
+async fn disjoint_edits_to_a_sparse_tebibyte_survive_compaction_and_recovery() {
+    const SIZE: u64 = 1 << 40;
+    const LEFT: u64 = SIZE / 4 + 8191;
+    const RIGHT: u64 = 3 * (SIZE / 4) + 209;
+    for config in [
+        options(),
+        ChunkedOptions::fastcdc("worker", 1024, 4096, 16384)
+            .unwrap()
+            .with_atime_policy(AtimePolicy::NoAtime),
+    ] {
+        let host = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let source = host.path().join("repo");
+        let blocks = packed(external.path());
+        let repo = Repository::init_with(&source, blocks.clone(), config.clone())
+            .await
+            .unwrap();
+        let writer = repo.checkout("main", config).await.unwrap();
+        writer.write_file("/disk", b"start").await.unwrap();
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        repo.overwrite("main", "/disk", SIZE - 8, b"lastpage", None)
+            .await
+            .unwrap();
+        let base = repo.snapshot("main", "before").await.unwrap();
+        let worker = repo.fork("before", "worker").await.unwrap();
+        assert_eq!(base.revision, worker.revision);
+        for (branch, offset, patch) in [("main", LEFT, b"left"), ("worker", RIGHT, b"edit")] {
+            repo.overwrite(branch, "/disk", offset, patch, Some(base.revision))
+                .await
+                .unwrap();
+        }
+        assert!(blocks.stats().pack_bytes_written < 64 * 1024);
+        drop(repo);
+        drop(blocks);
+
+        // Plan from an empty provider cache. Merging a hole must not
+        // reconstruct the file or even read the few populated ranges.
+        let blocks = packed(external.path());
+        let repo = Repository::open_with(&source, blocks.clone())
+            .await
+            .unwrap();
+        let policy = MergeOptions {
+            merge_extents: true,
+            ..Default::default()
+        };
+        let plan = repo
+            .review("main", "worker", LandMode::Merge, &policy)
+            .await
+            .unwrap();
+        assert!(plan.conflicts.is_empty());
+        let result = repo
+            .land_reviewed(
+                "main",
+                "worker",
+                LandMode::Merge,
+                &policy,
+                plan.target_revision,
+                plan.source_revision,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.revision.unwrap().parents,
+            [plan.target_revision, plan.source_revision]
+        );
+        assert_eq!(blocks.stats().pack_gets, 0);
+        assert_eq!(blocks.stats().pack_puts, 0);
+        repo.delete("worker").await.unwrap();
+        repo.gc().await.unwrap();
+        let receipt = repo.checkpoint().await.unwrap();
+        drop(repo);
+        blocks.compact().await.unwrap();
+        drop(blocks);
+        host.close().unwrap();
+
+        let fresh = tempfile::tempdir().unwrap();
+        let restored = Repository::recover_checkpoint(
+            fresh.path().join("recovered"),
+            packed(external.path()),
+            &receipt,
+        )
+        .await
+        .unwrap();
+        for name in ["main", "before"] {
+            let view = restored.view(name).await.unwrap();
+            assert_eq!(view.stat("/disk").await.unwrap().size, SIZE);
+            let handle = view.open("/disk", "r", 0).await.unwrap();
+            for (offset, patch) in [(LEFT, b"left"), (RIGHT, b"edit"), (SIZE / 2, &[0; 4])] {
+                let mut buf = [0xff; 16];
+                let mut expected = [0; 16];
+                if name == "main" {
+                    expected[6..10].copy_from_slice(patch);
+                }
+                assert_eq!(handle.read(&mut buf, Some(offset - 6)).await.unwrap(), 16);
+                assert_eq!(buf, expected);
+            }
+            let mut buf = [0xff; 12];
+            assert_eq!(handle.read(&mut buf, Some(SIZE - 8)).await.unwrap(), 8);
+            assert_eq!(&buf[..8], b"lastpage");
+            assert_eq!(handle.read(&mut buf, Some(SIZE)).await.unwrap(), 0);
+            handle.close().await.unwrap();
+        }
+    }
+}

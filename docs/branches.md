@@ -56,7 +56,9 @@ The [repository](../filesystems/mount-rs-branches/src/lib.rs) stores the
 revision graph, named heads, allocator and immutable metadata pages in
 `revisions.sqlite3`. Every open verifies the recorded immutable-block
 authority. Local repositories create their own `blocks.sqlite3`. These
-private stores and packed stores use the same SHA-256 block ID convention.
+private stores require macOS or GNU Linux and a supported local filesystem
+for physical file identity checks. Private stores and packed stores use the
+same SHA-256 block ID convention.
 Equal writes with the same chunk boundaries can therefore share references
 and merge without a content read. Ordinary SQLite drives still use opaque
 block IDs. If you attach such a store with `init_with`, separately uploaded
@@ -105,6 +107,39 @@ retained legacy version or `fork_copy` to copy from another repository. The
 copy verifies ranges, rewrites references and flushes the destination before
 publishing an independent root. Diff, merge and restore require shared lineage.
 Inside one repository use `fork` or `fork_shared` to retain ancestry.
+
+## What a 4 KiB edit copies
+
+The filesystem addresses files by inode and byte offset. A file layout maps
+byte ranges to immutable blocks. A gap reads as zero. A pack groups blocks
+for storage, so changing one logical block does not require rewriting the
+old pack. The branch API exposes a filesystem with paths and hard links.
+
+Suppose a file has four full 64 KiB fixed chunks. Two workers fork the
+same revision. Each overwrites 4 KiB inside a different chunk. Here each
+letter stands for an immutable block reference.
+
+| Published file | 0–64 KiB | 64–128 KiB | 128–192 KiB | 192–256 KiB |
+| --- | --- | --- | --- | --- |
+| Snapshot | A | B | C | D |
+| First worker | A | B1 | C | D |
+| Second worker | A | B | C | D2 |
+| Merge with `--merge-extents` | A | B1 | C | D2 |
+
+Each writer preserves the untouched bytes in one partially covered block
+and stores its replacement.
+The metadata tree reuses unchanged pages. The merge can select the four
+references without reading file contents. The snapshot still reads B and D.
+If both workers patch different bytes inside B, each fixed layout replaces
+the whole B reference. The planner sees an overlap and reports a conflict.
+
+[FastCDC positional writes](content-chunking.md) can instead preserve the
+untouched prefix and suffix as slices of B. That saves the original block
+read at the cost of more extents. The
+[sparse recovery test](../filesystems/mount-rs-branches/tests/checkpoint.rs)
+checks both layouts on a 1 TiB logical file with only a few populated ranges.
+It verifies zero payload transfers during review and merge, then reads the
+changed ranges and holes from a recovered catalog.
 
 ## Landing changes
 
