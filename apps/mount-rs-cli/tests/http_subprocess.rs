@@ -85,6 +85,21 @@ impl HttpChild {
         }
     }
 
+    fn cache_report(&self, drive: &str, deadline: std::time::Instant) -> serde_json::Value {
+        loop {
+            let line = self
+                .stderr
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_else(|e| panic!("missing cache report for {drive}: {e}"));
+            if let Ok(report) = serde_json::from_str::<serde_json::Value>(&line)
+                && report["event"] == "mount_cache_stats"
+                && report["drive"] == drive
+            {
+                return report;
+            }
+        }
+    }
+
     fn ready(&self) -> (SocketAddr, String) {
         // A freshly linked CLI can take longer to start on hosted macOS.
         // Keep the subprocess startup bound separate from request deadlines.
@@ -3377,20 +3392,8 @@ fn idle_ram_cache_releases_blocks_and_the_next_read_refills_it() {
     let read = || assert_eq!(request(address, "GET", path, token, &[]).body, b"keep me");
     read();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    let report = || loop {
-        let line = child
-            .stderr
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .expect("cache report");
-        if let Ok(r) = serde_json::from_str::<serde_json::Value>(&line)
-            && r["event"] == "mount_cache_stats"
-            && r["drive"] == "splitstore"
-        {
-            break r;
-        }
-    };
     loop {
-        let r = report();
+        let r = child.cache_report("splitstore", deadline);
         if r["ram"]["hits"].as_u64().unwrap() > 0 && r["ram"]["resident_entries"] == 0 {
             assert_eq!(r["ram"]["resident_bytes"], 0);
             assert_eq!(r["ram"]["backing_gets_completed"], 0);
@@ -3400,7 +3403,7 @@ fn idle_ram_cache_releases_blocks_and_the_next_read_refills_it() {
     read();
     read();
     loop {
-        let r = report();
+        let r = child.cache_report("splitstore", deadline);
         if r["ram"]["backing_gets_completed"] == 1 {
             assert_eq!(r["ram"]["backing_read_bytes"], 7);
             assert!(r["ram"]["hits"].as_u64().unwrap() >= 2);
@@ -3442,19 +3445,10 @@ fn cache_report_exposes_per_drive_read_tiers() {
     );
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let line = child
-            .stderr
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .unwrap();
-        let Ok(report) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if report["event"] != "mount_cache_stats"
-            || report["ram"]["hits"].as_u64().unwrap_or(0) == 0
-        {
+        let report = child.cache_report("splitstore", deadline);
+        if report["ram"]["hits"].as_u64().unwrap_or(0) == 0 {
             continue;
         }
-        assert_eq!(report["drive"], "splitstore");
         for counter in [
             "backing_gets_completed",
             "backing_gets_failed",
@@ -3468,4 +3462,72 @@ fn cache_report_exposes_per_drive_read_tiers() {
         assert!(report["disk"]["resident_entries"].as_u64().unwrap() > 0);
         break;
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn hybrid_disk_hit_after_http_restart_populates_the_hot_tier() {
+    let root = temporary_root();
+    fs::create_dir(root.join("cache")).unwrap();
+    let path = write_sqlite_split_config(
+        &root,
+        "hybrid.json",
+        "hybrid-restart",
+        30_000,
+        serde_json::json!({
+            "cache_report_interval_seconds": 1,
+            "disk_cache_budget": {"workers": 4, "fill_copies": 4, "hybrid": true, "hot_bytes": 8192}
+        }),
+    );
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let storage = &mut config["http"]["drives"][0]["driver"]["storage"];
+    storage["chunk_size_bytes"] = 4096.into();
+    storage["disk_cache"] = serde_json::json!({
+        "root": "cache", "scope": "private", "max_bytes": 65536, "max_entries": 8
+    });
+    fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+
+    let target = "/v1/drives/durable/fs/block";
+    let token = "splitstore-test-token-for-sessions";
+    let data = [0x5a; 4096];
+    let mut writer = HttpChild::start(&path, root.clone());
+    let (address, _) = writer.ready();
+    let put = request_when_not_busy(address, "PUT", target, token, &data);
+    assert_eq!(put.status, 200);
+    writer.signal(libc::SIGTERM);
+    assert!(writer.wait_for_exit(Duration::from_secs(30)).success());
+    assert!(
+        fs::read_dir(root.join("cache")).unwrap().any(|entry| entry
+            .unwrap()
+            .path()
+            .join("blocks.sqlite")
+            .is_file())
+    );
+
+    // A new process has no hot entries. A backing read here would hide a
+    // lost cache fill, so check the counters as well as the response bytes.
+    let mut reader = HttpChild::start(&path, root);
+    let (address, _) = reader.ready();
+    for _ in 0..2 {
+        let get = request_when_not_busy(address, "GET", target, token, &[]);
+        assert_eq!(get.status, 200);
+        assert_eq!(get.body, data);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let report = reader.cache_report("durable", deadline);
+        let disk = &report["disk"];
+        assert_eq!(disk["disabled"], false);
+        assert_eq!(disk["io_failures"], 0);
+        assert_eq!(disk["corruptions"], 0);
+        assert_eq!(disk["misses"], 0);
+        let hits = disk["hits"].as_u64().unwrap();
+        if hits >= 2 {
+            let hot = disk["hot_hits"].as_u64().unwrap();
+            assert!(hot > 0 && hot < hits, "expected disk and hot hits: {disk}");
+            break;
+        }
+    }
+    reader.signal(libc::SIGTERM);
+    assert!(reader.wait_for_exit(Duration::from_secs(30)).success());
 }
