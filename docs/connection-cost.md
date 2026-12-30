@@ -354,3 +354,64 @@ the raw samples and executable hashes. Run the Agent Uplink
 `scripts/peer_cost_summary.py` reporter on each file separately.
 The second file includes the sampler's explicit metric and worker
 settings. Percentages summarize the individual before/after pairs.
+
+### Paired Linux connection costs, 30 December 2026 UTC
+
+The same checkout built release test binaries at `3be227f4` and
+`65887acf` with Rust 1.95.0 and each revision's locked dependencies.
+The host was a dedicated c8g.16xlarge running Ubuntu 24.04 arm64.
+The sampler and its child ran on CPUs 1 and 2 with
+`TOKIO_WORKER_THREADS=2`, one process at a time. No other load test or
+compilation ran during the pairs. The order alternated between revisions.
+
+Each revision used fresh one-link and 128-link processes, each with three
+idle seconds after warmup. The one-link control ran 50,000 operations.
+The original 10,000-operation control sometimes finished before the
+sampler had three readings. Both revisions used the longer control for
+all reported pairs. The 128-link processes ran 2,500 GETATTRs per link
+or 500 HTTP/3 echoes per link. The RSS delta subtracts the matched
+control and divides by 127. CPU per operation and throughput come from
+the 128-link process, which contains both endpoints. Idle CPU was below
+the resolution of the process counters.
+
+| Metric | Before, median | After, median | Median of paired changes |
+| --- | ---: | ---: | ---: |
+| 9P idle RSS per additional link | 18.14 KiB | 8.06 KiB | −55.1% |
+| 9P active RSS per additional link | 24.19 KiB | 8.06 KiB | −67.5% |
+| CPU per GETATTR | 14.76 µs | 11.83 µs | −19.9% |
+| GETATTR/s | 135,349 | 167,420 | +24.0% |
+| HTTP/3 idle RSS per additional link | 100.72 KiB | 100.79 KiB | −0.03% |
+| HTTP/3 active RSS per additional link | 128.94 KiB | 127.01 KiB | −1.6% |
+| CPU per 1 KiB echo | 34.39 µs | 33.96 µs | −0.5% |
+| Echoes/s | 58,040 | 58,703 | +0.3% |
+
+All [six 9P pairs](benchmarks/p9-linux-20261230.jsonl) improved on
+all four metrics. The [four HTTP/3 pairs](benchmarks/peer-linux-20261230.jsonl)
+split evenly on throughput and CPU. The results provide no clear evidence
+of a change to per-echo performance. Relative changes use each matched
+pair, so they can differ from a ratio of the displayed medians. This
+comparison covers both the source and dependency changes between the
+revisions. It measures costs at 128 links, separate from the 20,000-client
+sustained trials above.
+
+Use `./scripts/cargo-shared test --release --locked --no-run` with
+`-p mount-rs-9p --test protocol_integration` and
+`-p tunnel-transport --test peer_stalls` at each revision. Keep both
+executables for each protocol. The files include their SHA-256 digests.
+The original Linux runs called the Agent Uplink sampler's `measure`
+function with the counts above. Its paired command now accepts the
+same operation floor. Run from an Agent Uplink checkout with the
+executable paths set in the environment.
+
+```sh
+export TOKIO_WORKER_THREADS=2
+taskset -c 1,2 python3 -IB scripts/peer-connection-cost.py \
+  --repeats 6 --idle 3 --links 128 --rounds 2500 --minimum-operations 50000 \
+  "$P9_BEFORE" "$P9_AFTER" > p9.jsonl
+taskset -c 1,2 python3 -IB scripts/peer-connection-cost.py \
+  --repeats 4 --idle 3 --links 128 --rounds 500 --minimum-operations 50000 \
+  "$PEER_BEFORE" "$PEER_AFTER" > peer.jsonl
+for rows in p9.jsonl peer.jsonl; do
+  python3 -IB scripts/peer_cost_summary.py < "$rows"
+done
+```
