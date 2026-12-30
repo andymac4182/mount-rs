@@ -1,11 +1,5 @@
-//! Branches are named heads in one repository. Forks share the exact revision,
-//! including immutable pages and blocks. Independent stores still use the
-//! copying fork in mount-rs-versioned. This catalog is for a single host with
-//! a trusted directory, SQLite transactions and working advisory file locks.
-//!
-//! The block authority is checked on open. Only the repository's own local
-//! SQLite store is eligible for automatic payload deletion. External stores
-//! may have other owners and require their own coordinated reclamation.
+#![doc = include_str!("../README.md")]
+
 mod catalog;
 mod checkpoint;
 mod import;

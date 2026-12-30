@@ -13,6 +13,9 @@ directories and local object prefixes outside exported paths. Never operate on
 a live copy of an individual DB file, replace files under a live repository, or
 share its private SQLite payload file with another catalog.
 
+For a Rust example, see the [branch crate quick start](../filesystems/mount-rs-branches/README.md).
+It edits one worker branch and checks both revision IDs before publication.
+
 ## Try it without a mount
 
 Run these commands from the workspace root, or use the installed CLI directly.
@@ -228,6 +231,10 @@ a catalog setup, grant changes during a live QUIC session, and journal
 status visibility.
 
 ## Verification
+
+The [signed RustFS test](../tests/rustfs/README.md#packed-branch-recovery)
+exercises an abrupt process exit before upload, journal replay, compaction
+and checkpoint recovery through a loopback S3 endpoint.
 
 Run the [branch scaling workload](benchmarks/branch-scaling.md) for counted
 payload traffic and queueing. The following focused suites require no cloud
