@@ -61,20 +61,7 @@ impl BlockStore for Backing {
 }
 
 #[cfg(target_os = "linux")]
-fn advise_cold(root: &std::path::Path) {
-    use std::os::fd::AsRawFd;
-    for dir in root.read_dir().unwrap() {
-        for path in dir.unwrap().path().read_dir().unwrap() {
-            let file = std::fs::File::open(path.unwrap().path()).unwrap();
-            file.sync_all().unwrap();
-            // SAFETY: live descriptor, advisory only, entire file.
-            assert_eq!(
-                unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) },
-                0
-            );
-        }
-    }
-}
+mod cache_support;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
@@ -192,7 +179,7 @@ async fn main() {
         }
         #[cfg(target_os = "linux")]
         if case == "cold-advice" {
-            advise_cold(root.path())
+            cache_support::advise_eviction(root.path());
         }
         if case == "duplicate" {
             cache.put(&backing.data).await.unwrap();
