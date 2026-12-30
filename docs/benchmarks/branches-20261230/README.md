@@ -106,6 +106,41 @@ largest gains came on the shared disk, where each individual object
 required a durable write. Compare both phases on the intended backing
 before choosing a pack size.
 
+## Publication from independent processes
+
+In an eight-process test the local packed store exhausted its catalog
+retries. Several writers had uploaded a pack against the same generation
+and only one could publish it. The
+[publication change](https://github.com/andymac4182/mount-rs/commit/dd3134ac1d8c53a42f77db407c1cf2d62e627f72)
+takes an advisory file lock before a local publisher reads that generation.
+S3 branch commands use the same mechanism in the private catalog directory.
+Every publisher still checks the root version when committing.
+
+The [subprocess test](../../../apps/mount-rs-cli/tests/branches/load.rs)
+ran eight independent writers on separate branches. Each wrote 100 files
+of 4,000 bytes, including ten journaled writes. Both private SQLite and
+local packed storage passed. The test checked incoming parents and target
+ancestry, deleted the worker branches, ran GC and reopened all 800 files
+and the original snapshot. See the [CLI commands](../../../apps/mount-rs-cli/README.md#branch-command-tests)
+to repeat it. A separate [signed RustFS test](../../../tests/rustfs/src/packed_branches.rs)
+verified one pack per client with zero catalog conflicts for eight simultaneous
+clients and recovered their contents from a checkpoint after compaction.
+
+The [local rerun](publication-local.csv) started at 08:11:26 UTC on the same
+shared host with the publication change. It used the single-caller workload
+above. All four pairs retained the same request counts and transferred bytes.
+Each row reports the median across four runs of the per-run batch latency
+statistics and throughput. The OS cache and concurrent builds can affect
+these numbers. Compare layouts within this run. Changes in elapsed time
+between runs cannot be attributed to the lock.
+
+| Phase | Layout | Batch p50 / p99 ms | MiB/s |
+| --- | --- | ---: | ---: |
+| Cold read | Individual | 11.228 / 23.997 | 41.46 |
+| Cold read | Packed | 1.020 / 4.823 | 370.79 |
+| Write | Individual | 1,415.905 / 1,885.666 | 0.34 |
+| Write | Packed | 27.824 / 66.064 | 15.90 |
+
 ## Bytes written after an edit
 
 [Packed edit counters](edits.csv) include object payloads and the index.
