@@ -1,0 +1,7 @@
+client_one_way_ms,catalog_one_way_ms,journal,transactions,trials,txn_per_second,commit_p50_ms,commit_p95_ms,commit_p99_ms,worker_requests,handle_writes,data_syncs,opens
+0,0,DELETE,32,3,15.192,55.366,82.71,85.795,640,431,102,37
+0,0,WAL,32,3,28.744,32.873,51.332,53.289,237,369,40,8
+0,2,DELETE,32,3,5.332,146.232,224.772,286.876,661,431,102,37
+0,2,WAL,32,3,17.523,56.964,87.146,105.231,236,369,40,8
+2,0,DELETE,32,3,4.629,93.9,164.795,232.477,920,431,102,37
+2,0,WAL,32,3,15.55,58.83,90.439,100.845,498,369,40,8

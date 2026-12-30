@@ -1,0 +1,9 @@
+test,journal_or_pass,block_bytes,concurrency,operations,payload_bytes,sqlite,sync,mode,trials,ops_per_sec,p50_ms,p95_ms,p99_ms
+read,first,16384,1,256,16384,,,peer,3,1559.553,0.597,0.915,2.486
+read,first,16384,1,256,16384,,,uncached,3,109.069,9.161,12.081,16.887
+read,first,16384,4,256,16384,,,peer,3,2770.284,1.175,2.547,4.776
+read,first,16384,4,256,16384,,,uncached,3,544.382,6.515,10.514,17.928
+read,remount,16384,1,256,16384,,,local,3,1778.602,0.322,1.158,6.575
+read,remount,16384,1,256,16384,,,uncached,3,117.685,8.755,11.154,12.586
+read,remount,16384,4,256,16384,,,local,3,5178.605,0.648,1.481,1.948
+read,remount,16384,4,256,16384,,,uncached,3,559.821,6.621,9.543,10.947

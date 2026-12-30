@@ -14,7 +14,8 @@ cleanup() {
         kill "$test_pid" 2>/dev/null || true
         wait "$test_pid" 2>/dev/null || true
     fi
-    if [ -n "$cid" ]; then docker rm -f "$cid" >/dev/null 2>&1 || true; fi
+    # Redis declares an anonymous /data volume even with persistence off.
+    if [ -n "$cid" ]; then docker rm -f -v "$cid" >/dev/null 2>&1 || true; fi
     rm -rf "$run_dir"
 }
 trap cleanup EXIT
@@ -23,8 +24,11 @@ trap 'exit 143' HUP TERM
 # Docker reallocates an automatically published host port on stop/start. Use
 # an explicit ephemeral port so the restart preserves the service endpoint.
 host_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-cid="$(basename "$run_dir")"
-docker run -d --name "$cid" --network bridge -p "127.0.0.1:$host_port:6379" redis:8.4.0-alpine redis-server --save '' --appendonly no >/dev/null
+# Only clean up the container this invocation actually created, even if
+# startup fails or a generated name is already in use.
+cid=$(docker create --name "$(basename "$run_dir")" --network bridge \
+    -p "127.0.0.1:$host_port:6379" redis:8.4.0-alpine redis-server --save '' --appendonly no)
+docker start "$cid" >/dev/null
 binding=$(docker port "$cid" 6379/tcp)
 export MOUNT_RS_REDIS_TEST_URL="redis://$binding/"
 export MOUNT_RS_REDIS_RESTART_MARKERS="$run_dir"

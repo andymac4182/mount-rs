@@ -1,0 +1,9 @@
+test,journal_or_pass,block_bytes,concurrency,operations,payload_bytes,sqlite,sync,mode,trials,ops_per_sec,p50_ms,p95_ms,p99_ms
+sqlite,DELETE,0,1,64,4096,3.40.1,FULL,native,8,547.636,1.614,2.451,3.198
+sqlite,DELETE,16384,1,64,4096,3.40.1,FULL,buffered,8,15.995,50.305,80.687,96.784
+sqlite,DELETE,16384,1,64,4096,3.40.1,FULL,catalog,8,19.805,17.703,34.35,58.069
+sqlite,DELETE,16384,1,64,4096,3.40.1,FULL,deferred,8,14.785,25.044,40.496,64.208
+sqlite,WAL,0,1,64,4096,3.40.1,FULL,native,8,1373.072,0.649,1.082,1.671
+sqlite,WAL,16384,1,64,4096,3.40.1,FULL,buffered,8,25.286,34.508,66.373,81.99
+sqlite,WAL,16384,1,64,4096,3.40.1,FULL,catalog,8,31.795,27.86,47.275,73.177
+sqlite,WAL,16384,1,64,4096,3.40.1,FULL,deferred,8,26.539,35.128,58.468,92.685

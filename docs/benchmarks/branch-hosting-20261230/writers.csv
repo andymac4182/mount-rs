@@ -1,0 +1,5 @@
+journal,sync,writers,trials,txn_per_second,txn_p50_ms,txn_p95_ms,txn_p99_ms,begin_p50_ms,begin_p95_ms,begin_p99_ms,commit_p50_ms,commit_p95_ms,commit_p99_ms,writer_busy_retries,reader_busy_retries,intermediate_snapshots
+DELETE,EXTRA,1,3,9.77,90.472,174.528,241.094,1.158,3.064,4.71,78.084,160.915,220.699,0,1,18
+DELETE,EXTRA,4,3,9.685,101.038,1556.064,5096.658,1.382,1450.686,4933.188,85.314,138.563,150.709,5,1,18
+WAL,FULL,1,3,17.973,52.784,83.087,103.789,0.017,0.041,0.099,52.739,83.025,103.691,0,0,107
+WAL,FULL,4,3,17.756,48.5,419.607,2626.592,0.018,344.177,2560.465,46.612,78.523,111.479,1,0,98

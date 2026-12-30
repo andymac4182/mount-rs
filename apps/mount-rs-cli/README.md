@@ -58,6 +58,19 @@ provider handshake and deployment certificate checks.
 
 ## Local branch repositories
 
+For a repository accessed from other hosts, see
+[branch hosting](../../docs/branch-hosting.md). It covers `serve-remote`,
+`mount-remote`, `branch-remote`, exclusive database mounts and recovery.
+
+Choose a fixed chunk size with `init --block-bytes 16384`. Valid sizes
+are powers of two from 4 KiB to 4 MiB. The repository persists this
+selection. Omit the option for the default 1 MiB, or choose `--fastcdc`
+instead. For SQLite, compare 4 KiB and 16 KiB first. The
+[block size measurements](../../docs/benchmarks/branch-hosting-20261230/block-policy.csv)
+show how much upload traffic the larger blocks generated for small writes.
+The `status` output includes the repository ID, backing authority
+and branch incarnation needed by the remote service configuration.
+
 `mount-rs branch` works on a repository directory on one host. By default
 each repository owns its SQLite catalog and block database. The private
 SQLite backing needs macOS or GNU Linux with a supported local filesystem

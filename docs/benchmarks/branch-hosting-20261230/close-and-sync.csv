@@ -1,0 +1,7 @@
+build,one_way_delay_ms,trials,read_ops_per_s,read_p50_ms,read_p95_ms,read_p99_ms,implicit_syncs,fsync_p50_ms,fsync_p95_ms,fsync_p99_ms,worker_requests
+before-combined-sync,0,3,2117.706,0.461,0.625,0.749,0,1.294,1.919,1.955,192
+before-combined-sync,2,3,1717.667,0.494,0.985,2.355,0,21.158,25.53,31.406,193
+before-read-close,0,3,590.012,1.639,2.366,3.004,128,1.196,1.657,2.114,192
+before-read-close,2,3,37.509,22.72,37.934,73.418,128,21.501,25.778,34.355,194
+candidate,0,3,2152.777,0.448,0.633,0.715,0,0.736,1.056,1.202,64
+candidate,2,3,2126.247,0.439,0.671,0.808,0,6.7,11.053,14.422,64

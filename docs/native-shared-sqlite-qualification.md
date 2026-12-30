@@ -37,16 +37,20 @@ handles. SIGKILL recovery is not power-loss durability or independent-host
 SQLite qualification.
 
 ```sh
-MOUNT_RS_RUN_NATIVE_FUSE=1 cargo test -p mount-rs-core \
+MOUNT_RS_RUN_NATIVE_FUSE=1 ./scripts/cargo-shared test -p mount-rs-core \
   --test native_shared_sqlite --locked -- \
   --ignored --exact shared_checkout_native_sqlite_disjoint_handoff_and_crash_recovery --nocapture
 ```
 
 Run on Linux with `/dev/fuse`, `fusermount3`, `mountpoint`, Python 3, a C
 compiler, and Rust 1.95. Use provider backing files on a qualified local
-filesystem; the SQLite authority guard intentionally refuses remote, FUSE,
-and unknown backing filesystems. The child helper test is private: invoke the
-main test with the exact filter above.
+filesystem. This test creates its backing files in the system temporary
+directory. In a container, check the filesystem there with
+`findmnt -no FSTYPE -T "${TMPDIR:-/tmp}"` before starting the test. If it is
+OverlayFS, set `TMPDIR` to a fresh private directory on a qualified local
+volume such as ext4. An unqualified filesystem fails during
+`prepare_concurrent_backing`, before either mount starts. The child helper
+test is private. Invoke the main test with the exact filter above.
 
 ## Execution evidence
 

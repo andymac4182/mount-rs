@@ -27,6 +27,9 @@ writable filesystem per worker. A fork retains an immutable revision without
 reading or uploading file data. Inspect changes, resolve conflicts and land
 work on a target branch with the [CLI](apps/mount-rs-cli/README.md#local-branch-repositories).
 The revision catalog lives on one host, even when the payload is stored in S3.
+For a private database mount, see [branch hosting](docs/branch-hosting.md).
+It covers remote workers, cache peers, fenced handoff and mounted recovery
+tests for SQLite, PGlite, PostgreSQL and MySQL.
 
 ## Backends
 

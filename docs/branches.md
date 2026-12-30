@@ -243,6 +243,10 @@ partition, cluster and verified backing. It cannot grant file access.
 
 ## Serving agent workspaces
 
+For the CLI deployment see [branch hosting](branch-hosting.md). It connects
+remote workers to the repository owner and adds an exclusive database mount
+profile with a fenced handoff. Keep a single writer for each live database.
+
 The [service adapter](../crates/mount-rs-service/src/branches.rs) checks
 live catalog grants against the repository identity and head incarnation.
 The embedding server calls its Rust API for branch operations. Existing

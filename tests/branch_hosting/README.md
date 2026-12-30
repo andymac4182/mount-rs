@@ -1,0 +1,451 @@
+# Qualifying branch hosting
+
+Run these gates on disposable storage as an **unprivileged** user.
+Read the [deployment and recovery guide](../../docs/branch-hosting.md)
+first. Every mounted trial starts real services and passes its own signed
+workload credentials through the QUIC client. A missing mount, failed
+commit, unexpected owner, bad checksum or unsuccessful clean drain should
+fail the gate. A passing test on the local filesystem alone is insufficient.
+
+## Prepare a host
+
+Use Linux with access to `/dev/fuse`, FUSE 3 including `fusermount3`, a
+working unprivileged mount and permission to unmount disconnected FUSE
+filesystems. Containers need the FUSE device and mount capability. Keep
+such containers isolated. Use Python 3.11 or later with sqlite3, OpenSSL,
+and enough free local storage for fresh repositories, caches and history
+per trial. Avoid network shares for the work directory. Commands below
+use Bash and run from the project root.
+
+```bash
+set -euo pipefail
+umask 077
+./scripts/cargo-shared build --release --locked -p mount-rs-cli --bin mount-rs
+. scripts/cargo-shared-env.sh
+bin="$CARGO_TARGET_DIR/release/mount-rs"
+work=$(mktemp -d)
+tests=tests/branch_hosting
+common=(--binary "$bin" --work-dir "$work")
+mount_args=("${common[@]}" --transport fuse)
+export TOKIO_WORKER_THREADS=2
+python3 -B -m unittest discover -s "$tests"
+```
+
+Trials print JSON lines with their private working directory or measurements.
+Keep stderr, the binary hash, source revision and trial configuration. Each
+run allocates new endpoints and storage. The work directory contains
+ephemeral private keys and tokens. Keep it private and never publish it.
+After an interruption, check for surviving engines, clients, gateways and
+mounts. Unmount before removing test files. A recursive cleanup through a
+live mount can destroy the very data being investigated.
+
+## Run the complete release matrix
+
+Use the same source revision on both platforms. Keep each operating
+system's results and binary until the final check. The runner lists
+the exact arguments for every case with `--list`. It prints one JSON
+record per successful case to stdout. The raw records, keys, mounts
+and service logs stay in the private work directory. Inspect results
+before sharing. A partial file from an interrupted run fails the check.
+
+On Linux, use the setup above and the database tools described under
+[Other engines](#other-engines). Use a FUSE kernel supporting protocol
+7.35 or later for the close optimization. The directory restart test
+requires `redis-server` and `redis-cli` on PATH. It starts its own isolated
+password-protected loopback server, never a shared instance. Run the two disk-full cases
+separately on **different fresh tmpfs mounts** prepared as described
+[below](#sqlite). The runner never creates or unmounts those tmpfs mounts.
+
+```bash
+python3 -B "$tests/qualify.py" "${common[@]}" --suite sqlite > "$work/sqlite.jsonl"
+python3 -B "$tests/qualify.py" "${common[@]}" --suite engines \
+  --pg-bin "$PG_BIN" --mysql-bin "$MYSQL_BIN" > "$work/engines.jsonl"
+python3 -B "$tests/qualify.py" "${common[@]}" --case capacity-wal \
+  --scratch-tmpfs "$WAL_SCRATCH" > "$work/quota-wal.jsonl"
+python3 -B "$tests/qualify.py" "${common[@]}" --case capacity-delete \
+  --scratch-tmpfs "$DELETE_SCRATCH" > "$work/quota-delete.jsonl"
+```
+
+On macOS, prepare the local binary and the [guest image](#cross-kernel-handoff).
+Point `LINUX_BIN` at the tested Linux executable. Copy the four Linux JSONL
+files to a private directory named by `LINUX_RESULTS`. The final check
+requires every case once, a successful exit record, matching executables
+and the expected database phases and integrity checks. It also checks the
+reported observations for each fault, including failed commits, dropped
+traffic, takeover, recovery state and the cold reads where applicable.
+Keep the private original logs for incident analysis. Saved JSON is a test
+record and does not authenticate its producer.
+
+```bash
+python3 -B "$tests/qualify.py" "${common[@]}" --suite mac \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE" > "$work/mac.jsonl"
+python3 -B "$tests/qualify.py" --linux-binary "$LINUX_BIN" --mac-binary "$bin" \
+  --check "$work/mac.jsonl" "$LINUX_RESULTS"/{sqlite,engines,quota-wal,quota-delete}.jsonl
+```
+
+Use `--case` more than once to select independent tests on one host.
+Exclude superseded or partial results when repeating trials. Record
+failures and the reason for each rerun alongside the passing evidence.
+
+## SQLite
+
+```bash
+for journal in DELETE WAL; do
+  python3 -B "$tests/run.py" "${mount_args[@]}" --engine sqlite \
+    --journal "$journal" --buffered --bench --transactions 48
+  python3 -B "$tests/concurrency.py" "${mount_args[@]}" \
+    --journal "$journal" --buffered
+  python3 -B "$tests/lost_ack.py" "${common[@]}" --journal "$journal"
+  for when in precommit postcommit; do
+    python3 -B "$tests/crash.py" "${common[@]}" --journal "$journal" \
+      --when "$when" --buffered
+  done
+done
+python3 -B "$tests/run.py" "${mount_args[@]}" --engine sqlite \
+  --journal DELETE --synchronous EXTRA --deferred --bench --transactions 48
+for when in precommit postcommit; do
+  python3 -B "$tests/crash.py" "${common[@]}" --journal DELETE \
+    --synchronous EXTRA --when "$when" --buffered --packed
+done
+python3 -B "$tests/interrupted.py" "${common[@]}" --journal DELETE
+python3 -B "$tests/interrupted.py" "${common[@]}" --journal WAL --packed
+python3 -B "$tests/faults.py" "${mount_args[@]}" --buffered --live --churn 1100
+python3 -B "$tests/partition.py" "${common[@]}" --loss both
+python3 -B "$tests/partition.py" "${common[@]}" --loss replies --packed
+python3 -B "$tests/read_close.py" "${common[@]}" --catalog-delay-ms 2
+python3 -B "$tests/stall.py" "${common[@]}" --packed
+python3 -B "$tests/sessions.py" "${common[@]}"
+python3 -B "$tests/directory.py" "${common[@]}"
+python3 -B "$tests/race.py" "${common[@]}"
+python3 -B "$tests/race.py" "${common[@]}" --packed
+python3 -B "$tests/snapshot.py" "${common[@]}" --packed
+python3 -B "$tests/credentials.py" "${mount_args[@]}"
+python3 -B "$tests/cache_recovery.py" "${mount_args[@]}"
+python3 -B "$tests/peer_outage.py" "${common[@]}"
+python3 -B "$tests/restore.py" "${mount_args[@]}"
+python3 -B "$tests/journal.py" "${common[@]}"
+python3 -B "$tests/journal.py" "${common[@]}" --packed
+python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered --transactions 2048
+python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered --transactions 2048 --cache-pages 512 --profile-commits
+python3 -B "$tests/soak.py" "${common[@]}" --journal DELETE --buffered --packed --transactions 512
+python3 -B "$tests/busy.py" "${common[@]}" --buffered
+```
+
+- `run.py` seeds the database on the east worker, closes it, forks the
+  published head, restarts the catalog, modifies the clone and verifies
+  the untouched source on the west worker. With caches enabled it requires
+  peer hits on west. It then opens both heads with new gateways and no
+  caches, requiring reads from the backing store. The SQLite gate checks
+  journal and synchronous settings, lock conflicts, rollback, crash recovery,
+  constraints and database integrity. It verifies each benchmark row on
+  both cold mounts. The default is FULL. Run EXTRA separately for DELETE.
+- `busy.py` holds a DELETE writer's exclusive lock until an independent
+  reader has observed `SQLITE_BUSY`, discarded its first snapshot and
+  started a bounded retry. The reader must see zero events after rollback
+  and one after commit. Two fresh owners check the exact committed event.
+- `concurrency.py` runs contending writers and a reader on the same
+  kernel mount. It checks the complete commit set after killing the clients,
+  vacuuming and handing over the writer. Compare `--writers 1 --transactions 64`
+  with `--writers 4 --transactions 16` at the same journal and buffering
+  settings. Both runs insert the same 64 payloads. BEGIN timing includes
+  waiting and retries for SQLite locks. Transaction time runs through
+  COMMIT. Throughput also includes passive WAL checkpoints every four
+  entries, reported separately. If the auditing reader sees `SQLITE_BUSY`
+  during SELECT, it rolls back that read transaction and retries both
+  queries within a 30-second retry budget. The report counts these retries
+  separately from writer lock retries. The release and performance gates
+  require a successful snapshot between the first and last commit.
+  A write or COMMIT error still fails the workload.
+- `soak.py` reuses 67 slots with variable-size payloads and checks every
+  committed ledger entry. It rolls back whole transactions and savepoints,
+  repeatedly restarts or truncates WAL and holds an unlinked file open
+  through replacement. An independent query checks the live values, indexes
+  and foreign keys every 256 commits. Two fresh owners verify both tables
+  without caches and check a new commit. The two long WAL cases use 24 and
+  512 SQLite pages with the same rollback schedule. The smaller cache
+  deliberately forces spills. The larger case uses `--profile-commits`
+  to separate ordinary commits, commits containing a rolled-back
+  savepoint and commits following a separate rollback. A transaction
+  matching both schedules counts only in the savepoint group. The
+  report uses the existing COMMIT samples after the timing loop.
+  Allow several GiB of scratch storage per run, including discarded
+  changes and revisions.
+- `snapshot.py` pins a WAL reader in a separate process. A concurrent commit
+  must prevent a truncating checkpoint until the reader leaves its snapshot.
+  The reader takes an online SQLite backup and must receive
+  `SQLITE_BUSY_SNAPSHOT` on a write attempt. Two uncached owners then check
+  both databases and commit a change to the backup in isolation.
+- `crash.py` forces dirty pages to disk, stops the database and the
+  entire userspace storage stack before or after commit, waits for takeover
+  and checks exact transaction contents again after another cold start.
+- `lost_ack.py` drops replies from the gateway to the client as soon as
+  the gateway logs the final successful operation (DELETE journal unlink
+  with EXTRA or WAL data sync with FULL). It kills the writer and serving
+  stack while COMMIT is waiting. Two uncached owners must see both sides
+  of the transfer exactly once. This demonstrates an ambiguous commit.
+- `interrupted.py` stops the storage stack at an intermediate operation.
+  For DELETE with EXTRA and buffered publication, the third data sync is
+  expected to publish the main database before removing the rollback
+  journal. For WAL with FULL and eager publication, the fourth write
+  during a truncating checkpoint should leave a mixture of old and new
+  pages. Before allowing SQL recovery, the test looks for 48 distinct
+  payloads in each file and verifies the expected mix. A different SQLite
+  build can issue a different sequence. If the test misses the required
+  state, inspect its trace before adapting the trigger. Two fresh uncached
+  owners must see the exact recovered version and a subsequent commit.
+- `read_close.py` checks 128 read-only opens and verifies the counts of
+  implicit flush, fsync, fdatasync and writable-close calls in the real
+  server log. It checks publication before unmount and again after a
+  cache-free restart. The two release cases each issue 64 additional
+  clean fsyncs. The server must see each one and the coordinator must
+  serve 64 to 95 worker calls including renewals. This is a traffic
+  regression check on the specified link. For a control build or FUSE before 7.35, pass
+  `--expect-read-flush`. Use the same catalog delay for both measurements.
+- `faults.py` checks exclusive admission, open files through descriptor
+  churn, rename and unlink, and recovery after coordinator loss.
+  With `--live`, a suspended owner resumes with a dirty SQLite transaction
+  while its successor owns the lease. The stale commit must fail and a
+  further cold open must see the successor's commits alone.
+- `partition.py` keeps the old owner running. A test link drops all
+  traffic between that gateway and the coordinator during commit, or
+  drops replies alone during lease renewal. Both cases require busy
+  rejection before takeover, denial of the old transaction, successful
+  writes on the new owner and a fresh reopen with no cache.
+- `stall.py` suspends just the coordinator for seven seconds. An
+  operation started after the cached lease window must wait until the
+  coordinator returns, then commit and survive a change of owner. Live
+  worker reports must keep counting the unanswered renewal separately,
+  then show a newly confirmed renewal and a publication. Both long
+  partitions must report the failed owner before the old server stops.
+- `race.py` holds the first datagram from each of two contenders until both
+  are ready. Exactly one gateway must get the lease. Two separate clients
+  then race for that gateway. Verify one mount, one busy rejection and
+  a newly committed SQLite row on the authority. Repeat after clean stops
+  and a killed gateway. While its lease is outstanding neither new
+  contender can serve. After expiry one must win and recover every commit.
+  Check both SQLite and packed backing with a final cold reopen.
+- `sessions.py` alternates SIGTERM and SIGINT over ten clean client
+  sessions by default. The release suite uses 100 immediate remounts.
+  Eight more clients shut down immediately
+  after a read or write with 15 ms of delay in each direction between client
+  and gateway. Every handle close and session release must reach the gateway
+  exactly once. A separate client loses the already completed release
+  reply and must exit unsuccessfully without retrying. The test requires
+  32 successive competing gateways (40 in the release suite) to exit
+  with `EBUSY` within 15 seconds each. It then kills only
+  the client at COMMIT and checks that the gateway retires the lost session
+  and admits a new one.
+- `credentials.py` rotates short-lived credentials on both links during
+  idle time and verifies that a subject change cannot take over the session.
+- `cache_recovery.py` changes bytes in two stopped, private disk caches.
+  It verifies the complete SQLite image, local and peer fallback, a single
+  integrity event per damaged cache and a new commit on an uncached reopen.
+- `directory.py` forces actual lookups through a private Redis directory,
+  checks live advertisements and reads from a primed sibling. It stops
+  Redis and pauses the sibling to require eight backing reads. The writer
+  commits while Redis is down. After restart, the test waits out peer
+  retry delay, checks refreshed advertisements and new directory lookups,
+  and requires peer hits and an uncached reopen with both transactions.
+- `peer_outage.py` suspends an already connected peer for 20 fresh
+  reads. At most three may take 450 ms or longer on the test host. Each
+  must retrieve correct bytes, and the peer must serve the next new block
+  after recovery. Use a host where backing reads are faster than this limit.
+- `restore.py` refuses to checkpoint an active writer, saves a packed
+  checkpoint with two database histories, makes later edits and retires
+  the original catalog. It requires a new repository identity, rejects a
+  stale worker and verifies the recovery point and new writes on both
+  branches, with the previous disk caches and then with caches disabled.
+- `journal.py` interrupts a local journal owner with unpublished data.
+  An unrelated journal must be refused and the original journal must replay.
+  This is separate from SQLite's own rollback journal.
+
+Exercise the default eager publication path by omitting `--buffered` or
+select deferred metadata with `--deferred`. Use `--packed` for packed
+backing, `--uncached` on `run.py` for a worker without the cache, and
+`--block-bytes` to test another fixed block policy in a fresh repository.
+
+For a disk-full drill, provision a **new, empty, private** 8 MiB Linux
+tmpfs mount owned by the test account. Set `scratch` to its mountpoint.
+The harness checks its type, owner, size and emptiness before writing.
+Run once per empty mount and unmount it after collecting the result.
+Never supply a shared mount. Keep the work directory outside the tmpfs.
+
+```bash
+python3 -B "$tests/capacity.py" "${common[@]}" --scratch-tmpfs "$scratch" \
+  --journal WAL --buffered
+```
+
+Repeat for DELETE. An acknowledged commit under exhausted storage fails the
+gate. The next owner checks the catalog, blocks and user database, commits a
+new transaction and verifies it again.
+
+## Other engines
+
+Install PostgreSQL with matching `pg_amcheck`, `pg_checksums` and amcheck,
+Oracle MySQL 8.4 with matching client tools and `innochecksum`, and Node.js
+22 with the pinned PGlite package. Set `PG_BIN` and `MYSQL_BIN` to the
+respective binary directories. These tests create their own isolated
+clusters and sockets. Do not use existing data directories.
+
+```bash
+pnpm --dir tests/pglite install --frozen-lockfile
+for engine in pglite postgres mysql; do
+  extra=()
+  case "$engine" in
+    postgres) extra=(--bin-dir "$PG_BIN") ;;
+    mysql) extra=(--bin-dir "$MYSQL_BIN") ;;
+  esac
+  python3 -B "$tests/run.py" "${mount_args[@]}" --engine "$engine" \
+    --bench --buffered --timeout 3600 "${extra[@]}"
+done
+```
+
+Each engine has its own transaction rollback, crash, recovery, fork and
+verification workload. PostgreSQL checks heap, indexes and offline page
+checksums. MySQL checks InnoDB data and offline tablespace checksums.
+[PGlite](../pglite/BRANCH-HOSTING.md) checks WAL syncs in a specific
+NodeFS adapter as well as heap and indexes. Keep that adapter with the
+tested PGlite release.
+
+## Cross-kernel handoff
+
+On macOS, use `--transport nfs` with `run.py --engine sqlite --journal DELETE`
+for the private hard-mount profile. For the cross-kernel gate, supply a
+matching Linux build and a locally available Debian-compatible Docker
+Desktop image with Python, sqlite3, FUSE 3 and user management tools.
+Docker must support `host.docker.internal`, a loopback UDP mapping and
+`/dev/fuse` with SYS_ADMIN in a temporary container.
+
+```bash
+python3 -B "$tests/cross_host.py" "${common[@]}" \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE"
+python3 -B "$tests/cross_host.py" "${common[@]}" --crash \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE"
+```
+
+The guest gets a separate cache, TLS identity and credentials. It must
+read a known payload and commit to the database before returning ownership
+to the Mac. The second run kills the Linux gateway and client at COMMIT,
+before the SQLite handle closes. It requires rejection on the Mac while
+the guest lease is live and recovery after expiry. This exercises two
+kernels on one physical machine. Qualify
+independent machines and actual storage failure domains separately.
+
+## Compare performance
+
+```bash
+python3 -B "$tests/benchmark.py" "${mount_args[@]}" --journal DELETE \
+  --repeat 3 --transactions 64 --blocks 256 --readers 1 4 > "$work/delete.jsonl"
+python3 -B "$tests/benchmark.py" "${mount_args[@]}" --journal WAL --test sqlite \
+  --repeat 3 --transactions 64 > "$work/wal.jsonl"
+python3 -B "$tests/summarize.py" "$work/delete.jsonl" "$work/wal.jsonl"
+python3 -B "$tests/benchmark.py" "${mount_args[@]}" --test read \
+  --catalog-delay-ms 2 --repeat 3 --blocks 256 --readers 1 4 > "$work/delayed.jsonl"
+python3 -B "$tests/summarize.py" "$work/delayed.jsonl"
+```
+
+Use an otherwise idle host. Alternate the trial order, keep block size,
+journal mode, payload and concurrency fixed per comparison, and check the
+final pass record. Report transaction rate and per-run commit latency
+percentiles together. The CSV reports the median throughput and median of
+each per-run percentile. SQLite timings measure COMMIT and its rate counts
+whole transactions. The native control has no branch block size, reported
+as zero. Read measurements separate a fresh mount with a
+primed sibling from a remount on the same gateway. Counters establish
+where the data came from. Local and peer caches are optional accelerators.
+Recovery must also pass with empty caches.
+
+A busy host can bias modes measured in a fixed order. To repeat the most
+important SQLite comparisons, run the following separately.
+
+```bash
+python3 -B "$tests/balanced.py" "${common[@]}" > "$work/balanced.jsonl"
+python3 -B "$tests/summarize.py" "$work/balanced.jsonl" > "$work/balanced.csv"
+```
+
+Each round runs native ext4 or the host filesystem, a direct catalog writer,
+a deferred gateway and a buffered gateway in both WAL and DELETE mode.
+Every configuration occupies each position once over eight rounds. Within
+rounds, every configuration follows each other configuration once. The
+summary rejects an incomplete or reordered run. Use the per-run data to
+check variability even when the median improves.
+
+The `--catalog-delay-ms` delay applies in each direction between the measured
+gateway and the catalog. The client and peer stay nearby. To measure the
+effect of moving the mount client farther from the gateway, use
+`--client-delay-ms` instead. Each measured mount gets a fresh relay and
+the verification mount connects directly. The relay queues
+opaque datagrams by due time so one large block can have many packets in
+flight. Expect at least 4 ms of additional round trip time with the example
+above, plus scheduling and forwarding overhead. This simulates distance to
+storage. It does not reproduce a specific WAN. Summarize each delay separately.
+
+To measure the cost of each durability barrier, repeat the SQLite gate
+with `--transactions 8 --rows-per-transaction 8`. This keeps the total
+at 64 rows of 4 KiB each. Compare rows per second, report the new commit
+latency and retain the check of every row after the uncached reopen. A
+group is one atomic unit. Only use grouping when the application can wait
+for that whole transaction to commit before acknowledging any of its rows.
+
+### Test the block policy, page cache and lock waits
+
+Run these variations on Linux with the same release binary and the
+`common` and `mount_args` arrays above. Keep the tests serial. The orders
+below vary which configuration runs first. The work directory must have
+space for every trial and its immutable history.
+
+```bash
+for bytes in 4096 16384 65536 1048576 1048576 65536 16384 4096 16384 65536 1048576 4096; do
+  python3 -B "$tests/benchmark.py" "${mount_args[@]}" --journal WAL --test sqlite \
+    --repeat 1 --transactions 64 --modes buffered --block-bytes "$bytes"
+done > "$work/block-policy.jsonl"
+
+for pages in 24 512 512 24 24 512; do
+  python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered \
+    --transactions 256 --cache-pages "$pages"
+done > "$work/page-cache.jsonl"
+
+for journal in WAL DELETE; do
+  for writers in 1 4 4 1 1 4; do
+    python3 -B "$tests/concurrency.py" "${mount_args[@]}" --journal "$journal" \
+      --writers "$writers" --transactions "$((64 / writers))" --buffered
+  done
+done > "$work/writers.jsonl"
+
+for hop in near client catalog catalog near client client catalog near; do
+  delay=()
+  if [[ "$hop" != near ]]; then delay=("--$hop-delay-ms" 2); fi
+  for journal in WAL DELETE; do
+    python3 -B "$tests/benchmark.py" "${mount_args[@]}" --journal "$journal" --test sqlite \
+      --repeat 1 --transactions 32 --modes buffered "${delay[@]}"
+  done
+done > "$work/placement.jsonl"
+
+for series in block-policy page-cache writers placement; do
+  python3 -B "$tests/series.py" "$series" "$work/$series.jsonl" > "$work/$series.csv"
+done
+```
+
+The first series varies the size of an immutable repository block.
+The second varies how many SQLite pages fit in the engine's page cache
+while rolling back changes that touch many keys. A smaller SQLite cache
+can spill dirty pages before an application rolls back a savepoint.
+Both settings are independent of the gateway's RAM, disk and peer caches.
+For contention, record the time spent acquiring the write lock, the time
+spent in COMMIT and the complete transaction time. Look for a long wait
+on one connection even when the aggregate transaction rate is high.
+The placement comparison rotates the same 2 ms one-way delay between the
+two links, with an undelayed control in each round.
+
+The series reader expects the workloads above with three completed runs
+per group. It rejects mixed kernels, SQLite versions, builds or storage
+settings within the same series. The `comparison` and `close-and-sync`
+reports allow different builds and group them by executable SHA-256.
+
+For a version comparison, run the same workload and inputs six times
+using executables in A, B, B, A, A, B order. Identify each by its SHA-256.
+Use `--catalog-delay-ms 2` on both sides of a comparison and keep the same
+local network path to the cache peer. Compare the same journal, sync mode,
+transactions per run, payload, block size and concurrency. Use the
+[measured results and archived checks](../../docs/benchmarks/branch-hosting-20261230/README.md)
+as an example of a complete run.

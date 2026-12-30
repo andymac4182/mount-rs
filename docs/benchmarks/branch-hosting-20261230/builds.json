@@ -1,0 +1,13 @@
+{
+  "release_build_base": "7c10c95d8edbe82a73218d98df16c25bd0ce6a91",
+  "base": "f02937f0bed531d3e5258bbd4d2a6fb2ff87e740",
+  "rust_sources_sha256": "2681b8a30c31b3b583e581002872b05b767cf5cac35056a44d64f716cc565f1d",
+  "sha256": {
+    "linux": "4d2ed8bda9b43ca875e42f3737769e355443888ac9f0ea768e88aa325163f761",
+    "mac": "ac2c7a9314d0e40d15f1c41ea7a896c6bf690b787e4ae087335b0f13f0d84f8c",
+    "early": "409d035b229ccfaac9058636d93b055fcca83bcb522ccf1605d3e7828eee1f7a",
+    "before-read-close": "9d39271b5262067ce65cad23b0603175a5b4a5c91ec7123cbfa3b5244f36a031",
+    "before-combined-sync": "f4d838c1af052ece5f847f7faf7a8553c272b8d13b19655fba17f84a2f7e9c4d"
+  },
+  "source_commit": "b15825e268b08550f14a5589dc89f9ef9e5c6a61"
+}

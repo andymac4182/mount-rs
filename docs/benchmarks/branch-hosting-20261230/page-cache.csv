@@ -1,0 +1,3 @@
+sqlite_pages,trials,verified_txn_per_second,commit_p50_ms,commit_p95_ms,commit_p99_ms,handle_writes,upload_bytes,upload_blocks,worker_requests
+24,3,1.885,119.643,2940.853,6955.464,23224,342497052,21910,2062
+512,3,2.577,160.082,1746.285,3408.687,13649,196835756,13080,1868

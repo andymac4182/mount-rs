@@ -1,0 +1,9 @@
+build,one_way_delay_ms,journal,mode,transactions,trials,txn_per_second,commit_p50_ms,commit_p95_ms,commit_p99_ms,worker_requests,worker_flushes,renewals,publications
+before-combined-sync,2,DELETE,buffered,32,3,3.273,232.312,322.519,446.463,1188,368,12,208
+before-combined-sync,2,WAL,buffered,32,3,8.92,101.905,197.068,269.15,452,97,7,61
+candidate,0,DELETE,deferred,64,3,8.859,41.311,99.518,144.33,1801,536,9,400
+candidate,0,WAL,buffered,64,3,19.442,45.733,88.209,124.217,398,110,6,94
+candidate,2,DELETE,buffered,32,3,4.579,159.198,261.819,374.742,670,287,9,208
+candidate,2,WAL,buffered,32,3,14.527,59.104,98.751,104.24,246,77,5,61
+early,0,DELETE,deferred,64,3,9.204,45.256,70.956,94.832,2337,672,409,400
+early,0,WAL,buffered,64,3,23.986,38.214,61.608,97.66,787,124,114,94

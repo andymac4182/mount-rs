@@ -1,0 +1,433 @@
+# Hosting a database on a writable branch
+
+Use one writable branch per database environment. The first deployment to
+qualify is a private Linux FUSE mount with all the SQLite processes on that
+one client. A second host can take ownership after a clean stop or a fenced
+failure. Independent clones can run at the same time. Never expose two
+writable mounts of one database, share the WAL between kernels or merge
+divergent database files. Reconcile database changes through SQL or a
+database-native backup.
+
+## How a commit reaches storage
+
+```text
+database processes on one host
+  kernel mount -> mount-remote client
+                  | authenticated QUIC, private session
+                  v
+           serve-remote gateway, one branch checkout
+              |  RAM / disk / authenticated peer blocks
+              |  optional bounded upload queue
+              | authenticated QUIC, leased worker
+              v
+           serve-remote coordinator
+              |  local branch catalog, revisions, leases, writer fences
+              +  immutable SQLite blocks or packed payloads
+```
+
+The client can also mount a writer on the coordinator directly. This removes
+one network hop. In either arrangement the coordinator is a single authority.
+Its local SQLite files, locks and any local journal must stay on the original
+storage host. Do not share those directories over NFS or start an independent
+authority from a copy while the first one can serve requests. Recovery of
+a lost catalog requires an externally retained backup. Worker failover
+cannot recreate a lost catalog.
+
+The [branch repository](branches.md) is a versioned file and directory
+namespace. Files map byte ranges to immutable chunks. A fork copies a head
+reference. A random overwrite changes the affected chunks, extent references
+and metadata pages. The gateway loads a namespace once and sends bounded
+[deltas](../crates/mount-rs-remote-protocol/src/branch_delta.rs) for subsequent
+publications. A delta carries the expected revision. The coordinator admits
+only references from the opened head or this session's verified uploads,
+keeps a retention pin and checks branch ID, owner, fencing generation,
+expiry and revision when it advances the head. A stale owner cannot publish.
+
+An interrupted reply can still mean a commit succeeded. Assign a unique
+operation ID and save it alongside the effect in the same database
+transaction. After an ambiguous result, stop the old client, wait for
+exclusive ownership and query that ID on the recovered database. Return
+the recorded result if present. Retry only a confirmed missing operation
+using the same ID. Coordinate any effects outside the database separately.
+
+The default lease is 30 seconds. The hosting profile renews in the background
+with a two-second local trust window. Local wall time and elapsed time
+bound cached decisions. A remote worker can wait up to half the lease
+for a heartbeat reply. A slow response never restarts the trust window
+from its arrival. A publication or successful sync still needs the
+authority. Keep clocks synchronized and monitor large jumps, CPU starvation,
+storage stalls and credential expiry. Takeover time includes the remaining
+lease, service startup, mount and engine recovery. It has no fixed upper
+bound during an outage.
+
+| Writer configuration | What a returned ordinary write means | Recovery after a crash |
+| --- | --- | --- |
+| Default | Payload and fenced namespace publication complete on the server | Reopen the published head |
+| `"deferred":true` | Durable payload, metadata may still be private to the writer | Recover from the last published head |
+| `"writeback":{…}` | Bounded memory queue, possibly no upload yet | Unsynced edits can disappear |
+| Local writer with `"journal":"/private/path"` | Local journal holds the pending state until publication | Reopen on the catalog host with the same journal and scope |
+
+The queue and deferred mode both require database durability barriers. A
+successful file sync drains the covered payloads before publishing references.
+The database profile also flushes namespace changes, including rename and
+rollback journal deletion. A queue budget can apply backpressure. Sync and
+a full budget interrupt the batching delay. Keep the database's normal sync,
+WAL, checksums and crash recovery enabled. Keep application data, WAL,
+journals and related tablespaces together under the same mount.
+
+On Linux, a plain read-only open can avoid a redundant close-time flush
+when both sides advertise an exclusive, clean read path without atime
+updates. This requires FUSE 7.35 or later, durable writes, local locking
+and kernel writeback cache disabled. A close still releases the handle.
+Writable opens, file creation and explicit syncs keep their barriers.
+This also applies to explicit syncs on read-only descriptors.
+Linux can return from close before FUSE has finished releasing the handle.
+During unmount, mount-rs gives an outstanding release or replacement pin
+close a bounded chance to finish before tearing down the session. If the
+gateway cannot acknowledge the final drain, inspect the owner and head
+before handoff, even when every database file closed successfully.
+
+A queued upload carries the expected backing identity. The coordinator
+checks it before writing each batch. A sync can combine the block flush,
+backing check and writer check in one request. The gateway accepts that
+completion only on the same connection and for the same owner, generation
+and expiration. A changed token needs a new check. A dirty namespace
+still needs its own fenced publication. No completion is reused for a
+later sync.
+
+The cache holds immutable bytes and never supplies lease ownership, a
+namespace or a durability receipt. Each gateway uses a separate disk cache.
+Sharing requires the same cluster, partition, repository and verified backing
+identity. A cache miss can use a peer and then the backing store. A bad digest
+is unusable. Failed peer dials and stalled streams have a short retry delay.
+Queue pressure may drop optional copies. Restrict every cache peer and its
+storage to the same trust domain as the data it can serve.
+
+## Configure the two services
+
+Use the same build on the coordinator, gateways and clients. Start with
+[Remote Drives](remote-drives.md) for TLS, issuer policies, grants and the
+`catalog-apply` command. Each service has its own access catalog, separate
+from the repository's revision catalog. Keep private keys, token files,
+caches, runtime directories and logs outside exported paths. Run as a
+dedicated unprivileged account. Pin the expected server name and a trusted
+CA. The example values below are placeholders.
+
+1. On the coordinator, initialize a new repository once and record its
+   identity. For SQLite, start with 16 KiB blocks and test 4 KiB with the
+   expected database size and workload. The CLI default of 1 MiB produced
+   much more upload traffic in the [small-write trials](benchmarks/branch-hosting-20261230/block-policy.csv).
+   Smaller blocks create more extents, so check the namespace limit below.
+   Reopening preserves the stored policy. This choice is independent of
+   the database engine's own page size.
+
+   ```sh
+   umask 077
+   mount-rs branch --repo /srv/db/repository init --block-bytes 16384
+   mount-rs branch --repo /srv/db/repository status main
+   ```
+
+2. Substitute `repository_id`, `authority` and the numeric `head.id` from
+   that output for `REPO`, `AUTHORITY` and `1`. Use the exact name and
+   incarnation. For partition `hosting`, place these entries in the
+   coordinator access catalog's `partitions.hosting.drives` object.
+
+   ```json
+   {
+     "admin": {"driver":{"kind":"branch_control","repository":"REPO"}},
+     "main": {"driver":{"kind":"branch","repository":"REPO","name":"main","id":1}},
+     "worker-main": {"driver":{"kind":"branch_worker","repository":"REPO","name":"main","id":1}}
+   }
+   ```
+
+   Grant the operator write on `admin` and the required source or target
+   permissions on `main`. Grant the gateway identity write only on
+   `worker-main`. Treat worker access as trusted storage access. Clients
+   must never receive a worker credential. The gateway's access catalog has
+   a Drive named `data` with the same `branch` driver as `main`. Grant the
+   database workload write only on `data`. A separate read-only service
+   should use a pinned view of a closed, published snapshot.
+
+3. Add the following field to the coordinator's `serve-remote` configuration.
+
+   ```json
+   {
+     "branch_repositories": [{
+       "partition":"hosting", "repository":"REPO", "path":"/srv/db/repository",
+       "backing":{"kind":"sqlite"}, "writers":{}, "views":[]
+     }]
+   }
+   ```
+
+   Use `{"kind":"packed","path":"/srv/db/packs"}` for an existing repository
+   created with `--packed-dir`. For packed S3 the fields are `kind` set to
+   `packed_s3`, `bucket`, `region` and `prefix`. Verify the actual store's
+   behavior before deploying. For a direct local writer use
+   `"writers":{"main":{"journal":"/srv/db/journal"}}` or
+   `"writers":{"main":{"deferred":true}}` and omit the gateway for this
+   branch. A view is selected by adding its Drive ID to `views`.
+
+4. Add the following field to the gateway's `serve-remote` configuration.
+   Point the source at the coordinator. The worker connection is dedicated
+   to this branch and pins the repository, authority and incarnation.
+
+   ```json
+   {
+     "branch_worker_report_seconds":5,
+     "branch_workers": [{
+       "partition":"hosting", "drive":"data", "authority":"AUTHORITY",
+       "deferred":true,
+       "source":{
+         "endpoint":"192.0.2.10:4433", "server_name":"catalog.example.com",
+         "ca_certificate":"ca.pem", "partition":"hosting", "drive":"worker-main",
+         "credentials":{"file":"worker.jwt"}
+       }
+     }]
+   }
+   ```
+
+   The optional field
+   `"writeback":{"max_dirty_bytes":16777216,"upload_concurrency":2,"coalesce_ms":1,"publication_interval_ms":1000}`
+   selects memory buffering on the worker. It implies deferred publication.
+   Only a local writer accepts a journal path. Size the budget for the largest
+   expected chunk plus accounting overhead and for concurrent workloads.
+
+5. Apply both access catalogs before starting either service. Use a fresh
+   revision check for updates. Start the coordinator first, then one gateway
+   for the branch, then the client. In separate service processes run
+   `mount-rs serve-remote --config server.json` with each service's own file.
+   The client configuration below targets the gateway.
+
+   ```json
+   {
+     "version":1, "database":true, "transport":"fuse",
+     "driver":{
+       "kind":"remote", "endpoint":"192.0.2.20:4433",
+       "server_name":"east.example.com", "ca_certificate":"ca.pem",
+       "partition":"hosting", "credentials":{"file":"client.jwt"},
+       "mounts":[{"drive":"data","mountpoint":"/srv/private/db"}]
+     }
+   }
+   ```
+
+   Run `mount-rs mount-remote --config client.json`. Verify the kernel mount
+   and expected database identity before starting the engine. Require a
+   private writable client with `database:true`. The client and server check
+   that the Drive actually provides an exclusive session. A second client,
+   including another socket with the same credentials, cannot join it.
+   A single connection may claim several different exclusive Drives and
+   releases them together. The mount supervisor must prevent the engine
+   from falling back to an empty local directory after a failed mount.
+
+## Cache and credentials
+
+Add a `cache` object at the top level of each participating gateway's server
+configuration. For example, the east gateway can contact west as follows.
+
+```json
+{
+  "cluster":"db-pool", "node_id":"east",
+  "peer_listen":"192.0.2.20:4434", "discovery":"peer-query",
+  "disk_path":"/srv/cache/east", "ram_bytes":33554432, "disk_bytes":134217728,
+  "max_entries":32768, "max_blob_bytes":4194304,
+  "ca_certificate":"peer-ca.pem", "certificate":"east-peer.pem",
+  "private_key":"east-peer.key",
+  "peers":[{
+    "id":"west", "address":"192.0.2.30:4434", "server_name":"west.example.com",
+    "certificate_sha256":"REPLACE_WITH_SHA256_OF_WEST_DER_LEAF", "partitions":["hosting"]
+  }]
+}
+```
+
+Mirror the configuration on west using its own identity, address, files and
+cache directory. Generate each pin from the remote peer's DER certificate,
+for example with `openssl x509 -in west-peer.pem -outform DER | openssl dgst -sha256`.
+Use distinct TLS identities for serving clients and participating in the
+cache. Both endpoints need UDP connectivity. Bind cache listeners only on the
+intended interface. The directory and RAM budgets are per cache instance.
+Size `peer_transfer_bytes` for bidirectional concurrent transfers as well.
+
+Redis is optional. To use it for cache discovery, retain the configured
+peer list, set `"discovery":"directory"` and add these fields inside the
+gateway's cache configuration. Use a dedicated namespace per pool and a
+protected password file. Remote Redis endpoints require TLS.
+
+```json
+{
+  "peer_query_limit": 3,
+  "redis": {
+    "address": "192.0.2.40:6380", "namespace": "db-pool", "ttl_ms": 30000,
+    "username": "cache", "password_file": "/run/secrets/cache-password",
+    "tls": {"server_name": "cache.example.com", "ca_certificate": "redis-ca.pem"}
+  }
+}
+```
+
+The directory holds temporary advertisements of cached blocks. The
+coordinator still grants the branch lease and confirms durable writes.
+Lookups can bypass Redis when the fixed peer list already covers every
+candidate. If the directory loses its entries, clients can still use the
+configured peers or the backing store. Allow peer retries and renewed
+advertisements before expecting the previous hit rate. During an outage,
+monitor backing load and dropped maintenance work separately from failed
+commits. Test directory restart with the
+[isolated Redis gate](../tests/branch_hosting/directory.py).
+
+Rotate token files by atomic replacement before expiry. Renewal must retain
+the same workload identity. For disconnected deployments the service can
+take a `pinned_jwks` map from exact issuer URLs to local public JWKS files.
+Pinning replaces discovery for that service. Stage new verification keys
+before rotating the issuer and plan a controlled service restart to reload
+them. Keep the normal issuer policy, audience, algorithms and exact workload
+claims in the access catalog. Treat any catalog revision change as a
+maintenance event for mounted writers. Existing sessions cannot migrate to
+new grants or incarnations. Never log raw credentials or distribute the
+test signer.
+
+To monitor a live gateway, set `branch_worker_report_seconds` to an
+integer between 1 and 65535 on the service. Omit it to disable periodic
+reports. Every interval each remote worker emits a JSON line on stderr
+with event `branch_worker_report`, partition, Drive and process-local
+counters. Collect stderr continuously and alert on missing samples.
+
+- `activity.renewals` counts attempts. `activity.confirmed_renewals` counts
+  successful replies for the same owner and fencing generation. Look for
+  sustained gaps or no new confirmations across several heartbeats. A
+  renewal can be in flight while other fields are sampled.
+- `driver_error` indicates a known filesystem failure. Stop serving that
+  instance, investigate the failed owner and recover before returning it
+  to service. A null value does not prove ownership. The report never
+  renews a lease, flushes data or supplies a readiness check.
+- `writeback` shows the upload queue's bytes, blocks, pressure waits,
+  retries and error code when configured. An empty queue can still have
+  an unpublished namespace. Only a successful barrier establishes durability.
+- `cache` shows the per-Drive counters when enabled. The
+  `disk_integrity_failures` count covers the whole local cache and is
+  repeated for every worker. Do not sum it across Drives.
+
+A gateway logs aggregate `branch_worker` activity and `blob_cache` counters
+on orderly shutdown. Inspect `drained`, `error` and `failed_at` together.
+If the worker is unhealthy, returning the lease cannot certify a clean
+drain. Check failed grants, lost leases, barrier failures, cache errors, backing
+requests, peer hits and dropped
+maintenance work. Drops mean optional fill or placement work could not be
+queued. They do not mean a durable commit was dropped. The separate
+`blob_cache_disk` record counts discarded disk entries with mismatched size,
+checksum or block identity once per local cache across all Drives. Inspect
+the affected cache storage on any increase, including a mismatch found
+while serving a peer. Ordinary evictions and missing files are excluded.
+The `blob_cache_peer_close` event means the cache endpoint took over a second
+to retire. A losing candidate can report a busy writer without waiting out
+an entire QUIC idle timeout. The worker's durability and release barriers
+still run independently. Monitor transaction latency at the application and
+alert on I/O errors and journal growth.
+Allow space for immutable history, temporary receipt indexes, database
+migration, checkpoints, WAL, queued payloads and backups.
+
+## Fork and handoff
+
+For a clean handoff, stop new work, checkpoint and close the engine, then
+stop `mount-remote` with SIGINT. Wait for a successful exit. A database
+client asks the gateway to close handles, sync and release every claim on
+its connection. The gateway can then accept a replacement client. To move
+the gateway too, stop `serve-remote` there with SIGINT and wait for a
+successful drain. Only then start the replacement. A live gateway owns its
+worker lease even while the client is unmounted.
+
+To create a clone, stop the source database and publish all outstanding
+edits first. Run the control client with the operator credential and the
+coordinator endpoint. Its configuration contains `"version":1` and a
+`source` like the gateway's, with `drive` set to `admin`.
+
+```sh
+printf '%s\n' '{"action":"status","drive":"main"}' |
+  mount-rs branch-remote --config operator.json
+printf '%s\n' '{"action":"fork","control":"admin","source":"main","name":"experiment"}' |
+  mount-rs branch-remote --config operator.json
+```
+
+Provision separate Drive entries and grants with the clone's returned
+incarnation ID. Apply and restart the affected services to bind the new
+definitions. A fork observes the last published revision. A control
+`sync` with `checkout_flushed:false` cannot drain another process's buffers.
+For code and other mergeable files use the reviewed landing flow in
+[the branch guide](branches.md#serving-agent-workspaces). Keep live databases
+out of that flow.
+
+### Recover a failed owner
+
+1. Fence the old application and stop routing traffic to it. A kernel can
+   retain old cached reads. A storage lease alone cannot stop an old process
+   from answering a query or acting on stale state.
+2. Preserve the repository, journal and logs. Check the same backing and
+   incarnation with `branch --repo … status main` on the authority. Stop if
+   a journal is reserved. Reattach its exact path on the original owner
+   and allow replay before moving the writer. Never erase a reservation to
+   force a handoff.
+3. Retry only an explicit `EBUSY` acquisition after the prior lease expires.
+   Simultaneous contenders can both observe an idle branch, but the
+   transaction granting the lease admits one. Its fencing counter never
+   wraps. `EOVERFLOW` at acquisition needs operator investigation.
+   A drain timeout, storage error, unknown publication or a quarantined
+   session requires inspection and a clean reopen. A previously stopped
+   worker must use a new connection and lease. Do not replay client writes
+   or assume that a failed response means rollback.
+4. Check the mount, branch ID, application identity and last acknowledged
+   transaction. Allow database-native recovery with the complete journal
+   and WAL. Run integrity checks on the recovered state before routing
+   traffic. Test a new transaction and confirm it on a cold reopen.
+5. For loss of the catalog host, isolate every old authority before restoring
+   [a consistent catalog checkpoint and matching backing](branch-checkpoints.md).
+   A checkpoint excludes later commits. Do a restore drill and state the
+   accepted recovery point before adopting this design.
+
+## Limits and engine qualification
+
+The worker protocol supports SHA-256 blocks up to 4 MiB, up to 256 blocks
+per upload within that byte limit, and segmented namespace snapshots and
+deltas up to 64 MiB encoded before base64. Metadata and extent counts can
+reach that limit long before the payload fills a disk. Measure representative
+file counts and update patterns. Do not assume a large sparse file and a
+densely fragmented one have similar metadata cost.
+
+- **SQLite** uses local kernel locking on one mount. Test both rollback
+  journal and WAL on Linux. Keep every WAL participant on the same client
+  and mount. [SQLite's WAL documentation](https://www.sqlite.org/wal.html)
+  warns against network filesystems. Success on the specific FUSE test
+  does not establish general WAL compatibility or support for WAL across
+  machines. Prefer DELETE with [synchronous EXTRA](https://www.sqlite.org/pragma.html#pragma_synchronous)
+  when qualifying the rollback journal. Check the returned journal mode.
+  Use FULL for the WAL gate. Never copy a live database file alone.
+  Size SQLite's own page cache for the active working set separately
+  from the gateway cache. A tiny page cache can force dirty pages through
+  the mount even when the application rolls back a savepoint.
+  Prefer a single write queue for a busy database. Use a bounded lock wait
+  and measure time spent in `BEGIN IMMEDIATE` as well as COMMIT.
+  A rollback-journal writer can also block a reader. On `SQLITE_BUSY`
+  during a read, end the read transaction and restart the whole snapshot
+  within the application's deadline. Avoid retrying only the last query
+  when earlier results came from a different snapshot. Treat lost commit
+  acknowledgments and storage failures through the recovery procedure above.
+- **PGlite** requires the [tested NodeFS adapter](../tests/pglite/BRANCH-HOSTING.md).
+  The pinned runtime's defaults do not provide the host WAL sync tested here.
+  Qualify changes to the WASM runtime or adapter before upgrading.
+- **PostgreSQL** and **MySQL** use a single engine instance per data directory.
+  Keep PostgreSQL checksums, fsync, synchronous commit and full-page writes
+  enabled. Keep InnoDB doublewrite, durable log flushing and binlog sync
+  enabled. Verify with the engine's native tools. Run the server gates on
+  Linux FUSE. PostgreSQL specifies [hard NFS mounts](https://www.postgresql.org/docs/15/creating-cluster.html#CREATING-CLUSTER-NFS)
+  and MySQL describes [NFS storage risks](https://dev.mysql.com/doc/refman/8.4/en/disk-issues.html).
+- **macOS** uses the private NFS profile with hard mounts and local locking.
+  The rollback-journal gate and cross-kernel handoff are the relevant checks.
+  On the test Mac SQLite declined WAL and PostgreSQL initialization
+  encountered extra filesystem metadata files. Do not promote those paths.
+
+The [mounted test instructions](../tests/branch_hosting/README.md) include
+failure injection, native checks and performance comparisons. See the
+[measured results and test boundaries](benchmarks/branch-hosting-20261230/README.md)
+for the tested hosts and builds. A successful
+process-kill test leaves the kernel and storage hardware powered. It cannot
+certify a disk controller's flush guarantees, loss of power, an isolated
+network partition or a second physical site. Test those conditions on
+disposable copies with the destination hardware, software versions, network,
+backup policy and workload before production rollout.

@@ -6,6 +6,10 @@
   [branch workloads](benchmarks/branch-scaling.md),
   [single-file edits](benchmarks/lazy-overwrite.md) and
   [chunking policies](content-chunking.md).
+- [Database hosting](branch-hosting.md) covers a single active mount, gateway
+  and coordinator configuration, cache peers and failure recovery. See the
+  [mounted database tests](../tests/branch_hosting/README.md) and their
+  [measured results](benchmarks/branch-hosting-20261230/README.md).
 - [Code architecture](code-architecture.md): workspace map, dependency direction
   and extension recipes.
 - [Request performance and reliability](request-performance.md) traces the

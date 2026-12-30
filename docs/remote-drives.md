@@ -4,6 +4,9 @@ The remote provider mounts server-owned filesystems through the existing Linux a
 
 ## Configure and run
 
+For coordinator and gateway roles, branch-specific grants, distributed
+cache settings and exclusive database mounts see [branch hosting](branch-hosting.md).
+
 See [example configurations](../apps/mount-rs-cli/examples/remote/). Replace the issuer, audience and exact workload claim conditions with your third-party OIDC policy. Supply a TLS certificate and private key for the service. The client verifies the certificate's server name and trusted roots; custom CA certificates supplement the public roots. `endpoint` is currently a resolved IP address and port.
 
 ```sh
