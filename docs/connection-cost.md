@@ -1,5 +1,13 @@
 # Connection cost and sustained capacity
 
+On one Linux host at [`7c10c95d`](benchmarks/peer-20261230/README.md#repeat-with-ordinary-request-vector-growth),
+20,000 TCP connections delivered at least **12,786 verified 9P GETATTR
+replies/s**. A separate 20,000-link HTTP/3 test delivered at least
+**11,982 verified 1 KiB echoes/s**. Each minimum covers all 60 measured
+seconds. At p99 the times were 2.059 ms and 2.218 ms respectively.
+Both endpoints ran on loopback. Idle to active RSS per pair rose from
+9.875 to 10.028 KiB for 9P and from 97.259 to 109.240 KiB for HTTP/3.
+
 The initial macOS measurements include both ends of each connection in a single
 process. The HTTP/3 workload uses one UDP endpoint per side. The 9P
 workload uses TCP and an in-memory filesystem. Both use two Tokio workers
@@ -560,6 +568,12 @@ seconds of the separate 9P and HTTP/3 checks delivered 12,775 verified
 GETATTR replies and 11,839 verified echoes. In the paired HTTP/3 runs
 the compact layout saved 6.06% idle and 9.62% active memory. CPU per
 echo increased 1.46% at the fixed rate and fell 1.71% when uncapped.
+
+With [Agent Uplink at `6e9e2f6dc`](benchmarks/peer-20261230/README.md#repeat-with-ordinary-request-vector-growth),
+the compact layout saved 6.08% idle and 9.62% active RSS. The direction
+of the throughput change split evenly across the four uncapped pairs.
+The default layout delivered at least 11,966 echoes/s in all 240 seconds
+of its four windows.
 
 The `compact-quic-events` feature on `mount-rs-cluster` turns on HTTP/3
 and the [optional Quinn queue layout](../vendor/quinn-proto/UPSTREAM_PATCH.md#compact-connection-events).

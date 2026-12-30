@@ -138,6 +138,61 @@ at `cbe03c42e` from this directory.
 python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events cost-uncapped-updated.jsonl < cost-events-updated.jsonl
 ```
 
+## Repeat with ordinary request vector growth
+
+[The Linux run at `7c10c95d`](https://github.com/andymac4182/mount-rs/actions/runs/52772811451/job/163348765876)
+used Agent Uplink `6e9e2f6dc`. This revision restores ordinary request
+vector growth in QPACK. It keeps the smaller regular header map and a
+single slot for a one-field section. The connection-cost archive matched
+GitHub's SHA-256
+`b2cf91965f520903ad8ef38dbd7c37ae868c6a44ef17e3dc6464cb2908169378`.
+
+The [two default checks](capacity-events-kept.jsonl) held 20,000 connections
+each for 60 measured seconds, with 12,800 GETATTR offers/s or 12,000
+echo offers/s. Each check ran separately on the same host. All 20,000
+HTTP/3 links answered, with 14 unsent requests at cutoff, no late
+responses and no errors. Only replies verified in the window count.
+
+| Workload | Verified | Minimum/s | p50 / p99 ms | Idle / active KiB per pair | CPU µs per reply |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,986 | 12,786 | 1.106 / 2.059 | 9.875 / 10.028 | 29.29 |
+| HTTP/3 1 KiB echo | 719,986 | 11,982 | 1.087 / 2.218 | 97.259 / 109.240 | 86.36 |
+
+Both endpoints share a process. The active CPU cost per pair per second
+was 18.74 µs for 9P and 51.81 µs for HTTP/3. In both checks, idle CPU
+was below the sampler's resolution. The memory column divides the entire
+process RSS by 20,000 and excludes kernel socket memory.
+
+The [eight additional windows](cost-events-kept.jsonl) alternated the
+layout that ran first in each pair. [Uncapped controls](cost-uncapped-kept.jsonl)
+used the same executables, pinned to two CPUs. The last column takes
+the median of the four within-pair changes. Only compare the two layouts
+on this runner. Other runs use different hosts.
+
+| Median | Default | Compact | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle RSS, KiB/pair | 97.32 | 91.40 | −6.08% |
+| Active RSS, KiB/pair | 109.37 | 98.80 | −9.62% |
+| Active CPU, µs/pair/s | 51.29 | 51.39 | +0.20% |
+| CPU µs/echo at 12,000/s | 85.48 | 85.65 | +0.20% |
+| p50, ms | 1.096 | 1.080 | −1.32% |
+| p99, ms | 2.209 | 2.173 | −1.63% |
+| Uncapped echoes/s | 65,683 | 66,083 | +0.17% |
+| Uncapped CPU µs/echo | 30.29 | 30.10 | −0.38% |
+
+Every measured second cleared 10,000 verified echoes with no errors.
+Default verified 2,879,940 on time, with a minimum of 11,966/s, 30
+unsent and 30 late. Compact verified 2,879,934 on time, with a minimum
+of 11,976/s, 47 unsent and 19 late. Compact reduced idle and active
+RSS in all four pairs. Throughput at saturation and CPU per echo at
+the fixed rate each moved in both directions. Keep compact events
+optional. Recompute the summaries from this directory with Agent
+Uplink at `6e9e2f6dc`.
+
+```sh
+python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events cost-uncapped-kept.jsonl < cost-events-kept.jsonl
+```
+
 ## Local checks
 
 [Unpinned Apple silicon samples](mac-revisions.jsonl) repeat the
