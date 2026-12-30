@@ -13,6 +13,36 @@ pub struct Backend {
     _directory: Option<TempDir>,
 }
 
+// Each replica opens separate block and metadata pools. With ten replicas
+// the driver defaults allow 2,000 sessions, churning connections as depth
+// increases. Queue at the pool instead, unless the operator sized it.
+fn saturation_tidb_url(raw: String) -> Result<String, String> {
+    let mut url = url::Url::parse(&raw).map_err(|_| "invalid TiDB URL (redacted)")?;
+    if url
+        .query_pairs()
+        .any(|(key, _)| matches!(key.as_ref(), "pool_min" | "pool_max"))
+    {
+        return Ok(raw);
+    }
+    url.query_pairs_mut()
+        .append_pair("pool_min", "2")
+        .append_pair("pool_max", "2");
+    Ok(url.into())
+}
+
+#[test]
+fn saturation_pools_preserve_operator_settings() {
+    for setting in ["pool_min=1", "pool_max=20", "pool_min=0&pool_max=4"] {
+        let url = format!("mysql://localhost/test?{setting}");
+        assert_eq!(saturation_tidb_url(url.clone()).unwrap(), url);
+    }
+    let url = saturation_tidb_url("mysql://localhost/test?tcp_nodelay=true".into()).unwrap();
+    assert_eq!(
+        url,
+        "mysql://localhost/test?tcp_nodelay=true&pool_min=2&pool_max=2"
+    );
+}
+
 impl Backend {
     pub fn child(&self, index: usize) -> Result<Self, String> {
         let StoreConfig::Tidb {
@@ -275,7 +305,7 @@ impl Backend {
         let mut directory = None;
         let (store, identity, version, topology) = match name.as_str() {
             "tidb" => {
-                let url = required("MOUNT_RS_TIDB_URL")?;
+                let url = saturation_tidb_url(required("MOUNT_RS_TIDB_URL")?)?;
                 let pool = Pool::from_url(&url).map_err(|_| "invalid TiDB URL (redacted)")?;
                 let queried = async {
                     let mut connection = pool
@@ -373,6 +403,19 @@ impl Backend {
             store,
             _directory: directory,
         })
+    }
+
+    pub fn tidb_pool_limits(&self) -> Option<mysql_async::PoolConstraints> {
+        let StoreConfig::Tidb { connection, .. } = &self.store else {
+            return None;
+        };
+        // The identity probe has already validated this connection URL.
+        Some(
+            mysql_async::Opts::from_url(connection)
+                .ok()?
+                .pool_opts()
+                .constraints(),
+        )
     }
 
     pub async fn open(&self, index: usize) -> Result<Filesystem, String> {

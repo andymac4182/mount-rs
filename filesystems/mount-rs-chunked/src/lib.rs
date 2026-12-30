@@ -304,12 +304,39 @@ impl AsyncGate {
     }
 }
 
+/// Local coordinators sharing a backing race to publish the same namespace.
+/// Queue their batches before loading the revision, so each sees the prior
+/// winner and can gather more prepared writes while it waits. This is only
+/// scheduling: writers in other processes still race, and CAS is mandatory.
+fn publication_turn(
+    backing: ConcurrentBackingId,
+    inode: Option<InodeId>,
+) -> Arc<tokio::sync::Mutex<()>> {
+    use std::sync::{LazyLock, Weak};
+    type Turns = HashMap<(ConcurrentBackingId, Option<InodeId>), Weak<tokio::sync::Mutex<()>>>;
+    let key = (backing, inode);
+    static TURNS: LazyLock<std::sync::Mutex<Turns>> = LazyLock::new(Default::default);
+    let mut turns = TURNS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(turn) = turns.get(&key).and_then(Weak::upgrade) {
+        return turn;
+    }
+    if turns.len() == turns.capacity() {
+        turns.retain(|_, turn| turn.strong_count() != 0);
+    }
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    turns.insert(key, Arc::downgrade(&turn));
+    turn
+}
+
 struct RuntimeState {
     namespace: Arc<Namespace>,
     // Shared so a structural publish takes a pointer, not a copy, under the
     // state cell; a writer copies only while a publish still holds the old map.
     inode_revisions: Arc<BTreeMap<InodeId, u64>>,
     selected_inodes: HashMap<InodeId, NodeSnapshot>,
+    // Start times of successful handle refreshes, never completion times.
+    namespace_checked: Option<std::time::Instant>,
+    inode_checked: HashMap<InodeId, std::time::Instant>,
     /// Local operation generation, incremented for every staged mutation.
     revision: u64,
     /// Provider CAS revision; local generations must never be used for fencing.
@@ -1511,6 +1538,7 @@ fn layout_for_attempt(layout: &mut FileLayout, concurrent: bool) -> FileLayout {
 }
 
 struct PreparedHandleWrite {
+    overwrite: Option<std::ops::Range<u64>>,
     inode: InodeId,
     original: NodeSnapshot,
     layout: FileLayout,
@@ -1522,19 +1550,39 @@ impl PreparedHandleWrite {
     // Follow the inode and keep its current attributes. Never install
     // bytes based on a stale version.
     fn apply(&mut self, namespace: &mut Namespace, concurrent: bool) -> Result<MutationResult> {
-        let Some(current) = namespace
-            .nodes
-            .get(&self.inode)
-            .filter(|node| write_base_unchanged(node, &self.original))
-        else {
+        let Some(current) = namespace.nodes.get(&self.inode) else {
             return Ok(MutationResult::RetryWrite);
         };
-        let replacement = file_after_write(
-            current.stats.clone(),
-            layout_for_attempt(&mut self.layout, concurrent),
-            self.size,
-            concurrent,
-        )?;
+        let layout = if write_base_unchanged(current, &self.original) {
+            layout_for_attempt(&mut self.layout, concurrent)
+        } else if let Some(range) = &self.overwrite
+            && current.stats.ino == self.inode
+            && current.stats.size == self.size
+            && let NodeData::File(latest) = &current.data
+            && latest.chunker == self.layout.chunker
+        {
+            // Full fixed chunks depend only on the caller's bytes. Apply
+            // just those chunks to the latest file, including sparse holes.
+            let replacement = self
+                .layout
+                .extents
+                .iter()
+                .filter(|extent| range.contains(&extent.file_offset))
+                .cloned()
+                .collect();
+            FileLayout {
+                chunker: latest.chunker.clone(),
+                extents: replace_extent_range(
+                    &latest.extents,
+                    range.start,
+                    range.end,
+                    replacement,
+                )?,
+            }
+        } else {
+            return Ok(MutationResult::RetryWrite);
+        };
+        let replacement = file_after_write(current.stats.clone(), layout, self.size, concurrent)?;
         namespace.nodes.insert_snapshot(self.inode, replacement);
         Ok(MutationResult::Unit)
     }
@@ -1997,6 +2045,7 @@ where
     lease_trust: LeaseTrust,
     preparing_mutations: Arc<AtomicUsize>,
     mutations: MutationQueue,
+    publication_turn: Option<Arc<tokio::sync::Mutex<()>>>,
     /// Blocks stored by streamed whole-file writes that have not published.
     streamed: StreamedWrites,
     /// Optional idle-owner heartbeat; aborted under `lease_gate` on shutdown.
@@ -2209,6 +2258,8 @@ where
                     RuntimeState {
                         inode_revisions: Arc::default(),
                         selected_inodes: HashMap::new(),
+                        namespace_checked: None,
+                        inode_checked: HashMap::new(),
                         namespace: Arc::new(namespace),
                         revision: loaded.revision,
                         persisted_revision: loaded.revision,
@@ -2229,6 +2280,7 @@ where
                 preparing_mutations: Arc::new(AtomicUsize::new(0)),
                 streamed: StreamedWrites::default(),
                 mutations: MutationQueue::new(),
+                publication_turn: None,
                 lease_worker: arc_swap::ArcSwapOption::empty(),
                 reuse_writes: Default::default(),
                 reuse_worker: Default::default(),
@@ -2760,6 +2812,8 @@ where
                         metadata,
                         blocks,
                         concurrent_backing: Some(backing),
+                        publication_turn: (!options.inode_updates)
+                            .then(|| publication_turn(backing, None)),
                         delegation: arc_swap::ArcSwapOption::empty(),
                         delegation_generation: std::sync::atomic::AtomicU64::new(0),
                         pending_checkout: arc_swap::ArcSwapOption::empty(),
@@ -2770,6 +2824,8 @@ where
                             RuntimeState {
                                 inode_revisions: Arc::new(inode_revisions),
                                 selected_inodes: HashMap::new(),
+                                namespace_checked: None,
+                                inode_checked: HashMap::new(),
                                 namespace: Arc::new(namespace),
                                 revision,
                                 persisted_revision: revision,
@@ -2861,6 +2917,8 @@ where
                     RuntimeState {
                         inode_revisions: Arc::default(),
                         selected_inodes: HashMap::new(),
+                        namespace_checked: None,
+                        inode_checked: HashMap::new(),
                         namespace: Arc::new(namespace.clone()),
                         revision: loaded.revision,
                         persisted_revision: loaded.revision,
@@ -2881,6 +2939,7 @@ where
                 preparing_mutations: Arc::new(AtomicUsize::new(0)),
                 streamed: StreamedWrites::default(),
                 mutations: MutationQueue::new(),
+                publication_turn: None,
                 lease_worker: arc_swap::ArcSwapOption::empty(),
                 reuse_writes: Default::default(),
                 reuse_worker: Default::default(),
@@ -3471,6 +3530,39 @@ where
         Ok(())
     }
 
+    /// Called under the operation gate. A request queued before a successful
+    /// provider check can use its result. A request arriving during that
+    /// check must make another trip, even if the revision did not change.
+    async fn refresh_handle(&self, inode: InodeId, queued: std::time::Instant) -> Result<()> {
+        if !self.inner.options.concurrent_writes || self.inner.options.delegated {
+            return self.ensure_operation_lease().await;
+        }
+        let selected = self.inner.options.inode_updates;
+        let checked = {
+            let state = self.lock_state()?;
+            if selected {
+                state.inode_checked.get(&inode).copied()
+            } else {
+                state.namespace_checked
+            }
+        };
+        if checked.is_some_and(|start| start > queued) {
+            return self.check_inode_runtime();
+        }
+        let start = std::time::Instant::now();
+        if selected {
+            self.refresh_selected_inode(inode).await?;
+            let mut state = self.lock_state()?;
+            if state.selected_inodes.contains_key(&inode) {
+                state.inode_checked.insert(inode, start);
+            }
+        } else {
+            self.refresh_concurrent_namespace().await?;
+            self.lock_state()?.namespace_checked = Some(start);
+        }
+        Ok(())
+    }
+
     async fn refresh_selected_inode(&self, inode: InodeId) -> Result<()> {
         self.check_inode_runtime()?;
         let backing = self
@@ -3598,6 +3690,7 @@ where
             state.persisted_revision = next;
             state.inode_revisions = Arc::default();
             state.selected_inodes.clear();
+            state.inode_checked.clear();
         }
         publication.disarm();
         // Provider records may retain or reset revisions at structural publication.
@@ -3613,6 +3706,15 @@ where
         position: u64,
         append: bool,
     ) -> Result<(usize, u64)> {
+        // Writes to one inode all depend on its previous version. Queue
+        // before capturing that version to avoid preparing and discarding
+        // the same blocks on each local race. Other inodes stay independent.
+        let backing = self
+            .inner
+            .concurrent_backing
+            .ok_or_else(|| FsError::new(ErrorCode::Eio))?;
+        let turn = publication_turn(backing, Some(inode));
+        let _turn = turn.lock().await;
         for attempt in 0..MAX_CONCURRENT_CAS_RETRIES {
             let captured = {
                 let _gate = self.inner.gate.lock().await;
@@ -3673,10 +3775,6 @@ where
             let node = file_after_write(original.stats.clone(), layout, size, true)?;
             let _gate = self.inner.gate.lock().await;
             self.check_inode_runtime()?;
-            let backing = self
-                .inner
-                .concurrent_backing
-                .ok_or_else(|| FsError::new(ErrorCode::Eio))?;
             self.inner
                 .blocks
                 .verify_concurrent_backing(backing)
@@ -4007,6 +4105,7 @@ where
                 state.persisted_revision = snapshot.structural_generation;
                 state.inode_revisions = Arc::new(snapshot.inode_revisions);
                 state.selected_inodes.clear();
+                state.inode_checked.clear();
             }
             return Ok(());
         }
@@ -4955,6 +5054,10 @@ where
                 }
             }
 
+            let _turn = match &self.inner.publication_turn {
+                Some(turn) => Some(turn.lock().await),
+                None => None,
+            };
             let batch = self.inner.mutations.drain();
             // Most drives have a single client. Reserve just that one
             // slot, or the current batch's upper bound under contention.
@@ -5187,14 +5290,11 @@ where
         // for a download, delegated read or selected inode.
         debug_assert!(self.inner.options.concurrent_writes);
         let (layout, size) = {
+            let queued = std::time::Instant::now();
             let gate_profile = Span::new(Event::GateWait);
             let _gate = self.inner.gate.lock().await;
             drop(gate_profile);
-            if self.inner.options.inode_updates {
-                self.refresh_selected_inode(inode).await?;
-            } else {
-                self.ensure_operation_lease().await?;
-            }
+            self.refresh_handle(inode, queued).await?;
             let pinned = |node: NodeSnapshot| -> Result<_> {
                 file_layout(&node, "read", path)?;
                 let size = node.stats.size;
@@ -5242,14 +5342,11 @@ where
             )
             .await?;
         }
+        let queued = std::time::Instant::now();
         let gate_profile = Span::new(Event::GateWait);
         let _gate = self.inner.gate.lock().await;
         drop(gate_profile);
-        if self.inner.options.inode_updates {
-            self.refresh_selected_inode(inode).await?;
-        } else {
-            self.ensure_operation_lease().await?;
-        }
+        self.refresh_handle(inode, queued).await?;
         if version.is_some() {
             self.check_download_runtime()?;
         }
@@ -5390,10 +5487,11 @@ where
                 .await;
         }
         let (original, orphan) = {
+            let queued = std::time::Instant::now();
             let gate_profile = Span::new(Event::GateWait);
             let _gate = self.inner.gate.lock().await;
             drop(gate_profile);
-            self.ensure_operation_lease().await?;
+            self.refresh_handle(inode, queued).await?;
             let (namespace, _) = self.read_view_at_revision()?;
             self.handle_contents(&namespace, inode, "write", path)?
         };
@@ -5446,7 +5544,15 @@ where
                 others || self.inner.mutations.running.load(Ordering::Acquire)
             })
         {
+            let overwrite = (shared
+                && !append
+                && original.stats.size == new_size
+                && fixed_chunk_size(&new_layout.chunker)?.is_some_and(|chunk| {
+                    start.is_multiple_of(chunk as u64) && end.is_multiple_of(chunk as u64)
+                }))
+            .then_some(start..end);
             let mutation = Box::new(PreparedHandleWrite {
+                overwrite,
                 inode,
                 original,
                 layout: new_layout,
@@ -10966,6 +11072,45 @@ mod tests {
     }
 
     #[test]
+    fn publication_turns_are_scoped_to_live_coordinators_on_one_backing() {
+        let backing = ConcurrentBackingId::from_bytes([0x71; 16]).unwrap();
+        let other = ConcurrentBackingId::from_bytes([0x72; 16]).unwrap();
+        let turn = publication_turn(backing, None);
+        let weak = Arc::downgrade(&turn);
+        let guard = turn.try_lock().unwrap();
+        assert!(publication_turn(backing, None).try_lock().is_err());
+        assert!(publication_turn(other, None).try_lock().is_ok());
+        let inode = publication_turn(backing, Some(1));
+        let _inode_guard = inode.try_lock().unwrap();
+        assert!(publication_turn(backing, Some(1)).try_lock().is_err());
+        assert!(publication_turn(backing, Some(2)).try_lock().is_ok());
+        drop(guard);
+        drop(turn);
+        assert!(weak.upgrade().is_none());
+        assert!(publication_turn(backing, None).try_lock().is_ok());
+    }
+
+    #[test]
+    fn queued_handle_checks_share_only_refreshes_started_after_arrival() {
+        let metadata = ConditionalRevisionMetadata::new();
+        let fs = conditional_filesystem(&metadata);
+        let gate = block_on(fs.inner.gate.lock());
+        let queued = std::time::Instant::now() - Duration::from_secs(1);
+        let during = Arc::new(Mutex::new(None));
+        let observed = during.clone();
+        metadata
+            .after_next_load(move || *observed.lock().unwrap() = Some(std::time::Instant::now()));
+        block_on(fs.refresh_handle(1, queued)).unwrap();
+        block_on(fs.refresh_handle(2, queued)).unwrap();
+        assert_eq!(metadata.conditional_loads.load(Ordering::SeqCst), 1);
+        let later = during.lock().unwrap().unwrap();
+        block_on(fs.refresh_handle(1, later)).unwrap();
+        assert_eq!(metadata.conditional_loads.load(Ordering::SeqCst), 2);
+        drop(gate);
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
     fn concurrent_refresh_skips_unchanged_namespace_payload() {
         let metadata = ConditionalRevisionMetadata::new();
         let fs = conditional_filesystem(&metadata);
@@ -11487,6 +11632,46 @@ mod tests {
         assert_eq!(namespace.nodes, before);
         assert_eq!(namespace.next_inode, inode + 1);
         namespace.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn aligned_overwrites_preserve_other_chunks_across_cas_loss() {
+        let metadata = RevisionRaceMetadata::new();
+        let blocks = SharedTestBlockStore::new();
+        let fs = ChunkedFs::open(
+            metadata.clone(),
+            blocks.clone(),
+            ChunkedOptions::fixed("merge", 4)
+                .unwrap()
+                .with_concurrent_writes(true),
+        )
+        .await
+        .unwrap();
+        let file = fs.open("/file", "w+", 0o600).await.unwrap();
+        file.write(b"111122223333", Some(0)).await.unwrap();
+        let winner = metadata.load().await.unwrap().namespace.unwrap();
+        for bytes in [b"BBBB", &[0; 4]] {
+            file.write(b"aaaabbbbcccc", Some(0)).await.unwrap();
+            let state = metadata.state.clone();
+            let other = winner.clone();
+            *metadata.before_publish.lock().unwrap() = Some(Box::new(move || {
+                let mut state = state.lock().unwrap();
+                state.namespace = Some(other);
+                state.revision += 1;
+            }));
+            let before = blocks.puts.load(Ordering::Relaxed);
+            file.write(bytes, Some(4)).await.unwrap();
+            assert_eq!(
+                blocks.puts.load(Ordering::Relaxed) - before,
+                usize::from(bytes[0] != 0)
+            );
+            assert_eq!(
+                fs.read_file("/file").await.unwrap(),
+                [b"1111".as_slice(), bytes, b"3333"].concat()
+            );
+        }
+        file.close().await.unwrap();
+        fs.shutdown().await.unwrap();
     }
 
     #[tokio::test]
