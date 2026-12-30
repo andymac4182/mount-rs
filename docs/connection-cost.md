@@ -303,3 +303,54 @@ time was 1.16 ms at p50 and 2.14 ms at p99. See the
 [60 per-second counts](benchmarks/p9-tcp-20261229.json).
 The server used an in-memory filesystem. Disk I/O and remote provider
 latency require separate measurements.
+
+### Both transports on one Linux runner, 30 December 2026 UTC
+
+The [four-vCPU run at 65887acf](https://github.com/andymac4182/mount-rs/actions/runs/52646812787/job/162922288275)
+ran the tests in sequence. Each held 20,000 connections and reached
+every client during its own 60-second measurement. Each of the 120
+one-second counts exceeded 10,000 completions.
+
+| Workload | Verified | Mean/s | Minimum/s | p50 | p99 | Idle KiB/pair | Active KiB/pair | CPU µs/reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,979 | 12,799.65 | 12,779 | 1.14 ms | 2.12 ms | 9.87 | 10.03 | 33.09 |
+| HTTP/3 1 KiB echo | 719,982 | 11,999.70 | 11,984 | 1.04 ms | 3.02 ms | 98.44 | 110.58 | 78.90 |
+
+These are gross process costs for both ends on loopback. Divide the
+median process RSS by 20,000 for KiB per pair. The idle CPU counters
+did not advance at the Linux clock resolution during the 12-second
+sample. Active CPU averaged 0.42 and 0.95 cores respectively. RSS
+excludes kernel socket memory. The two protocols do different work.
+
+Of 720,000 scheduled peer offers, three went unsent at cutoff and 15
+answers arrived in drain. There were no peer request errors and no
+extra handshakes. The [counts and cost samples](benchmarks/host-capacity-20261230.json)
+exclude drain from both rates. The peer test measures authenticated
+transport. HTTP authorization and relay routing require their own run.
+
+### Incremental 9P costs on Apple silicon, 30 December 2026 UTC
+
+On an M1 Pro, the same two-worker TCP test compared `3be227f4` with
+`194fe9c5` in eight alternating pairs. Each revision ran first in four
+pairs. Each fresh process warmed its connections, idled for three
+seconds, then verified 10,000 GETATTR replies on one connection or
+500 on each of 128. For each pair, subtract the one-connection physical
+footprint from the 128-connection footprint and divide by 127.
+
+| Median | Before | After | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle footprint per additional pair | 22.17 KiB | 12.47 KiB | −44.3% |
+| Active footprint per additional pair | 25.58 KiB | 12.16 KiB | −52.7% |
+| CPU per GETATTR at 128 connections | 33.51 µs | 30.18 µs | −9.7% |
+
+All three costs fell in all eight pairs. The idle CPU difference was
+too small to resolve. The shared host was compiling other work, and
+the candidate was faster in five pairs and slower in three. Use the
+fixed-rate Linux test for sustained capacity.
+
+The [first four pairs](benchmarks/p9-macos-20261230-a.jsonl) and
+[second four pairs](benchmarks/p9-macos-20261230-b.jsonl) preserve
+the raw samples and executable hashes. Run the Agent Uplink
+`scripts/peer_cost_summary.py` reporter on each file separately.
+The second file includes the sampler's explicit metric and worker
+settings. Percentages summarize the individual before/after pairs.
