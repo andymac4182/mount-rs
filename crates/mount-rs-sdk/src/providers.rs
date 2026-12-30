@@ -98,7 +98,8 @@ impl ProviderResource {
     }
 }
 
-#[derive(Clone, Default)]
+// Split filesystem clones share this entire set, including the provider list.
+#[derive(Default)]
 pub(crate) struct StorageResources {
     pub(crate) disk_cache: Option<DiskCachedBlockStore<dyn BlockStore>>,
     pub(crate) cache: Option<CachedBlockStore<dyn BlockStore>>,

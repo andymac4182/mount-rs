@@ -59,7 +59,7 @@ enum FilesystemInner {
     Sqlite(Arc<SqliteFs>),
     Split(
         Arc<ChunkedFs<ErasedMetadataStore, ErasedBlockStore>>,
-        StorageResources,
+        Arc<StorageResources>,
     ),
 }
 
@@ -230,7 +230,7 @@ impl Filesystem {
         }
         let opened =
             open_storage_layered(&options.metadata, &options.blocks, decorator, layers).await?;
-        let resources = opened.resources.clone();
+        let resources = opened.resources;
         let driver = if checked_startup && matches!(options.blocks, StoreConfig::Memory) {
             // A fresh in-memory block store cannot hold earlier committed extents.
             ChunkedFs::open_with_empty_blocks(opened.metadata, opened.blocks, chunk_options).await
@@ -284,7 +284,7 @@ impl Filesystem {
                     return Err(error);
                 }
                 Ok(Self {
-                    inner: FilesystemInner::Split(Arc::new(driver), resources),
+                    inner: FilesystemInner::Split(Arc::new(driver), Arc::new(resources)),
                 })
             }
             Err(error) => {
@@ -734,6 +734,25 @@ impl RuntimeSetup {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn split_clones_share_cache_and_provider_cleanup_handles() {
+        let fs = Filesystem::split(SplitOptions::memory("sdk-resources-share", 4096))
+            .await
+            .unwrap();
+        let other = fs.clone();
+        let (FilesystemInner::Split(_, resources), FilesystemInner::Split(_, reused)) =
+            (&fs.inner, &other.inner)
+        else {
+            panic!("expected split filesystem");
+        };
+        assert!(Arc::ptr_eq(resources, reused));
+        let weak = Arc::downgrade(resources);
+        drop(fs);
+        assert!(weak.upgrade().is_some());
+        drop(other);
+        assert!(weak.upgrade().is_none());
+    }
 
     #[tokio::test]
     async fn driver_access_reuses_storage_across_filesystem_clones() {
