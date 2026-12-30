@@ -548,6 +548,11 @@ python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --saturation < cost-satu
 
 ### Compare the two Quinn event layouts
 
+In the [20,000-link Linux comparison](benchmarks/peer-20261230/README.md#compact-quic-events-under-load),
+the compact layout used 6.07% less idle RSS and 9.60% less active RSS.
+Both layouts sustained the required rate for all four minutes each.
+The two-CPU uncapped test measured a 0.63% gain on that runner.
+
 The `compact-quic-events` feature on `mount-rs-cluster` turns on HTTP/3
 and the [optional Quinn queue layout](../vendor/quinn-proto/UPSTREAM_PATCH.md#compact-connection-events).
 The default stays unchanged. Cargo unifies the feature for all users of
