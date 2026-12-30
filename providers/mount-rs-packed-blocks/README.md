@@ -146,15 +146,14 @@ p99 is the slowest batch.
 The default run includes no injected latency. The optional `--delay-ms N`
 applies a **synthetic** Tokio timer before each GET on both providers,
 including failed, conditional, index and ranged requests. PUTs retain
-in-memory latency. The final CSV column records the requested delay.
+in-memory latency. The `synthetic_get_delay_ms` column records the requested delay.
 Timer resolution and scheduling can add time beyond the requested delay.
 Use this probe to isolate sensitivity to request latency. Measure real
 network and storage latency separately before sizing production packs.
 
-
 The `--local` variant uses separate temporary directories on the same
-filesystem. Both providers use the local object store for payload reads.
-Readers start with cold provider caches. Operating system page caches can
-stay warm. Packed publication additionally syncs the local catalog, so use
-this variant for read comparisons and do not infer equivalent write
-durability from its timings.
+filesystem. Both providers enable `fsync` for payload files and declare
+durable storage. Packed publication additionally syncs the catalog.
+Readers start with cold provider caches. Operating system page caches
+can stay warm. Object counters exclude filesystem operations such as
+taking a lock, rereading a catalog under the lock and syncing directories.

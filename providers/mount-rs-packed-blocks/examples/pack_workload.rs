@@ -126,13 +126,15 @@ async fn raw(run: Run, data: &[Vec<u8>]) -> Result<Vec<BlockId>> {
     let dir = run.directory()?;
     let backend = if let Some(dir) = &dir {
         Arc::new(
+            // Match the durable payload writes in PackedBlockStore::open_local.
             object_store::local::LocalFileSystem::new_with_prefix(dir.path())
-                .map_err(mount_rs_core::backend_error)?,
+                .map_err(mount_rs_core::backend_error)?
+                .with_fsync(true),
         ) as Arc<dyn ObjectStore>
     } else {
         run.backend()
     };
-    let writer = ObjectStoreBlockStore::new(backend.clone(), "raw", false)?;
+    let writer = ObjectStoreBlockStore::new(backend.clone(), "raw", run.local)?;
     let (ids, mut times) = write(&writer, data).await?;
     let stats = writer.stats();
     times.print(
@@ -144,7 +146,7 @@ async fn raw(run: Run, data: &[Vec<u8>]) -> Result<Vec<BlockId>> {
         stats.bytes_written,
     );
     drop(writer);
-    let reader = ObjectStoreBlockStore::new(backend, "raw", false)?;
+    let reader = ObjectStoreBlockStore::new(backend, "raw", run.local)?;
     let mut times = read(&reader, data, &ids).await?;
     let stats = reader.stats();
     assert_eq!(stats.cache_hits, 0);
