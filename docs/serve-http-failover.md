@@ -81,11 +81,18 @@ Each candidate runs one small state machine per drive.
 **STANDBY.** The node reads the drive's route at each poll. Both
 standbys and owners wake sooner if a renewal falls due before
 `poll_interval_ms`. The renewal interval is one third of the route
-lifetime. A standby that needs to update its candidate list checks the
+lifetime. After a failed announcement the worker waits at most one
+renewal interval to try again, even when the configured poll interval
+exceeds the lifetime. An earlier route deadline still takes priority.
+A standby that needs to update its candidate list checks the
 route after that update. If it first sees a missing route between
 updates, it refreshes the list and checks again. A route that another
 owner publishes during candidate discovery can prevent an unnecessary
 storage open. The storage lease still decides concurrent acquisitions.
+At startup the worker needs to see another owner's route or read both
+a missing route and the candidate list before it can decide to stay on
+standby. If a required read fails, it retries within the server's existing
+15-second startup wait. The server can still start after that wait expires.
 
 - The read fails (Redis unreachable): no evidence, so do nothing.
 - A route is published by another node: do nothing.

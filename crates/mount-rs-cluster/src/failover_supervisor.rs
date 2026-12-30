@@ -146,7 +146,19 @@ impl Shared {
         }
     }
 
-    // Only the drive's worker calls this, after its first registry poll
+    // A failed read makes the worker wait too, but is not a decision.
+    // Another node's published route suffices on its own. On a miss the
+    // worker also needs a candidate list to decide whether to open.
+    fn settle_standby(&self, route: RouteView<'_>, live: Option<&[String]>) {
+        if matches!(
+            (route, live),
+            (RouteView::Published(_), _) | (RouteView::Absent, Some(_))
+        ) {
+            self.settle();
+        }
+    }
+
+    // Only the drive's worker calls this, after its first registry decision
     // or a change of ownership. Advertising may have timed out even
     // while the lease and local listener are healthy. Let the worker
     // retry before reporting that a new owner has published its route.
@@ -267,7 +279,8 @@ impl FailoverSupervisor {
     }
 
     /// Wait until every drive has made its first decision: it is published
-    /// here, or it is a standby that has read the registry. Returns false
+    /// here, or it is a standby that has seen another owner or ranked
+    /// candidates for a missing route. A failed read retries. Returns false
     /// if that took longer than `wait`. This is a startup barrier. A later
     /// route outage changes the owner's status without resetting it.
     pub async fn settled(&self, wait: Duration) -> bool {
@@ -343,6 +356,20 @@ struct Owned {
     fence: u64,
 }
 
+/// A failed refresh clears its timestamp. With neither timestamp left,
+/// wait one renewal interval before trying again. Sleeping for the entire
+/// standby poll can let a transient outage hide a live candidate for longer
+/// than the lifetime of the record.
+fn renewal_delay(
+    now: Instant,
+    poll: Duration,
+    cadence: Duration,
+    refreshed: [Option<Instant>; 2],
+) -> Duration {
+    let oldest = refreshed.into_iter().flatten().min().unwrap_or(now);
+    poll.min(cadence.saturating_sub(now.saturating_duration_since(oldest)))
+}
+
 impl Worker {
     fn event(&self, event: FailoverEvent) {
         (self.options.events)(&event);
@@ -362,12 +389,12 @@ impl Worker {
     /// otherwise delay the next refresh. Failed calls clear their time,
     /// so an outage does not turn into an immediate retry loop.
     fn poll_delay(&self, published_at: Option<Instant>) -> Duration {
-        let now = Instant::now();
-        [published_at, self.announced_at]
-            .into_iter()
-            .flatten()
-            .map(|at| (at + self.cadence()).saturating_duration_since(now))
-            .fold(self.options.timings.poll, Duration::min)
+        renewal_delay(
+            Instant::now(),
+            self.options.timings.poll,
+            self.cadence(),
+            [published_at, self.announced_at],
+        )
     }
 
     fn candidates_due(&self, now: Instant) -> bool {
@@ -544,7 +571,7 @@ impl Worker {
             if action == StandbyAction::Open && !self.cancel.is_cancelled() {
                 return true;
             }
-            self.shared.settle();
+            self.shared.settle_standby(route, self.live.as_deref());
             tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return false,
@@ -795,6 +822,31 @@ impl Worker {
 }
 
 #[test]
+fn a_failed_refresh_still_schedules_renewal_before_a_long_poll() {
+    let start = Instant::now();
+    let now = start + Duration::from_millis(400);
+    let cadence = Duration::from_millis(500);
+    let slow = Duration::from_secs(10);
+    let fast = Duration::from_millis(50);
+    assert_eq!(renewal_delay(now, slow, cadence, [None, None]), cadence);
+    assert_eq!(renewal_delay(now, fast, cadence, [None, None]), fast);
+    for times in [
+        [Some(start), None],
+        [None, Some(start)],
+        [Some(now), Some(start)],
+    ] {
+        assert_eq!(
+            renewal_delay(now, slow, cadence, times),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            renewal_delay(now + cadence, slow, cadence, times),
+            Duration::ZERO
+        );
+    }
+}
+
+#[test]
 fn unpolled_failover_supervisor_reports_runtime_shutdown() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -863,9 +915,20 @@ fn first_publication_must_be_confirmed_before_an_owner_settles() {
     report(true);
     assert!(!settled.has_changed().unwrap());
     assert!(*settled.borrow());
+}
 
-    // A standby has no route of its own to publish.
-    let standby = Shared::new("other".into());
-    standby.settle();
-    assert!(*standby.settled.borrow());
+#[test]
+fn standby_startup_needs_a_route_or_a_confirmed_miss_with_candidates() {
+    for (route, live) in [
+        (RouteView::Published("peer"), None),
+        (RouteView::Absent, Some([].as_slice())),
+    ] {
+        let standby = Shared::new("other".into());
+        standby.settle_standby(RouteView::Unknown, Some(&[]));
+        assert!(!*standby.settled.borrow());
+        standby.settle_standby(RouteView::Absent, None);
+        assert!(!*standby.settled.borrow());
+        standby.settle_standby(route, live);
+        assert!(*standby.settled.borrow());
+    }
 }

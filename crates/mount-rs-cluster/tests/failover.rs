@@ -20,14 +20,29 @@ use std::{
 const VOLUME: &str = "shared";
 const ROUTE_TTL: Duration = Duration::from_millis(1500);
 const LEASE_TTL: Duration = Duration::from_secs(2);
+const REGISTRY_TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN: &str = "failover-test-token-0123456789abcdef";
 
 async fn registry(namespace: &str) -> RedisRouteRegistry {
+    // Give the independent observer its full command deadline even when a
+    // Redis write delays the next read. Nodes keep the driver's shorter
+    // default timeout so their refresh failures remain observable.
+    let config =
+        redis::aio::ConnectionManagerConfig::new().set_response_timeout(Some(REGISTRY_TIMEOUT));
+    registry_with_config(namespace, config).await
+}
+
+async fn registry_with_config(
+    namespace: &str,
+    config: redis::aio::ConnectionManagerConfig,
+) -> RedisRouteRegistry {
     let client = redis::Client::open(std::env::var("MOUNT_RS_REDIS_TEST_URL").unwrap()).unwrap();
     RedisRouteRegistry::with_manager(
-        redis::aio::ConnectionManager::new(client).await.unwrap(),
+        redis::aio::ConnectionManager::new_with_config(client, config)
+            .await
+            .unwrap(),
         namespace.to_owned(),
-        Duration::from_secs(2),
+        REGISTRY_TIMEOUT,
     )
     .unwrap()
 }
@@ -120,7 +135,7 @@ impl Node {
         };
         configure(&mut options);
         let supervisor = FailoverSupervisor::start(
-            registry(namespace).await,
+            registry_with_config(namespace, redis::aio::ConnectionManagerConfig::new()).await,
             router.clone(),
             vec![FailoverDrive {
                 volume: VOLUME.into(),
