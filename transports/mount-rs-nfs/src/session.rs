@@ -6688,7 +6688,12 @@ mod tests {
                     for _ in 0..round % 7 {
                         tokio::task::yield_now().await;
                     }
-                    session.destroy().await
+                    // A fast lookup may still hold the previous registry
+                    // snapshot. Use the server's bounded reader drain so a
+                    // busy reader cannot be mistaken for a failed close.
+                    session
+                        .destroy_with_reader_grace(Some(Duration::from_secs(5)))
+                        .await
                 })
             };
             let mut retained = 0_usize;
