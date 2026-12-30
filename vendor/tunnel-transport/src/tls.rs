@@ -689,7 +689,7 @@ pub(crate) fn parse_certificates(
     description: &'static str,
 ) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
     let mut reader = Cursor::new(pem);
-    let certificates = rustls_pemfile::certs(&mut reader)
+    let certificates = crate::pem::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(TlsConfigError::Pem)?;
     if certificates.is_empty() {
@@ -700,7 +700,7 @@ pub(crate) fn parse_certificates(
 
 pub(crate) fn parse_private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>, TlsConfigError> {
     let mut reader = Cursor::new(pem);
-    rustls_pemfile::private_key(&mut reader)
+    crate::pem::private_key(&mut reader)
         .map_err(TlsConfigError::Pem)?
         .ok_or(TlsConfigError::MissingPrivateKey)
 }
@@ -718,6 +718,66 @@ fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn section(label: &str, body: &str) -> String {
+        format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+    }
+
+    #[test]
+    fn pem_loaders_keep_the_chain_order_and_stop_at_the_first_key() {
+        for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+            let input = [
+                section("CERTIFICATE", "Zg=="),
+                section(label, "YQ=="),
+                "ignored text\n".to_owned(),
+                section("CERTIFICATE", "Yg=="),
+                section("PRIVATE KEY", "Yw=="),
+            ]
+            .concat();
+            let chain = parse_certificates(input.as_bytes(), "test").unwrap();
+            let chain: Vec<&[u8]> = chain.iter().map(AsRef::as_ref).collect();
+            assert_eq!(chain, [b"f", b"b"]);
+            let key = parse_private_key(input.as_bytes()).unwrap();
+            assert_eq!(key.secret_der(), b"a");
+            assert!(matches!(
+                (label, key),
+                ("PRIVATE KEY", PrivateKeyDer::Pkcs8(_))
+                    | ("RSA PRIVATE KEY", PrivateKeyDer::Pkcs1(_))
+                    | ("EC PRIVATE KEY", PrivateKeyDer::Sec1(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn pem_loaders_distinguish_absent_sections_from_malformed_input() {
+        let cert = section("CERTIFICATE", "YQ==");
+        let key = section("PRIVATE KEY", "Yg==");
+        assert!(matches!(
+            parse_certificates(key.as_bytes(), "peer"),
+            Err(TlsConfigError::MissingCertificate("peer"))
+        ));
+        assert!(matches!(
+            parse_private_key(cert.as_bytes()),
+            Err(TlsConfigError::MissingPrivateKey)
+        ));
+        let broken = cert + "-----BEGIN CERTIFICATE-----\nYQ==\n";
+        assert!(matches!(
+            parse_certificates(broken.as_bytes(), "peer"),
+            Err(TlsConfigError::Pem(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        let corrupted = section("PRIVATE KEY", "!!!!");
+        assert!(matches!(
+            parse_private_key(corrupted.as_bytes()),
+            Err(TlsConfigError::Pem(err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+        // Reading a single key must leave later sections alone.
+        assert_eq!(
+            parse_private_key((key + &corrupted).as_bytes())
+                .unwrap()
+                .secret_der(),
+            b"b"
+        );
+    }
 
     #[test]
     fn role_markers_are_exact_and_unambiguous() {

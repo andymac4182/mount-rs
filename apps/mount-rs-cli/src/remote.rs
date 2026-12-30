@@ -8,6 +8,7 @@ use crate::{
         prepare_mountpoints_before_driver, retry_unmount, wait_for_multiple_nfs_shutdown,
     },
 };
+use mount_rs_cluster::transport::pem;
 use mount_rs_core::FsDriver;
 use mount_rs_service::catalog::{CatalogSnapshot, SqliteCatalog};
 use serde::Deserialize;
@@ -227,10 +228,10 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         .map_err(|_| CliError::runtime("cannot read TLS certificate"))?;
     let key_bytes = std::fs::read(relative(path, &config.private_key))
         .map_err(|_| CliError::runtime("cannot read TLS private key"))?;
-    let certs = rustls_pemfile::certs(&mut cert_bytes.as_slice())
+    let certs = pem::certs(&mut cert_bytes.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| CliError::usage("invalid TLS certificate"))?;
-    let key = rustls_pemfile::private_key(&mut key_bytes.as_slice())
+    let key = pem::private_key(&mut key_bytes.as_slice())
         .map_err(|_| CliError::usage("invalid TLS private key"))?
         .ok_or_else(|| CliError::usage("missing TLS private key"))?;
     let (uid, gid) = effective_identity();
@@ -365,7 +366,7 @@ async fn connect(
     if let Some(ca) = ca_certificate {
         let bytes = std::fs::read(relative(path, ca))
             .map_err(|_| CliError::runtime("cannot read CA certificate"))?;
-        for cert in rustls_pemfile::certs(&mut bytes.as_slice()) {
+        for cert in pem::certs(&mut bytes.as_slice()) {
             roots
                 .add(cert.map_err(|_| CliError::usage("invalid CA certificate"))?)
                 .map_err(|_| CliError::usage("invalid CA certificate"))?;

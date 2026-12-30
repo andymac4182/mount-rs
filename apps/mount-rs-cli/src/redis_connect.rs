@@ -13,6 +13,7 @@ use crate::{
     config::{ForwardingConfig, RedisSentinelConfig, is_loopback_host, is_plain_host},
     runtime::CliError,
 };
+use mount_rs_cluster::transport::pem;
 use redis::{ConnectionAddr, ConnectionInfo, IntoConnectionInfo};
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -396,7 +397,7 @@ fn read_ca(path: &std::path::Path) -> Result<Vec<u8>, CliError> {
             path.display()
         ))
     })?;
-    let certificates = rustls_pemfile::certs(&mut pem.as_slice())
+    let certificates = pem::certs(&mut pem.as_slice())
         .collect::<Result<Vec<_>, _>>()
         .unwrap_or_default();
     if certificates.is_empty() {

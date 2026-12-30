@@ -1,5 +1,6 @@
 //! Server-owned cache configuration and SDK block decoration.
 use crate::CliError;
+use mount_rs_cluster::transport::pem;
 use serde::Deserialize;
 use std::{collections::BTreeSet, net::SocketAddr, path::PathBuf};
 
@@ -274,7 +275,7 @@ fn certificates(
 ) -> std::result::Result<Vec<rustls::pki_types::CertificateDer<'static>>, CliError> {
     let bytes =
         std::fs::read(path).map_err(|_| CliError::runtime("cannot read cache TLS certificate"))?;
-    let certs = rustls_pemfile::certs(&mut bytes.as_slice())
+    let certs = pem::certs(&mut bytes.as_slice())
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| CliError::usage("invalid cache TLS certificate"))?;
     if certs.is_empty() {
@@ -341,7 +342,7 @@ impl ServerCache {
         })?;
         let key_bytes = std::fs::read(relative(path, &config.private_key))
             .map_err(|_| CliError::runtime("cannot read cache TLS key"))?;
-        let key = rustls_pemfile::private_key(&mut key_bytes.as_slice())
+        let key = pem::private_key(&mut key_bytes.as_slice())
             .map_err(|_| CliError::usage("invalid cache TLS key"))?
             .ok_or_else(|| CliError::usage("missing cache TLS key"))?;
         let mut trusted = BTreeMap::new();

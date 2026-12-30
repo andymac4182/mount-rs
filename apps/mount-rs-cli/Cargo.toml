@@ -53,7 +53,6 @@ mount-rs-remote = { path = "../../crates/mount-rs-remote" }
 mount-rs-writeback = { path = "../../providers/mount-rs-writeback" }
 serde = { version = "1", features = ["derive"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-rustls-pemfile = "2"
 webpki-roots = "1"
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }

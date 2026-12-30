@@ -39,3 +39,10 @@ During setup, a peer omits an issuer from its transmitted chain only
 when its issuer and subject match and its own key verifies the signature.
 Direct and rotating configurations keep the leaf and cross-signed issuers.
 Trust anchors remain configured separately.
+
+The transport and CLI use [Agent Uplink's PEM reader](https://github.com/andymac4182/agentuplink/blob/6e9e2f6dc2e8be1d861a784066055afe18264a4b/crates/tunnel-identity/src/pem.rs)
+under the same MIT license. Keep the two functions in `src/pem.rs` in sync
+when updating the fork. The full `tunnel-identity` crate requires Rust
+1.100. The reader uses only `rustls-pki-types` and works with Rust 1.95.
+The `tls::tests::pem_loaders` tests exercise the adapter through the
+fork's TLS errors and certificate and key selection.

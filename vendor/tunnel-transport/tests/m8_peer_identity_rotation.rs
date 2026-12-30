@@ -296,7 +296,7 @@ async fn peer_handshakes_keep_intermediates_and_omit_only_the_root() -> TestResu
                     .expect("mutual TLS")
                     .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
                     .expect("rustls certificate chain");
-                let mut expected = rustls_pemfile::certs(&mut std::io::Cursor::new(chain))
+                let mut expected = tunnel_transport::pem::certs(&mut std::io::Cursor::new(chain))
                     .collect::<Result<Vec<_>, _>>()?;
                 assert_eq!(expected.pop().as_ref(), Some(root.ca.der()));
                 assert_eq!(
