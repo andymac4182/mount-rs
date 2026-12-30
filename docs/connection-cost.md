@@ -447,3 +447,68 @@ The runner reported an AMD EPYC 7763. The earlier runner reported an
 EPYC 9V45. Both cleared the rate floor. The different CPUs and the
 absence of refusals during these windows prevent attributing latency
 or CPU differences to the admission fix.
+
+### Measuring shared stream permits, 30 December 2026 UTC
+
+In the HTTP/3 transport, the request and response now share one permit
+through Agent Uplink's `StreamLease::pair`. Either half can finish first.
+Retaining a chunk retains its byte charge without holding the stream slot
+open. The [split and drop test](../vendor/tunnel-transport/tests/peer_stalls.rs)
+checks both release orders and the unsplit case.
+
+The [Native 9P run](https://github.com/andymac4182/mount-rs/actions/runs/52688687332/job/163063484847)
+at `d445f66c` used one four-vCPU Linux runner (Intel Xeon Platinum 8370C).
+The [measurements](benchmarks/host-capacity-20261230-streams.json)
+include both endpoints on loopback. Each transport held 20,000 connections
+through a 12-second idle sample, warmup and its own 60-second measurement.
+
+| Workload | Verified | Slowest second | p50 | p99 | Idle KiB/pair | Active KiB/pair | CPU µs/reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9P GETATTR | 767,990 | 12,787 | 1.171 ms | 2.168 ms | 9.87 | 10.03 | 39.30 |
+| HTTP/3 1 KiB echo | 719,995 | 11,976 | 1.249 ms | 2.744 ms | 98.51 | 110.69 | 115.95 |
+
+All 20,000 HTTP/3 links replied. Five scheduled offers went unsent.
+There were zero errors and zero replies during drain. The 9P test
+scheduled 12,800/s and counted only verified in-window replies.
+RSS here is the whole process divided by 20,000. Active CPU was
+25.15 µs/s per 9P pair and 69.57 µs/s per HTTP/3 pair. Both idle
+CPU readings were below the resolution of the sampler.
+
+#### Comparing permit ownership on the same runner
+
+The remaining processes ran serially with two Tokio workers pinned
+to CPUs 0 and 1. Each used 128 connections, five idle seconds and 750
+echoes per connection. The first comparison cycled through all six
+orders of three binaries. Values are medians. Each change is the median
+of six ratios to the baseline in the same group.
+
+| Revision | Permit ownership | Echoes/s | Change | CPU µs/echo | Change |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `583d7cd4` | Separate permit allocation | 32,713 | — | 60.91 | — |
+| `c88682b6` | Share on split | 33,159 | +1.84% | 60.15 | −1.84% |
+| `d445f66c` | Paired leases | 33,342 | +2.30% | 59.84 | −2.33% |
+
+Paired leases took less CPU and finished faster in all six groups.
+A second comparison alternated the baseline and paired leases in
+six pairs, adding a fresh one-link control with 50,000 echoes per
+revision. Throughput improved in four pairs, with a median change
+of +0.63% and CPU per echo down 0.59%. Subtracting the control RSS
+and dividing by 127 gave small increases of 0.27% idle and 0.32%
+active. This run supports a modest CPU improvement. It gives no
+evidence of lower resident memory.
+
+An earlier [macOS sample](benchmarks/stream-permits-macos-20261230.jsonl)
+used two unpinned workers, three idle seconds and 500 echoes per
+link. Throughput changes for paired leases ranged from −34% to +75%
+with a median of −6.77%. These runs shared a busy host. Keep them
+separate from the pinned Linux measurements.
+
+To reproduce the Linux workload, run
+[`native-9p.yml`](../.github/workflows/native-9p.yml) with both
+`capacity` and `peer_cost` enabled. To check the paired summary, use
+`scripts/peer_cost_summary.py` from Agent Uplink at `d7296f30b`.
+
+```sh
+jq -c '.paired[]' docs/benchmarks/host-capacity-20261230-streams.json \
+  | python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py"
+```
