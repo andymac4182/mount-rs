@@ -415,3 +415,35 @@ for rows in p9.jsonl peer.jsonl; do
   python3 -IB scripts/peer_cost_summary.py < "$rows"
 done
 ```
+
+### Recovery after a refused QUIC connection
+
+A client handshake can span several Initial datagrams. In the two-slot
+test a late fragment of an already refused attempt claimed the slot that
+another client had just released. The original client had stopped trying,
+so the new connection waited for a handshake that could never finish.
+The instrumented test failed 9 times in 100 runs. After the fix it passed
+100 consecutive runs with the same ten-second recovery deadline. The
+two-slot and 128-slot tests then passed together three times.
+
+The vendored Quinn endpoint remembers at most 64 explicit refusals for
+three seconds from receipt. It checks both connection IDs, the version
+and addresses. A fresh attempt with a new ID can use the released slot
+immediately. Late fragments neither extend the timeout nor allocate
+connection state. See the [Quinn patch notes](../vendor/quinn-proto/UPSTREAM_PATCH.md).
+
+At `0f20b5c5`, a [fresh four-vCPU Ubuntu run](https://github.com/andymac4182/mount-rs/actions/runs/52666724440/job/162987986341)
+again held 20,000 clients per transport, in separate 60-second windows.
+The [per-second counts and process costs](benchmarks/host-capacity-20261230-admission.json)
+exclude the 25 HTTP/3 responses that arrived during drain. Six offers
+went unsent. All 20,000 peer links responded and there were zero errors.
+
+| Workload | Verified | Minimum/s | p99 | Idle KiB/pair | Active KiB/pair |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,979 | 12,779 | 2.22 ms | 9.88 | 10.02 |
+| HTTP/3 1 KiB echo | 719,969 | 11,524 | 10.54 ms | 98.40 | 110.54 |
+
+The runner reported an AMD EPYC 7763. The earlier runner reported an
+EPYC 9V45. Both cleared the rate floor. The different CPUs and the
+absence of refusals during these windows prevent attributing latency
+or CPU differences to the admission fix.
