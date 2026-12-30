@@ -23,6 +23,7 @@ use mount_rs_core::driver::{
 use mount_rs_core::error::{ErrorCode, FsError, Result};
 use mount_rs_core::handle::OpenFlags;
 use mount_rs_core::node_map::NodeSnapshot;
+use mount_rs_core::park_cell::ParkCell;
 use mount_rs_core::path::{is_path_inside, normalize_path, normalize_path_cow, split_path};
 use mount_rs_core::storage::{
     BlockExtent, BlockFlushTarget, BlockRead, BlockReconcileReport, BlockStore, CheckoutRequest,
@@ -30,6 +31,7 @@ use mount_rs_core::storage::{
     FencedMetadataFlush, FileLayout, InodeId, InodeVersion, MetadataStore,
     NAMESPACE_FORMAT_VERSION, Namespace, NodeData, NodeMetadata, WriterLease,
 };
+use mount_rs_core::turn_gate::TurnGate;
 use mount_rs_core::types::{
     Capabilities, DirEntry, FileType, MkdirOptions, S_IFDIR, S_IFMT, S_IFREG, Stats, StatsFs,
     now_ms,
@@ -289,13 +291,13 @@ type AsyncGateGuard<'a> = mount_rs_core::turn_gate::Turn<'a>;
 
 #[derive(Clone)]
 struct AsyncGate {
-    state: Arc<mount_rs_core::turn_gate::TurnGate>,
+    state: Arc<TurnGate>,
 }
 
 impl AsyncGate {
     fn new() -> Self {
         Self {
-            state: Arc::new(mount_rs_core::turn_gate::TurnGate::new()),
+            state: Arc::new(TurnGate::new()),
         }
     }
 
@@ -308,22 +310,19 @@ impl AsyncGate {
 /// Queue their batches before loading the revision, so each sees the prior
 /// winner and can gather more prepared writes while it waits. This is only
 /// scheduling: writers in other processes still race, and CAS is mandatory.
-fn publication_turn(
-    backing: ConcurrentBackingId,
-    inode: Option<InodeId>,
-) -> Arc<tokio::sync::Mutex<()>> {
+fn publication_turn(backing: ConcurrentBackingId, inode: Option<InodeId>) -> Arc<TurnGate> {
     use std::sync::{LazyLock, Weak};
-    type Turns = HashMap<(ConcurrentBackingId, Option<InodeId>), Weak<tokio::sync::Mutex<()>>>;
+    type Turns = HashMap<(ConcurrentBackingId, Option<InodeId>), Weak<TurnGate>>;
     let key = (backing, inode);
-    static TURNS: LazyLock<std::sync::Mutex<Turns>> = LazyLock::new(Default::default);
-    let mut turns = TURNS.lock().unwrap_or_else(|err| err.into_inner());
+    static TURNS: LazyLock<ParkCell<Turns>> = LazyLock::new(Default::default);
+    let mut turns = TURNS.lock_recovered();
     if let Some(turn) = turns.get(&key).and_then(Weak::upgrade) {
         return turn;
     }
     if turns.len() == turns.capacity() {
         turns.retain(|_, turn| turn.strong_count() != 0);
     }
-    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    let turn = Arc::new(TurnGate::new());
     turns.insert(key, Arc::downgrade(&turn));
     turn
 }
@@ -2045,7 +2044,7 @@ where
     lease_trust: LeaseTrust,
     preparing_mutations: Arc<AtomicUsize>,
     mutations: MutationQueue,
-    publication_turn: Option<Arc<tokio::sync::Mutex<()>>>,
+    publication_turn: Option<Arc<TurnGate>>,
     /// Blocks stored by streamed whole-file writes that have not published.
     streamed: StreamedWrites,
     /// Optional idle-owner heartbeat; aborted under `lease_gate` on shutdown.
@@ -11078,16 +11077,41 @@ mod tests {
         let turn = publication_turn(backing, None);
         let weak = Arc::downgrade(&turn);
         let guard = turn.try_lock().unwrap();
-        assert!(publication_turn(backing, None).try_lock().is_err());
-        assert!(publication_turn(other, None).try_lock().is_ok());
+        assert!(publication_turn(backing, None).try_lock().is_none());
+        assert!(publication_turn(other, None).try_lock().is_some());
         let inode = publication_turn(backing, Some(1));
         let _inode_guard = inode.try_lock().unwrap();
-        assert!(publication_turn(backing, Some(1)).try_lock().is_err());
-        assert!(publication_turn(backing, Some(2)).try_lock().is_ok());
+        assert!(publication_turn(backing, Some(1)).try_lock().is_none());
+        assert!(publication_turn(backing, Some(2)).try_lock().is_some());
         drop(guard);
         drop(turn);
         assert!(weak.upgrade().is_none());
-        assert!(publication_turn(backing, None).try_lock().is_ok());
+        assert!(publication_turn(backing, None).try_lock().is_some());
+    }
+
+    #[test]
+    fn cancelled_publication_hands_its_grant_to_the_next_inode_writer() {
+        let backing = ConcurrentBackingId::from_bytes([0x73; 16]).unwrap();
+        let first = publication_turn(backing, Some(1));
+        let guard = first.try_lock().unwrap();
+        let second = publication_turn(backing, Some(1));
+        let third = publication_turn(backing, Some(1));
+        let mut cancelled = Box::pin(second.lock());
+        let mut successor = Box::pin(third.lock());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        assert!(successor.as_mut().poll(&mut cx).is_pending());
+
+        drop(guard);
+        // The second writer was granted the turn but has not polled it yet.
+        assert!(first.try_lock().is_none());
+        drop(cancelled);
+        let Poll::Ready(grant) = successor.as_mut().poll(&mut cx) else {
+            panic!("cancelling the granted writer stranded its successor");
+        };
+        assert!(first.try_lock().is_none());
+        drop(grant);
+        assert!(first.try_lock().is_some());
     }
 
     #[test]
