@@ -83,7 +83,9 @@ entries, removes interrupted temporary files and rebuilds the eviction
 order. Default admission allows four workers and four fill copies per cache.
 Hits use an index snapshot and publish recency to that entry alone. Under
 pressure an admitted worker can take up to seven additional small file
-reads. Up to 32 queued inline reads and fills through 64 KiB can share
+reads. When all slots are busy, one small reader waits for a permit.
+The next reader checks for a free slot as soon as that worker starts.
+Up to 32 queued inline reads and fills through 64 KiB can share
 one SQLite worker permit. Each fill still occupies a fill slot. The
 worker appends payloads above the 16 KiB inline cutoff to segments
 and commits their locators with queued inline writes and evictions.

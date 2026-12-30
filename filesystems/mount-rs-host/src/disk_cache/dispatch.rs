@@ -20,6 +20,9 @@ struct Pending {
 #[derive(Default)]
 pub(super) struct Reads {
     pending: ParkCell<Pending>,
+    // Only one small reader waits on the worker semaphore. The rest can
+    // join its burst once it has acquired a permit and advertised slots.
+    admission: mount_rs_core::turn_gate::TurnGate,
 }
 struct Batch {
     reads: Arc<Reads>,
@@ -104,7 +107,13 @@ impl Reads {
             Ok(permit) => self.start(permit, job),
             Err(_) => {
                 if let Err(job) = self.enqueue(job) {
-                    self.start(workers.acquire_owned().await.map_err(error)?, job);
+                    // A slot may have appeared while we were queued. A
+                    // separate permit wait for every reader would leave
+                    // earlier callers behind several full bursts.
+                    let _turn = self.admission.lock().await;
+                    if let Err(job) = self.enqueue(job) {
+                        self.start(workers.acquire_owned().await.map_err(error)?, job);
+                    }
                 }
             }
         }
@@ -239,6 +248,51 @@ mod tests {
         })
         .await
         .expect("a read or a worker permit was stranded");
+    }
+
+    #[tokio::test]
+    async fn queued_readers_recheck_the_batch_after_a_cancelled_waiter() {
+        fn pending(read: std::pin::Pin<&mut impl Future>) {
+            assert!(
+                read.poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+
+        let reads = Arc::new(Reads::default());
+        let workers = Arc::new(Semaphore::new(1));
+        let only = workers.clone().acquire_owned().await.unwrap();
+        let (entered, started) = oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let mut cancelled = Box::pin(reads.run(workers.clone(), true, |_| -> Result<()> {
+            panic!("cancelled read ran");
+        }));
+        let mut leader = Box::pin(reads.run(workers.clone(), true, move |_| {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            Ok(1)
+        }));
+        let mut follower = Box::pin(reads.run(workers.clone(), true, |_| Ok(2)));
+
+        // All three readers arrive before a worker can offer any slots.
+        pending(cancelled.as_mut());
+        pending(leader.as_mut());
+        pending(follower.as_mut());
+        drop(cancelled);
+        pending(leader.as_mut());
+        drop(only);
+        pending(leader.as_mut());
+        started.await.unwrap();
+        // The waiting follower should now use a slot on the live worker.
+        // With independent permit waits this queue was still empty.
+        pending(follower.as_mut());
+        let queued = reads.pending.lock_recovered().jobs.len();
+        resume.send(()).unwrap();
+        assert_eq!(leader.await.unwrap(), 1);
+        assert_eq!(follower.await.unwrap(), 2);
+        assert_eq!(queued, 1);
+        let _idle = workers.acquire().await.unwrap();
+        assert_eq!(reads.pending.lock_recovered().slots, 0);
     }
 
     #[tokio::test]
