@@ -4620,6 +4620,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
+ "rustls-webpki",
  "sha2 0.11.3",
  "socket2 0.6.7",
  "thiserror 2.0.27",

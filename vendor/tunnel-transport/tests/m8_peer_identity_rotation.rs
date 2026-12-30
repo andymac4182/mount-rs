@@ -43,15 +43,22 @@ struct Pki {
 
 impl Pki {
     fn new(name: &str) -> Self {
+        Self::authority(name, None)
+    }
+
+    fn authority(name: &str, issuer: Option<&Self>) -> Self {
         let ca_key = KeyPair::generate().expect("rotation CA key");
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        let ca =
-            rcgen::CertifiedIssuer::self_signed(params, ca_key).expect("rotation CA certificate");
+        let ca = match issuer {
+            None => rcgen::CertifiedIssuer::self_signed(params, ca_key),
+            Some(parent) => rcgen::CertifiedIssuer::signed_by(params, ca_key, &parent.ca),
+        }
+        .expect("rotation CA certificate");
         Self {
-            ca_pem: ca.pem(),
+            ca_pem: ca.pem() + issuer.map_or("", |parent| parent.ca_pem.as_str()),
             ca,
         }
     }
@@ -249,6 +256,59 @@ fn get(path: &str) -> Request<()> {
         .uri(format!("https://{SERVER_NAME}{path}"))
         .body(())
         .expect("request")
+}
+
+/// Check the actual TLS chain in both directions. The intermediate has
+/// the same name as its issuer but a different key. It must travel too.
+#[tokio::test]
+async fn peer_handshakes_keep_intermediates_and_omit_only_the_root() -> TestResult {
+    let root = Pki::new("rotation");
+    let middle = Pki::authority("rotation", Some(&root));
+    let roots = root.ca_pem.as_bytes();
+    for issuer in [&root, &middle] {
+        let server_leaf = issuer.peer("relay-b");
+        let client_leaf = issuer.peer("relay-a");
+        let server_chain = server_leaf.chain_pem.as_bytes();
+        let client_chain = client_leaf.chain_pem.as_bytes();
+        let server_key = server_leaf.private_key_pem.as_bytes();
+        let client_key = client_leaf.private_key_pem.as_bytes();
+        let direct = (
+            tunnel_transport::load_peer_server_config_from_pem(server_chain, server_key, roots)?,
+            tunnel_transport::load_peer_client_config_from_pem(client_chain, client_key, roots)?,
+        );
+        let rotating = (
+            RotatingPeerIdentity::from_pem(server_chain, server_key, roots)?
+                .quinn_server_config(roots)?,
+            RotatingPeerIdentity::from_pem_at_startup(client_chain, client_key)?
+                .quinn_client_config(roots)?,
+        );
+        for (server, client) in [direct, rotating] {
+            let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = quinn::Endpoint::server(server, addr)?;
+            let dialer = quinn::Endpoint::client(addr)?;
+            let dial = dialer.connect_with(client, listener.local_addr()?, SERVER_NAME)?;
+            let accept = async { listener.accept().await.expect("live listener").await };
+            let (outbound, inbound) =
+                timeout(CASE_TIMEOUT, async { tokio::try_join!(dial, accept) }).await??;
+            for (connection, chain) in [(&outbound, server_chain), (&inbound, client_chain)] {
+                let sent = connection
+                    .peer_identity()
+                    .expect("mutual TLS")
+                    .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+                    .expect("rustls certificate chain");
+                let mut expected = rustls_pemfile::certs(&mut std::io::Cursor::new(chain))
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(expected.pop().as_ref(), Some(root.ca.der()));
+                assert_eq!(
+                    sent.len(),
+                    expected.len(),
+                    "extra or missing peer certificate"
+                );
+                assert!(*sent == expected, "peer chain or order changed");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]

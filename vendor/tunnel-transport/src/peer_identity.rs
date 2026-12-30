@@ -31,6 +31,7 @@ use crate::tls::{
     SanName, SpkiSha256, TlsConfigError, TlsIdentity, aws_lc_provider, disable_server_resumption,
     load_quinn_client_config, load_quinn_server_config, parse_certificates, parse_leaf_identity,
     parse_private_key, require_client_ca_with_provider, require_root_certificates,
+    without_own_roots,
 };
 
 /// Why a candidate peer identity was refused before it could be staged.
@@ -109,19 +110,20 @@ impl StagedPeerIdentity {
             .key_provider
             .load_private_key(key)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let certified = CertifiedKey::new(chain.clone(), signing_key);
+        let mut certified = CertifiedKey::new(chain, signing_key);
         // Strict: an "unknown" consistency result is refused as well.  A
         // staged identity that cannot prove key/certificate agreement would
         // fail at the first handshake instead of here.
         certified
             .keys_match()
             .map_err(|_| PeerIdentityError::KeyMismatch)?;
-        let identity = parse_leaf_identity(&chain)
+        let identity = parse_leaf_identity(&certified.cert)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
         if !identity.role().is_peer() {
             return Err(PeerIdentityError::NotPeerRole);
         }
-        verify_against_peer_ca(&chain, peer_ca_pem, &provider)?;
+        verify_against_peer_ca(&certified.cert, peer_ca_pem, &provider)?;
+        certified.cert = without_own_roots(certified.cert);
         Ok(Self {
             certified: Arc::new(certified),
             identity,
@@ -222,18 +224,21 @@ impl RotatingPeerIdentity {
         // The startup diagnostic keeps the wording `with_single_cert` produced
         // ("rustls configuration error: ...KeyMismatch..."), which operators
         // and the M7 deployment failure gate already match on.
-        let certified = CertifiedKey::from_der(chain.clone(), key, &aws_lc_provider())
+        let mut certified = CertifiedKey::from_der(chain, key, &aws_lc_provider())
             .map_err(|error| PeerIdentityError::StartupConfiguration(format!("{error:?}")))?;
-        let leaf = chain
+        let leaf = certified
+            .cert
             .first()
             .ok_or_else(|| PeerIdentityError::Unusable("empty certificate chain".into()))?;
         let spki = crate::tls::spki_sha256_from_der(leaf.as_ref())
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        let identity = parse_leaf_identity(&certified.cert).ok();
+        certified.cert = without_own_roots(certified.cert);
         Ok(Arc::new(Self {
             slot: arc_swap::ArcSwap::new(Arc::new(IdentitySlot {
                 certified: Arc::new(certified),
                 spki,
-                identity: parse_leaf_identity(&chain).ok(),
+                identity,
                 generation: 1,
             })),
         }))

@@ -33,3 +33,9 @@ At [e03a7b3d](https://github.com/andymac4182/agentuplink/commit/e03a7b3d0008bdcd
 H3 keeps the first receive chunk inline and reuses decoded URI parts.
 This fork also shares certificate metadata across requests and adopts
 Agent Uplink's stream credit batching in the local Quinn 0.11.19 patch.
+
+The peer TLS configuration follows [Agent Uplink b889d36aa](https://github.com/andymac4182/agentuplink/commit/b889d36aa7b5f279d0d99f6eda174a24b92f5320).
+During setup, a peer omits an issuer from its transmitted chain only
+when its issuer and subject match and its own key verifies the signature.
+Direct and rotating configurations keep the leaf and cross-signed issuers.
+Trust anchors remain configured separately.

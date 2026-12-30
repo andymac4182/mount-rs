@@ -439,6 +439,20 @@ pub fn load_server_config_from_pem_with_alpn(
     alpn_protocols: &[&[u8]],
 ) -> Result<Arc<ServerConfig>, TlsConfigError> {
     let certificate_chain = parse_certificates(certificate_pem, "server certificate")?;
+    server_config_from_chain(
+        certificate_chain,
+        private_key_pem,
+        client_ca_pem,
+        alpn_protocols,
+    )
+}
+
+fn server_config_from_chain(
+    certificate_chain: Vec<CertificateDer<'static>>,
+    private_key_pem: &[u8],
+    client_ca_pem: Option<&[u8]>,
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ServerConfig>, TlsConfigError> {
     let private_key = parse_private_key(private_key_pem)?;
     let provider = aws_lc_provider();
     let builder = ServerConfig::builder_with_provider(provider.clone())
@@ -485,6 +499,20 @@ pub fn load_client_config_from_pem_with_alpn(
     alpn_protocols: &[&[u8]],
 ) -> Result<Arc<ClientConfig>, TlsConfigError> {
     let certificate_chain = parse_certificates(certificate_pem, "client certificate")?;
+    client_config_from_chain(
+        certificate_chain,
+        private_key_pem,
+        server_ca_pem,
+        alpn_protocols,
+    )
+}
+
+fn client_config_from_chain(
+    certificate_chain: Vec<CertificateDer<'static>>,
+    private_key_pem: &[u8],
+    server_ca_pem: &[u8],
+    alpn_protocols: &[&[u8]],
+) -> Result<Arc<ClientConfig>, TlsConfigError> {
     let private_key = parse_private_key(private_key_pem)?;
     let roots = require_root_certificates(server_ca_pem)?;
     let provider = aws_lc_provider();
@@ -503,6 +531,42 @@ pub fn load_client_config_from_pem_with_alpn(
     Ok(Arc::new(config))
 }
 
+// As in Agent Uplink's tunnel-identity, omit only self-signed issuers
+// from the chain presented to a peer. Never change the trust store or
+// remove the leaf. A cross-signed issuer can have the same name as its CA.
+pub(crate) fn without_own_roots(
+    mut chain: Vec<CertificateDer<'static>>,
+) -> Vec<CertificateDer<'static>> {
+    let mut first = true;
+    chain.retain(|cert| std::mem::take(&mut first) || !is_signed_by_its_own_key(cert));
+    chain
+}
+
+fn is_signed_by_its_own_key(der: &CertificateDer<'_>) -> bool {
+    let Ok((_, parsed)) = parse_x509_certificate(der.as_ref()) else {
+        return false;
+    };
+    if parsed.issuer().as_raw() != parsed.subject().as_raw() {
+        return false;
+    }
+    let Ok(certificate) = webpki::EndEntityCert::try_from(der) else {
+        return false;
+    };
+    aws_lc_provider()
+        .signature_verification_algorithms
+        .all
+        .iter()
+        .any(|algorithm| {
+            certificate
+                .verify_signature(
+                    *algorithm,
+                    parsed.tbs_certificate.as_ref(),
+                    &parsed.signature_value.data,
+                )
+                .is_ok()
+        })
+}
+
 /// Build a private relay HTTP/3 server configuration with mandatory peer
 /// client authentication and ALPN `h3`.
 pub fn load_peer_server_config_from_pem(
@@ -510,8 +574,9 @@ pub fn load_peer_server_config_from_pem(
     private_key_pem: &[u8],
     peer_ca_pem: &[u8],
 ) -> Result<quinn::ServerConfig, TlsConfigError> {
-    let tls = load_server_config_from_pem_with_alpn(
-        certificate_pem,
+    let certificate_chain = parse_certificates(certificate_pem, "server certificate")?;
+    let tls = server_config_from_chain(
+        without_own_roots(certificate_chain),
         private_key_pem,
         Some(peer_ca_pem),
         &[b"h3"],
@@ -526,8 +591,9 @@ pub fn load_peer_client_config_from_pem(
     private_key_pem: &[u8],
     server_ca_pem: &[u8],
 ) -> Result<quinn::ClientConfig, TlsConfigError> {
-    let tls = load_client_config_from_pem_with_alpn(
-        certificate_pem,
+    let certificate_chain = parse_certificates(certificate_pem, "client certificate")?;
+    let tls = client_config_from_chain(
+        without_own_roots(certificate_chain),
         private_key_pem,
         server_ca_pem,
         &[b"h3"],
