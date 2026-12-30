@@ -5,11 +5,11 @@
 // database, resolving credentials, or contacting PGlite/R2. The opt-in
 // PGlite/R2 row below is the separate configured SDK read/write/reopen exercise.
 
-import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { buildTimeoutMs, run, runtimeCases } from "./cli-commands.mjs";
 import {
   cleanupR2Prefix,
   listR2Prefix,
@@ -31,34 +31,8 @@ let passes = 0;
 let skips = 0;
 const providerRunId = process.env.MOUNT_RS_PROVIDER_MATRIX_RUN_ID || `pid-${process.pid}`;
 
-function run(command, args, timeoutMs = 120_000) {
-  return new Promise((resolveResult) => {
-    const child = spawn(command, args, {
-      cwd: repositoryRoot,
-      env: { ...process.env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-    }, timeoutMs);
-    child.on("error", () => {
-      clearTimeout(timer);
-      resolveResult({ ok: false, reason: "spawn" });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      resolveResult({
-        ok: !timedOut && code === 0,
-        reason: timedOut ? "timeout" : "exit-" + String(code),
-      });
-    });
-  });
-}
-
-async function commandCase(label, command, args) {
-  const result = await run(command, args);
+async function commandCase(label, command, args, options) {
+  const result = await run(command, args, options);
   if (result.ok) {
     passes += 1;
     console.log("PASS cli case=" + label);
@@ -66,6 +40,7 @@ async function commandCase(label, command, args) {
     failures.push(label);
     console.log("FAIL cli case=" + label + " reason=" + result.reason);
   }
+  return result.ok;
 }
 
 await commandCase(
@@ -77,19 +52,12 @@ await commandCase(
 // Build the Rust CLI before the cases that run it. Each case has a two-minute
 // limit meant for the command itself; on a runner where the binary is not
 // built yet, compiling it inside that limit reported a build as a test timeout.
-{
-  const build = await run(
-    cargoShared,
-    ["build", "--quiet", "--offline", "--locked", "-p", "mount-rs-cli"],
-    45 * 60_000,
-  );
-  if (build.ok) {
-    console.log("PASS cli case=rust-cli-build");
-  } else {
-    failures.push("rust-cli-build");
-    console.log("FAIL cli case=rust-cli-build reason=" + build.reason);
-  }
-}
+await commandCase(
+  "rust-cli-build",
+  cargoShared,
+  ["build", "--quiet", "--offline", "--locked", "-p", "mount-rs-cli"],
+  { timeoutMs: buildTimeoutMs },
+);
 
 // Run the actual Rust CLI binary through its public-SDK self-test command.
 // The command is mount-free, so this remains portable while proving that the
@@ -356,39 +324,7 @@ for (const [label, path] of configFiles) {
   );
 }
 
-// These are the existing focused CLI runtime tests. They keep this matrix
-// bounded while proving that the CLI's memory and SQLite provider consumers
-// can open, write, read, and shut down a composed filesystem offline.
-await commandCase(
-  "memory-runtime",
-  cargoShared,
-  [
-    "test",
-    "--quiet",
-    "--offline",
-    "--locked",
-    "-p",
-    "mount-rs-cli",
-    "structured_memory_storage_is_a_live_provider_composition",
-    "--",
-    "--nocapture",
-  ],
-);
-await commandCase(
-  "sqlite-runtime",
-  cargoShared,
-  [
-    "test",
-    "--quiet",
-    "--offline",
-    "--locked",
-    "-p",
-    "mount-rs-cli",
-    "structured_sqlite_storage_is_a_live_provider_composition",
-    "--",
-    "--nocapture",
-  ],
-);
+await runtimeCases(commandCase, cargoShared);
 
 const hasPglite = Boolean(process.env.PGLITE_DATABASE_URL);
 const r2Required = [
