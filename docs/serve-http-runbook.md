@@ -175,11 +175,12 @@ The distributed blob cache has separate limits.
   verified payloads up to 64 KiB after their first disk read, including
   both SQLite records and segment records. Larger blocks bypass the tier.
   Each entry costs its payload plus 80 header bytes, excluding index
-  overhead. When full, the tier
-  normally waits for a second read before admitting another key. Recently
-  used keys get a second chance during eviction. Under contention, cache
-  promotion can be skipped. Leave it out when a separate RAM cache already
-  covers the working set. `hot_hits` is a subset of `hits`.
+  overhead. When full, the tier normally waits for a second read before
+  admitting another key. A long interval between reads makes the cache
+  less likely to displace recently used blocks during a scan. Promotions
+  reserve space before copying bytes and may skip a busy queue. Omit this
+  tier when another RAM cache already covers the working set. `hot_hits` is
+  a subset of `hits`.
 - Hybrid mode batches queued writes. WAL NORMAL synchronization allows
   recent cache fills to be lost on power failure. Explicit delete and clear
   checkpoint the WAL before reporting success. Budget extra disk space for

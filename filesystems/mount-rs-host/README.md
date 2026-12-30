@@ -53,9 +53,11 @@ The optional RAM tier holds verified hybrid records with payloads up to
 64 KiB, including the default chunk size. The first read checks the SQLite
 row or segment before promotion. Larger reads always go to disk. Scopes
 share the byte limit, which charges payload plus the 80-byte header.
-A second-chance queue skips promotion when busy. Omit `with_hot_bytes`
-to verify every hit from disk or when another RAM cache sits above the
-wrapper. SQLite separately targets 12 MiB of pager memory per hybrid drive.
+A second-chance queue reserves space before copying the payload and
+skips promotion when busy. A scan that reuses keys infrequently gives
+recently read blocks priority. Omit `with_hot_bytes` to verify every
+hit from disk or when another RAM cache sits above the wrapper. SQLite
+separately targets 12 MiB of pager memory per hybrid drive.
 
 ### Persistence and limits
 
