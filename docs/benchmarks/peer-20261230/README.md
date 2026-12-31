@@ -419,3 +419,11 @@ node A and with the candidate as nodes B and C. Those placements
 preserved all 76 and 72 writes acknowledged across failover, respectively.
 Each takeover acquired the drive once with the next fencing token.
 [Mixed-release job](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178022382)
+
+The [W08 release build at `59f585a7`](https://github.com/andymac4182/mount-rs/actions/runs/53022146081)
+passed the CLI tests and release builds for both macOS arm64 and Linux
+x86_64 after the macOS runner retry. Both downloaded tarballs passed a
+local check of their executable layout, published checksums, release
+manifest, and 453-component SBOM.
+[macOS artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146081/artifacts/18357375686)
+· [Linux artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146081/artifacts/18354128921)
