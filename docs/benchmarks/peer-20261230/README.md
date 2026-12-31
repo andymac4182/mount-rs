@@ -261,3 +261,28 @@ and [uncapped trials](cost-uncapped-session-lock.jsonl) used the same
 binaries. At fixed rate, compact events reduced idle RSS by 6.12% and
 active RSS by 9.67% at the median paired change. Uncapped throughput
 changed by +1.41%. Compact events remain opt-in.
+
+## Capacity with guarded timestamp updates
+
+[Native 9P run 52980140391](https://github.com/andymac4182/mount-rs/actions/runs/52980140391/job/164037027640)
+verified `d9c6fb55` on a four-vCPU AMD EPYC 9V74 runner.
+The archived measurements have SHA-256
+`5c0aaee161db538cf8989be96c4f02107c2de2d775e122d7c05e7bafaff812f6`.
+The [per-second records](capacity-guarded-times.jsonl) cover two
+60-second loopback windows with 20,000 simultaneous connections each.
+
+| Workload | Verified | Minimum/s | p50 / p99 ms | Idle / active KiB per pair | CPU µs per reply |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,986 | 12,786 | 1.142 / 2.123 | 9.712 / 9.859 | 38.41 |
+| HTTP/3 1 KiB echo | 719,992 | 11,876 | 1.195 / 2.966 | 96.994 / 109.016 | 101.80 |
+
+All 20,000 HTTP/3 links replied. Eight offers went unsent, with zero errors
+and zero replies after the window. The idle CPU readings for both workloads
+were below the sampler's resolution. Active process CPU per pair per second
+was 24.58 µs for 9P and 61.08 µs for HTTP/3. The earlier capacity run used a
+different runner, so this repeat verifies the thresholds for this revision.
+
+On macOS arm64, the locked workspace all-targets suite passed 3,518 tests
+with 236 ignored across 269 suites. Both guarded timestamp regressions
+passed. The separate workspace doctest run passed two tests across 45 suites.
+The locked workspace build also completed successfully.
