@@ -483,6 +483,70 @@ async fn native_loopback_mount_round_trip() {
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires an opted-in macOS NFS client and native mount privileges"]
+async fn native_git_directory_listing_preserves_xattrs_after_remount() {
+    assert_eq!(
+        std::env::var("MOUNT_RS_NFS_NATIVE_TEST").as_deref(),
+        Ok("1"),
+        "set MOUNT_RS_NFS_NATIVE_TEST=1 to run this native NFS case"
+    );
+    let driver = MemoryFs::new(MemoryOptions {
+        root_mode: 0o777,
+        ..MemoryOptions::default()
+    });
+    for create in [true, false] {
+        let mountpoint = create_empty_mountpoint().expect("create empty mountpoint");
+        let mount = tokio::time::timeout(
+            MOUNT_TIMEOUT,
+            mount_nfs(driver.clone(), &mountpoint, NfsMountOptions::default()),
+        )
+        .await
+        .expect("native NFS mount deadline")
+        .expect("native NFS mount");
+        let mut guard = NativeMountGuard::new(mount, mountpoint.clone());
+        let result = tokio::time::timeout(
+            IO_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let refs = mountpoint.join("worktree/.git/refs/heads");
+                let main = refs.join("main");
+                let attr = "org.mount-rs.git-ref-test";
+                if create {
+                    fs::create_dir_all(&refs).expect("create Git ref directory");
+                    fs::write(&main, b"1111111111111111111111111111111111111111\n")
+                        .expect("write Git ref");
+                    let status = Command::new("/usr/bin/xattr")
+                        .args(["-w", attr, "preserved"])
+                        .arg(&main)
+                        .status()
+                        .expect("write xattr");
+                    assert!(status.success(), "write xattr: {status}");
+                }
+                let names: BTreeSet<_> = fs::read_dir(&refs)
+                    .expect("list refs")
+                    .map(|entry| entry.expect("read ref entry").file_name())
+                    .collect();
+                assert_eq!(names, BTreeSet::from(["main".into()]));
+                let sidecar = fs::read(refs.join("._main")).expect("read named AppleDouble file");
+                assert!(sidecar.starts_with(&[0, 5, 0x16, 7]));
+                let output = Command::new("/usr/bin/xattr")
+                    .args(["-p", attr])
+                    .arg(&main)
+                    .output()
+                    .expect("read xattr");
+                assert!(output.status.success(), "read xattr: {:?}", output.stderr);
+                assert_eq!(output.stdout, b"preserved\n");
+            }),
+        )
+        .await;
+        guard.cleanup().await.expect("clean up native NFS mount");
+        result
+            .expect("native xattr operation deadline")
+            .expect("xattr exercise");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires an opted-in macOS NFS client and native mount privileges"]
 async fn native_busy_cwd_force_unmounts_exact_path() {
     assert_eq!(
         std::env::var("MOUNT_RS_NFS_NATIVE_BUSY_TEST")

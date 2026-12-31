@@ -36,6 +36,8 @@ use crate::rpc::{
 use crate::v4::{NFS_V4, Nfs4Session};
 use crate::xdr::{XdrError, XdrReader, XdrWriter};
 
+mod macos_sidecar;
+
 pub const DEFAULT_RTMAX: usize = 1024 * 1024;
 pub const DEFAULT_WTMAX: usize = 1024 * 1024;
 pub const DEFAULT_DTPREF: usize = 32 * 1024;
@@ -851,6 +853,7 @@ pub struct Nfs3Session {
     // Exclusive native mount only. The single kernel client gives a file
     // it still has open a temporary name before removing its last link.
     kernel_lifetimes: bool,
+    macos_git_sidecars: bool,
     stats: SharedStats,
     destroyed: Arc<AtomicBool>,
     path_lock: Arc<mount_rs_core::drain_gate::DrainGate<8>>,
@@ -1945,6 +1948,7 @@ impl Nfs3Session {
             exclusive_creates: Arc::new(ExclusiveCreateTable::default()),
             retained_handles,
             kernel_lifetimes: false,
+            macos_git_sidecars: false,
             stats: shared.stats.clone(),
             destroyed: Arc::new(AtomicBool::new(false)),
             path_lock: Arc::clone(&shared.path_lock),
@@ -1954,6 +1958,11 @@ impl Nfs3Session {
 
     pub(crate) fn with_kernel_lifetimes(mut self) -> Self {
         self.kernel_lifetimes = true;
+        self
+    }
+
+    pub(crate) fn with_macos_git_sidecars(mut self) -> Self {
+        self.macos_git_sidecars = true;
         self
     }
 
@@ -4983,15 +4992,13 @@ impl Nfs3Session {
             return Ok((snapshot, from, Some((stats, entries))));
         }
         if cookie == 0 {
-            let entries = self.driver.readdir(path).await?;
-            let names = entries.into_iter().map(|entry| entry.name).collect();
+            let names = self.directory_names(path).await?;
             return Ok((self.snapshots.set(entry.id, names), 0, None));
         }
         let snapshot = match self.snapshots.get(entry.id) {
             Some(snapshot) if same_verifier(&snapshot.verifier, cookieverf) => snapshot,
             _ => {
-                let entries = self.driver.readdir(path).await?;
-                let names: Vec<String> = entries.into_iter().map(|entry| entry.name).collect();
+                let names = self.directory_names(path).await?;
                 if !same_verifier(&cookie_verifier(&names), cookieverf) {
                     return Err(FsError::new(ErrorCode::Einval)
                         .with_message("NFS3ERR_BAD_COOKIE: directory verifier mismatch"));

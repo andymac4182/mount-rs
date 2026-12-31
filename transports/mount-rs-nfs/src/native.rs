@@ -24,7 +24,7 @@ use mount_rs_core::FsDriver;
 use mount_rs_core::turn_gate::TurnLock;
 use tokio::process::Command;
 
-use crate::server::{NfsServer, NfsServerHooks, NfsServerOptions, create_nfs_server_with_hooks};
+use crate::server::{NfsServer, NfsServerHooks, NfsServerOptions};
 
 const MACOS_MOUNT_TABLE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_UNMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -364,6 +364,12 @@ pub fn nfs_mount_options(
     if platform == NfsPlatform::Macos && options.nobrowse {
         parts.push("nobrowse".into());
     }
+    if macos_git_sidecars(options, platform) {
+        // With READDIRPLUS the macOS client can treat an omitted name as
+        // absent without asking the server. Plain READDIR preserves named
+        // LOOKUP of the sidecars used by its xattr implementation.
+        parts.push("nordirplus".into());
+    }
     if options.read_only {
         parts.push("ro".into());
     }
@@ -377,6 +383,20 @@ pub fn nfs_mount_options(
             .cloned(),
     );
     Ok(parts.join(","))
+}
+
+fn macos_git_sidecars(options: &NfsMountOptions, platform: NfsPlatform) -> bool {
+    let server = &options.server_options;
+    platform == NfsPlatform::Macos
+        && options.version == NfsVersion::V3
+        && !server.allow_remote
+        && server.bind.ip().is_loopback()
+        && !server.session.shared_concurrent_view
+        && !options
+            .mount_options
+            .iter()
+            .flat_map(|options| options.split(','))
+            .any(|option| option.trim() == "rdirplus")
 }
 
 fn sqlite_profile_conflict(option: &str) -> bool {
@@ -983,34 +1003,36 @@ where
         )));
     }
 
-    let server = if options
+    let database = options
         .mount_options
         .iter()
-        .any(|o| o == NATIVE_DATABASE_PROFILE)
-    {
-        let server = &options.server_options;
-        if !options
+        .any(|o| o == NATIVE_DATABASE_PROFILE);
+    let server = &options.server_options;
+    let local_only = !server.allow_remote && server.bind.ip().is_loopback();
+    if database
+        && (!options
             .mount_options
             .iter()
             .any(|o| o == SQLITE_SINGLE_HOST_PROFILE)
             || !options.hard
             || options.version != NfsVersion::V3
-            || server.allow_remote
-            || !server.bind.ip().is_loopback()
+            || !local_only
             || server.session.shared_concurrent_view
             || !server.session.use_driver_ino
-            || !driver.stable_inode_ids()
-        {
-            return Err(NfsMountError::InvalidOptions(
-                "database mounts require exclusive loopback NFSv3 with stable inode IDs".into(),
-            ));
-        }
-        let session =
-            crate::Nfs3Session::new(driver, server.session.clone()).with_kernel_lifetimes();
-        NfsServer::from_session_with_hooks(session, server.clone(), hooks)
-    } else {
-        create_nfs_server_with_hooks(driver, options.server_options.clone(), hooks)
-    };
+            || !driver.stable_inode_ids())
+    {
+        return Err(NfsMountError::InvalidOptions(
+            "database mounts require exclusive loopback NFSv3 with stable inode IDs".into(),
+        ));
+    }
+    let mut session = crate::Nfs3Session::new(driver, server.session.clone());
+    if database {
+        session = session.with_kernel_lifetimes();
+    }
+    if macos_git_sidecars(&options, platform) {
+        session = session.with_macos_git_sidecars();
+    }
+    let server = NfsServer::from_session_with_hooks(session, server.clone(), hooks);
     let address = server.listen().await.map_err(NfsMountError::Server)?;
     let port = address.port();
     let source = format!(
@@ -1086,7 +1108,7 @@ mod tests {
         );
         assert_eq!(
             nfs_mount_options(2049, &options, NfsPlatform::Macos).expect("macOS options"),
-            "vers=3,proto=tcp,port=2049,mountport=2049,nolocks,soft,timeo=50,retrans=2,nobrowse"
+            "vers=3,proto=tcp,port=2049,mountport=2049,nolocks,soft,timeo=50,retrans=2,nobrowse,nordirplus"
         );
     }
 
@@ -1099,8 +1121,23 @@ mod tests {
         );
         assert_eq!(
             nfs_mount_options(2049, &options, NfsPlatform::Macos).expect("macOS options"),
-            "vers=3,proto=tcp,port=2049,mountport=2049,locallocks,hard,timeo=50,retrans=2,nobrowse"
+            "vers=3,proto=tcp,port=2049,mountport=2049,locallocks,hard,timeo=50,retrans=2,nobrowse,nordirplus"
         );
+    }
+
+    #[test]
+    fn macos_git_sidecar_settings_preserve_shared_views_and_explicit_readdirplus() {
+        let mut options = NfsMountOptions::default();
+        options.server_options.session.shared_concurrent_view = true;
+        assert!(!macos_git_sidecars(&options, NfsPlatform::Macos));
+        options.server_options.session.shared_concurrent_view = false;
+        options.server_options.allow_remote = true;
+        assert!(!macos_git_sidecars(&options, NfsPlatform::Macos));
+        options.server_options.allow_remote = false;
+        options.mount_options.push("noac,rdirplus".into());
+        let value = nfs_mount_options(2049, &options, NfsPlatform::Macos).expect("macOS options");
+        assert!(value.ends_with(",noac,rdirplus"));
+        assert!(!value.contains("nordirplus"));
     }
 
     #[test]

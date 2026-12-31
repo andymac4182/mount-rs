@@ -439,13 +439,16 @@ python3 -B "$tests/git_performance.py" --binary "$bin" --work-dir "$work" \
   --transport nfs --files 256 --trials 3
 ```
 
-Use `--transport fuse` for a Linux FUSE deployment. Increase `--files` for
-a dense tree. The first status follows checkout and can use cached data.
+Use `--transport fuse` for a Linux FUSE deployment. For a dense source tree,
+try `--files 10000 --command-timeout 1800`. Use `--checkout-workers 4` to
+measure parallel checkout with the same worker count on both sides. The
+first status follows checkout and can use cached data.
 The runner excludes mount startup and leaves cache state available between
 trials. On macOS NFS, it counts untracked AppleDouble sidecars in timed
-status output and reports them separately. Sidecars inside `.git/refs`
-can make Git reject a loose-ref repository during the integrity check.
-Use `--ref-format reftable` to measure that backend as a separate case.
+status output and reports them separately. Private native macOS NFSv3
+mounts omit validated metadata sidecars from Git ref directory listings
+and keep them available to the OS by name. Use `--ref-format reftable` to
+measure that backend as a separate case.
 Tracked changes, other unexpected untracked files and Git integrity errors
 fail the run. Record host load and cache state when comparing runs.
 
