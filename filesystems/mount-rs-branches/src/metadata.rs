@@ -409,7 +409,11 @@ impl<B: BlockStore + Clone + 'static> mount_rs_core::storage::FencedMetadataFlus
     }
 }
 
-#[cfg(test)]
+// This fixture uses Repository::init with a private SQLite block store.
+#[cfg(all(
+    test,
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
 mod tests {
     use super::*;
 
