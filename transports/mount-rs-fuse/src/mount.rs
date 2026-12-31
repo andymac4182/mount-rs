@@ -117,7 +117,7 @@ pub struct MountOptions {
     pub uncached: bool,
     /// Treat implicit close-time flushes as buffered. Explicit syncs still run.
     pub defer_close_flush: bool,
-    /// Cache attributes for a private fenced workspace with server atime disabled.
+    /// Cache attributes and missing names for a private fenced workspace with server atime disabled.
     pub workspace_cache: bool,
     /// Coalesce dirty pages in the kernel for a private fenced workspace.
     pub workspace_writeback: bool,
@@ -458,6 +458,9 @@ async fn mount_linux(
     let mut session_options = FuseSessionOptions {
         max_request: options.max_frame,
         workspace_cache: options.workspace_cache,
+        // All namespace mutations on this workspace go through this mount,
+        // so the kernel invalidates its own negative entries on creation.
+        negative_timeout: Duration::from_secs(u64::from(options.workspace_cache)),
         flush_mechanism: if options.defer_close_flush {
             crate::session::FuseFlushMechanism::Noflush
         } else {

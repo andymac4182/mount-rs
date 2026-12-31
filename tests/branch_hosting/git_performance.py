@@ -157,6 +157,7 @@ def check_workspace_io(mount, gateway, client_writeback):
                    for row in gateway.events("remote_access") if row["outcome"] == "ok")
 
     calls = write_requests()
+    require(not source.exists(), "new file must start absent")
     descriptor = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         for offset in range(0, len(data), 32):
@@ -172,6 +173,7 @@ def check_workspace_io(mount, gateway, client_writeback):
 
     alias = root / "alias"
     source.stat()
+    require(not alias.exists(), "link target must start absent")
     os.link(source, alias)
     require(source.stat().st_nlink == 2, "cached link count did not change")
     with alias.open("ab", buffering=0) as append:
@@ -185,11 +187,13 @@ def check_workspace_io(mount, gateway, client_writeback):
         handle.truncate(17)
         require(source.stat().st_size == 17, "truncate left a stale file size")
     moved = mount / "workspace-cache-moved"
+    require(not moved.exists(), "rename target must start absent")
     root.rename(moved)
     require(not source.exists(), "directory rename left a stale descendant")
     target = moved / source.name
     require(target.read_bytes() == data[:17], "rename did not preserve the source")
     target.unlink()
+    require(not target.exists(), "unlinked file must be absent")
     target.write_bytes(b"")
     require(target.stat().st_size == 0, "replacement reused stale attributes")
     target.write_bytes(data)
