@@ -324,3 +324,11 @@ The [hosted macOS workspace job at `be98397b`](https://github.com/andymac4182/mo
 passed formatting, strict all-targets Clippy and the locked workspace
 suite with 3,518 tests passed, 236 ignored and zero failures across 269
 suites. The hosted Linux and Windows Rust jobs passed on the same revision.
+
+At `9a739a81`, macOS arm64 also passed the local checks for the
+queued native jobs using disposable loopback mounts. The runs passed
+one native WebDAV test, three native NFS tests, four concurrent SQLite
+tests, six CLI NFS lifecycle tests and the core SQLite-over-NFS test.
+The FoundationDB-enabled CLI NFS compile check passed. The fixtures
+left no mounts behind. The hosted native jobs remain separately tracked
+in [CI](https://github.com/andymac4182/mount-rs/actions/runs/52991138984).
