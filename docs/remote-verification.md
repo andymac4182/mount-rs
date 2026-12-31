@@ -64,7 +64,9 @@ A symbolic decision proof does not prove the whole async service state machine.
 
 The [Linux Remote Drives job at `3a8a4dcd`](https://github.com/andymac4182/mount-rs/actions/runs/52989846152/job/164069391992)
 passed the standalone service build, the handle admission proof, and all seven
-harness invocations in the script.
+harness invocations in the script. The [macOS retry](https://github.com/andymac4182/mount-rs/actions/runs/52989846152/job/164092953153)
+passed the locked service, protocol, remote-client and CLI tests and strict
+Clippy, completing the Remote Drives workflow at the same revision.
 
 | Harness | Input domain | Property and limits |
 | --- | --- | --- |
