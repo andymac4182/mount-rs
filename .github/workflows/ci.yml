@@ -443,7 +443,9 @@ jobs:
       - name: Verify FoundationDB metadata, RustFS chunks, and service restart
         env:
           RUSTFS_COMBO_NAME: foundationdb-metadata-rustfs-chunks
-          RUSTFS_COMBO_TIMEOUT_SECONDS: '900'
+          # This budget includes cold container builds of the FoundationDB
+          # addon and FUSE CLI before the Node and restart checks.
+          RUSTFS_COMBO_TIMEOUT_SECONDS: '1500'
           RUSTFS_COMBO_COMMAND: ./scripts/test-foundationdb.sh
           MOUNT_RS_FOUNDATIONDB_TOPOLOGY: durable
           MOUNT_RS_FOUNDATIONDB_NAPI: '1'
