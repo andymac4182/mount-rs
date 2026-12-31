@@ -24,7 +24,7 @@ use mount_rs_core::{
     OpenFlags, PathGuard, PathIdentity, Result, Stats,
 };
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -37,11 +37,14 @@ struct DirectoryEntry {
 
 type DirectorySnapshot = Option<Vec<DirectoryEntry>>;
 const WORKSPACE_CACHE_ENTRIES: usize = 32_768;
+const WORKSPACE_DIRECTORY_LIMIT: usize = 256;
+const WORKSPACE_NAMES_LIMIT: usize = 512;
 const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct WorkspaceMetadata {
     attrs: BTreeMap<String, (Stats, Instant)>,
+    directories: BTreeMap<String, (HashSet<String>, Instant)>,
 }
 
 impl WorkspaceMetadata {
@@ -71,22 +74,73 @@ impl WorkspaceMetadata {
         );
     }
 
-    fn invalidate_name(&mut self, path: &str, tree: bool) {
-        self.attrs.remove(path);
-        if let Some((parent, _)) = path.rsplit_once('/') {
-            self.attrs
-                .remove(if parent.is_empty() { "/" } else { parent });
+    fn remember_directory<'a>(&mut self, path: &str, names: impl Iterator<Item = &'a str>) {
+        if path.len() > 4096 {
+            return;
         }
-        if tree {
-            let prefix = format!("{path}/");
-            while let Some((child, _)) = self.attrs.range(prefix.clone()..).next() {
-                if !child.starts_with(&prefix) {
-                    break;
-                }
-                let child = child.clone();
-                self.attrs.remove(&child);
+        let mut complete = HashSet::new();
+        for (index, name) in names.enumerate() {
+            if index == WORKSPACE_NAMES_LIMIT {
+                self.directories.remove(path);
+                return;
+            }
+            complete.insert(name.to_owned());
+        }
+        let now = Instant::now();
+        if self.directories.len() >= WORKSPACE_DIRECTORY_LIMIT {
+            self.directories.retain(|_, (_, expires)| *expires > now);
+            if self.directories.len() >= WORKSPACE_DIRECTORY_LIMIT {
+                self.directories.clear();
             }
         }
+        self.directories
+            .insert(path.to_owned(), (complete, now + WORKSPACE_CACHE_TTL));
+    }
+
+    fn knows_missing(&self, path: &str) -> bool {
+        let Some((parent, name)) = split_workspace_name(path) else {
+            return false;
+        };
+        self.directories
+            .get(parent)
+            .is_some_and(|(names, expires)| *expires > Instant::now() && !names.contains(name))
+    }
+
+    fn invalidate_name(&mut self, path: &str, tree: bool) {
+        self.attrs.remove(path);
+        self.directories.remove(path);
+        if let Some((parent, name)) = split_workspace_name(path) {
+            self.attrs.remove(parent);
+            // Record a possible addition before issuing the RPC. Even if the
+            // server applied it and the reply was lost, absence is never
+            // inferred for that name. Removals can leave false positives.
+            if let Some((names, _)) = self.directories.get_mut(parent)
+                && names.insert(name.to_owned())
+                && names.len() > WORKSPACE_NAMES_LIMIT
+            {
+                self.directories.remove(parent);
+            }
+        }
+        if tree {
+            invalidate_workspace_tree(&mut self.attrs, path);
+            invalidate_workspace_tree(&mut self.directories, path);
+        }
+    }
+}
+
+fn split_workspace_name(path: &str) -> Option<(&str, &str)> {
+    let (parent, name) = path.rsplit_once('/')?;
+    Some((if parent.is_empty() { "/" } else { parent }, name))
+}
+
+fn invalidate_workspace_tree<T>(entries: &mut BTreeMap<String, T>, path: &str) {
+    let prefix = format!("{path}/");
+    while let Some((child, _)) = entries.range(prefix.clone()..).next() {
+        if !child.starts_with(&prefix) {
+            break;
+        }
+        let child = child.clone();
+        entries.remove(&child);
     }
 }
 const FUSE_IOCTL_IN_SIZE: usize = 32;
@@ -351,6 +405,25 @@ async fn directory_entries(
 mod directory_tests {
     use super::*;
     use mount_rs_memfs::MemoryFs;
+
+    #[test]
+    fn workspace_absence_requires_a_complete_live_directory() {
+        let mut cache = WorkspaceMetadata::default();
+        assert!(!cache.knows_missing("/dir/new"));
+        cache.remember_directory("/dir", ["existing"].into_iter());
+        assert!(cache.knows_missing("/dir/new"));
+        assert!(!cache.knows_missing("/dir/existing"));
+        cache.invalidate_name("/dir/new", false);
+        assert!(!cache.knows_missing("/dir/new"));
+        assert!(cache.knows_missing("/dir/other"));
+        cache.remember_directory("/dir/sub", std::iter::empty());
+        assert!(cache.knows_missing("/dir/sub/new"));
+        cache.invalidate_name("/dir", true);
+        assert!(!cache.knows_missing("/dir/sub/new"));
+        cache.remember_directory("/dir", std::iter::empty());
+        cache.directories.get_mut("/dir").unwrap().1 = Instant::now();
+        assert!(!cache.knows_missing("/dir/new"));
+    }
 
     #[tokio::test]
     async fn workspace_cache_expires_attributes_and_invalidates_renamed_subtrees() {
@@ -1535,15 +1608,20 @@ impl FuseSession {
                 let fresh = start == 0 || snapshot.is_none();
                 if fresh {
                     let key = self.inodes.get(*inode).and_then(|node| node.key);
-                    *snapshot = Some(
-                        directory_entries(
-                            self.driver.as_ref(),
+                    let entries = directory_entries(
+                        self.driver.as_ref(),
+                        path,
+                        self.session_options.flush_mechanism == FuseFlushMechanism::Noflush,
+                        key,
+                    )
+                    .await?;
+                    if let Some(cache) = &mut self.workspace_metadata {
+                        cache.remember_directory(
                             path,
-                            self.session_options.flush_mechanism == FuseFlushMechanism::Noflush,
-                            key,
-                        )
-                        .await?,
-                    );
+                            entries.iter().skip(2).map(|e| e.name.as_str()),
+                        );
+                    }
+                    *snapshot = Some(entries);
                 }
                 // Measure just the page that fits. A small directory can
                 // receive a large budget, and the final page is often empty.
@@ -1840,6 +1918,9 @@ impl FuseSession {
                         },
                     )
                     .await?;
+                if let Some(cache) = &mut self.workspace_metadata {
+                    cache.remember_directory(&path, std::iter::empty());
+                }
                 self.created_entry(&path, &r.header).await
             }
             10 | 11 => {
@@ -1901,7 +1982,16 @@ impl FuseSession {
             1 => {
                 let (name, _) = string(r.body)?;
                 let path = self.child(r.header.nodeid, name)?;
-                match self.entry(&path).await {
+                let entry = if self
+                    .workspace_metadata
+                    .as_ref()
+                    .is_some_and(|cache| cache.knows_missing(&path))
+                {
+                    Err(FsError::new(ErrorCode::Enoent))
+                } else {
+                    self.entry(&path).await
+                };
+                match entry {
                     Ok(body) => Ok(body),
                     Err(error)
                         if error.code == ErrorCode::Enoent
