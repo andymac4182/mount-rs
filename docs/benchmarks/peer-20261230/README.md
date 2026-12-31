@@ -292,3 +292,11 @@ passed with the peer port reservation fix. Its Redis-backed failover checks
 verified crash takeover, clean handover, and all 76 writes acknowledged
 across the outage. The [mixed-release run for `d9c6fb55`](https://github.com/andymac4182/mount-rs/actions/runs/52979746539/job/164035730673)
 is tracked separately.
+
+The workspace repeat at `be98397b` passed on macOS arm64, with a locked
+workspace build, 3,518 all-target tests across 269 suites, 236 ignored and
+zero failures. Two doctests passed across 45 suites. The 379 lockfile
+records reachable from the 9P and HTTP/3 capacity fixtures match
+`d9c6fb55`. The newer revision adds Linux block-workspace code, so its
+[Linux qualification](https://github.com/andymac4182/mount-rs/actions/runs/52991138984)
+is tracked separately.
