@@ -384,3 +384,15 @@ were unsent and 22 verified replies arrived after the measured window.
 Late replies were excluded from the throughput counts. Idle CPU was below
 the sampler's resolution for both workloads. Active CPU per pair per
 second was 32.22 µs for 9P and 80.09 µs for HTTP/3.
+
+Local macOS arm64 verification of `903bc3c0` passed formatting, the
+lockfile and lock inventory checks, the locked all-target workspace
+check, and the locked workspace build. The all-target test run passed
+3,514 top-level tests with 236 ignored and zero failures. Both workspace
+doctests passed.
+
+The [optional Ozone/FoundationDB job at `903bc3c0`](https://github.com/andymac4182/mount-rs/actions/runs/53019286607/job/164168209061)
+failed at build time because the root lockfile paired Bindgen's Syn 2
+parser with a Prettyplease formatter using Syn 3. Revision `59f585a7`
+resolves Prettyplease to the Syn 2 release. The locked dependency trees
+for the 9P and HTTP/3 fixtures contain neither Bindgen nor Prettyplease.
