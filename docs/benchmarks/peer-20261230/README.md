@@ -314,24 +314,28 @@ The [native Linux NFS probe at `3a8a4dcd`](https://github.com/andymac4182/mount-
 is separate from the opt-in NBD mount fixture.
 
 The macOS arm64 observability qualification command set passed locally at
-`bd7530ea`. Formatting, the locked workspace check, the observability-enabled
-N-API check and strict observability Clippy all passed. The observability,
+`bd7530ea` and in the [hosted observability job at `be98397b`](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748438).
+Formatting, the locked workspace check, the observability-enabled N-API
+check and strict observability Clippy passed. The hosted observability,
 SDK, OTLP HTTP and CLI suites passed 423 tests with 54 ignored and zero
-failures. The [hosted observability job](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748438)
-is tracked separately.
+failures across 29 test harnesses.
 
 The [hosted macOS workspace job at `be98397b`](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073749251)
 passed formatting, strict all-targets Clippy and the locked workspace
 suite with 3,518 tests passed, 236 ignored and zero failures across 269
 suites. The hosted Linux and Windows Rust jobs passed on the same revision.
 
-At `9a739a81`, macOS arm64 also passed the local checks for the
-queued native jobs using disposable loopback mounts. The runs passed
+At `9a739a81`, macOS arm64 also passed the local native checks using
+disposable loopback mounts. The runs passed
 one native WebDAV test, three native NFS tests, four concurrent SQLite
 tests, six CLI NFS lifecycle tests and the core SQLite-over-NFS test.
 The FoundationDB-enabled CLI NFS compile check passed. The fixtures
-left no mounts behind. The hosted native jobs remain separately tracked
-in [CI](https://github.com/andymac4182/mount-rs/actions/runs/52991138984).
+left no mounts behind. At `be98397b`, hosted macOS passed one native
+[WebDAV test](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748691)
+and all four
+[concurrent SQLite tests](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748896).
+The [hosted native NFS job](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748886)
+is tracked separately.
 
 The [hosted Linux capacity run at `a3d8a4bd`](https://github.com/andymac4182/mount-rs/actions/runs/53010618701/job/164139251474)
 passed both 60-second workloads at 20,000 live connections each. The
