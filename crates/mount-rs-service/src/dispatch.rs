@@ -1023,6 +1023,9 @@ impl DriveDispatcher {
                     value["inline_file_io"] = Value::Bool(driver.write_file_is_atomic());
                     if registered.exclusive() {
                         value["exclusive_session"] = Value::Bool(true);
+                        if registered.workspace() {
+                            value["workspace"] = Value::Bool(true);
+                        }
                         value["clean_read_close"] = Value::Bool(driver.supports_clean_read_close());
                     }
                     Ok(value)

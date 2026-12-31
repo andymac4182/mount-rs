@@ -115,6 +115,8 @@ pub struct MountOptions {
     pub read_only: bool,
     /// Zero metadata TTLs and direct file I/O; needed without cross-mount invalidation.
     pub uncached: bool,
+    /// Treat implicit close-time flushes as buffered. Explicit syncs still run.
+    pub defer_close_flush: bool,
     pub max_read: Option<u32>,
     /// Additional kernel/libfuse mount options. Each item is one option, not
     /// another argv element or a shell fragment.
@@ -138,6 +140,7 @@ impl Default for MountOptions {
             allow_other: false,
             read_only: false,
             uncached: false,
+            defer_close_flush: false,
             max_read: None,
             mount_options: Vec::new(),
             device: PathBuf::from("/dev/fuse"),
@@ -448,6 +451,11 @@ async fn mount_linux(
     // frame ceiling for a constrained device.
     let session_options = FuseSessionOptions {
         max_request: options.max_frame,
+        flush_mechanism: if options.defer_close_flush {
+            crate::session::FuseFlushMechanism::Noflush
+        } else {
+            crate::session::FuseFlushMechanism::Sync
+        },
         ..FuseSessionOptions::default()
     };
     let session_options = if options.uncached {

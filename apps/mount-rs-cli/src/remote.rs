@@ -80,6 +80,8 @@ struct MountConfig {
     allow_other: bool,
     #[serde(default)]
     database: bool,
+    #[serde(default)]
+    workspace: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -155,6 +157,17 @@ fn validate_mount(config: &MountConfig) -> Result<(), CliError> {
     {
         return Err(CliError::usage(
             "a database mount requires a private writable NFS or FUSE client",
+        ));
+    }
+    if config.workspace
+        && (config.database
+            || config.read_only
+            || config.allow_other
+            || !cfg!(target_os = "linux")
+            || config.transport.as_deref() != Some("fuse"))
+    {
+        return Err(CliError::usage(
+            "a workspace mount requires private writable FUSE",
         ));
     }
     let mut drives = BTreeSet::new();
@@ -487,9 +500,10 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
     let mut paths = Vec::new();
     // Preflight every Drive before creating any native mounts.
     for mount in &config.driver.mounts {
-        let driver = mount_rs_remote_client::driver::RemoteFsDriver::new(
+        let driver = mount_rs_remote_client::driver::RemoteFsDriver::new_with_workspace(
             connection.clone(),
             mount.drive.clone(),
+            config.workspace,
         )
         .await
         .map_err(|_| CliError::runtime("remote Drive authorization failed"))?;
@@ -499,10 +513,16 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
                 "database mount requires an exclusive writable Drive",
             ));
         }
-        if driver.exclusive_session() && !config.database {
+        if config.workspace != driver.workspace() {
             connection.close();
             return Err(CliError::usage(
-                "exclusive database Drive requires database=true",
+                "client and server must agree on workspace durability",
+            ));
+        }
+        if driver.exclusive_session() && !(config.database || config.workspace) {
+            connection.close();
+            return Err(CliError::usage(
+                "exclusive Drive requires database=true or workspace=true",
             ));
         }
         drivers.push(driver);
@@ -531,6 +551,7 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
             read_only: Some(config.read_only || driver.capabilities().read_only),
             fuse: Some(mount_rs_auto::MountOptions {
                 allow_other: config.allow_other,
+                defer_close_flush: config.workspace,
                 ..Default::default()
             }),
             ..Default::default()
@@ -549,11 +570,15 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         }
     }
     wait_for_multiple_nfs_shutdown(&mounted, &mut signal).await;
-    if config.database {
+    if config.database || config.workspace {
         // All mounts on this connection are private writable checkouts.
         // The server releases the entire session in one acknowledged drain.
         connection.release_session(&config.driver.mounts[0].drive).await.map_err(|_| {
-            CliError::runtime("database session release unconfirmed, inspect the owner and published head before handoff")
+            CliError::runtime(if config.database {
+                "database session release unconfirmed, inspect the owner and published head before handoff"
+            } else {
+                "workspace session release unconfirmed, inspect the owner and published head before handoff"
+            })
         })?;
     } else {
         connection.close();
@@ -656,6 +681,21 @@ mod tests {
 
     fn valid() -> serde_json::Value {
         serde_json::json!({"version":1,"driver":{"kind":"remote","endpoint":"127.0.0.1:4433","server_name":"localhost","partition":"red","credentials":{"file":"token.jwt"},"mounts":[{"drive":"data","mountpoint":"mnt"}]}})
+    }
+    #[test]
+    fn workspace_mounts_require_private_fuse_and_exclude_database_mode() {
+        let mut value = valid();
+        value["workspace"] = true.into();
+        value["transport"] = "fuse".into();
+        let validate = |value| validate_mount(&serde_json::from_value(value).unwrap());
+        assert_eq!(validate(value.clone()).is_ok(), cfg!(target_os = "linux"));
+        for key in ["database", "read_only", "allow_other"] {
+            let mut incompatible = value.clone();
+            incompatible[key] = true.into();
+            assert!(validate(incompatible).is_err());
+        }
+        value["transport"] = "nfs".into();
+        assert!(validate(value).is_err());
     }
     #[test]
     fn one_partition_multiple_drives() {

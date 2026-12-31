@@ -101,12 +101,13 @@ class Cluster:
     partition = "hosting"
 
     def __init__(self, binary, root, transport="nfs", block_bytes=16384,
-                 packed=False, deferred=False, buffered=False, storage_dir=None):
+                 packed=False, deferred=False, buffered=False, storage_dir=None, workspace=False):
         self.binary = Path(binary).resolve(strict=True)
         self.root = Path(root).resolve(strict=True)
         self.transport = transport
         self.deferred = deferred
         self.buffered = buffered
+        self.workspace = workspace
         self.repo = (storage_dir or self.root) / "repository"
         self.repo_args = ["--repo", self.repo]
         self.backing = {"kind": "sqlite"}
@@ -206,6 +207,8 @@ class Cluster:
         if self.buffered:
             worker["writeback"] = dict(max_dirty_bytes=16 * 1024 * 1024,
                                        upload_concurrency=2, coalesce_ms=1)
+        if self.workspace:
+            worker["workspace"] = True
         config = self.service(node, {"data": self.definition(name)},
                               {"client": {"data": "write"}, "reader": {"data": "read"}},
                               branch_workers=[worker])
@@ -239,8 +242,10 @@ class Cluster:
         path = self.path("mnt")
         path.mkdir(mode=0o700)
         target = dict(mountpoint=str(path), drive=endpoint.pop("drive"))
-        config = dict(version=1, database=True, transport=self.transport,
+        config = dict(version=1, database=not self.workspace, transport=self.transport,
                       driver=dict(kind="remote", **endpoint, mounts=[target]))
+        if self.workspace:
+            config["workspace"] = True
         return path, config
 
     @contextmanager

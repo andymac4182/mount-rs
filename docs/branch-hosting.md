@@ -71,8 +71,7 @@ bound during an outage.
 | `"writeback":{…}` | Bounded memory queue, possibly no upload yet | Unsynced edits can disappear |
 | Local writer with `"journal":"/private/path"` | Local journal holds the pending state until publication | Reopen on the catalog host with the same journal and scope |
 
-The queue and deferred mode both require database durability barriers. A
-successful file sync drains the covered payloads before publishing references.
+A successful file sync drains the covered payloads before publishing references.
 The database profile also flushes namespace changes, including rename and
 rollback journal deletion. A queue budget can apply backpressure. Sync and
 a full budget interrupt the batching delay. Keep the database's normal sync,
@@ -106,6 +105,25 @@ identity. A cache miss can use a peer and then the backing store. A bad digest
 is unusable. Failed peer dials and stalled streams have a short retry delay.
 Queue pressure may drop optional copies. Restrict every cache peer and its
 storage to the same trust domain as the data it can serve.
+
+### Private Linux workspace profile
+
+For source trees that can batch publication, set `"workspace":true` on the
+gateway's `branch_workers` entry and configure its bounded `writeback` queue.
+On the client set `"workspace":true` and `"transport":"fuse"`. The server
+and client must both select workspace mode. It retains one exclusive mount
+session and the coordinator's writer fence.
+
+Workspace mode stages ordinary mutations for periodic publication.
+Explicit file and directory syncs still publish through the same
+durability barriers, and a clean unmount drains the workspace. A crash can
+lose ordinary changes since the last publication. Use the database profile
+for engines that depend on a successful namespace operation as a commit point.
+
+For Git, keeping the working tree on the host and storing a packed bare
+origin on mount-rs moves the per-file checkout and status work onto the
+native filesystem. Clone and push still cross the mount. The
+[Git runner](../tests/branch_hosting/README.md#git-performance) measures both layouts.
 
 ## Configure the two services
 

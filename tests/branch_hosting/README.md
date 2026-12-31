@@ -452,6 +452,24 @@ measure that backend as a separate case.
 Tracked changes, other unexpected untracked files and Git integrity errors
 fail the run. Record host load and cache state when comparing runs.
 
+Use `--workspace` to benchmark the buffered Linux FUSE profile. The runner
+also checks that ordinary closes skip sync requests and that explicit file and
+directory syncs publish changes. Use `--native-worktree` for a separate comparison that
+puts both worktrees on the local filesystem and one bare Git origin on
+mount-rs. This measures clone and durable push separately from native worktree
+commands and verifies pushed refs after a cache-free reopen. The report
+includes both the median paired ratio and the ratio of the two medians.
+
+To use the native worktree layout with an existing private branch mount on
+Linux, initialize a bare origin on the mount and clone it to a local path.
+
+```sh
+git init --bare --initial-branch=main /path/to/mount/origin.git
+git -C /path/to/mount/origin.git config receive.unpackLimit 1
+git -C /path/to/mount/origin.git config core.fsync committed
+git clone --no-local /path/to/mount/origin.git /path/to/local/checkout
+```
+
 ### SQLite and read workloads
 
 ```bash

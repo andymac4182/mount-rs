@@ -13,6 +13,7 @@ const QUARANTINED: u8 = 2;
 pub(super) struct RegisteredDrive {
     pub(super) driver: Arc<dyn FsDriver>,
     flush_namespace: bool,
+    workspace: bool,
     // Compare Arc identity, never a reusable token, workload or socket.
     // Only the small state word survives a disconnected owner.
     owner: Option<ArcSwapOption<AtomicU8>>,
@@ -80,7 +81,30 @@ impl DriveDispatcher {
             .get_mut(partition)
             .and_then(|p| p.get_mut(drive))
             .expect("registered drive");
+        if registration.workspace {
+            return Err("workspace Drive cannot use database barriers");
+        }
         registration.flush_namespace = true;
+        Ok(())
+    }
+
+    /// A private workspace may batch ordinary mutations until an explicit
+    /// sync or the final session drain. Database checkouts use a separate policy.
+    pub fn require_exclusive_workspace(
+        &mut self,
+        partition: &str,
+        drive: &str,
+    ) -> Result<(), &'static str> {
+        self.require_exclusive_session(partition, drive)?;
+        let registration = self
+            .drives
+            .get_mut(partition)
+            .and_then(|drives| drives.get_mut(drive))
+            .expect("registered drive");
+        if registration.flush_namespace {
+            return Err("database Drive cannot use workspace batching");
+        }
+        registration.workspace = true;
         Ok(())
     }
 }
@@ -204,11 +228,16 @@ impl RegisteredDrive {
             driver,
             owner: None,
             flush_namespace: false,
+            workspace: false,
         }
     }
 
     pub(super) fn exclusive(&self) -> bool {
         self.owner.is_some()
+    }
+
+    pub(super) fn workspace(&self) -> bool {
+        self.workspace
     }
 
     pub(super) fn needs_barrier(&self, operation: &Operation) -> bool {
@@ -252,10 +281,17 @@ impl RegisteredDrive {
         }
         let claim = operation.name == OperationName::Capabilities;
         let session = if claim {
-            if !operation.body.is_null()
-                && !operation.body.as_object().is_some_and(|map| map.is_empty())
+            let object = operation.body.as_object();
+            let workspace = object.is_some_and(|map| {
+                map.len() == 1 && map.get("workspace").and_then(Value::as_bool) == Some(true)
+            });
+            if !workspace && !operation.body.is_null() && !object.is_some_and(|map| map.is_empty())
             {
                 return Err(error("EINVAL"));
+            }
+            // Older exclusive clients use the database durability contract.
+            if self.workspace != workspace {
+                return Err(error("EACCES"));
             }
             if handles.closed.load(Ordering::SeqCst) {
                 return Err(error("EBADF"));

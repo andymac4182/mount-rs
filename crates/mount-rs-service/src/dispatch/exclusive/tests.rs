@@ -30,6 +30,7 @@ fn session() -> SessionHandles {
 
 fn drive(driver: Arc<dyn FsDriver>) -> RegisteredDrive {
     RegisteredDrive {
+        workspace: false,
         driver,
         flush_namespace: false,
         owner: Some(ArcSwapOption::empty()),
@@ -78,6 +79,23 @@ fn database_namespace_barriers_cover_sqlite_commit_and_guarded_creates() {
         name: OperationName::Open,
         body: serde_json::json!({"flags":{"write":true,"create":false,"truncate":false}})
     }));
+}
+
+#[tokio::test]
+async fn workspace_owner_requires_an_explicit_capability_request() {
+    let mut workspace = drive(Arc::new(mount_rs_memfs::MemoryFs::empty()));
+    workspace.workspace = true;
+    let owner = session();
+    assert_eq!(claim(&workspace, &owner), Err("EACCES".to_owned()));
+    let mut request = operation(OperationName::Capabilities);
+    request.body = serde_json::json!({"workspace": true});
+    workspace
+        .admit(&owner, &identity(), 1, Permission::Write, &request)
+        .unwrap()
+        .unwrap()
+        .complete();
+    assert!(owner.disconnect());
+    owner.close_all().await;
 }
 
 fn claim(drive: &RegisteredDrive, session: &SessionHandles) -> Result<(), String> {

@@ -20,11 +20,18 @@ use crate::{
     },
 };
 use mount_rs_core::{
-    ErrorCode, FileHandle, FsDriver, FsError, MkdirOptions, OpenFlags, PathIdentity, Result, Stats,
+    ErrorCode, FileHandle, FsDriver, FsError, GuardedRead, GuardedReadResult, MkdirOptions,
+    OpenFlags, PathGuard, PathIdentity, Result, Stats,
 };
 use std::{collections::HashMap, sync::Arc};
 
-type DirectorySnapshot = Option<Vec<(String, u32)>>;
+struct DirectoryEntry {
+    name: String,
+    kind: u32,
+    stats: Option<Stats>,
+}
+
+type DirectorySnapshot = Option<Vec<DirectoryEntry>>;
 const FUSE_IOCTL_IN_SIZE: usize = 32;
 // Keep path-component validation aligned with the `namelen` in STATFS.
 const NAME_MAX: usize = 255;
@@ -206,6 +213,113 @@ async fn stat_of(driver: &dyn FsDriver, path: &str) -> Result<Stats> {
     match driver.lstat(path).await {
         Err(error) if error.code == ErrorCode::Enosys => driver.stat(path).await,
         result => result,
+    }
+}
+
+async fn directory_entries(
+    driver: &dyn FsDriver,
+    path: &str,
+    guarded: bool,
+    key: Option<(u64, u64)>,
+) -> Result<Vec<DirectoryEntry>> {
+    let mut result = [".", ".."]
+        .into_iter()
+        .map(|name| DirectoryEntry {
+            name: name.into(),
+            kind: 4,
+            stats: None,
+        })
+        .collect::<Vec<_>>();
+    if guarded && driver.supports_guarded_reads() {
+        let identity = match key {
+            Some((dev, ino)) => Some(PathIdentity { dev, ino }),
+            None => PathIdentity::from_stats(&stat_of(driver, path).await?),
+        };
+        if let Some(identity) = identity {
+            let read = driver
+                .guarded_read(GuardedRead::Readdir {
+                    directory: PathGuard {
+                        path: path.into(),
+                        identity,
+                    },
+                    max_entries: 4096,
+                })
+                .await;
+            match read {
+                Ok(GuardedReadResult::Directory { stats, entries })
+                    if PathIdentity::from_stats(&stats) == Some(identity) =>
+                {
+                    for entry in entries {
+                        if entry.name.is_empty()
+                            || entry.name.len() > NAME_MAX
+                            || entry.name.contains(['/', '\0'])
+                            || matches!(entry.name.as_str(), "." | "..")
+                        {
+                            return Err(FsError::new(ErrorCode::Eproto));
+                        }
+                        result.push(DirectoryEntry {
+                            name: entry.name,
+                            kind: (entry.stats.mode & 0o170000) >> 12,
+                            stats: Some(entry.stats),
+                        });
+                    }
+                    return Ok(result);
+                }
+                Err(error)
+                    if matches!(
+                        error.code,
+                        ErrorCode::Enotsup | ErrorCode::Enosys | ErrorCode::Eoverflow
+                    ) => {}
+                Err(error) => return Err(error),
+                Ok(_) => return Err(FsError::new(ErrorCode::Eproto)),
+            }
+        }
+    }
+    result.extend(
+        driver
+            .readdir(path)
+            .await?
+            .into_iter()
+            .filter(|entry| !matches!(entry.name.as_str(), "." | ".."))
+            .map(|entry| DirectoryEntry {
+                name: entry.name,
+                kind: entry.file_type.mode_bits() >> 12,
+                stats: None,
+            }),
+    );
+    Ok(result)
+}
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    use mount_rs_memfs::MemoryFs;
+
+    #[tokio::test]
+    async fn workspace_listing_reads_attributes_from_the_guarded_directory() {
+        let fs = MemoryFs::empty();
+        fs.write_file("/file", b"data").await.unwrap();
+        let root = fs.lstat("/").await.unwrap();
+        let entries = directory_entries(&fs, "/", true, Some((root.dev, root.ino)))
+            .await
+            .unwrap();
+        let file = entries.iter().find(|entry| entry.name == "file").unwrap();
+        assert_eq!(file.stats.as_ref().unwrap().size, 4);
+        assert!(
+            directory_entries(&fs, "/", false, None)
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.stats.is_none())
+        );
+        assert_eq!(
+            directory_entries(&fs, "/", true, Some((root.dev, root.ino + 1)))
+                .await
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::Estale
+        );
     }
 }
 
@@ -525,8 +639,8 @@ impl FuseSession {
         } else {
             0
         };
-        // This is only a kernel close hint. Older clients and any explicit
-        // FLUSH, FSYNC, FDATASYNC or SYNCFS keep their usual barriers.
+        // The kernel may skip the close-time FLUSH. File and filesystem syncs
+        // keep their barriers in every mode.
         let no_flush = match self.session_options.flush_mechanism {
             FuseFlushMechanism::Noflush => true,
             FuseFlushMechanism::Sync => {
@@ -1245,18 +1359,18 @@ impl FuseSession {
                     .get_mut(&fh)
                     .ok_or_else(|| FsError::new(ErrorCode::Ebadf))?;
                 let path = self.inodes.require_path(*inode)?;
-                if start == 0 || snapshot.is_none() {
-                    let children = self.driver.readdir(path).await?;
-                    let mut entries = Vec::with_capacity(children.len() + 2);
-                    entries.push((".".to_owned(), 4));
-                    entries.push(("..".to_owned(), 4));
-                    entries.extend(
-                        children
-                            .into_iter()
-                            .filter(|e| e.name != "." && e.name != "..")
-                            .map(|e| (e.name, e.file_type.mode_bits() >> 12)),
+                let fresh = start == 0 || snapshot.is_none();
+                if fresh {
+                    let key = self.inodes.get(*inode).and_then(|node| node.key);
+                    *snapshot = Some(
+                        directory_entries(
+                            self.driver.as_ref(),
+                            path,
+                            self.session_options.flush_mechanism == FuseFlushMechanism::Noflush,
+                            key,
+                        )
+                        .await?,
                     );
-                    *snapshot = Some(entries);
                 }
                 // Measure just the page that fits. A small directory can
                 // receive a large budget, and the final page is often empty.
@@ -1269,7 +1383,7 @@ impl FuseSession {
                 let mut bytes = 0;
                 let mut longest = 0;
                 let mut count = 0;
-                for (name, _) in pending {
+                for DirectoryEntry { name, .. } in pending {
                     let size = prefix + crate::protocol::dirent_size(name.len());
                     if size > budget - bytes {
                         break;
@@ -1287,14 +1401,20 @@ impl FuseSession {
                 child.push('/');
                 let base = child.len();
                 let mut body = Vec::with_capacity(bytes);
-                for (index, (name, kind)) in pending[..count].iter().enumerate() {
+                for (index, DirectoryEntry { name, kind, stats }) in
+                    pending[..count].iter().enumerate()
+                {
                     let begin = body.len();
                     let (ino, kind) = if name == "." || name == ".." {
                         (*inode, *kind)
                     } else {
                         child.truncate(base);
                         child.push_str(name);
-                        match stat_of(self.driver.as_ref(), &child).await {
+                        let attributes = match stats {
+                            Some(stats) if fresh || !plus => Ok(stats.clone()),
+                            _ => stat_of(self.driver.as_ref(), &child).await,
+                        };
+                        match attributes {
                             Ok(stats) => {
                                 if plus {
                                     let id = self.inodes.bind(&child, &stats);

@@ -72,7 +72,7 @@ def clean_status(status, allow_appledouble):
 
 
 def measure(source, target, source_head, files, allow_appledouble, ref_format, timeout,
-            checkout_workers):
+            checkout_workers, clone_ms=None):
     timings = {}
     sidecars = {}
 
@@ -82,9 +82,12 @@ def measure(source, target, source_head, files, allow_appledouble, ref_format, t
         timings[label] = (time.monotonic_ns() - start) / 1_000_000
         return output
 
-    options = ("--ref-format=reftable",) if ref_format == "reftable" else ()
-    timed("clone", target.parent, "clone", "--no-local", "--no-checkout", *options,
-          str(source), target.name)
+    if clone_ms is None:
+        options = ("--ref-format=reftable",) if ref_format == "reftable" else ()
+        timed("clone", target.parent, "clone", "--no-local", "--no-checkout", *options,
+              str(source), target.name)
+    else:
+        timings["clone"] = clone_ms
     timed("checkout", target, "checkout", "-f", "main")
     require(git(target, "rev-parse", "HEAD", timeout=timeout) == source_head,
             "checkout resolved the wrong commit")
@@ -105,6 +108,72 @@ def measure(source, target, source_head, files, allow_appledouble, ref_format, t
     return timings, sidecars, head
 
 
+def check_workspace_barriers(cluster, gateway, mount):
+    def published():
+        return {row["name"] for row in cluster.branch("ls", "main", "/")}
+
+    def sync_requests():
+        requests = gateway.operations()
+        return requests["handle_sync"], requests["handle_datasync"], requests["syncfs"]
+
+    # A periodic publication can race this probe. Count client sync calls to
+    # identify close-time traffic independently of the publication timer.
+    marker = mount / "workspace-barrier-probe"
+    file_sync, data_sync, directory_sync = sync_requests()
+    with marker.open("xb") as handle:
+        handle.write(b"workspace durability probe")
+    require(sync_requests() == (file_sync, data_sync, directory_sync),
+            "ordinary workspace close sent a sync request")
+    with marker.open("rb") as handle:
+        os.fsync(handle.fileno())
+    require(sync_requests() == (file_sync + 1, data_sync, directory_sync),
+            "file fsync did not send exactly one workspace sync")
+    require(marker.name in published(), "file fsync did not publish the workspace file")
+
+    marker.unlink()
+    directory = os.open(mount, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    require(sync_requests() == (file_sync + 1, data_sync, directory_sync + 1),
+            "directory fsync did not send exactly one workspace sync")
+    require(marker.name not in published(), "directory fsync did not publish the unlink")
+    report(workspace_barriers=True)
+
+
+def make_origin(source, origin, timeout):
+    origin.parent.mkdir()
+    git(origin.parent, "init", "--bare", "--initial-branch=main", str(origin), timeout=timeout)
+    # Receive small fixture pushes as packs too. The durable comparison should
+    # measure the Git protocol with the same packing settings on both origins.
+    git(origin, "config", "receive.unpackLimit", "1", timeout=timeout)
+    git(origin, "config", "core.fsync", "committed", timeout=timeout)
+    git(source, "push", "--atomic", str(origin), "HEAD:refs/heads/main", timeout=timeout)
+
+
+def push_trial(target, origin, trial, timeout):
+    start = time.monotonic_ns()
+    git(target, "push", "--atomic", str(origin), f"HEAD:refs/heads/trial-{trial}", timeout=timeout)
+    descriptor = os.open(origin, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return (time.monotonic_ns() - start) / 1_000_000
+
+
+def stage_native_pair(destinations, origins, root, trial, timeout):
+    clones = {}
+    for location, _ in destinations:
+        target = root / f"{location}-checkout-{trial}"
+        start = time.monotonic_ns()
+        git(root, "clone", "--no-local", "--no-checkout", str(origins[location]), target.name,
+            timeout=timeout)
+        clones[location] = (target, (time.monotonic_ns() - start) / 1_000_000)
+    return clones
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -117,6 +186,11 @@ def main():
                         help="seconds allowed per Git command (default 600)")
     parser.add_argument("--checkout-workers", type=int, default=1,
                         help="Git checkout workers for both sides (default 1)")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--workspace", action="store_true",
+                         help="use the buffered Linux workspace profile")
+    profile.add_argument("--native-worktree", action="store_true",
+                         help="run Git in native worktrees and store the bare origin on mount-rs")
     args = parser.parse_args()
     if os.geteuid() == 0 or not (1 <= args.files <= 100_000 and 1 <= args.trials <= 20):
         parser.error("run unprivileged with 1..100000 files and 1..20 trials")
@@ -124,6 +198,10 @@ def main():
         parser.error("--command-timeout requires 1..3600 seconds")
     if not 1 <= args.checkout_workers <= 32:
         parser.error("--checkout-workers requires 1..32")
+    if args.workspace and args.transport != "fuse":
+        parser.error("--workspace requires --transport fuse")
+    if args.native_worktree and (args.transport != "fuse" or args.ref_format != "files"):
+        parser.error("--native-worktree requires Linux FUSE and the files ref backend")
 
     os.umask(0o077)
     root = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="git-performance-")).resolve()
@@ -132,45 +210,75 @@ def main():
     report_run(args.binary, root, transport=args.transport, backing="packed", buffered=True,
                files=args.files, trials=args.trials, git=git(root, "--version", timeout=args.command_timeout),
                source_head=source_head, ref_format=args.ref_format, command_timeout=args.command_timeout,
-               checkout_workers=args.checkout_workers)
-    c = Cluster(args.binary, root, args.transport, packed=True, buffered=True)
+               checkout_workers=args.checkout_workers, workspace=args.workspace,
+               native_worktree=args.native_worktree)
+    c = Cluster(args.binary, root, args.transport, packed=True, buffered=True,
+                workspace=args.workspace)
     samples = {"local": [], "mount": []}
     verified_heads = []
     mac_nfs = sys.platform == "darwin" and args.transport == "nfs"
     with c.serve("catalog", c.coordinator()):
         with c.serve("east", c.gateway("east")) as gateway, c.mount("east") as mount:
+            origins = {"local": root / "origin" / ".git", "mount": mount / "origin" / ".git"}
+            if args.native_worktree:
+                for origin in origins.values():
+                    make_origin(source, origin, args.command_timeout)
             for trial in range(args.trials):
                 destinations = [("local", root), ("mount", mount)]
                 if trial % 2:
                     destinations.reverse()
-                heads = []
+                clones = (stage_native_pair(destinations, origins, root, trial, args.command_timeout)
+                          if args.native_worktree else {})
+                pair = []
                 for location, parent in destinations:
-                    timings, sidecars, head = measure(source, parent / f"checkout-{trial}",
-                                                      source_head, args.files,
-                                                      location == "mount" and mac_nfs,
+                    origin = origins[location] if args.native_worktree else source
+                    target, clone_ms = clones.get(location, (parent / f"checkout-{trial}", None))
+                    timings, sidecars, head = measure(origin, target, source_head, args.files,
+                                                      location == "mount" and mac_nfs and not args.native_worktree,
                                                       args.ref_format, args.command_timeout,
-                                                      args.checkout_workers)
+                                                      args.checkout_workers, clone_ms)
+                    pair.append((location, target, timings, sidecars, head))
+                heads = [head for _, _, _, _, head in pair]
+                require(heads[0] == heads[1] != source_head, "local and mounted Git commits disagree")
+                for location, target, timings, sidecars, head in pair:
+                    if args.native_worktree:
+                        timings["native_commands"] = sum(timings.values()) - timings["clone"]
+                        timings["push"] = push_trial(target, origins[location], trial, args.command_timeout)
                     samples[location].append(timings)
-                    heads.append(head)
                     report(trial=trial + 1, location=location, milliseconds=timings, head=head,
                            appledouble_entries=sidecars)
-                require(heads[0] == heads[1] != source_head, "local and mounted Git commits disagree")
                 verified_heads.append(heads[0])
+            if args.workspace:
+                check_workspace_barriers(c, gateway, mount)
         activity = gateway.activity()
         require(len(activity) == 1 and activity[0]["drained"], "mounted Git data did not drain")
-        report(cache=gateway.stats(), workers=activity)
+        report(cache=gateway.stats(), workers=activity, requests=gateway.operations())
         with c.serve("west", c.gateway("west", cached=False)), c.mount("west") as mount:
-            for trial, head in enumerate(verified_heads):
-                git(root / f"checkout-{trial}", "fsck", "--no-dangling", timeout=args.command_timeout)
-                repo = mount / f"checkout-{trial}"
-                require(git(repo, "rev-parse", "HEAD", timeout=args.command_timeout) == head,
-                        "cold reopen lost a Git commit")
-                git(repo, "fsck", "--no-dangling", timeout=args.command_timeout)
+            if args.native_worktree:
+                for origin in (origins["local"], mount / "origin" / ".git"):
+                    git(origin, "fsck", "--no-dangling", timeout=args.command_timeout)
+                    for trial, head in enumerate(verified_heads):
+                        require(git(origin, "rev-parse", f"refs/heads/trial-{trial}",
+                                    timeout=args.command_timeout) == head,
+                                "cold origin lost a pushed Git commit")
+            else:
+                for trial, head in enumerate(verified_heads):
+                    git(root / f"checkout-{trial}", "fsck", "--no-dangling", timeout=args.command_timeout)
+                    repo = mount / f"checkout-{trial}"
+                    require(git(repo, "rev-parse", "HEAD", timeout=args.command_timeout) == head,
+                            "cold reopen lost a Git commit")
+                    git(repo, "fsck", "--no-dangling", timeout=args.command_timeout)
     medians = {
         location: {name: median(row[name] for row in rows) for name in rows[0]}
         for location, rows in samples.items()
     }
+    paired_ratios = {
+        name: median(mounted[name] / local[name]
+                     for local, mounted in zip(samples["local"], samples["mount"], strict=True))
+        for name in medians["local"]
+    }
     report(result="pass", median_milliseconds=medians, cold_reopen=True,
+           median_paired_mount_to_local=paired_ratios,
            mount_to_local={name: elapsed / medians["local"][name]
                            for name, elapsed in medians["mount"].items()})
 

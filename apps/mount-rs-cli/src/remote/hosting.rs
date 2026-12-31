@@ -109,6 +109,8 @@ pub(super) struct WorkerConfig {
     cache_warmup: Option<CacheWarmup>,
     #[serde(default)]
     deferred: bool,
+    #[serde(default)]
+    workspace: bool,
 }
 
 #[derive(Deserialize)]
@@ -820,6 +822,11 @@ impl Hosted {
         cfg: &WorkerConfig,
     ) -> Result<(), CliError> {
         validate_worker_lease(cfg.lease_seconds)?;
+        if cfg.workspace && cfg.writeback.is_none() {
+            return Err(CliError::usage(
+                "branch workspace requires bounded writeback",
+            ));
+        }
         if let Some(warmup) = &cfg.cache_warmup {
             if start.cache.is_none() {
                 return Err(CliError::usage(
@@ -959,7 +966,11 @@ impl Hosted {
             .dispatcher
             .register_definition(&cfg.partition, &cfg.drive, definition, fs)
             .map_err(CliError::runtime)?;
-        if deferred {
+        if cfg.workspace {
+            start
+                .dispatcher
+                .require_exclusive_workspace(&cfg.partition, &cfg.drive)
+        } else if deferred {
             start
                 .dispatcher
                 .require_exclusive_writeback(&cfg.partition, &cfg.drive)

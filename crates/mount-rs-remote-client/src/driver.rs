@@ -30,6 +30,7 @@ pub struct RemoteFsDriver {
     utimens: bool,
     inline_file_io: bool,
     exclusive_session: bool,
+    workspace: bool,
     clean_read_close: bool,
 }
 
@@ -38,12 +39,24 @@ impl RemoteFsDriver {
         connection: Arc<RemoteConnection>,
         drive_id: String,
     ) -> Result<Self, ClientError> {
+        Self::new_with_workspace(connection, drive_id, false).await
+    }
+
+    pub async fn new_with_workspace(
+        connection: Arc<RemoteConnection>,
+        drive_id: String,
+        workspace: bool,
+    ) -> Result<Self, ClientError> {
         let value = connection
             .request(
                 &drive_id,
                 Operation {
                     name: OperationName::Capabilities,
-                    body: Value::Null,
+                    body: if workspace {
+                        json!({"workspace": true})
+                    } else {
+                        Value::Null
+                    },
                 },
             )
             .await?;
@@ -72,6 +85,8 @@ impl RemoteFsDriver {
             value.get("exclusive_session").and_then(Value::as_bool) == Some(true);
         let clean_read_close = exclusive_session
             && value.get("clean_read_close").and_then(Value::as_bool) == Some(true);
+        let workspace =
+            exclusive_session && value.get("workspace").and_then(Value::as_bool) == Some(true);
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
@@ -84,6 +99,7 @@ impl RemoteFsDriver {
             utimens,
             inline_file_io,
             exclusive_session,
+            workspace,
             clean_read_close,
         })
     }
@@ -91,6 +107,10 @@ impl RemoteFsDriver {
     /// The server reserves this Drive for the lifetime of this connection.
     pub fn exclusive_session(&self) -> bool {
         self.exclusive_session
+    }
+
+    pub fn workspace(&self) -> bool {
+        self.workspace
     }
 
     async fn call<T: DeserializeOwned>(
