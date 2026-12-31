@@ -28,7 +28,17 @@ pub(super) struct Journal {
     connection: ParkCell<Connection>,
     sealed: AtomicBool,
     // Drop the connection, including its WAL checkpoint, before unlocking.
-    _owner: File,
+    _owner: OwnerLock,
+}
+
+struct OwnerLock(File);
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate file descriptor until exec.
+        // Release the lock even if that descriptor is still open.
+        let _ = self.0.unlock();
+    }
 }
 
 /// An exclusive journal reservation for a repository coordinator. Prepare
@@ -190,7 +200,7 @@ fn open_file(path: &Path, create: bool) -> Result<File> {
     options.open(path).map_err(io_error)
 }
 
-fn claim(path: &Path, allow_create: bool) -> Result<(File, Connection, bool)> {
+fn claim(path: &Path, allow_create: bool) -> Result<(OwnerLock, Connection, bool)> {
     if allow_create {
         #[cfg(unix)]
         let created = fs::DirBuilder::new().mode(0o700).create(path);
@@ -225,6 +235,7 @@ fn claim(path: &Path, allow_create: bool) -> Result<(File, Connection, bool)> {
         }
         TryLockError::Error(error) => io_error(error),
     })?;
+    let lock = OwnerLock(lock);
     for suffix in ["-wal", "-shm", "-journal"] {
         if private_file_exists(&dir.join(format!("{DB}{suffix}")))? && fresh {
             return Err(FsError::backend("orphaned writeback journal sidecar"));

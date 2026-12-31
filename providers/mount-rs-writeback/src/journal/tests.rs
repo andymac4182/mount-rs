@@ -259,12 +259,21 @@ fn a_reservation_is_single_use_and_seal_fences_late_staging() {
         guard.pending_counts().unwrap(),
         (1, DATA.len() as u64, true)
     );
+    // Model a descriptor that a child can retain between fork and exec.
+    #[cfg(unix)]
+    let duplicate_owner_fd = journal._owner.0.try_clone().unwrap();
     drop(journal);
+    assert!(matches!(
+        JournalGuard::open(&path, backing(), "repo:branch", Some(&id)),
+        Err(error) if error.code == ErrorCode::Ebusy
+    ));
     drop(guard);
 
     assert!(JournalGuard::open(&path, backing(), "repo:branch", None).is_err());
     assert!(JournalGuard::open(&path, backing(), "repo:branch", Some("wrong")).is_err());
     let guard = JournalGuard::open(&path, backing(), "repo:branch", Some(&id)).unwrap();
+    #[cfg(unix)]
+    drop(duplicate_owner_fd);
     let journal = guard
         .clone()
         .into_journal(&path, backing(), "repo:branch")
