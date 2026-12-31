@@ -64,10 +64,10 @@ def fsync(path, *, directory=False):
 
 
 @contextmanager
-def block_mount(cluster, branch, device):
+def block_mount(cluster, branch, device, *, cached=True):
     point = cluster.path("nbd-workspace")
     point.mkdir()
-    config = cluster.gateway("east", branch)
+    config = cluster.gateway("east", branch, cached=cached)
     worker = config["branch_workers"][0]
     worker["local_mountpoint"] = point
     worker["local_block_device"] = device
@@ -78,7 +78,10 @@ def block_mount(cluster, branch, device):
         yield gateway, point, ready_ms
     assert not os.path.ismount(point)
     assert (Path("/sys/class/block") / device.name / "size").read_text().strip() == "0"
-    assert gateway.activity()[0]["drained"] and gateway.activity()[0]["receipt"]
+    activity = gateway.activity()[0]
+    assert activity["drained"] and activity["receipt"]
+    if not cached:
+        assert activity["activity"]["blocks_read"] > 0, "cold start did not read backing blocks"
 
 
 def fork(cluster, source, name):
@@ -172,6 +175,7 @@ def main():
             cluster.branch("fork", "main", branch)
             cluster.heads[branch] = cluster.branch("status", branch)["head"]
 
+        sync_snapshots = []
         with cluster.serve("catalog", cluster.coordinator()):
             for index, branch in enumerate(names):
                 mode_order = ("branch", "native") if index % 2 else ("native", "branch")
@@ -192,9 +196,12 @@ def main():
                             assert "EBUSY" in competing
                         result[mode] = exercise_git(target)
                         result[mode]["mount_startup_ms"] = ready_ms
+                        if args.git_operations or index == trials - 1:
+                            snapshot = f"after-sync-{index}" if args.git_operations else "after-sync"
+                            fork(cluster, branch, snapshot)
+                            sync_snapshots.append(snapshot)
                         assert digest_tree(target / "tree", expected, files) == contents
                         if index == trials - 1:
-                            fork(cluster, branch, "after-sync")
                             with (
                                 closing(prepare_sqlite(target, "WAL", "FULL")),
                                 closing(prepare_sqlite(target, "DELETE", "EXTRA")),
@@ -219,8 +226,10 @@ def main():
                 print(json.dumps(result), flush=True)
 
         with cluster.serve("catalog", cluster.coordinator()):
-            for branch in [names[-1], "after-sync", "sqlite-live", "after-file-fsync", "after-directory-fsync"]:
-                with block_mount(cluster, branch, device) as (_, target, _):
+            cold_branches = [names[-1], *sync_snapshots, "sqlite-live", "after-file-fsync",
+                             "after-directory-fsync"]
+            for branch in cold_branches:
+                with block_mount(cluster, branch, device, cached=False) as (_, target, _):
                     assert digest_tree(target / "tree", expected, files) == contents
                     marker = target / "marker-dir" / "marker"
                     if branch == "sqlite-live":
