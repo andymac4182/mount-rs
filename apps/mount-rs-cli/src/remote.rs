@@ -1,5 +1,9 @@
 //! Remote service bootstrap and provider configuration.
 mod hosting;
+#[cfg(target_os = "linux")]
+mod nbd;
+#[cfg(target_os = "linux")]
+mod volume;
 mod worker_status;
 use crate::{
     CliError,

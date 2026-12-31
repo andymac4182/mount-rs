@@ -441,6 +441,46 @@ Stop `serve-remote` with SIGINT and wait for a successful drain before
 starting another worker on the branch. The service unmounts the workspace
 before releasing the writer lease.
 
+### Mount an ext4 block workspace
+
+Set `local_block_device` alongside `local_mountpoint` to opt in to a Linux
+NBD-backed ext4 workspace. Reserve an unused `/dev/nbdN` for this worker and
+load the kernel NBD module. The service needs permission to attach the block
+device and mount ext4. Use a dedicated branch and a trusted ext4 image with a
+4 KiB block size. The worker keeps the reconstructed volume in memory and
+limits the image to 1–256 MiB.
+
+Prepare the branch before starting the worker. This example uses a 96 MiB
+image with a 32 MiB ext4 journal.
+
+```sh
+truncate -s 96M workspace.ext4
+mkfs.ext4 -F -b 4096 -J size=32 -E lazy_itable_init=0,lazy_journal_init=0 workspace.ext4
+mount-rs branch --repo /srv/branches put workspace /.mount-rs-volume-base < workspace.ext4
+mount-rs branch --repo /srv/branches mkdir workspace /.mount-rs-volume-log
+```
+
+The worker mounts the volume before announcing readiness. Kernel flushes
+publish ordered journal records through the existing branch lease and
+writeback barriers. A fork or snapshot captures the last published state.
+Open a writable fork as another block workspace to recover it. The catalog
+stores a block image and its journal records, so file-level branch merge
+cannot resolve changes inside the ext4 filesystem. Preserve the base and
+journal files together when migrating the volume. Journal records accumulate
+until a fresh base image is prepared in a separate branch.
+
+The [block workspace fixture](../tests/branch_hosting/block_workspace.py)
+checks cold forks and fsync on a disposable Linux host. It measures the
+mounted checkout separately from setup and explicit sync. To enforce the
+10% checkout budget across interleaved native and block workspace trials,
+run the fixture with `--max-checkout-ratio 1.10`.
+
+The fixture also reopens a fork taken with a live SQLite WAL in
+`synchronous=FULL` mode and a SQLite DELETE journal in `synchronous=EXTRA`
+mode. In DELETE mode, `EXTRA` syncs the directory after unlinking the
+rollback journal, which makes the commit recoverable from the published
+block state. [SQLite synchronous modes](https://www.sqlite.org/pragma.html#pragma_synchronous)
+
 ## Automatic coordinator replacement
 
 The [single-coordinator Kubernetes deployment](../deploy/branch-coordinator/README.md)

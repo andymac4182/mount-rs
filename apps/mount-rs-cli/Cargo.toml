@@ -62,6 +62,12 @@ tokio = { version = "1", default-features = false, features = ["io-std", "io-uti
 libc = "0.2"
 rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+crc32fast = "1"
+flate2 = "1"
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["net"] }
+
 [dev-dependencies]
 mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }

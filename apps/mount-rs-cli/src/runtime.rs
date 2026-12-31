@@ -245,7 +245,7 @@ impl CtrlCHandler {
         self.signal.as_mut().await.map_err(io_error)
     }
 
-    async fn rearm(&mut self) -> Result<(), CliError> {
+    pub(crate) async fn rearm(&mut self) -> Result<(), CliError> {
         let mut signal = shutdown_signal()?;
         // Poll once before reporting that another Ctrl-C can be received.
         // A signal during registration remains ready for the next wait.

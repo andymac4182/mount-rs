@@ -113,6 +113,7 @@ pub(super) struct WorkerConfig {
     workspace: bool,
     /// Mount this workspace on the worker host without exporting a file RPC Drive.
     local_mountpoint: Option<PathBuf>,
+    local_block_device: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -490,6 +491,8 @@ impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
 struct LocalWorkspace {
     mountpoint: PathBuf,
     driver: Arc<dyn FsDriver>,
+    #[cfg(target_os = "linux")]
+    block_device: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -498,6 +501,8 @@ pub(super) struct Hosted {
     standby_caches: Vec<mount_rs_blob_cache::RepositoryCache>,
     local_workspaces: Vec<LocalWorkspace>,
     workspace_mounts: Vec<mount_rs_auto::AutoMount>,
+    #[cfg(target_os = "linux")]
+    block_workspace_mounts: Vec<super::nbd::Mount>,
     // Released only after the listener and all repository owners shut down.
     coordinator_locks: Vec<std::fs::File>,
 }
@@ -529,6 +534,15 @@ impl Hosted {
             }
         }
         for workspace in self.local_workspaces.drain(..) {
+            #[cfg(target_os = "linux")]
+            if let Some(device) = &workspace.block_device {
+                let volume = super::volume::Volume::open(workspace.driver).await?;
+                let mount = super::nbd::Mount::mount(volume, device, &workspace.mountpoint).await?;
+                self.block_workspace_mounts.push(mount);
+                self.block_workspace_mounts.last().unwrap().warm().await?;
+                println!("mounted local workspace {}", workspace.mountpoint.display());
+                continue;
+            }
             let mount = mount_rs_auto::mount_fuse(
                 workspace.driver,
                 &workspace.mountpoint,
@@ -551,6 +565,24 @@ impl Hosted {
         signal: &mut CtrlCHandler,
     ) -> Result<(), CliError> {
         let mut first = None;
+        #[cfg(target_os = "linux")]
+        while let Some(mut mount) = self.block_workspace_mounts.pop() {
+            loop {
+                match mount.unmount().await {
+                    Ok(()) => break,
+                    Err(error) if mount.active() => {
+                        eprintln!("mount-rs: {error}; press Ctrl-C to retry unmount");
+                        if signal.rearm().await.is_err() || signal.wait().await.is_err() {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                    }
+                    Err(error) => {
+                        first.get_or_insert(error);
+                        break;
+                    }
+                }
+            }
+        }
         while let Some(mount) = self.workspace_mounts.pop() {
             if let Err(error) = mount.unmount().await {
                 if mount.active() {
@@ -576,6 +608,8 @@ impl Hosted {
     ) -> Result<(), CliError> {
         use std::io::Write;
         let watch_mounts = !self.workspace_mounts.is_empty();
+        #[cfg(target_os = "linux")]
+        let watch_mounts = watch_mounts || !self.block_workspace_mounts.is_empty();
         if seconds.is_none() && !exit_on_failure && !watch_mounts {
             return signal.wait().await;
         }
@@ -597,6 +631,10 @@ impl Hosted {
                 biased;
                 result = &mut stop => return result,
                 _ = health.tick(), if exit_on_failure || watch_mounts => {
+                    #[cfg(target_os = "linux")]
+                    if self.block_workspace_mounts.iter().any(|mount| !mount.active()) {
+                        return Err(CliError::runtime("a block workspace stopped serving"));
+                    }
                     if self.workspace_mounts.iter().any(|mount| !mount.active()) {
                         return Err(CliError::runtime("a local workspace mount stopped serving"));
                     }
@@ -910,6 +948,13 @@ impl Hosted {
                 "local_mountpoint requires a Linux branch workspace",
             ));
         }
+        if cfg.local_block_device.is_some()
+            && (cfg.local_mountpoint.is_none() || !cfg!(target_os = "linux"))
+        {
+            return Err(CliError::usage(
+                "local_block_device requires a Linux local_mountpoint",
+            ));
+        }
         if cfg.workspace && cfg.writeback.is_none() {
             return Err(CliError::usage(
                 "branch workspace requires bounded writeback",
@@ -1061,6 +1106,8 @@ impl Hosted {
             self.local_workspaces.push(LocalWorkspace {
                 mountpoint,
                 driver: fs,
+                #[cfg(target_os = "linux")]
+                block_device: cfg.local_block_device.clone(),
             });
             return Ok(());
         }
