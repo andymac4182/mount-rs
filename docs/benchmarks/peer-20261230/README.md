@@ -442,3 +442,25 @@ restart. The complete composition took 10 minutes 26 seconds on this
 runner. The 25-minute CI allowance covers cold builds. The previous
 15-minute run had reached the passing native CLI test before it timed
 out, while the Node and restart checks were still pending.
+
+## Final hosted workspace qualification
+
+All 40 jobs passed in the [mount-rs CI run at `a71bb646`](https://github.com/andymac4182/mount-rs/actions/runs/53029501698).
+They include the locked all-target workspace suites on Linux, macOS,
+and Windows, the native macOS NFS and observability checks, native
+artifact aggregation, and the FoundationDB–RustFS restart check.
+The other workflows triggered by the same revision also passed, including
+the [CLI release build and download checks](https://github.com/andymac4182/mount-rs/actions/runs/53029501695).
+
+All 24 jobs passed in the [Agent Uplink CI run at `8a1a69bea`](https://github.com/andymac4182/agentuplink/actions/runs/53014487947).
+The [Agent Uplink capacity run at `e7bd03447`](https://github.com/andymac4182/agentuplink/actions/runs/52992585128)
+used the same production transport code. The mount-rs capacity run at
+`903bc3c0` used the same workload code and selected dependencies as
+`a71bb646`. The later lockfile change pins a build dependency used by the
+optional FoundationDB backend, outside the capacity fixtures' graphs.
+
+The live [AWS S3](https://github.com/andymac4182/mount-rs/actions/runs/53022146110)
+and [Cloudflare R2](https://github.com/andymac4182/mount-rs/actions/runs/53022146077)
+workflows remain separate provider qualifications. The S3 run stopped
+because the protected test bucket configuration was missing. The R2
+run stopped at its December budget guard.
