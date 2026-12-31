@@ -3083,9 +3083,83 @@ where
         Ok(filesystem)
     }
 
+    fn live_checkpoint_store(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+        if !self.inner.options.writeback
+            || !self.lock_free_reads()
+            || self.inner.options.inode_updates
+            || self.inner.options.atime_policy != AtimePolicy::NoAtime
+            || self.inner.options.read_lease_cache_window.is_zero()
+        {
+            return None;
+        }
+        self.inner
+            .blocks
+            .namespace_writeback()
+            .filter(|store| store.supports_live_checkpoint())
+    }
+
+    /// Publish the pending snapshot while the operation gate is free. Only
+    /// the periodic worker calls this path. The lifecycle read guard keeps
+    /// sync, shutdown and block reclamation behind the in-flight checkpoint.
+    async fn checkpoint_writeback(
+        &self,
+        store: &dyn mount_rs_core::storage::NamespaceWriteback,
+    ) -> Result<()> {
+        let _lifecycle = self.inner.lifecycle.read().await;
+        let (snapshot, generation, persisted) = {
+            let _gate = self.inner.gate.lock().await;
+            let state = self.lock_state()?;
+            if let Some(error) = &state.failure {
+                return Err(error.clone());
+            }
+            if state.closed || !state.pending_namespace {
+                return Ok(());
+            }
+            (
+                Arc::clone(&state.namespace),
+                state.revision,
+                state.persisted_revision,
+            )
+        };
+
+        let mut trace = RequestTrace::new("chunked", "checkpoint_writeback");
+        let mut barrier = PublicationGuard::new(&self.inner.state);
+        self.inner
+            .blocks
+            .flush()
+            .await
+            .map_err(|error| self.fail_closed(with_context(error, "block-flush", None)))?;
+        trace.stage("blocks_flushed", format_args!(""));
+        {
+            let mut pending = self.inner.lease_gate.lock().await;
+            self.check_inode_runtime()?;
+            let lease = self.renew_for_publication(&mut pending).await?;
+            let revision = self
+                .publish_exclusive_metadata(persisted, &lease, snapshot.as_ref().clone())
+                .await?;
+            // Update the persisted base before a heartbeat can attempt
+            // recovery. Leave the live namespace and generation untouched.
+            self.lock_state()?.persisted_revision = revision;
+        }
+        trace.stage("published", format_args!(""));
+
+        let _gate = self.inner.gate.lock().await;
+        let covered = self.lock_state()?.revision == generation;
+        if covered {
+            store
+                .retire(persisted, &snapshot)
+                .await
+                .map_err(|error| self.fail_closed(error))?;
+            self.lock_state()?.pending_namespace = false;
+        }
+        barrier.disarm();
+        trace.finish(format_args!("covered={covered}"));
+        Ok(())
+    }
+
     /// A weak reference keeps an idle task from extending a writer lease or
-    /// pinning an abandoned journal. The same lifecycle gate as syncfs and
-    /// shutdown serializes publication, including any final atime changes.
+    /// pinning an abandoned journal. The lifecycle gate serializes periodic
+    /// publication with explicit sync and shutdown.
     fn start_writeback_worker(&self) {
         let Some(interval) = self
             .inner
@@ -3111,7 +3185,12 @@ where
                     }
                     _ => return,
                 }
-                if let Err(error) = filesystem.syncfs_with_syscall("writeback").await {
+                let result = if let Some(store) = filesystem.live_checkpoint_store() {
+                    filesystem.checkpoint_writeback(store).await
+                } else {
+                    filesystem.syncfs_with_syscall("writeback").await
+                };
+                if let Err(error) = result {
                     filesystem.fail_closed(error);
                     return;
                 }
@@ -4738,6 +4817,15 @@ where
         if self.inner.options.concurrent_writes {
             return self.refresh_concurrent_namespace().await;
         }
+        // The volatile workspace may stage edits while a checkpoint holds
+        // the exact writer token for publication. Staging uses the last
+        // confirmed trust window and sends no metadata to the provider.
+        if self.inner.options.writeback
+            && self.lease_is_cached()
+            && self.live_checkpoint_store().is_some()
+        {
+            return self.check_download_runtime();
+        }
         self.renew_lease().await.map(|_| ())
     }
 
@@ -5060,33 +5148,11 @@ where
         // heartbeat cannot renew (and so replace) the token in between, which
         // would fail a healthy owner closed with a stale fence.
         let mut pending = self.inner.lease_gate.lock().await;
-        // Heartbeat owners using an atomic, durable, fenced provider can
-        // validate in the publication transaction itself. Avoid a second
-        // FULL transaction on every writeback sync. All other writeback
-        // providers retain their explicit post-drain lease check.
-        let force = self.inner.options.writeback
-            && (self.inner.options.read_lease_cache_window.is_zero()
-                || !self.inner.metadata.publish_includes_flush_barrier()
-                || self.inner.metadata.fenced_flush().is_none());
-        let lease = self.renew_lease_inner(&mut pending, force).await?;
+        let lease = self.renew_for_publication(&mut pending).await?;
         let mut publication = PublicationGuard::new(&self.inner.state);
-        let candidate = namespace.clone();
-        let revision = match self
-            .inner
-            .metadata
-            .publish(expected_revision, &lease, candidate)
-            .await
-        {
-            Ok(revision) => revision,
-            Err(error) => {
-                return Err(self.fail_closed(with_context(error, "metadata-publish", None)));
-            }
-        };
-        if !self.inner.metadata.publish_includes_flush_barrier()
-            && let Err(error) = self.inner.metadata.flush().await
-        {
-            return Err(self.fail_closed(with_context(error, "metadata-flush", None)));
-        }
+        let revision = self
+            .publish_exclusive_metadata(expected_revision, &lease, namespace.clone())
+            .await?;
         // Allocate the new snapshot and free the replaced one outside the
         // state lock: both are proportional to the volume, and lock-free
         // readers share this mutex.
@@ -5105,6 +5171,46 @@ where
         drop(state);
         drop(previous);
         trace.finish(format_args!("revision={revision}"));
+        Ok(revision)
+    }
+
+    async fn renew_for_publication(
+        &self,
+        pending: &mut PendingRenewal,
+    ) -> Result<Arc<WriterLease>> {
+        // Heartbeat owners using an atomic, durable, fenced provider can
+        // validate in the publication transaction itself. Avoid a second
+        // FULL transaction on every writeback sync. All other writeback
+        // providers retain their explicit post-drain lease check.
+        let force = self.inner.options.writeback
+            && (self.inner.options.read_lease_cache_window.is_zero()
+                || !self.inner.metadata.publish_includes_flush_barrier()
+                || self.inner.metadata.fenced_flush().is_none());
+        self.renew_lease_inner(pending, force).await
+    }
+
+    async fn publish_exclusive_metadata(
+        &self,
+        expected_revision: u64,
+        lease: &WriterLease,
+        namespace: Namespace,
+    ) -> Result<u64> {
+        let revision = match self
+            .inner
+            .metadata
+            .publish(expected_revision, lease, namespace)
+            .await
+        {
+            Ok(revision) => revision,
+            Err(error) => {
+                return Err(self.fail_closed(with_context(error, "metadata-publish", None)));
+            }
+        };
+        if !self.inner.metadata.publish_includes_flush_barrier()
+            && let Err(error) = self.inner.metadata.flush().await
+        {
+            return Err(self.fail_closed(with_context(error, "metadata-flush", None)));
+        }
         Ok(revision)
     }
 
@@ -13529,6 +13635,140 @@ mod tests {
         block_on(fs.syncfs()).unwrap();
         assert_eq!(metadata.renewals.load(Ordering::SeqCst), before + 1);
         block_on(fs.shutdown()).unwrap();
+    }
+
+    #[derive(Default)]
+    struct VolatileCheckpointBlocks {
+        inner: MemoryBlockStore,
+        pending: AtomicBool,
+    }
+
+    #[async_trait]
+    impl BlockStore for VolatileCheckpointBlocks {
+        fn durable(&self) -> bool {
+            false
+        }
+
+        fn namespace_writeback(&self) -> Option<&dyn mount_rs_core::storage::NamespaceWriteback> {
+            Some(self)
+        }
+
+        async fn put(&self, bytes: &[u8]) -> Result<mount_rs_core::storage::BlockId> {
+            self.inner.put(bytes).await
+        }
+
+        async fn get(&self, id: &mount_rs_core::storage::BlockId) -> Result<Vec<u8>> {
+            self.inner.get(id).await
+        }
+
+        async fn delete(&self, id: &mount_rs_core::storage::BlockId) -> Result<()> {
+            self.inner.delete(id).await
+        }
+
+        async fn flush(&self) -> Result<()> {
+            self.inner.flush().await
+        }
+    }
+
+    #[async_trait]
+    impl mount_rs_core::storage::NamespaceWriteback for VolatileCheckpointBlocks {
+        fn publication_interval(&self) -> Option<Duration> {
+            // Tests poll the background operation at a known point.
+            None
+        }
+
+        fn supports_live_checkpoint(&self) -> bool {
+            true
+        }
+
+        async fn recover(
+            &self,
+            _: &dyn MetadataStore,
+            _: &mut WriterLease,
+            _: Duration,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage(&self, _: u64, _: &Namespace) -> Result<()> {
+            self.pending.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn retire(&self, _: u64, _: &Namespace) -> Result<()> {
+            self.pending.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_keeps_new_edits_dirty_and_orders_explicit_sync() {
+        let metadata = YieldingPublishMetadata {
+            inner: MemoryMetadataStore::new(),
+            publishing: Arc::default(),
+        };
+        let fs = ChunkedFs::open(
+            metadata.clone(),
+            VolatileCheckpointBlocks::default(),
+            options("checkpoint")
+                .with_atime_policy(AtimePolicy::NoAtime)
+                .with_read_lease_cache_window(Duration::from_secs(2))
+                .with_writeback(true),
+        )
+        .await
+        .unwrap();
+        let initial = metadata.load().await.unwrap().revision;
+        fs.write_file("/before", b"captured").await.unwrap();
+        metadata.publishing.store(false, Ordering::SeqCst);
+        let mut checkpoint =
+            std::pin::pin!(fs.checkpoint_writeback(fs.live_checkpoint_store().unwrap()));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(checkpoint.as_mut().poll(&mut cx).is_pending());
+        assert!(metadata.publishing.load(Ordering::SeqCst));
+
+        // Hold the checkpoint inside metadata publication. Ordinary writes
+        // must still finish under the confirmed lease and update the next snapshot.
+        tokio::time::timeout(Duration::from_millis(500), async {
+            fs.rename("/before", "/after").await.unwrap();
+            fs.write_file("/new", b"after capture").await.unwrap();
+        })
+        .await
+        .unwrap();
+        let mut sync = std::pin::pin!(fs.syncfs());
+        assert!(sync.as_mut().poll(&mut cx).is_pending());
+        checkpoint.await.unwrap();
+
+        let first = metadata.load().await.unwrap();
+        assert_eq!(first.revision, initial + 1);
+        let first = first.namespace.unwrap();
+        resolve(&first, "/before", false, "test").unwrap();
+        assert_eq!(
+            resolve(&first, "/new", false, "test").unwrap_err().code,
+            ErrorCode::Enoent
+        );
+        assert!(fs.pending_namespace().unwrap());
+        assert!(fs.block_store().pending.load(Ordering::SeqCst));
+        assert!(fs.lstat("/after").await.is_ok());
+        assert!(fs.lstat("/new").await.is_ok());
+
+        sync.await.unwrap();
+        let final_state = metadata.load().await.unwrap();
+        assert_eq!(final_state.revision, initial + 2);
+        let final_state = final_state.namespace.unwrap();
+        assert_eq!(
+            resolve(&final_state, "/before", false, "test")
+                .unwrap_err()
+                .code,
+            ErrorCode::Enoent
+        );
+        resolve(&final_state, "/after", false, "test").unwrap();
+        assert_eq!(
+            fs.lstat("/new").await.unwrap().size,
+            b"after capture".len() as u64
+        );
+        assert!(!fs.pending_namespace().unwrap());
+        assert!(!fs.block_store().pending.load(Ordering::SeqCst));
+        fs.shutdown().await.unwrap();
     }
 
     /// Parks once inside `publish`, after the driver validated its lease.

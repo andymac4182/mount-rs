@@ -1416,6 +1416,13 @@ pub trait NamespaceWriteback: Send + Sync {
     /// Optional background publication cadence. Explicit sync and shutdown
     /// must drain regardless of this value.
     fn publication_interval(&self) -> Option<Duration>;
+    /// The staging store has no recovery journal to rebase when an older
+    /// snapshot is published. Newer stages may use the previous remote
+    /// revision until that publication is acknowledged. The filesystem must
+    /// keep newer stages pending and call retire only once all are covered.
+    fn supports_live_checkpoint(&self) -> bool {
+        false
+    }
     /// Replay pending edits or fail closed on a conflicting remote revision.
     /// Recovery may renew a long-running replay. Return the newest exact
     /// token to the mount even on failure so it can release the writer.

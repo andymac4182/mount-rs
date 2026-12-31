@@ -94,6 +94,10 @@ impl<B: BlockStore + 'static> NamespaceWriteback for WritebackStore<B> {
         self.queue.options.publication_interval
     }
 
+    fn supports_live_checkpoint(&self) -> bool {
+        self.queue.options.durability == crate::Durability::Memory
+    }
+
     async fn recover(
         &self,
         metadata: &dyn MetadataStore,
