@@ -394,5 +394,8 @@ doctests passed.
 The [optional Ozone/FoundationDB job at `903bc3c0`](https://github.com/andymac4182/mount-rs/actions/runs/53019286607/job/164168209061)
 failed at build time because the root lockfile paired Bindgen's Syn 2
 parser with a Prettyplease formatter using Syn 3. Revision `59f585a7`
-resolves Prettyplease to the Syn 2 release. The locked dependency trees
-for the 9P and HTTP/3 fixtures contain neither Bindgen nor Prettyplease.
+resolves Prettyplease to the Syn 2 release. The locked FoundationDB
+feature check passed locally for the SDK, CLI and N-API. The locked
+dependency trees for the 9P and HTTP/3 fixtures contain neither Bindgen
+nor Prettyplease. The [hosted Ozone/FoundationDB rerun](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178021940)
+covers the live services.
