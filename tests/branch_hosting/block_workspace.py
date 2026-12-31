@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing, contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ import tempfile
 import time
 
 from cluster import Cluster
-from git_performance import git, seed
+from git_performance import git, measure, seed
 
 
 def checked(*args, **kwargs):
@@ -39,6 +40,19 @@ def checkout(source, workspace):
     checked("sync", "-f", tree)
     synced = time.monotonic_ns()
     return dict(checkout_ms=(finished - started) / 1e6, sync_ms=(synced - finished) / 1e6)
+
+
+def prepare_volume(cluster, size_bytes):
+    image = cluster.root / "base.ext4"
+    with image.open("xb") as output:
+        output.truncate(size_bytes)
+    checked("mkfs.ext4", "-q", "-F", "-b", "4096", "-J", "size=32", "-E",
+            "lazy_itable_init=0,lazy_journal_init=0", image)
+    with image.open("rb") as data:
+        checked(cluster.binary, "branch", *cluster.repo_args, "put", "main",
+                "/.mount-rs-volume-base", stdin=data, stdout=subprocess.DEVNULL)
+    cluster.branch("mkdir", "main", "/.mount-rs-volume-log")
+    image.unlink()
 
 
 def fsync(path, *, directory=False):
@@ -103,30 +117,56 @@ def main():
     parser.add_argument("--files", type=int, default=2048)
     parser.add_argument("--max-checkout-ratio", type=float,
                         help="fail if the median paired checkout ratio reaches this bound")
+    parser.add_argument("--git-operations", action="store_true",
+                        help="also qualify clone, status, add, and commit")
+    parser.add_argument("--max-git-ratio", type=float,
+                        help="require every median paired Git ratio to be at most this bound")
     args = parser.parse_args()
-    if not Path("/sys/class/block", args.device.name, "size").is_file():
+    if args.max_git_ratio is not None:
+        if not args.git_operations:
+            parser.error("--max-git-ratio requires --git-operations")
+        if not math.isfinite(args.max_git_ratio) or args.max_git_ratio <= 0:
+            parser.error("--max-git-ratio must be a positive finite number")
+    size = Path("/sys/class/block", args.device.name, "size")
+    if not size.is_file():
         parser.error("load the Linux NBD driver and provide a dedicated device")
+    if size.read_text().strip() != "0":
+        parser.error("the dedicated NBD device is already in use")
     if args.trials < 1 or args.files < 1:
         parser.error("trials and files must be positive")
     home, binary, device = args.work_dir, args.binary, args.device
     trials, files = args.trials, args.files
-    checkout_ratios = []
+    volume_bytes = max(96 * 1024 * 1024, files * 8192 + 64 * 1024 * 1024)
+    if volume_bytes > 256 * 1024 * 1024:
+        parser.error("workload exceeds the block workspace image size limit")
+    ratios = {}
+    def exercise_git(target):
+        if not args.git_operations:
+            return checkout(source, target)
+        timings, _, head = measure(source, target / "tree", source_head, files,
+                                   False, "files", 120, 4)
+        assert head == expected
+        began = time.monotonic_ns()
+        checked("sync", "-f", target / "tree")
+        return {**{f"{name}_ms": elapsed for name, elapsed in timings.items()},
+                "sync_ms": (time.monotonic_ns() - began) / 1e6}
+
     with tempfile.TemporaryDirectory(dir=home, prefix="rust-block-workspace-") as name:
         root = Path(name)
         cluster = Cluster(binary, root, "fuse", block_bytes=16384, buffered=True, workspace=True)
         source = root / "source"
-        expected = seed(source, files, "files", 120)
+        source_head = expected = seed(source, files, "files", 120)
         contents = digest_tree(source, expected, files)
-        base = root / "base.ext4"
-        with base.open("xb") as output:
-            output.truncate(96 * 1024 * 1024)
-        checked("mkfs.ext4", "-q", "-F", "-b", "4096", "-J", "size=32", "-E",
-                "lazy_itable_init=0,lazy_journal_init=0", base)
-        with base.open("rb") as image:
-            checked(binary, "branch", *cluster.repo_args, "put", "main", "/.mount-rs-volume-base",
-                    stdin=image, stdout=subprocess.DEVNULL)
-        cluster.branch("mkdir", "main", "/.mount-rs-volume-log")
-        base.unlink()
+        if args.git_operations:
+            # Derive the final Git commit and bytes independently of the
+            # test mounts. Keep fixture construction outside measured trials.
+            reference = root / "reference"
+            reference.mkdir()
+            _, _, expected = measure(source, reference / "tree", expected, files,
+                                      False, "files", 120, 4)
+            contents = digest_tree(reference / "tree", expected, files)
+            shutil.rmtree(reference)
+        prepare_volume(cluster, volume_bytes)
         names = [f"trial-{i}" for i in range(trials)]
         for branch in names:
             cluster.branch("fork", "main", branch)
@@ -140,7 +180,7 @@ def main():
                     if mode == "native":
                         target = root / "native"
                         target.mkdir()
-                        result[mode] = checkout(source, target)
+                        result[mode] = exercise_git(target)
                         assert digest_tree(target / "tree", expected, files) == contents
                         shutil.rmtree(target)
                         continue
@@ -150,7 +190,7 @@ def main():
                             cluster.reject("mount-remote", exported)
                             competing = cluster.reject("serve-remote", cluster.gateway("west", branch, cached=False))
                             assert "EBUSY" in competing
-                        result[mode] = checkout(source, target)
+                        result[mode] = exercise_git(target)
                         result[mode]["mount_startup_ms"] = ready_ms
                         assert digest_tree(target / "tree", expected, files) == contents
                         if index == trials - 1:
@@ -173,7 +213,9 @@ def main():
                             fsync(folder, directory=True)
                             fork(cluster, branch, "after-directory-fsync")
                         assert not gateway.operations()
-                checkout_ratios.append(result["branch"]["checkout_ms"] / result["native"]["checkout_ms"])
+                for metric in result["native"]:
+                    ratios.setdefault(metric.removesuffix("_ms"), []).append(
+                        result["branch"][metric] / result["native"][metric])
                 print(json.dumps(result), flush=True)
 
         with cluster.serve("catalog", cluster.coordinator()):
@@ -189,8 +231,15 @@ def main():
                         assert marker.parent.is_dir() and not marker.exists()
                 print(json.dumps({"cold_branch": branch, "contents": True, "fsck": True}), flush=True)
 
-    paired_ratio = median(checkout_ratios)
+    median_ratios = {name: median(samples) for name, samples in ratios.items()}
+    paired_ratio = median_ratios["checkout"]
     print(json.dumps({"paired_checkout_ratio": paired_ratio}), flush=True)
+    if args.git_operations:
+        git_ratios = {name: ratio for name, ratio in median_ratios.items() if name != "sync"}
+        print(json.dumps({"paired_git_ratios": git_ratios}), flush=True)
+        if args.max_git_ratio is not None:
+            missed = {name: ratio for name, ratio in git_ratios.items() if ratio > args.max_git_ratio}
+            assert not missed, f"Git ratios above {args.max_git_ratio:.3f}: {missed}"
     if args.max_checkout_ratio is not None:
         assert paired_ratio < args.max_checkout_ratio, f"checkout ratio was {paired_ratio:.3f}"
 

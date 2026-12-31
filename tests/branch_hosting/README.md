@@ -426,6 +426,33 @@ trials enforce fencing and verify that both commits survive a cache-free reopen.
 
 ## Compare performance
 
+### Git and database qualification over NBD
+
+On a disposable Linux system with a dedicated idle NBD device, run these
+fixtures as root in private mount and network namespaces with loopback enabled.
+Set `$device` to the idle device, such as `/dev/nbd0`.
+
+```bash
+python3 -B "$tests/block_workspace.py" --binary "$bin" --work-dir "$work" \
+  --device "$device" --files 2048 --trials 12 --git-operations --max-git-ratio 1.05
+python3 -B "$tests/block_databases.py" --binary "$bin" --work-dir "$work" \
+  --device "$device" --database-user "$dbuser" --engine sqlite --journal WAL
+```
+
+Use a native ext4 work directory for a matched filesystem comparison. The Git
+gate uses the same Git configuration and durability settings on both sides.
+It enforces the threshold for each command and checks
+the committed bytes after cold reopen. Run a larger tree with `--files 16384`.
+
+The database gate starts the engine as an unprivileged user. Its UID must
+be able to traverse the fixture and work directory paths. It tests process
+crash recovery, rejects a competing writer, mutates a fork, checks peer cache reads during handoff, and
+verifies both branches after a coordinator restart and cache-free reopens. Repeat
+with `--journal DELETE --synchronous EXTRA` for SQLite, `--engine pglite
+--pglite PATH` for the pinned PGlite fixture, and `--engine postgres` or
+`--engine mysql` with the matching `--bin-dir`. PGlite uses the fixture's
+NodeFS fsync integration.
+
 ### Git performance
 
 Run Git against a real branch mount and a local control on the same host.

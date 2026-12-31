@@ -37,7 +37,7 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def workload(args, mount, phase, label):
+def workload(args, mount, phase, label, *, owner=None):
     path = mount / args.engine
     if args.engine == "pglite":
         command = ["node", args.pglite]
@@ -53,7 +53,11 @@ def workload(args, mount, phase, label):
     start = time.monotonic()
     report(start=phase, engine=args.engine, host=label)
     # Let the engine harness handle its own timeout and clean up children.
+    identity = {}
+    if owner is not None:
+        identity = dict(user=owner.pw_uid, group=owner.pw_gid, extra_groups=[])
     child = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                             **identity,
                              env={**os.environ, "PGLITE_BRANCH_TIMEOUT_MS": str(1000 * args.timeout)})
     try:
         output, _ = child.communicate(timeout=args.timeout * 4 + 60)
