@@ -427,3 +427,12 @@ local check of their executable layout, published checksums, release
 manifest, and 453-component SBOM.
 [macOS artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146081/artifacts/18357375686)
 · [Linux artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146081/artifacts/18354128921)
+
+The [FoundationDB–RustFS rerun at `a71bb646`](https://github.com/andymac4182/mount-rs/actions/runs/53029501698/job/164202365239)
+completed the composition and reopen tests, native CLI mount and reopen,
+Node N-API checks, and a durable service restart. A separate client
+committed a transaction through the original cluster descriptor after
+restart. The complete composition took 10 minutes 26 seconds on this
+runner. The 25-minute CI allowance covers cold builds. The previous
+15-minute run had reached the passing native CLI test before it timed
+out, while the Node and restart checks were still pending.
