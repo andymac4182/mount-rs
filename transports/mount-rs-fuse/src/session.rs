@@ -834,6 +834,39 @@ fn encode_wire_reply(
 /// supplies the calling uid/gid in the request header, while the driver
 /// supplies the file owner, group, and mode. Supplementary groups are not
 /// guessed because this session does not negotiate or receive them.
+fn setattr_times(valid: u32, body: &[u8]) -> Result<(Option<i128>, Option<i128>)> {
+    use crate::constants::{FATTR_ATIME, FATTR_ATIME_NOW, FATTR_MTIME, FATTR_MTIME_NOW};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| FsError::new(ErrorCode::Eoverflow))?
+        .as_millis() as i128
+        * 1_000_000;
+    let time = |bit, now_bit, seconds_at, nanos_at| {
+        if valid & now_bit != 0 {
+            return Ok(Some(now));
+        }
+        if valid & bit == 0 {
+            return Ok(None);
+        }
+        let seconds = u64_at(body, seconds_at)? as i64;
+        let nanos = u32_at(body, nanos_at)?;
+        if nanos >= 1_000_000_000 {
+            return Err(FsError::new(ErrorCode::Einval));
+        }
+        Ok(Some(
+            i128::from(seconds) * 1_000_000_000 + i128::from(nanos),
+        ))
+    };
+    Ok((
+        time(FATTR_ATIME, FATTR_ATIME_NOW, 32, 56)?,
+        time(FATTR_MTIME, FATTR_MTIME_NOW, 40, 60)?,
+    ))
+}
+
+fn time_millis(nanos: i128) -> Result<i64> {
+    i64::try_from(nanos.div_euclid(1_000_000)).map_err(|_| FsError::new(ErrorCode::Eoverflow))
+}
+
 fn check_access(stats: &Stats, uid: u32, gid: u32, mask: u32) -> Result<()> {
     const R_OK: u32 = 4;
     const W_OK: u32 = 2;
@@ -1812,7 +1845,11 @@ impl FuseSession {
                         None
                     },
                 )?;
-                use crate::constants::{FATTR_CTIME, FATTR_FH, FATTR_MTIME};
+                use crate::constants::{
+                    FATTR_ATIME, FATTR_ATIME_NOW, FATTR_CTIME, FATTR_FH, FATTR_MTIME,
+                    FATTR_MTIME_NOW,
+                };
+                let times = FATTR_ATIME | FATTR_ATIME_NOW | FATTR_MTIME | FATTR_MTIME_NOW;
                 // Linux flushes mtime/ctime after dirty pages, including on
                 // names already removed or replaced. Never apply that update
                 // to a replacement at the same path. A file with a live
@@ -1833,6 +1870,36 @@ impl FuseSession {
                         // fuse_flush_times ignores the attribute body.
                         None => Ok(vec![0; 104]),
                     };
+                }
+                if valid & times != 0
+                    && valid & !(times | FATTR_FH | FATTR_CTIME) == 0
+                    && self.workspace_metadata.is_some()
+                    && !self.driver.has_utimens()
+                    && self.driver.supports_set_times_with_stat()
+                    && let Some((dev, ino)) =
+                        self.inodes.get(r.header.nodeid).and_then(|node| node.key)
+                    && let Ok(path) = self.read_path(r.header.nodeid)
+                {
+                    let (atime, mtime) = setattr_times(valid, r.body)?;
+                    let target = PathGuard {
+                        path: path.to_owned(),
+                        identity: PathIdentity { dev, ino },
+                    };
+                    if let Some(stats) = self
+                        .driver
+                        .try_set_times_with_stat(
+                            &target,
+                            atime.map(time_millis).transpose()?,
+                            mtime.map(time_millis).transpose()?,
+                        )
+                        .await?
+                    {
+                        if PathIdentity::from_stats(&stats) != Some(target.identity) {
+                            return Err(FsError::new(ErrorCode::Eio));
+                        }
+                        self.remember_write_stat(r.header.nodeid, &stats);
+                        return Ok(self.attr_reply(r.header.nodeid, &stats, WORKSPACE_CACHE_TTL));
+                    }
                 }
                 if valid & 1 != 0 {
                     self.driver
@@ -1871,44 +1938,29 @@ impl FuseSession {
                             .await?;
                     }
                 }
-                if valid & (16 | 32 | 128 | 256) != 0 {
+                if valid & times != 0 {
                     let path = self.inodes.require_path(r.header.nodeid)?;
-                    let current = if valid & (16 | 128) == 0 || valid & (32 | 256) == 0 {
+                    let (atime, mtime) = setattr_times(valid, r.body)?;
+                    let current = if atime.is_none() || mtime.is_none() {
                         Some(stat_of(self.driver.as_ref(), path).await?)
                     } else {
                         None
                     };
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_err(|_| FsError::new(ErrorCode::Eoverflow))?
-                        .as_millis() as i128
-                        * 1_000_000;
-                    let time =
-                        |bit, now_bit, seconds_at, nanos_at, previous: i64| -> Result<i128> {
-                            if valid & now_bit != 0 {
-                                return Ok(now);
-                            }
-                            if valid & bit == 0 {
-                                return Ok(i128::from(previous) * 1_000_000);
-                            }
-                            let seconds = u64_at(r.body, seconds_at)? as i64;
-                            let nanos = u32_at(r.body, nanos_at)?;
-                            if nanos >= 1_000_000_000 {
-                                return Err(FsError::new(ErrorCode::Einval));
-                            }
-                            Ok(i128::from(seconds) * 1_000_000_000 + i128::from(nanos))
-                        };
-                    let atime_ns =
-                        time(16, 128, 32, 56, current.as_ref().map_or(0, |s| s.atime_ms))?;
-                    let mtime_ns =
-                        time(32, 256, 40, 60, current.as_ref().map_or(0, |s| s.mtime_ms))?;
+                    let atime_ns = atime.unwrap_or_else(|| {
+                        current
+                            .as_ref()
+                            .map_or(0, |s| i128::from(s.atime_ms) * 1_000_000)
+                    });
+                    let mtime_ns = mtime.unwrap_or_else(|| {
+                        current
+                            .as_ref()
+                            .map_or(0, |s| i128::from(s.mtime_ms) * 1_000_000)
+                    });
                     if self.driver.has_utimens() {
                         self.driver.utimens(path, atime_ns, mtime_ns, true).await?;
                     } else {
-                        let atime = i64::try_from(atime_ns.div_euclid(1_000_000))
-                            .map_err(|_| FsError::new(ErrorCode::Eoverflow))?;
-                        let mtime = i64::try_from(mtime_ns.div_euclid(1_000_000))
-                            .map_err(|_| FsError::new(ErrorCode::Eoverflow))?;
+                        let atime = time_millis(atime_ns)?;
+                        let mtime = time_millis(mtime_ns)?;
                         match self.driver.lutimes(path, atime, mtime).await {
                             Err(error) if error.code == ErrorCode::Enosys => {
                                 self.driver.utimes(path, atime, mtime).await?

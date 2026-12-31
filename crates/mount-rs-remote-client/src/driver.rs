@@ -39,6 +39,7 @@ pub struct RemoteFsDriver {
     workspace: bool,
     create_entry: bool,
     workspace_create: bool,
+    workspace_set_times: bool,
     workspace_io: Option<WorkspaceIo>,
     workspace_write_stat: bool,
     clean_read_close: bool,
@@ -99,6 +100,7 @@ impl RemoteFsDriver {
             exclusive_session && value.get("workspace").and_then(Value::as_bool) == Some(true);
         let create_entry = workspace && value["create_entry"].as_bool() == Some(true);
         let workspace_create = create_entry && value["workspace_create"].as_bool() == Some(true);
+        let workspace_set_times = workspace && value["workspace_set_times"].as_bool() == Some(true);
         let drive_id: Arc<str> = drive_id.into();
         let workspace_io = (workspace && value["workspace_io"].as_bool() == Some(true))
             .then(|| WorkspaceIo::new(connection.clone(), drive_id.clone()));
@@ -119,6 +121,7 @@ impl RemoteFsDriver {
             workspace,
             create_entry,
             workspace_create,
+            workspace_set_times,
             workspace_io,
             workspace_write_stat,
             clean_read_close,
@@ -576,6 +579,26 @@ impl FsDriver for RemoteFsDriver {
         let (id, stats): (std::num::NonZeroU64, Stats) =
             serde_json::from_value(reply).map_err(|_| self.invalid_file_response())?;
         Ok(Some((self.handle(id.get()), stats)))
+    }
+
+    fn supports_set_times_with_stat(&self) -> bool {
+        self.workspace_set_times
+    }
+
+    async fn try_set_times_with_stat(
+        &self,
+        target: &mount_rs_core::PathGuard,
+        atime_ms: Option<i64>,
+        mtime_ms: Option<i64>,
+    ) -> mount_rs_core::Result<Option<Stats>> {
+        if !self.supports_set_times_with_stat() {
+            return Ok(None);
+        }
+        self.call(
+            OperationName::WorkspaceSetTimes,
+            json!({ "target": target, "atime_ms": atime_ms, "mtime_ms": mtime_ms }),
+        )
+        .await
     }
 
     async fn try_create_entries(

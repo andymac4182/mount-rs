@@ -9130,6 +9130,35 @@ where
         .await
     }
 
+    fn supports_set_times_with_stat(&self) -> bool {
+        self.inner.options.atime_policy == AtimePolicy::NoAtime
+    }
+
+    async fn try_set_times_with_stat(
+        &self,
+        target: &PathGuard,
+        atime_ms: Option<i64>,
+        mtime_ms: Option<i64>,
+    ) -> Result<Option<Stats>> {
+        if !self.supports_set_times_with_stat() {
+            return Ok(None);
+        }
+        self.mutate(|namespace| {
+            apply_guarded_setattr(
+                namespace,
+                target,
+                GuardedSetattr {
+                    atime_ms,
+                    mtime_ms,
+                    ..Default::default()
+                },
+                self.inner.options.concurrent_writes,
+            )
+        })
+        .await
+        .map(Some)
+    }
+
     async fn utimes(&self, path: &str, atime_ms: i64, mtime_ms: i64) -> Result<()> {
         self.utimes_path(path, atime_ms, mtime_ms, true, "utimes")
             .await
@@ -9932,7 +9961,7 @@ fn apply_guarded_setattr(
     target: &PathGuard,
     change: GuardedSetattr,
     concurrent: bool,
-) -> Result<()> {
+) -> Result<Stats> {
     let inode = check_path_guard(namespace, target, "setattr")?;
     let node = namespace
         .nodes
@@ -9986,7 +10015,7 @@ fn apply_guarded_setattr(
         namespace.nodes.insert_snapshot(
             inode,
             NodeMetadata {
-                stats,
+                stats: stats.clone(),
                 data: NodeData::File(layout),
             },
         );
@@ -9995,9 +10024,9 @@ fn apply_guarded_setattr(
             .nodes
             .get_mut(&inode)
             .ok_or_else(|| stale_guard(&target.path, "setattr"))?
-            .stats = stats;
+            .stats = stats.clone();
     }
-    Ok(())
+    Ok(stats)
 }
 
 #[derive(Debug, Clone)]

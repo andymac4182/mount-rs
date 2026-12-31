@@ -1044,6 +1044,8 @@ impl DriveDispatcher {
                             value["workspace_create"] = Value::Bool(true);
                             value["workspace_io"] = Value::Bool(true);
                             value["workspace_write_stat"] = Value::Bool(true);
+                            value["workspace_set_times"] =
+                                Value::Bool(driver.supports_set_times_with_stat());
                         }
                         value["clean_read_close"] = Value::Bool(driver.supports_clean_read_close());
                     }
@@ -1155,6 +1157,33 @@ impl DriveDispatcher {
                         handles
                             .insert_reserved(drive_id, catalog.revision, handle, Some(reservation))
                             .await?,
+                    )
+                }
+                OperationName::WorkspaceSetTimes => {
+                    if !registered.workspace() {
+                        return Err(error("ENOTSUP"));
+                    }
+                    #[derive(serde::Deserialize)]
+                    struct Times {
+                        target: mount_rs_core::PathGuard,
+                        atime_ms: Option<i64>,
+                        mtime_ms: Option<i64>,
+                    }
+                    let request: Times =
+                        serde_json::from_value(body.clone()).map_err(|_| error("EINVAL"))?;
+                    validate_guard(&request.target)?;
+                    if request.atime_ms.is_none() && request.mtime_ms.is_none() {
+                        return Err(error("EINVAL"));
+                    }
+                    encode(
+                        driver
+                            .try_set_times_with_stat(
+                                &request.target,
+                                request.atime_ms,
+                                request.mtime_ms,
+                            )
+                            .await
+                            .map_err(fs_error)?,
                     )
                 }
                 OperationName::WorkspaceCreate => {

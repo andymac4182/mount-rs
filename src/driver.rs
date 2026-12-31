@@ -716,6 +716,23 @@ pub trait FsDriver: Send + Sync {
         Ok(None)
     }
 
+    /// Atomically update selected timestamps and return the new attributes of
+    /// the guarded inode. An omitted time is preserved. Drivers return None
+    /// without mutation when unsupported. Errors must never trigger a retry
+    /// through an unguarded operation.
+    fn supports_set_times_with_stat(&self) -> bool {
+        false
+    }
+
+    async fn try_set_times_with_stat(
+        &self,
+        _target: &PathGuard,
+        _atime_ms: Option<i64>,
+        _mtime_ms: Option<i64>,
+    ) -> Result<Option<Stats>> {
+        Ok(None)
+    }
+
     /// Open using decoded flags. Transports decode their own flag namespace.
     async fn open_flags(
         &self,

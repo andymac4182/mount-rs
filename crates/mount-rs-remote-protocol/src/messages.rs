@@ -148,6 +148,7 @@ pub enum OperationName {
     HandleClose,
     WorkspaceIo,
     WorkspaceCreate,
+    WorkspaceSetTimes,
     Write,
     Mkdir,
     Rmdir,
@@ -191,6 +192,7 @@ impl OperationName {
             | Self::HandleWrite
             | Self::WorkspaceIo
             | Self::WorkspaceCreate
+            | Self::WorkspaceSetTimes
             | Self::HandleTruncate
             | Self::HandleSync
             | Self::HandleDatasync
