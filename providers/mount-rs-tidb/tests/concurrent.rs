@@ -357,6 +357,11 @@ async fn actual_tidb_bound_concurrent_contract_persists() {
             .await
             .expect("put persistent immutable block");
         assert_eq!(id, block_id(PERSISTED_BYTES));
+        assert!(blocks_a.put_includes_flush_barrier());
+        // A separate pool must see the committed bytes before explicit sync.
+        assert_eq!(blocks_b.get(&id).await.unwrap(), PERSISTED_BYTES);
+        assert_eq!(blocks_b.put(PERSISTED_BYTES).await.unwrap(), id);
+        assert_eq!(blocks_a.get(&id).await.unwrap(), PERSISTED_BYTES);
         blocks_a
             .flush()
             .await

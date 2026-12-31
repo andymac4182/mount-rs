@@ -2541,6 +2541,13 @@ impl BlockStore for TidbBlockStore {
         self.0.durable
     }
 
+    fn put_includes_flush_barrier(&self) -> bool {
+        // Every session verifies autocommit. A successful insert is already
+        // committed, and duplicate puts also verify the stored bytes. The
+        // explicit flush probe adds no durability to either outcome.
+        true
+    }
+
     async fn prepare_concurrent_backing(&self) -> Result<ConcurrentBackingId> {
         let mut connection = self
             .0

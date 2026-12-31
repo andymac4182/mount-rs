@@ -772,9 +772,11 @@ async fn packet() -> Result<(), String> {
                         &expected,
                     )
                     .await;
-                    if measured {
+                    if measured || !errors.is_empty() {
                         let profile_after = mount_rs_core::diagnostics::profile::snapshot();
                         report["io_profile"] = serde_json::to_value(profile_after.delta(&profile_before)?).map_err(|_| "profile encode failed")?;
+                    }
+                    if measured {
                         if let Some(before) = sqlite_before {
                             report["sqlite_io_begin"] = before;
                             report["sqlite_io_end"] = mount_rs_sqlite::sqlite_io_diagnostics(false);

@@ -98,8 +98,10 @@ statement the deployment is expected to serve.
 
 `durable` is caller-declared. TiDB/TiKV replication, sync-log, backup, and
 power-loss guarantees are deployment properties and cannot be inferred from a
-connection URL. The provider's `flush` is an acknowledged TiDB round-trip
-barrier; it does not change the cluster's durability configuration.
+connection URL. Every session verifies autocommit, so a successful block
+`put` already satisfies the publication barrier. Explicit syncs still call
+`flush` for an acknowledged TiDB round trip. This probe does not change the
+cluster's durability configuration.
 
 ## Concurrent writable mounts
 
