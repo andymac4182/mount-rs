@@ -12,7 +12,7 @@ use mount_rs_core::{
     FsDriver,
     storage::{BlockId, Namespace, NodeData},
 };
-use mount_rs_remote_protocol::{OperationName as Op, branch_delta};
+use mount_rs_remote_protocol::{OperationName as Op, branch_delta, worker::PART_BYTES};
 use mount_rs_service::{
     catalog::{
         CatalogSnapshot, DriveDefinition, GrantDefinition, PartitionDefinition, Permission,
@@ -67,6 +67,9 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
         .unwrap();
     let seed = repo.checkout("main", options()).await.unwrap();
     seed.write_file("/file", b"seed").await.unwrap();
+    // Make both snapshot replies exceed the small generic response budget.
+    let target = "x".repeat(PART_BYTES + PART_BYTES / 4);
+    seed.symlink(&target, "/large-metadata").await.unwrap();
     seed.shutdown().await.unwrap();
     drop(seed);
     let main = repo.named_head("main").await.unwrap();
@@ -170,8 +173,14 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
     );
     let head = owner.ok(load.clone()).await;
     let revision = head["revision"].as_u64().unwrap();
-    let ns: Namespace =
-        serde_json::from_slice(&STANDARD.decode(head["data"].as_str().unwrap()).unwrap()).unwrap();
+    let mut bytes = STANDARD.decode(head["data"].as_str().unwrap()).unwrap();
+    assert_eq!(bytes.len(), PART_BYTES);
+    let tail = owner
+        .ok(json!({"op":"continue","revision":revision,"offset":PART_BYTES}))
+        .await;
+    bytes.extend(STANDARD.decode(tail["data"].as_str().unwrap()).unwrap());
+    assert_eq!(bytes.len() as u64, head["total"].as_u64().unwrap());
+    let ns: Namespace = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         owner.ok(json!({"op":"load","known":revision})).await["result"],
         "unchanged"
@@ -189,8 +198,16 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
     assert_eq!(page["result"], "metadata_page");
     assert_eq!(page["revision"], revision);
     assert_eq!(page["offset"], 0);
-    assert_eq!(page["done"], true);
+    assert_eq!(page["done"], false);
     assert_eq!(page["data"], head["data"]);
+    let last = owner
+        .ok(json!({"op":"continue_paged","revision":revision,"offset":PART_BYTES}))
+        .await;
+    assert_eq!(last["result"], "metadata_page");
+    assert_eq!(last["revision"], revision);
+    assert_eq!(last["offset"], PART_BYTES);
+    assert_eq!(last["done"], true);
+    assert_eq!(last["data"], tail["data"]);
     assert_eq!(
         owner.ok(json!({"op":"load_paged","known":revision})).await["result"],
         "unchanged"

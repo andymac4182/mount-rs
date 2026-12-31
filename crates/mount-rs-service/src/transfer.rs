@@ -283,7 +283,7 @@ impl ResponseReservation {
                     let payload = match operation.body.get("op").and_then(serde_json::Value::as_str)
                     {
                         Some("get") => MAX_BLOCK_BYTES,
-                        Some("load" | "continue") => PART_BYTES,
+                        Some("load" | "continue" | "load_paged" | "continue_paged") => PART_BYTES,
                         _ => 0,
                     };
                     let encoded = payload.div_ceil(3) * 4;
@@ -665,7 +665,7 @@ mod tests {
     fn worker_replies_fit_parallel_writes_and_full_block_reads() {
         use mount_rs_remote_protocol::{
             Operation,
-            worker::{MAX_BATCH, MAX_BLOCK_BYTES},
+            worker::{MAX_BATCH, MAX_BLOCK_BYTES, PART_BYTES},
         };
         let limits = RemoteTransferLimits::default();
         let reservation = |op: &str| {
@@ -684,11 +684,13 @@ mod tests {
         let block = reservation("get");
         assert!(block.wire_limit > MAX_BLOCK_BYTES.div_ceil(3) * 4 + 1024);
         assert!(block.charge * 16 <= limits.data_bytes);
-        assert!(reservation("load").wire_limit > stored.wire_limit);
-        assert_eq!(
-            reservation("load").wire_limit,
-            reservation("continue").wire_limit
-        );
+        let snapshot = reservation("load");
+        assert!(snapshot.wire_limit > PART_BYTES.div_ceil(3) * 4 + 1024);
+        for op in ["continue", "load_paged", "continue_paged"] {
+            let part = reservation(op);
+            assert_eq!(snapshot.wire_limit, part.wire_limit);
+            assert_eq!(snapshot.charge, part.charge);
+        }
     }
 
     #[test]
