@@ -52,7 +52,7 @@ def run_fixture(test_name, authenticated):
                     environment["MOUNT_RS_CACHE_REDIS_PASSWORD"] = password
                 else:
                     environment.pop("MOUNT_RS_CACHE_REDIS_PASSWORD", None)
-                subprocess.run([str(ROOT / "scripts/cargo-shared"), "test", "-p", "mount-rs-blob-cache", "--lib", test_name, "--offline", "--locked", "--", "--ignored", "--nocapture"], cwd=ROOT, env=environment, check=True)
+                subprocess.run([str(ROOT / "scripts/cargo-shared"), "test", "-p", "mount-rs-block-cache", "--features", "blob", "--lib", test_name, "--offline", "--locked", "--", "--ignored", "--nocapture"], cwd=ROOT, env=environment, check=True)
             finally:
                 process.terminate()
                 try:

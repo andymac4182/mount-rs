@@ -60,7 +60,7 @@ record overhead, exceeding the configured pager target.
 The one-client and continuous small hot read gains were 2.0× and
 6.9× without the RAM tier. On the 4,096-key sweep the hybrid median
 rate was 11% lower and p99 rose. Hybrid won three of the four paired
-comparisons. The file layout remains the default. Test these access
+comparisons. The file layout was the default in these runs. Test these access
 patterns against real traces before changing the layout of a drive.
 
 ### Default 64 KiB chunks

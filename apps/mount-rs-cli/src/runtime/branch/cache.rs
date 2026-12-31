@@ -6,7 +6,7 @@ use super::{
 };
 #[cfg(unix)]
 use super::{canonical_mountpoint_candidate, expand_path, path_is_or_below};
-use mount_rs_blob_cache::{
+use mount_rs_block_cache::blob::{
     CacheScope, IntegrityPolicy, LocalCache, LocalCacheConfig, PrefetchPolicy, RepositoryCache,
     RepositoryFile, ScopeIdentity,
 };
@@ -23,6 +23,7 @@ use tokio::io::AsyncWriteExt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Options {
     pub directory: PathBuf,
+    pub layout: mount_rs_block_cache::DiskCacheLayout,
     pub memory_bytes: usize,
     pub disk_bytes: usize,
     pub cluster: String,
@@ -54,19 +55,22 @@ pub(super) async fn run(
     storage.push(directory.clone());
     let maintenance = matches!(action, Action::CacheStatus | Action::CacheTrim);
     let local = tokio::task::spawn_blocking(move || {
-        LocalCache::new(LocalCacheConfig {
-            directory,
-            memory_bytes: options.memory_bytes,
-            // Opening a cache applies its limits. A status report should
-            // not evict valid entries because the service's limits differ.
-            disk_bytes: if maintenance {
-                isize::MAX as usize
-            } else {
-                options.disk_bytes
+        LocalCache::open_with_layout(
+            LocalCacheConfig {
+                directory,
+                memory_bytes: options.memory_bytes,
+                // Opening a cache applies its limits. A status report should
+                // not evict valid entries because the service's limits differ.
+                disk_bytes: if maintenance {
+                    isize::MAX as usize
+                } else {
+                    options.disk_bytes
+                },
+                max_entries: if maintenance { 1_000_000 } else { 65_536 },
+                max_blob_bytes: if maintenance { 256 } else { 64 } * 1024 * 1024,
             },
-            max_entries: if maintenance { 1_000_000 } else { 65_536 },
-            max_blob_bytes: if maintenance { 256 } else { 64 } * 1024 * 1024,
-        })
+            options.layout,
+        )
     })
     .await
     .map_err(|e| CliError::runtime(e.to_string()))?
@@ -186,7 +190,10 @@ pub(super) async fn run(
 
 fn residency(local: &LocalCache) -> serde_json::Value {
     let (memory_bytes, disk_bytes, entries) = local.usage();
-    json!({"memory_bytes": memory_bytes, "disk_bytes": disk_bytes, "entries": entries})
+    json!({
+        "memory_bytes": memory_bytes, "disk_bytes": disk_bytes, "entries": entries,
+        "hybrid": local.layout() == Some(mount_rs_block_cache::DiskCacheLayout::Hybrid),
+    })
 }
 
 struct Warm {

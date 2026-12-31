@@ -1,4 +1,4 @@
-use crate::*;
+use crate::blob::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -150,7 +150,7 @@ impl FixedDiscovery {
         if self.peers.len() < 2 {
             return self.peers[..count].to_vec();
         }
-        let hash = crate::local::hex_key_bytes(&LocalCache::scope_hash(scope));
+        let hash = crate::blob::local::hex_key_bytes(&LocalCache::scope_hash(scope));
         let mut peers = Vec::with_capacity(count);
         peers.extend(self.ordered(&hash, id).take(count).cloned());
         peers
@@ -358,8 +358,8 @@ impl Directory {
         let hash = scope.into();
         (
             Box::new([
-                crate::local::hex_key_bytes(&hash),
-                crate::local::hex_key_bytes(&block.into()),
+                crate::blob::local::hex_key_bytes(&hash),
+                crate::blob::local::hex_key_bytes(&block.into()),
             ]),
             hash,
         )
@@ -379,7 +379,7 @@ impl Directory {
 
     fn frame(&mut self, namespace: &str, pair: &LookupPair) -> WireResult<&[u8]> {
         let [scope, block] = pair;
-        use crate::local::hex_key_bytes;
+        use crate::blob::local::hex_key_bytes;
         use std::io::Write;
 
         if self.bytes.is_empty() {
@@ -1358,7 +1358,7 @@ impl FixedDiscovery {
                 i
             } else {
                 let owners = priority.get_or_insert_with(|| {
-                    let hash = crate::local::hex_key_bytes(&hash);
+                    let hash = crate::blob::local::hex_key_bytes(&hash);
                     self.preferred(&hash, id).map(|peer| {
                         let peer = peer.expect("at least two peers");
                         self.peers.binary_search(peer).expect("preferred member") as u8
@@ -1482,14 +1482,14 @@ enum Mutation<'a> {
 }
 
 fn peer_hex(peer: &PeerId) -> [u8; 64] {
-    crate::local::hex_key_bytes(&raw_digest(&[peer.0.as_bytes()]).into())
+    crate::blob::local::hex_key_bytes(&raw_digest(&[peer.0.as_bytes()]).into())
 }
 
 impl Mutation<'_> {
     // This scratch lives only in the synchronous producer. The queue and
     // the asynchronous writer hold just the exact-sized RESP frame.
     fn prepare(self, config: &RedisConfig, peer: &PeerId, hash: &[u8; 64]) -> Result<Box<[u8]>> {
-        use crate::local::hex_key_bytes;
+        use crate::blob::local::hex_key_bytes;
         use mesh_redis::Command;
         let mut full = [0; MAX_NAMESPACE + KEY_SUFFIX];
         let (namespace, tail) = full.split_at_mut(config.namespace.len());
@@ -1631,7 +1631,7 @@ fn append_number(bytes: &mut Vec<u8>, number: usize) {
 }
 
 fn append_digest(bytes: &mut Vec<u8>, digest: &KeyDigest) {
-    bytes.extend_from_slice(&crate::local::hex_key_bytes(&(*digest).into()));
+    bytes.extend_from_slice(&crate::blob::local::hex_key_bytes(&(*digest).into()));
 }
 
 fn append_pair(bytes: &mut Vec<u8>, scope: &KeyDigest, block: &KeyDigest) {
@@ -2257,6 +2257,9 @@ mod tests {
         let counted = counts.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                // Send the two reply fragments independently. Otherwise the
+                // delayed ACK timer can dominate the entire test on Linux.
+                stream.set_nodelay(true).unwrap();
                 counted[0].fetch_add(1, SeqCst);
                 let counted = counted.clone();
                 tokio::spawn(async move {
@@ -2560,7 +2563,7 @@ mod tests {
     }
     /// Not a test: heartbeats over one loopback connection, from one task
     /// and then from 8.
-    /// `cargo test -p mount-rs-blob-cache --release profile_redis_commands -- --ignored --nocapture`
+    /// `./scripts/cargo-shared test -p mount-rs-block-cache --features blob --release profile_redis_commands -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn profile_redis_commands() {

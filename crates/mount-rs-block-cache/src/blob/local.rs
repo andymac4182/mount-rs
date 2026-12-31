@@ -1,4 +1,8 @@
-use crate::*;
+use crate::blob::*;
+use crate::{
+    DiskCacheLayout,
+    disk_cache::records::{INLINE_LIMIT, RECORD_HEADER, ReadLease, Records},
+};
 use arc_swap::ArcSwap;
 use imbl::{GenericHashMap, OrdMap, shared_ptr::DefaultSharedPtr};
 use std::{
@@ -232,6 +236,8 @@ struct State {
     /// empty for a slot none of this state's entries holds.
     seats: imbl::Vector<Option<Seat>>,
     memory: usize,
+    /// Live records charge the legacy checksum or the shared hybrid header.
+    header: usize,
     /// Bytes of every file the cache may have on disk: those of indexed
     /// entries, of quarantined artifacts, of files unindexed but not yet
     /// unlinked, and the room held by inserts that are writing.
@@ -257,6 +263,7 @@ impl State {
             entries: GenericHashMap::with_hasher(KeyHasher(seed)),
             seats: imbl::Vector::new(),
             memory: 0,
+            header: 32,
             disk: 0,
             generation: 0,
             quarantined: OrdMap::new(),
@@ -322,25 +329,16 @@ impl Drop for PendingReservation {
 }
 #[cfg(test)]
 type Written = Box<dyn Fn(&LocalCache) + Send + Sync>;
-/// One bounded cache shared across drives. The index is replaced whole by
-/// compare-and-swap and every file is written once under a name of its own
-/// (`{key}.{generation}`), so lookups, admissions and disk writes never
-/// wait for each other. Only invalidation waits, for the disk work in
-/// flight: see `files`.
+/// One bounded cache shared across drives. A snapshot tracks both tiers.
+/// Each disk admission has an immutable key and generation. Readers can
+/// validate the generation after I/O without holding the admission gate.
 pub struct LocalCache {
-    config: LocalCacheConfig,
-    /// Read whole by every lookup; replaced whole by `step`.
     state: ArcSwap<State>,
-    /// Held shared by whatever may have a cache file on disk that the index
-    /// does not name: an insert, from before it decides to write until its
-    /// file is indexed or removed, and anything unlinking a file it has just
-    /// taken out of the index. Held exclusive by an invalidation across
-    /// unindexing and unlinking. So when an invalidation returns, no file of
-    /// a block it invalidated exists, under its final or its temporary name,
-    /// and a process that stops at any moment after that cannot leave one
-    /// for the next start to adopt. Inserts share the gate and still
-    /// overlap each other.
+    config: LocalCacheConfig,
+    /// Shared from reservation through publication or cleanup. Invalidation
+    /// drains ongoing publications and fences queued fills before returning.
     files: mount_rs_core::drain_gate::DrainGate,
+    invalidations: AtomicU64,
     /// Orders uses for eviction; see `Stamp`.
     tick: AtomicU64,
     disk_integrity_failures: AtomicU64,
@@ -349,8 +347,9 @@ pub struct LocalCache {
     /// Read for every inbound peer stream; replaced whole, by
     /// compare-and-swap, when a drive registers or unregisters.
     scopes: ArcSwap<Scopes>,
+    records: Option<Box<Records>>,
     root: File,
-    _lock: File,
+    lock: Arc<File>,
     pending: Arc<AtomicUsize>,
     pub(crate) io_permits: Arc<tokio::sync::Semaphore>,
     /// Called by a disk-backed insert between writing its file and indexing
@@ -359,13 +358,37 @@ pub struct LocalCache {
     written: OnceLock<Written>,
 }
 impl LocalCache {
-    /// Secure descriptor-relative disk operations currently require Unix.
+    /// Open a private cache. Fresh disk caches use the shared hybrid record
+    /// engine. An existing cache keeps the format recorded by its owner.
+    pub fn new(config: LocalCacheConfig) -> Result<Arc<Self>> {
+        Self::open_with_layout(config, DiskCacheLayout::Auto)
+    }
+
+    /// Resolved disk format, or None for a RAM-only cache.
+    pub fn layout(&self) -> Option<DiskCacheLayout> {
+        (self.config.disk_bytes != 0).then_some(if self.records.is_some() {
+            DiskCacheLayout::Hybrid
+        } else {
+            DiskCacheLayout::Files
+        })
+    }
+
+    /// Secure disk operations currently require Unix.
     #[cfg(not(unix))]
-    pub fn new(_config: LocalCacheConfig) -> Result<Arc<Self>> {
+    pub fn open_with_layout(
+        _config: LocalCacheConfig,
+        _layout: DiskCacheLayout,
+    ) -> Result<Arc<Self>> {
         Err(FsError::new(ErrorCode::Enotsup).with_syscall("blob cache"))
     }
+
+    /// Requiring a different format for an occupied directory fails without
+    /// replacing its contents. Select a fresh directory for a format change.
     #[cfg(unix)]
-    pub fn new(config: LocalCacheConfig) -> Result<Arc<Self>> {
+    pub fn open_with_layout(
+        config: LocalCacheConfig,
+        layout: DiskCacheLayout,
+    ) -> Result<Arc<Self>> {
         if config.max_entries == 0
             || config.max_entries > 1_000_000
             || config.max_blob_bytes == 0
@@ -385,7 +408,13 @@ impl LocalCache {
             .read(true)
             .open(&config.directory)
             .map_err(|_| error())?;
-        let marker = config.directory.join(".mount-rs-blob-cache-v1");
+        // All versions race to create the same exclusive marker. Its content
+        // makes older binaries refuse a hybrid directory instead of ignoring
+        // the catalog and creating a parallel (and eventually stale) cache.
+        const MARKER: &str = ".mount-rs-blob-cache-v1";
+        const FILES: &str = "mount-rs-blob-cache-v1\n";
+        const HYBRID: &str = "mount-rs-blob-cache-v2\n";
+        let marker = config.directory.join(MARKER);
         if !marker.exists() {
             if fs::read_dir(&config.directory)
                 .map_err(|_| error())?
@@ -399,16 +428,30 @@ impl LocalCache {
                 .create_new(true)
                 .open(&marker)
                 .map_err(|_| error())?;
-            f.write_all(b"mount-rs-blob-cache-v1\n")
-                .map_err(|_| error())?;
+            let format = if layout != DiskCacheLayout::Files {
+                HYBRID
+            } else {
+                FILES
+            };
+            f.write_all(format.as_bytes()).map_err(|_| error())?;
         }
         let mut marker_text = String::new();
-        open_relative(&root, ".mount-rs-blob-cache-v1", false, false)?
+        open_relative(&root, MARKER, false, false)?
             .take(128)
             .read_to_string(&mut marker_text)
             .map_err(|_| error())?;
-        if marker_text != "mount-rs-blob-cache-v1\n" {
-            return Err(error());
+        let hybrid = match marker_text.as_str() {
+            HYBRID => true,
+            FILES => false,
+            _ => return Err(error()),
+        };
+        if config.disk_bytes > 0
+            && layout != DiskCacheLayout::Auto
+            && (layout == DiskCacheLayout::Hybrid) != hybrid
+        {
+            return Err(error().with_message(
+                "cache layout differs from directory marker, use a fresh cache directory",
+            ));
         }
         let lock = open_relative(&root, ".lock", true, true)?;
         {
@@ -428,53 +471,124 @@ impl LocalCache {
         // written before files carried generations has bare key names,
         // which count as older than any generation.
         let mut newest = BTreeMap::<CacheKey, (u64, String, u64)>::new();
-        for entry in fs::read_dir(&config.directory).map_err(|_| error())? {
-            let entry = entry.map_err(|_| error())?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name
-                .strip_suffix(".tmp")
-                .is_some_and(|stem| is_key(stem) || parse_name(stem).is_some())
-            {
-                unlink_relative(&root, &name)?;
-                continue;
+        let mut obsolete = Vec::new();
+        let records = if hybrid {
+            use std::os::unix::fs::MetadataExt;
+            // SQLite needs a canonical path for its journal. Check it against
+            // the already locked directory and reject foreign files before
+            // opening the database or allowing segment reclamation.
+            let directory = fs::canonicalize(&config.directory).map_err(|_| error())?;
+            let expected = root.metadata().map_err(|_| error())?;
+            let actual = fs::metadata(&directory).map_err(|_| error())?;
+            if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+                return Err(error());
             }
-            let (key, generation) = match parse_key(&name) {
-                Some(key) => (key, 0),
-                None => match parse_name(&name) {
-                    Some(parsed) => parsed,
-                    None => continue,
-                },
-            };
-            let f = match open_relative(&root, &name, false, false) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            let metadata = f.metadata().map_err(|_| error())?;
-            if !metadata.is_file() {
-                continue;
+            let (mut has_storage, mut has_catalog) = (false, false);
+            for entry in fs::read_dir(&directory).map_err(|_| error())? {
+                let entry = entry.map_err(|_| error())?;
+                let name = entry.file_name().into_string().map_err(|_| error())?;
+                if name == MARKER || name == ".lock" {
+                    continue;
+                }
+                if !Records::owns(&name, &entry.path()).map_err(|_| error())? {
+                    return Err(error());
+                }
+                has_storage = true;
+                has_catalog |= name == Records::CATALOG;
             }
-            // Later inserts must not reuse the name of any file seen here.
-            state.generation = state.generation.max(generation);
-            match newest.get(&key) {
-                Some((other, _, _)) if *other >= generation => unlink_relative(&root, &name)?,
-                _ => {
-                    if let Some((_, older, _)) =
-                        newest.insert(key, (generation, name, metadata.len()))
-                    {
-                        unlink_relative(&root, &older)?;
+            // Do not attach an orphaned WAL to a newly created database or
+            // reclaim segments after someone moved the catalog away.
+            if has_storage && !has_catalog {
+                return Err(error().with_message("hybrid cache files without a catalog"));
+            }
+            if config.disk_bytes == 0 && !has_storage {
+                None
+            } else {
+                state.header = RECORD_HEADER;
+                let records = Records::open(
+                    directory,
+                    config.disk_bytes,
+                    config.max_blob_bytes,
+                    |name, len| {
+                        let Some((key, generation)) = parse_name(name) else {
+                            return false;
+                        };
+                        state.generation = state.generation.max(generation);
+                        if newest
+                            .get(&key)
+                            .is_some_and(|(other, _, _)| *other >= generation)
+                        {
+                            return false;
+                        }
+                        if let Some((_, old, _)) =
+                            newest.insert(key, (generation, name.to_owned(), len as u64))
+                        {
+                            obsolete.push(old);
+                        }
+                        true
+                    },
+                )
+                .map_err(|_| error())?;
+                Some(Box::new(records))
+            }
+        } else {
+            for entry in fs::read_dir(&config.directory).map_err(|_| error())? {
+                let entry = entry.map_err(|_| error())?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if Records::owns(&name, &entry.path()).map_err(|_| error())? {
+                    return Err(error().with_message("hybrid records in a file cache"));
+                }
+                if name
+                    .strip_suffix(".tmp")
+                    .is_some_and(|stem| is_key(stem) || parse_name(stem).is_some())
+                {
+                    unlink_relative(&root, &name)?;
+                    continue;
+                }
+                let (key, generation) = match parse_key(&name) {
+                    Some(key) => (key, 0),
+                    None => match parse_name(&name) {
+                        Some(parsed) => parsed,
+                        None => continue,
+                    },
+                };
+                let f = match open_relative(&root, &name, false, false) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                let metadata = f.metadata().map_err(|_| error())?;
+                if !metadata.is_file() {
+                    continue;
+                }
+                // Later inserts must not reuse the name of any file seen here.
+                state.generation = state.generation.max(generation);
+                match newest.get(&key) {
+                    Some((other, _, _)) if *other >= generation => unlink_relative(&root, &name)?,
+                    _ => {
+                        if let Some((_, older, _)) =
+                            newest.insert(key, (generation, name, metadata.len()))
+                        {
+                            unlink_relative(&root, &older)?;
+                        }
                     }
                 }
             }
-        }
+            None
+        };
         for (key, (mut generation, mut name, len)) in newest {
-            let size = usize::try_from(len.saturating_sub(32)).map_err(|_| error())?;
-            let total = size.checked_add(32).ok_or_else(error)?;
-            if len < 32
+            let size =
+                usize::try_from(len.saturating_sub(state.header as u64)).map_err(|_| error())?;
+            let total = size.checked_add(state.header).ok_or_else(error)?;
+            if len < state.header as u64
                 || size > config.max_blob_bytes
                 || total > config.disk_bytes.saturating_sub(state.disk)
                 || state.entries.len() >= config.max_entries
             {
-                unlink_relative(&root, &name)?;
+                if hybrid {
+                    obsolete.push(name);
+                } else {
+                    unlink_relative(&root, &name)?;
+                }
                 continue;
             }
             if generation == 0 {
@@ -500,17 +614,27 @@ impl LocalCache {
                 },
             );
         }
+        if let Some(records) = &records {
+            // A disabled disk tier cannot see later deletions. Retire any
+            // old rows durably before releasing its database.
+            let retire = config.disk_bytes == 0;
+            records
+                .remove(obsolete, retire, retire)
+                .map_err(|_| error())?;
+        }
         Ok(Arc::new(Self {
+            records: records.filter(|_| config.disk_bytes > 0),
             config,
             state: ArcSwap::from_pointee(state),
             files: mount_rs_core::drain_gate::DrainGate::new(),
+            invalidations: AtomicU64::new(0),
             tick: AtomicU64::new(tick),
             disk_integrity_failures: AtomicU64::new(0),
             stamps,
             epoch: std::time::Instant::now(),
             scopes: ArcSwap::from_pointee(Scopes::new()),
             root,
-            _lock: lock,
+            lock: Arc::new(lock),
             pending: Arc::new(AtomicUsize::new(0)),
             io_permits: Arc::new(tokio::sync::Semaphore::new(8)),
             #[cfg(test)]
@@ -592,6 +716,19 @@ impl LocalCache {
     }
     pub(crate) fn fits_in_memory(&self, len: usize) -> bool {
         len <= self.config.memory_bytes
+    }
+
+    pub(super) fn fits_on_disk(&self, len: usize) -> bool {
+        len.checked_add(self.record_header())
+            .is_some_and(|size| size <= self.config.disk_bytes)
+    }
+
+    fn record_header(&self) -> usize {
+        if self.records.is_some() {
+            RECORD_HEADER
+        } else {
+            32
+        }
     }
 
     pub fn max_blob_bytes(&self) -> usize {
@@ -698,9 +835,9 @@ impl LocalCache {
             .get(&Self::scope_hash(scope))
             .map(|entry| entry.policy)
     }
-    /// The file that holds this block now. A block with no file gets a
-    /// path that names none: files are named for the insert that wrote
-    /// them, so where the next one will go is not known in advance.
+    /// Logical generation path. Only the Files layout creates this file.
+    /// Hybrid records share a catalog and segments, so they have no private
+    /// file to inspect or remove. Use invalidate to evict either format.
     pub fn path_for(&self, scope: &CacheScope, id: &BlockId) -> PathBuf {
         let key = Self::key(scope, id);
         let generation = self
@@ -783,30 +920,93 @@ impl LocalCache {
         })
     }
 
+    // A store can queue small reads directly on the SQLite owner. Keep the
+    // cache lock and admission alive there even if the caller times out.
+    pub(super) async fn read_async(
+        self: &Arc<Self>,
+        read: DiskRead,
+        id: &BlockId,
+        policy: IntegrityPolicy,
+        transfer: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let permit = self.io_permit().await?;
+        if read.size <= INLINE_LIMIT
+            && let Some(records) = &self.records
+        {
+            let mut buf = [0; 85];
+            let name = block_name(&mut buf, &read.key, Some(read.generation));
+            if let Some(row) = records.inline_row(name) {
+                let lease = Arc::new(ReadLease {
+                    _directory: self.lock.clone(),
+                    _worker: permit,
+                    _transfer: transfer,
+                });
+                let result = checked_record(
+                    records
+                        .read_inline(row, name, read.size, Some(lease.clone()))
+                        .await,
+                    id,
+                    policy,
+                );
+                if matches!(result, Ok(Some(_))) {
+                    return Ok(self.finish_read(read, result));
+                }
+                // Corrupt records need synchronous removal, off the executor.
+                let cache = self.clone();
+                return tokio::task::spawn_blocking(move || {
+                    let _lease = lease;
+                    cache.finish_read(read, result)
+                })
+                .await
+                .map_err(|_| error());
+            }
+        }
+        let cache = self.clone();
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            let _charges = (permit, transfer);
+            cache.read_indexed(read, &id, policy)
+        })
+        .await
+        .map_err(|_| error())
+    }
+
     pub(crate) fn read_indexed(
         &self,
         read: DiskRead,
         id: &BlockId,
         policy: IntegrityPolicy,
     ) -> Option<Vec<u8>> {
-        // No writer reuses this name. Check size and content, then discard
-        // the result if eviction or replacement raced the queued read.
-        let DiskRead {
-            key,
-            size,
-            generation,
-        } = read;
-        let (bytes, corrupt) = match read_checked(
-            &self.root,
-            block_name(&mut [0; 85], &key, Some(generation)),
-            &key,
-            size,
-            self.config.max_blob_bytes,
-        ) {
-            Ok(Some(bytes)) if policy.verify(id, &bytes).is_ok() => (Some(bytes), false),
-            Ok(_) => (None, true),
-            Err(_) => (None, false),
+        let mut buf = [0; 85];
+        let name = block_name(&mut buf, &read.key, Some(read.generation));
+        let result = if let Some(records) = &self.records {
+            let record = if read.size <= INLINE_LIMIT
+                && let Some(row) = records.inline_row(name)
+            {
+                park_on(records.read_inline(row, name, read.size, None))
+            } else {
+                records.read_segment(name, read.size)
+            };
+            checked_record(record, id, policy)
+        } else {
+            read_checked(
+                &self.root,
+                name,
+                &read.key,
+                read.size,
+                self.config.max_blob_bytes,
+            )
+            .map(|data| data.filter(|bytes| policy.verify(id, bytes).is_ok()))
         };
+        self.finish_read(read, result)
+    }
+
+    fn finish_read(&self, read: DiskRead, result: Result<Option<Vec<u8>>>) -> Option<Vec<u8>> {
+        let DiskRead {
+            key, generation, ..
+        } = read;
+        let corrupt = matches!(result, Ok(None));
+        let bytes = result.ok().flatten();
         let replaced = |state: &State| {
             state
                 .entries
@@ -966,17 +1166,44 @@ impl LocalCache {
         bytes: Arc<[u8]>,
         policy: IntegrityPolicy,
     ) -> Result<()> {
+        self.insert_if_current(scope, id, bytes, policy, None)
+    }
+
+    /// Captured before dispatch. A queued worker cannot hold the files gate
+    /// because it may need the same thread that is draining the gate.
+    pub(super) fn fill_epoch(&self) -> u64 {
+        self.invalidations.load(Ordering::Acquire)
+    }
+
+    pub(super) fn insert_if_current(
+        &self,
+        scope: &CacheScope,
+        id: &BlockId,
+        bytes: Arc<[u8]>,
+        policy: IntegrityPolicy,
+        epoch: Option<u64>,
+    ) -> Result<()> {
         if bytes.len() > self.config.max_blob_bytes {
             return Err(error());
         }
-        policy.verify(id, &bytes)?;
+        let digest = std::cell::OnceCell::new();
+        let sha256 = || *digest.get_or_init(|| Sha256::digest(&bytes).into());
+        policy.verify_with(id, &bytes, sha256)?;
         let key = Self::key(scope, id);
-        let disk_bytes = bytes.len().checked_add(32).ok_or_else(error)?;
+        let disk_bytes = bytes
+            .len()
+            .checked_add(self.record_header())
+            .ok_or_else(error)?;
         let memory = bytes.len() <= self.config.memory_bytes;
         // Shared from here to the end: until this insert's file is indexed
         // or removed, and every file it unindexes is unlinked, no
         // invalidation runs, and none that has returned can be undone by it.
         let _files = park_on(self.files.read());
+        // One counter bounds memory even when deleting many distinct IDs.
+        // An unrelated invalidation can only drop an optional queued copy.
+        if epoch.is_some_and(|queued| queued != self.fill_epoch()) {
+            return Ok(());
+        }
         self.retry_quarantine();
         let scope = Self::scope_hash(scope);
         let stamps = Stamps::new(&self.stamps, self.next_tick())?;
@@ -1004,7 +1231,7 @@ impl LocalCache {
                 if entry.disk {
                     let file = Doomed {
                         name: file_name(&key, entry.generation),
-                        charge: entry.size + 32,
+                        charge: entry.size + state.header,
                     };
                     state.edit(&key, |entry| entry.disk = false);
                     doomed.push(file);
@@ -1043,7 +1270,7 @@ impl LocalCache {
                 let entry = &state.entries[&old];
                 let file = Doomed {
                     name: file_name(&old, entry.generation),
-                    charge: entry.size + 32,
+                    charge: entry.size + state.header,
                 };
                 if entry.bytes.is_some() {
                     state.edit(&old, |entry| entry.disk = false);
@@ -1077,10 +1304,7 @@ impl LocalCache {
             doomed,
             hold,
         } = room;
-        let stuck: Vec<&Doomed> = doomed
-            .iter()
-            .filter(|file| unlink_relative(&self.root, &file.name).is_err())
-            .collect();
+        let stuck = self.remove_records(&doomed);
         // What is still held once the unlinks are done: the room for the
         // file about to be written, unless this insert stops here.
         let keep = if disk && index && stuck.is_empty() {
@@ -1107,7 +1331,18 @@ impl LocalCache {
         if disk {
             let mut filename = [0; 85];
             let name = block_name(&mut filename, &key, Some(generation));
-            if write_checked(&self.root, name, &key, &bytes).is_err() {
+            if let Some(records) = &self.records {
+                if records.write(name, &bytes, &sha256()).is_err() {
+                    // A commit can fail after a partial append. Unpublished
+                    // segment bytes are harmless. Never leave a reachable row
+                    // unaccounted for if its removal fails too.
+                    self.settle(vec![Doomed {
+                        name: name.to_owned(),
+                        charge: disk_bytes,
+                    }])?;
+                    return Err(error());
+                }
+            } else if write_checked(&self.root, name, &key, &bytes).is_err() {
                 let temp = format!("{name}.tmp");
                 let left = open_relative(&self.root, &temp, false, false).is_ok();
                 self.step(|state| {
@@ -1170,27 +1405,39 @@ impl LocalCache {
         let _ = self.settle(doomed);
         Ok(())
     }
-    /// Unlink files whose entries have left the index, then stop counting
-    /// the bytes of those that went. One that will not go is quarantined
-    /// with its bytes still counted.
+    /// SQLite removes one batch atomically. For individual files keep
+    /// charging only the failed unlinks, including partial failures.
+    fn remove_records<'a>(&self, doomed: &'a [Doomed]) -> Vec<&'a Doomed> {
+        if doomed.is_empty() {
+            return Vec::new();
+        }
+        if let Some(records) = &self.records {
+            let names = doomed.iter().map(|d| d.name.clone()).collect();
+            return match records.remove(names, false, false) {
+                Ok(()) => Vec::new(),
+                Err(_) => doomed.iter().collect(),
+            };
+        }
+        doomed
+            .iter()
+            .filter(|d| unlink_relative(&self.root, &d.name).is_err())
+            .collect()
+    }
+
     fn settle(&self, doomed: Vec<Doomed>) -> Result<()> {
         if doomed.is_empty() {
             return Ok(());
         }
-        let gone: Vec<bool> = doomed
-            .iter()
-            .map(|file| unlink_relative(&self.root, &file.name).is_ok())
-            .collect();
+        let stuck = self.remove_records(&doomed);
+        let released = doomed.iter().map(|d| d.charge).sum::<usize>()
+            - stuck.iter().map(|d| d.charge).sum::<usize>();
         self.step(|state| {
-            for (file, gone) in doomed.iter().zip(&gone) {
-                if *gone {
-                    state.disk = state.disk.saturating_sub(file.charge);
-                } else {
-                    quarantine(state, &file.name, file.charge);
-                }
+            state.disk = state.disk.saturating_sub(released);
+            for file in &stuck {
+                quarantine(state, &file.name, file.charge);
             }
         });
-        if gone.iter().all(|gone| *gone) {
+        if stuck.is_empty() {
             Ok(())
         } else {
             Err(error())
@@ -1199,7 +1446,11 @@ impl LocalCache {
     fn retry_quarantine(&self) {
         let state = self.state.load_full();
         for (name, charge) in state.quarantined.iter() {
-            if unlink_relative(&self.root, name).is_ok() {
+            let removed = match &self.records {
+                Some(records) => records.remove(vec![name.clone()], false, false).is_ok(),
+                None => unlink_relative(&self.root, name).is_ok(),
+            };
+            if removed {
                 self.step(|state| {
                     if state.quarantined.remove(name).is_some() {
                         state.disk = state.disk.saturating_sub(*charge);
@@ -1208,15 +1459,64 @@ impl LocalCache {
             }
         }
     }
-    pub fn invalidate(&self, scope: &CacheScope, id: &BlockId) {
+
+    // Called under the exclusive files gate. A WAL eviction can be pending
+    // even if this particular generation was already absent from the index.
+    fn finish_invalidation(&self, doomed: Vec<Doomed>, clear: bool) -> Result<()> {
+        if let Some(records) = &self.records {
+            // No writer can add to quarantine under the exclusive gate.
+            // Checkpoint even on a miss, since eviction may already have
+            // removed the last row in an earlier WAL transaction.
+            let state = self.state.load();
+            let keys = if clear {
+                Vec::new()
+            } else {
+                doomed
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .chain(state.quarantined.keys().cloned())
+                    .collect()
+            };
+            let released = doomed.iter().map(|d| d.charge).sum::<usize>()
+                + state.quarantined.values().sum::<usize>();
+            drop(state);
+            let result = records.remove(keys, true, clear);
+            if released != 0 {
+                self.step(|state| {
+                    if result.is_ok() {
+                        state.disk = state.disk.saturating_sub(released);
+                        state.quarantined.clear();
+                    } else {
+                        for d in &doomed {
+                            quarantine(state, &d.name, d.charge);
+                        }
+                    }
+                });
+            }
+            self.invalidations.fetch_add(1, Ordering::Release);
+            return result.map_err(|_| error());
+        }
+        let _ = self.settle(doomed);
+        self.retry_quarantine();
+        self.invalidations.fetch_add(1, Ordering::Release);
+        if !self.state.load().quarantined.is_empty() {
+            return Err(error());
+        }
+        if self.config.disk_bytes > 0 {
+            self.root.sync_all().map_err(|_| error())?;
+        }
+        Ok(())
+    }
+
+    pub fn invalidate(&self, scope: &CacheScope, id: &BlockId) -> Result<()> {
         let key = Self::key(scope, id);
         // Exclusive: every insert that began before this has indexed its
         // file or removed it, and none begins until the file is gone.
         let _files = park_on(self.files.write());
         let doomed = self.step(|state| unindex(state, &key));
-        let _ = self.settle(doomed.into_iter().collect());
+        self.finish_invalidation(doomed.into_iter().collect(), false)
     }
-    pub fn invalidate_scope(&self, scope: &CacheScope) {
+    pub fn invalidate_scope(&self, scope: &CacheScope) -> Result<()> {
         let hash = Self::scope_hash(scope);
         let _files = park_on(self.files.write());
         let doomed = self.step(|state| {
@@ -1230,7 +1530,7 @@ impl LocalCache {
                 .filter_map(|key| unindex(state, &key))
                 .collect::<Vec<_>>()
         });
-        let _ = self.settle(doomed);
+        self.finish_invalidation(doomed, false)
     }
     /// Evict all indexed copies in this cache, including unopened scopes.
     /// Callers wanting the directory to stay empty must stop cache traffic first.
@@ -1242,13 +1542,7 @@ impl LocalCache {
                 .filter_map(|key| unindex(state, &key))
                 .collect::<Vec<_>>()
         });
-        let _ = self.settle(doomed);
-        self.retry_quarantine();
-        if self.state.load().quarantined.is_empty() {
-            Ok(())
-        } else {
-            Err(error())
-        }
+        self.finish_invalidation(doomed, true)
     }
     pub fn usage(&self) -> (usize, usize, usize) {
         let state = self.state.load();
@@ -1308,7 +1602,7 @@ fn unindex(state: &mut State, key: &CacheKey) -> Option<Doomed> {
     }
     entry.disk.then(|| Doomed {
         name: file_name(key, entry.generation),
-        charge: entry.size + 32,
+        charge: entry.size + state.header,
     })
 }
 /// Record a file that could not be removed. Its bytes are already counted
@@ -1334,7 +1628,7 @@ fn quarantine(state: &mut State, name: &str, charge: usize) {
             state.memory = state.memory.saturating_sub(entry.size);
         }
         if entry.disk {
-            state.disk = state.disk.saturating_sub(entry.size + 32);
+            state.disk = state.disk.saturating_sub(entry.size + state.header);
         }
     }
     state.quarantined.insert(name.to_owned(), charge);
@@ -1451,6 +1745,21 @@ fn unlink_relative(root: &File, name: &str) -> Result<()> {
     }
 }
 // A verified mismatch is distinct from an I/O error or an eviction race.
+fn checked_record(
+    record: std::io::Result<crate::disk_cache::VerifiedRecord>,
+    id: &BlockId,
+    policy: IntegrityPolicy,
+) -> Result<Option<Vec<u8>>> {
+    match record {
+        Ok(record) => Ok(policy
+            .verify_with(id, &record.bytes, || record.sha256)
+            .is_ok()
+            .then_some(record.bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(None),
+        Err(_) => Err(error()),
+    }
+}
+
 fn read_checked(
     root: &File,
     name: &str,
@@ -1546,6 +1855,7 @@ fn generation_names_preserve_every_hex_digit_and_longest_suffix() {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    mod hybrid;
     #[test]
     fn inline_scope_and_block_keys_match_the_original_hex_prefix() {
         for drive in ["d", "d-é", "d.with.separator"] {
@@ -1593,9 +1903,22 @@ mod tests {
             .entries
             .iter()
             .filter(|(_, entry)| entry.disk)
-            .map(|(key, entry)| ((*key, entry.generation), entry.size + 32))
+            .map(|(key, entry)| ((*key, entry.generation), entry.size + state.header))
             .collect();
-        assert_eq!(files(dir), indexed, "the directory and the index disagree");
+        let records = if let Some(records) = &cache.records {
+            assert!(files(dir).is_empty());
+            records
+                .inventory()
+                .into_iter()
+                .map(|(name, size)| (parse_name(&name).unwrap(), size))
+                .collect()
+        } else {
+            files(dir)
+        };
+        assert_eq!(
+            records, indexed,
+            "the storage and admission indexes disagree"
+        );
         assert_eq!(state.disk, indexed.values().sum::<usize>());
         assert!(state.disk <= cache.config.disk_bytes);
         let resident: usize = state
@@ -1633,6 +1956,12 @@ mod tests {
             "a stamp slot was lost or handed out twice"
         );
     }
+    // File-specific fault injection and compatibility tests require the
+    // original per-generation paths, including their 32-byte checksum.
+    fn open_files(config: LocalCacheConfig) -> Result<Arc<LocalCache>> {
+        LocalCache::open_with_layout(config, DiskCacheLayout::Files)
+    }
+
     fn cfg(p: &std::path::Path) -> LocalCacheConfig {
         LocalCacheConfig {
             directory: p.to_path_buf(),
@@ -1726,7 +2055,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = cfg(dir.path());
         config.memory_bytes = 4;
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         let s = scope("slow");
         let id = BlockId("slow".into());
         cache
@@ -1769,7 +2098,7 @@ mod tests {
         );
     }
     /// Not a test: disk reads of blocks too large for RAM, from 8 threads.
-    /// `cargo test -p mount-rs-blob-cache --release profile_disk_reads -- --ignored --nocapture`
+    /// `./scripts/cargo-shared test -p mount-rs-block-cache --features blob --release profile_disk_reads -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn profile_disk_reads() {
@@ -1830,7 +2159,7 @@ mod tests {
     /// one evicts the least recently used block. Every block is its own
     /// allocation, as blocks read from a store are. Times are per operation
     /// as each caller saw it.
-    /// `cargo test -p mount-rs-blob-cache --release profile_index -- --ignored --nocapture`
+    /// `./scripts/cargo-shared test -p mount-rs-block-cache --features blob --release profile_index -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn profile_index() {
@@ -1904,7 +2233,7 @@ mod tests {
     /// disk inserts are held to: a lock around every disk operation gave way
     /// to write-once file names because one inserter was no slower without
     /// it and eight got about half as much again done.
-    /// `cargo test -p mount-rs-blob-cache --release profile_disk_inserts -- --ignored --nocapture`
+    /// `./scripts/cargo-shared test -p mount-rs-block-cache --features blob --release profile_disk_inserts -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn profile_disk_inserts() {
@@ -1961,58 +2290,65 @@ mod tests {
         }
     }
     #[test]
-    fn racing_inserts_and_invalidations_leave_no_file_the_index_does_not_know() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = LocalCacheConfig {
-            directory: dir.path().to_path_buf(),
-            memory_bytes: 64,
-            // Room for 12 of the 16 blocks, so inserts also evict.
-            disk_bytes: 12 * (48 + 32),
-            max_entries: 14,
-            max_blob_bytes: 64,
-        };
-        let cache = LocalCache::new(config.clone()).unwrap();
-        let scopes = [scope("left"), scope("right")];
-        let ids: Vec<BlockId> = (0..8).map(|n| BlockId(format!("block-{n}"))).collect();
-        let check = |cache: &LocalCache| audit(cache, dir.path());
-        for round in 0..4 {
-            std::thread::scope(|threads| {
-                for thread in 0..8_usize {
-                    let (cache, scopes, ids) = (&cache, &scopes, &ids);
-                    threads.spawn(move || {
-                        for n in 0..400_usize {
-                            let turn = n * 7 + thread * 13 + round;
-                            let s = &scopes[turn % 2];
-                            let id = &ids[(turn / 2) % ids.len()];
-                            // The same bytes for a block every time: a
-                            // different RAM copy would refuse the insert.
-                            let block = [id.0.as_bytes()[6]; 48];
-                            match (n + thread) % 8 {
-                                0..=3 => cache
-                                    .insert(s, id, &block, IntegrityPolicy::Opaque)
-                                    .unwrap(),
-                                4 | 5 => cache.invalidate(s, id),
-                                6 if n % 64 == 6 => cache.invalidate_scope(s),
-                                _ => {
-                                    if let Some(read) = cache.get(s, id, IntegrityPolicy::Opaque) {
-                                        assert_eq!(read, block);
+    fn racing_inserts_and_invalidations_leave_no_record_the_index_does_not_know() {
+        for (layout, header) in [
+            (DiskCacheLayout::Files, 32),
+            (DiskCacheLayout::Hybrid, RECORD_HEADER),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = LocalCacheConfig {
+                directory: dir.path().to_path_buf(),
+                memory_bytes: 64,
+                // Room for 12 of the 16 blocks, so inserts also evict.
+                disk_bytes: 12 * (48 + header),
+                max_entries: 14,
+                max_blob_bytes: 64,
+            };
+            let cache = LocalCache::open_with_layout(config.clone(), layout).unwrap();
+            let scopes = [scope("left"), scope("right")];
+            let ids: Vec<BlockId> = (0..8).map(|n| BlockId(format!("block-{n}"))).collect();
+            let check = |cache: &LocalCache| audit(cache, dir.path());
+            for round in 0..4 {
+                std::thread::scope(|threads| {
+                    for thread in 0..8_usize {
+                        let (cache, scopes, ids) = (&cache, &scopes, &ids);
+                        threads.spawn(move || {
+                            for n in 0..400_usize {
+                                let turn = n * 7 + thread * 13 + round;
+                                let s = &scopes[turn % 2];
+                                let id = &ids[(turn / 2) % ids.len()];
+                                // The same bytes for a block every time: a
+                                // different RAM copy would refuse the insert.
+                                let block = [id.0.as_bytes()[6]; 48];
+                                match (n + thread) % 8 {
+                                    0..=3 => cache
+                                        .insert(s, id, &block, IntegrityPolicy::Opaque)
+                                        .unwrap(),
+                                    4 | 5 => cache.invalidate(s, id).unwrap(),
+                                    6 if n % 64 == 6 => cache.invalidate_scope(s).unwrap(),
+                                    _ => {
+                                        if let Some(read) =
+                                            cache.get(s, id, IntegrityPolicy::Opaque)
+                                        {
+                                            assert_eq!(read, block);
+                                        }
                                     }
                                 }
                             }
-                        }
-                    });
-                }
-            });
-            // Nothing is in flight: every change was made before its caller
-            // returned.
+                        });
+                    }
+                });
+                // Nothing is in flight: every change was made before its caller
+                // returned.
+                check(&cache);
+            }
+            // A restart reads the directory and finds what the index held.
+            let before = cache.usage();
+            drop(cache);
+            let cache = LocalCache::open_with_layout(config.clone(), layout).unwrap();
+            assert_eq!((cache.usage().1, cache.usage().2), (before.1, before.2));
             check(&cache);
         }
-        // A restart reads the directory and finds what the index held.
-        let before = cache.usage();
-        drop(cache);
-        let cache = LocalCache::new(config.clone()).unwrap();
-        assert_eq!((cache.usage().1, cache.usage().2), (before.1, before.2));
-        check(&cache);
     }
     #[test]
     fn racing_memory_admissions_and_invalidations_keep_the_counts_exact() {
@@ -2043,8 +2379,8 @@ mod tests {
                                 0..=3 => cache
                                     .insert_memory_shared(s, id, block, IntegrityPolicy::Opaque)
                                     .unwrap(),
-                                4 => cache.invalidate(s, id),
-                                5 if n % 64 == 5 => cache.invalidate_scope(s),
+                                4 => cache.invalidate(s, id).unwrap(),
+                                5 if n % 64 == 5 => cache.invalidate_scope(s).unwrap(),
                                 _ => {
                                     if let Some(read) =
                                         cache.get_memory(s, id, IntegrityPolicy::Opaque)
@@ -2094,7 +2430,7 @@ mod tests {
                             )
                             .unwrap();
                         if n % 2 == 1 {
-                            cache.invalidate(s, &id(thread, n - 1));
+                            cache.invalidate(s, &id(thread, n - 1)).unwrap();
                         }
                     }
                 });
@@ -2247,87 +2583,103 @@ mod tests {
         assert!(!cache.should_advertise_key(&[0; 32], hour));
     }
     #[test]
-    fn an_invalidation_waits_for_an_insert_whose_file_is_not_yet_indexed() {
+    fn an_invalidation_waits_for_an_insert_whose_record_is_not_yet_indexed() {
         use std::sync::atomic::AtomicBool;
-        for whole_scope in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let config = LocalCacheConfig {
-                directory: dir.path().to_path_buf(),
-                memory_bytes: 256,
-                disk_bytes: 4096,
-                max_entries: 16,
-                max_blob_bytes: 64,
-            };
-            let cache = LocalCache::new(config.clone()).unwrap();
-            let s = scope("deleted");
-            let id = BlockId("racing".into());
-            let key = LocalCache::key(&s, &id);
-            let named_for_key = || -> Vec<String> {
-                fs::read_dir(dir.path())
-                    .unwrap()
-                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-                    .filter(|name| name.starts_with(&hex_key(&key)))
-                    .collect()
-            };
-            // The insert stops between renaming its file into place and
-            // indexing it: the file is on disk and the index does not know.
-            let parked = Arc::new(AtomicBool::new(false));
-            let release = Arc::new(AtomicBool::new(false));
-            let invalidated = AtomicBool::new(false);
-            cache
-                .written
-                .set(Box::new({
-                    let (parked, release) = (parked.clone(), release.clone());
-                    move |_| {
-                        parked.store(true, Ordering::SeqCst);
-                        while !release.load(Ordering::SeqCst) {
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
+        for layout in [DiskCacheLayout::Files, DiskCacheLayout::Hybrid] {
+            for whole_scope in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let config = LocalCacheConfig {
+                    directory: dir.path().to_path_buf(),
+                    memory_bytes: 256,
+                    disk_bytes: 4096,
+                    max_entries: 16,
+                    max_blob_bytes: 64,
+                };
+                let cache = LocalCache::open_with_layout(config.clone(), layout).unwrap();
+                let s = scope("deleted");
+                let id = BlockId("racing".into());
+                let key = LocalCache::key(&s, &id);
+                let named_for_key = || -> Vec<String> {
+                    if let Some(records) = &cache.records {
+                        return records
+                            .inventory()
+                            .into_iter()
+                            .map(|(name, _)| name)
+                            .filter(|name| name.starts_with(&hex_key(&key)))
+                            .collect();
                     }
-                }))
-                .ok()
-                .unwrap();
-            std::thread::scope(|threads| {
-                threads.spawn(|| {
-                    cache
-                        .insert(&s, &id, &[7; 48], IntegrityPolicy::Opaque)
+                    fs::read_dir(dir.path())
                         .unwrap()
-                });
-                while !parked.load(Ordering::SeqCst) {
-                    std::thread::yield_now();
-                }
-                assert_eq!(named_for_key().len(), 1, "the insert's file is in place");
-                assert_eq!(cache.usage().2, 0, "and not yet indexed");
-                threads.spawn(|| {
-                    if whole_scope {
-                        cache.invalidate_scope(&s);
-                    } else {
-                        cache.invalidate(&s, &id);
+                        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.starts_with(&hex_key(&key)))
+                        .collect()
+                };
+                // Pause after publishing the record but before admission.
+                let limit = std::time::Duration::from_secs(10);
+                let parked = Arc::new(AtomicBool::new(false));
+                let release = Arc::new(AtomicBool::new(false));
+                let invalidated = AtomicBool::new(false);
+                cache
+                    .written
+                    .set(Box::new({
+                        let (parked, release) = (parked.clone(), release.clone());
+                        move |_| {
+                            parked.store(true, Ordering::SeqCst);
+                            let start = std::time::Instant::now();
+                            while !release.load(Ordering::SeqCst) {
+                                assert!(start.elapsed() < limit, "waiting for invalidation");
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        }
+                    }))
+                    .ok()
+                    .unwrap();
+                std::thread::scope(|threads| {
+                    threads.spawn(|| {
+                        cache
+                            .insert(&s, &id, &[7; 48], IntegrityPolicy::Opaque)
+                            .unwrap()
+                    });
+                    let start = std::time::Instant::now();
+                    while !parked.load(Ordering::SeqCst) {
+                        assert!(start.elapsed() < limit, "waiting for insertion");
+                        std::thread::yield_now();
                     }
-                    invalidated.store(true, Ordering::SeqCst);
+                    let written = named_for_key().len();
+                    let admitted = cache.usage().2;
+                    threads.spawn(|| {
+                        if whole_scope {
+                            cache.invalidate_scope(&s).unwrap();
+                        } else {
+                            cache.invalidate(&s, &id).unwrap();
+                        }
+                        invalidated.store(true, Ordering::SeqCst);
+                    });
+                    // Were the invalidation to return now, a process that
+                    // stopped here would leave the record for the next start.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let returned = invalidated.load(Ordering::SeqCst);
+                    // Lookups do not wait behind the waiting invalidation.
+                    let hit = cache.get_memory(&s, &id, IntegrityPolicy::Opaque);
+                    release.store(true, Ordering::SeqCst);
+                    assert_eq!(written, 1, "the record is in place");
+                    assert_eq!(admitted, 0, "and not yet indexed");
+                    assert!(
+                        !returned,
+                        "an invalidation returned while the block's record was on disk"
+                    );
+                    assert_eq!(hit, None);
                 });
-                // Were the invalidation to return now, a process that
-                // stopped here would leave the file for the next start.
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                let returned = invalidated.load(Ordering::SeqCst);
-                // Lookups do not wait behind the waiting invalidation.
-                let hit = cache.get_memory(&s, &id, IntegrityPolicy::Opaque);
-                release.store(true, Ordering::SeqCst);
-                assert!(
-                    !returned,
-                    "an invalidation returned while the block's file was on disk"
-                );
-                assert_eq!(hit, None);
-            });
-            assert!(invalidated.load(Ordering::SeqCst));
-            assert_eq!(named_for_key(), Vec::<String>::new());
-            assert_eq!(cache.get(&s, &id, IntegrityPolicy::Opaque), None);
-            assert_eq!(cache.usage(), (0, 0, 0));
-            audit(&cache, dir.path());
-            drop(cache);
-            let cache = LocalCache::new(config).unwrap();
-            assert_eq!(cache.get(&s, &id, IntegrityPolicy::Opaque), None);
-            assert_eq!(cache.usage(), (0, 0, 0));
+                assert!(invalidated.load(Ordering::SeqCst));
+                assert_eq!(named_for_key(), Vec::<String>::new());
+                assert_eq!(cache.get(&s, &id, IntegrityPolicy::Opaque), None);
+                assert_eq!(cache.usage(), (0, 0, 0));
+                audit(&cache, dir.path());
+                drop(cache);
+                let cache = LocalCache::new(config).unwrap();
+                assert_eq!(cache.get(&s, &id, IntegrityPolicy::Opaque), None);
+                assert_eq!(cache.usage(), (0, 0, 0));
+            }
         }
     }
     #[test]
@@ -2343,7 +2695,7 @@ mod tests {
         assert!(cache.disk_read(key).is_none());
         cache.insert(&scope, &id, b"data", policy).unwrap();
         let queued = cache.disk_read(key).unwrap();
-        cache.invalidate(&scope, &id);
+        cache.invalidate(&scope, &id).unwrap();
         assert!(cache.disk_read(key).is_none());
         cache.insert(&scope, &id, b"data", policy).unwrap();
         assert_eq!(cache.read_indexed(queued, &id, policy), None);
@@ -2356,7 +2708,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = cfg(dir.path());
         config.memory_bytes = 0;
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         let s = scope("generations");
         let id = BlockId("id".into());
         cache
@@ -2398,7 +2750,7 @@ mod tests {
         let mut config = cfg(dir.path());
         config.memory_bytes = 0;
         config.disk_bytes = 1024;
-        let cache = LocalCache::new(config.clone()).unwrap();
+        let cache = open_files(config.clone()).unwrap();
         let s = scope("restart");
         let [kept, old_layout, lost] = ["kept", "old-layout", "lost"].map(|id| BlockId(id.into()));
         for id in [&kept, &old_layout, &lost] {
@@ -2429,7 +2781,7 @@ mod tests {
         fs::write(at(&format!("{}.07", hex_key(&key(&lost)))), b"foreign").unwrap();
         fs::remove_file(at(&name(&lost))).unwrap();
         drop(cache);
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         for (id, found) in [(&kept, true), (&old_layout, true), (&lost, false)] {
             assert_eq!(
                 cache.get(&s, id, IntegrityPolicy::Opaque),
@@ -2487,7 +2839,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = cfg(dir.path());
         config.memory_bytes = 0;
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         let id = BlockId("opaque".into());
         let a = scope("a");
         let b = scope("b");
@@ -2512,7 +2864,7 @@ mod tests {
         let mut config = cfg(dir.path());
         config.memory_bytes = 8;
         config.max_entries = 2;
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         let s = scope("temporary");
         let a = BlockId("a".into());
         let b = BlockId("b".into());
@@ -2556,7 +2908,7 @@ mod tests {
         config.memory_bytes = 8;
         config.disk_bytes = 72;
         config.max_entries = 2;
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         let s = scope("same-key");
         let a = BlockId("a".into());
         let b = BlockId("b".into());
@@ -2592,7 +2944,7 @@ mod tests {
         config.memory_bytes = 0;
         config.disk_bytes = 72;
         config.max_entries = 2;
-        let cache = LocalCache::new(config).unwrap();
+        let cache = open_files(config).unwrap();
         let s = scope("failure");
         let a = BlockId("a".into());
         let b = BlockId("b".into());
@@ -2631,7 +2983,7 @@ mod tests {
     #[test]
     fn failed_atomic_write_cleans_owned_temporary_file() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = LocalCache::new(cfg(dir.path())).unwrap();
+        let cache = open_files(cfg(dir.path())).unwrap();
         let s = scope("temp");
         let id = BlockId("id".into());
         // In the way of the name the next insert will publish under.
@@ -2653,7 +3005,7 @@ mod tests {
     #[test]
     fn global_limits_keep_disk_entries_after_ram_eviction() {
         let dir = tempfile::tempdir().unwrap();
-        let c = LocalCache::new(cfg(dir.path())).unwrap();
+        let c = open_files(cfg(dir.path())).unwrap();
         for d in ["one", "two", "three"] {
             c.insert(
                 &scope(d),
@@ -2678,13 +3030,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = cfg(dir.path());
         config.memory_bytes = 0;
-        let c = LocalCache::new(config.clone()).unwrap();
+        let c = open_files(config.clone()).unwrap();
         let s = scope("x");
         let id = BlockId("../../escape".into());
         c.insert(&s, &id, b"data", IntegrityPolicy::Opaque).unwrap();
         let path = c.path_for(&s, &id);
         drop(c);
-        let c = LocalCache::new(config).unwrap();
+        let c = open_files(config).unwrap();
         assert_eq!(
             c.get(&s, &id, IntegrityPolicy::Opaque),
             Some(b"data".to_vec())
@@ -2716,7 +3068,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut config = cfg(d.path());
         config.memory_bytes = 0;
-        let c = LocalCache::new(config).unwrap();
+        let c = open_files(config).unwrap();
         let s = scope("s");
         let id = BlockId("id".into());
         c.insert(&s, &id, b"safe", IntegrityPolicy::Opaque).unwrap();

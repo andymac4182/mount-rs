@@ -198,14 +198,18 @@ created memory backing store needs a new scope. Do not share one scope between
 different volumes or independent cache instances.
 
 The [block cache crate](../mount-rs-block-cache/README.md) implements all
-local layers. To share only the hybrid RAM tier, set `runtime.block_cache`
+local layers. Disk caching defaults to SQLite and segments on a fresh
+scope. Existing file scopes reopen in place. Check `DiskCacheStats.hybrid`
+for the resolved layout. Use `DiskCacheBudget::with_hybrid(false)` for
+individual files or `with_hybrid(true)` to require hybrid. The optional
+shared RAM budget defaults to zero. To share only the hybrid RAM tier,
+set `runtime.block_cache`
 to `None` and pass the following budget to
 `Filesystem::split_with_disk_cache_budget`. Configure the hot allowance once
 before cloning the budget across volumes.
 
 ```rust,ignore
 let budget = DiskCacheBudget::new(4, 4)?
-    .with_hybrid(true)
     .with_open_files(128)
     .with_hot_bytes(32 << 20);
 ```

@@ -469,7 +469,7 @@ mutexes), an atomic, or `OnceLock`.
 | `mount-rs-napi`, `mount-rs-sqlite-vfs` | 52 | The VFS lifecycle state taken twice per VFS callback is one atomic word. The NFS clock is a `OnceLock` and an atomic maximum. |
 | `mount-rs-nfs`, `mount-rs-9p` | 35 | A 9P pending reply was a tokio mutex around a value only tested for presence; it is an atomic flag, which also removes a copy of every reply. |
 | `mount-rs-s3`, `mount-rs-webdav`, `mount-rs-fuse`, `mount-rs-auto`, `mount-rs-fskit` | 22 | The loaded-transports set is an atomic bit mask. |
-| `mount-rs-kv`, `mount-rs-memfs`, `mount-rs-persist`, `mount-rs-versioned`, `mount-rs-blob-cache`, `mount-rs-fault-injection` | 20 | `mount-rs-persist`'s hand-written save gate (a mutex, a waiter queue, a future and a guard, about 120 lines) is a `TurnLock`. |
+| `mount-rs-kv`, `mount-rs-memfs`, `mount-rs-persist`, `mount-rs-versioned`, `mount-rs-block-cache` (blob module), `mount-rs-fault-injection` | 20 | `mount-rs-persist`'s hand-written save gate (a mutex, a waiter queue, a future and a guard, about 120 lines) is a `TurnLock`. |
 | `mount-rs-pglite`, `mount-rs-slatedb`, `mount-rs-cli`, `mount-rs-service` | 11 | The service catalog's connection pool was a `Vec<Mutex<Connection>>` locked on a blocking thread, so a request that drew a busy connection held a blocking thread while it waited. Each connection is now a `TurnLock` taken before the request moves to a blocking thread. The catalog's snapshot cache was held across the row read and the decode of a document of up to 8 MiB; it is now held only to compare and to store. |
 
 `TurnCell` changed to make this possible. It abandoned itself whenever its

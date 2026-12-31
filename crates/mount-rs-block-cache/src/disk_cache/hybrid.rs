@@ -8,6 +8,12 @@ use std::{io, sync::mpsc};
 use tokio::sync::oneshot;
 
 pub(super) const INLINE: usize = 16384;
+
+// Leave several independently reclaimable files even for small caches.
+pub(super) fn segment_bytes(budget: u64) -> u64 {
+    (budget / 8).clamp(1, 8 << 20)
+}
+
 pub(super) const NAME: &str = "blocks.sqlite";
 // The last SQLite connection may still be closing on its worker after
 // the previous scope owner was dropped. SQLite serializes reconnects, but
@@ -32,14 +38,53 @@ type ReadReply = (CacheRead, io::Result<Record>);
 type Complete = Box<dyn FnOnce(io::Result<i64>) + Send>;
 enum Job {
     Fill(QueuedFill),
-    Get {
-        row: i64,
+    Get(i64, Recipient),
+    Change(Change, Complete),
+}
+
+// Cancellation must not release admission or directory ownership while a
+// SQLite request is queued. The worker drops the leases before signalling.
+enum Recipient {
+    Drive {
         reply: oneshot::Sender<ReadReply>,
         guard: CacheRead,
         scope: Arc<Shared>,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
-    Change(Change, Complete),
+    #[cfg(feature = "blob")]
+    Blob {
+        reply: oneshot::Sender<io::Result<Record>>,
+        lease: Option<Arc<records::ReadLease>>,
+    },
+}
+
+impl Recipient {
+    fn closed(&self) -> bool {
+        match self {
+            Self::Drive { reply, .. } => reply.is_closed(),
+            #[cfg(feature = "blob")]
+            Self::Blob { reply, .. } => reply.is_closed(),
+        }
+    }
+
+    fn complete(self, result: io::Result<Record>) {
+        match self {
+            Self::Drive {
+                reply,
+                guard,
+                scope,
+                permit,
+            } => {
+                drop((scope, permit));
+                let _ = reply.send((guard, result));
+            }
+            #[cfg(feature = "blob")]
+            Self::Blob { reply, lease } => {
+                drop(lease);
+                let _ = reply.send(result);
+            }
+        }
+    }
 }
 enum Change {
     Invalidate { keys: Vec<String>, clear: bool },
@@ -57,12 +102,15 @@ pub(super) enum Payload {
         after: Box<dyn FnOnce(bool) + Send>,
     },
 }
+pub(super) fn inline_record(header: &[u8; HEADER], bytes: &[u8]) -> Vec<u8> {
+    let mut data = Vec::with_capacity(HEADER + bytes.len());
+    data.extend_from_slice(header);
+    data.extend_from_slice(bytes);
+    data
+}
 impl Payload {
     pub fn inline(key: &str, bytes: &[u8]) -> Self {
-        let mut data = Vec::with_capacity(HEADER + bytes.len());
-        data.extend_from_slice(&encode_header(key, bytes));
-        data.extend_from_slice(bytes);
-        Self::Inline(data)
+        Self::Inline(inline_record(&encode_header(key, bytes), bytes))
     }
 }
 struct QueuedFill {
@@ -171,7 +219,26 @@ fn closed<T>(_: T) -> io::Error {
 
 impl Database {
     pub fn open(disk: &mut Disk, writer: &Writer) -> io::Result<Arc<Self>> {
-        let path = disk.root.join(NAME);
+        let root = disk.root.clone();
+        Self::open_records(&root, writer, MAX_PAYLOAD, |key, size, source, victims| {
+            if !valid_key(&key) || size > disk.max_bytes || !disk.make_room(size) {
+                return false;
+            }
+            victims.append(&mut disk.evicted);
+            disk.record(key, size, source);
+            true
+        })
+    }
+
+    // Both cache policies share the record format, segment recovery, SQL
+    // worker and transaction boundaries. Each policy owns admission and keys.
+    pub(super) fn open_records(
+        root: &Path,
+        writer: &Writer,
+        max_payload: usize,
+        mut recover: impl FnMut(String, u64, Source, &mut Vec<String>) -> bool,
+    ) -> io::Result<Arc<Self>> {
+        let path = root.join(NAME);
         #[cfg(unix)]
         {
             // SQLite derives sidecar permissions from the database. Match
@@ -221,27 +288,32 @@ impl Database {
                 .map_err(sql)?;
             let mut rows = scan.query([]).map_err(sql)?;
             let mut drop_ids = Vec::new();
+            let mut victims = Vec::new();
             while let Some(row) = rows.next().map_err(sql)? {
                 let key: String = row.get(1).map_err(sql)?;
                 let len: u64 = row.get(2).map_err(sql)?;
                 let loc = if len == 32 {
-                    writer.decode(row.get::<_, Vec<u8>>(3).map_err(sql)?.as_slice())
+                    writer.decode(
+                        row.get::<_, Vec<u8>>(3).map_err(sql)?.as_slice(),
+                        max_payload,
+                    )
                 } else {
                     None
                 };
-                let size = loc.as_ref().map_or(len, |l| l.len);
-                if !valid_key(&key)
-                    || size > disk.max_bytes
-                    || (loc.is_none() && !(HEADER as u64..=(HEADER + INLINE) as u64).contains(&len))
-                    || !disk.make_room(size)
-                {
+                let (size, source) = match loc {
+                    Some(loc) => (loc.len, Source::from_file(Some(loc))),
+                    None if (HEADER as u64..=(HEADER + INLINE.min(max_payload)) as u64)
+                        .contains(&len) =>
+                    {
+                        (len, Source::inline(row.get(0).map_err(sql)?))
+                    }
+                    None => {
+                        drop_ids.push(row.get::<_, i64>(0).map_err(sql)?);
+                        continue;
+                    }
+                };
+                if !recover(key, size, source, &mut victims) {
                     drop_ids.push(row.get::<_, i64>(0).map_err(sql)?);
-                } else {
-                    let source = match loc {
-                        Some(loc) => Source::from_file(Some(loc)),
-                        None => Source::inline(row.get(0).map_err(sql)?),
-                    };
-                    disk.record(key, size, source);
                 }
             }
             drop(rows);
@@ -249,7 +321,7 @@ impl Database {
                 tx.execute("DELETE FROM blocks WHERE rowid=?", [id])
                     .map_err(sql)?;
             }
-            for key in disk.evicted.drain(..) {
+            for key in victims {
                 tx.execute("DELETE FROM blocks WHERE k=?", [key])
                     .map_err(sql)?;
             }
@@ -265,7 +337,7 @@ impl Database {
             batch: Default::default(),
         }))
     }
-    fn change(&self, op: Change) -> io::Result<()> {
+    fn change(&self, op: Change) -> io::Result<i64> {
         let (send, recv) = mpsc::channel();
         self.sender
             .send(Job::Change(
@@ -275,12 +347,12 @@ impl Database {
                 }),
             ))
             .map_err(closed)?;
-        recv.recv().map_err(closed)?.map(drop)
+        recv.recv().map_err(closed)?
     }
     pub fn relocate(&self, moved: Vec<(String, [u8; 32])>) -> io::Result<()> {
-        self.change(Change::Relocate(moved))
+        self.change(Change::Relocate(moved)).map(drop)
     }
-    pub fn put(&self, key: &str, data: Vec<u8>, victims: Vec<String>) -> io::Result<()> {
+    pub fn put(&self, key: &str, data: Vec<u8>, victims: Vec<String>) -> io::Result<i64> {
         self.change(Change::Put(key.into(), data, victims))
     }
     pub async fn fill(
@@ -303,12 +375,12 @@ impl Database {
         recv.await.map_err(error)?
     }
     pub fn remove(&self, keys: Vec<String>) -> io::Result<()> {
-        self.change(Change::Remove(keys))
+        self.change(Change::Remove(keys)).map(drop)
     }
     // Even a missing row may have an eviction pending in the WAL. Force
     // the log through a synced checkpoint before the backing delete.
     pub fn invalidate(&self, keys: Vec<String>, clear: bool) -> io::Result<()> {
-        self.change(Change::Invalidate { keys, clear })
+        self.change(Change::Invalidate { keys, clear }).map(drop)
     }
     // The database is serial. Up to 32 requests can share one admission
     // while that permit is still in the queue. Never retain an idle permit
@@ -343,16 +415,31 @@ impl Database {
         // cancellation of the last client cannot permit early invalidation.
         let (reply, recv) = oneshot::channel();
         self.sender
-            .send(Job::Get {
+            .send(Job::Get(
                 row,
-                reply,
-                guard,
-                scope,
-                permit,
-            })
+                Recipient::Drive {
+                    reply,
+                    guard,
+                    scope,
+                    permit,
+                },
+            ))
             .map_err(|_| error("cache database stopped"))?;
         recv.await.map_err(error)
     }
+    #[cfg(feature = "blob")]
+    pub(super) async fn read_blob_record(
+        &self,
+        row: i64,
+        lease: Option<Arc<records::ReadLease>>,
+    ) -> io::Result<Record> {
+        let (reply, recv) = oneshot::channel();
+        self.sender
+            .send(Job::Get(row, Recipient::Blob { reply, lease }))
+            .map_err(closed)?;
+        recv.await.map_err(closed)?
+    }
+
     #[cfg(all(test, unix))]
     pub async fn pause(&self) -> mpsc::Sender<()> {
         let (started, wait) = oneshot::channel();
@@ -494,14 +581,8 @@ fn run(db: Connection, recv: mpsc::Receiver<Job>) {
         // generation until publication. Deletion holds the exclusive I/O gate.
         for job in std::iter::once(first).chain(recv.try_iter().take(63)) {
             match job {
-                Job::Get {
-                    row,
-                    reply,
-                    guard,
-                    scope,
-                    permit,
-                } => {
-                    if reply.is_closed() {
+                Job::Get(row, recipient) => {
+                    if recipient.closed() {
                         continue;
                     }
                     let result = if reads < READ_GROUP {
@@ -513,8 +594,7 @@ fn run(db: Connection, recv: mpsc::Receiver<Job>) {
                     if result.is_err() {
                         cursor = None;
                     }
-                    drop((scope, permit));
-                    let _ = reply.send((guard, result));
+                    recipient.complete(result);
                 }
                 Job::Fill(fill) => {
                     if let Ok((change, reply)) = fill.prepare() {

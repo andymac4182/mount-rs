@@ -244,6 +244,8 @@ impl fmt::Debug for StorageProvider {
 pub struct SplitStorageConfig {
     pub verify_backing_blocks: bool,
     pub disk_cache: Option<DiskCacheOptions>,
+    /// Auto inherits any shared HTTP layout, then detects the directory.
+    pub disk_cache_layout: mount_rs_sdk::DiskCacheLayout,
     /// Owner-serving policies; present only for exclusive ownership.
     pub runtime: Option<SplitRuntimeOptions>,
     pub metadata: StorageProvider,
@@ -437,9 +439,9 @@ pub(crate) struct FailoverConfig {
 pub(crate) struct DiskCacheBudgetConfig {
     pub workers: usize,
     pub fill_copies: usize,
-    pub open_files: usize,
+    pub open_files: Option<usize>,
     pub segment_bytes: u64,
-    pub hybrid: bool,
+    pub layout: mount_rs_sdk::DiskCacheLayout,
     pub hot_bytes: usize,
     pub background_read_fills: bool,
     pub io_uring: bool,
@@ -729,28 +731,36 @@ fn parse_disk_budget(value: &Value) -> Result<DiskCacheBudgetConfig, ConfigError
         }
         Ok(value)
     };
-    let hybrid = optional_bool(fields, "hybrid", path)?.unwrap_or(false);
+    let layout = mount_rs_sdk::DiskCacheLayout::from_hybrid(optional_bool(fields, "hybrid", path)?);
     let hot_bytes = fields
         .get("hot_bytes")
         .map(|v| positive_usize(v, &format!("{path}.hot_bytes")))
         .transpose()?
         .unwrap_or(0);
-    if hot_bytes > 0 && !hybrid {
+    if hot_bytes > 0 && layout == mount_rs_sdk::DiskCacheLayout::Files {
         return Err(ConfigError::at(
             &format!("{path}.hot_bytes"),
             "requires hybrid mode",
         ));
     }
     Ok(DiskCacheBudgetConfig {
-        hybrid,
+        layout,
         hot_bytes,
         workers: limit("workers")?,
         fill_copies: limit("fill_copies")?,
         open_files: fields
             .get("open_files")
-            .map(|v| positive_usize(v, &format!("{path}.open_files")))
-            .transpose()?
-            .unwrap_or(0),
+            .map(|v| {
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| {
+                        ConfigError::at(
+                            &format!("{path}.open_files"),
+                            "must be a non-negative integer that fits this platform",
+                        )
+                    })
+            })
+            .transpose()?,
         segment_bytes: fields
             .get("segment_bytes")
             .map(|v| positive_u64(v, &format!("{path}.segment_bytes")))
@@ -782,7 +792,13 @@ fn validate_cache_capacity(
     let mut disk = 0u64;
     for drive in drives {
         if let Some(storage) = &drive.driver.storage {
-            if storage.disk_cache.is_some() && budget.is_some_and(|b| b.hybrid) {
+            // Auto may open a fresh SQLite catalog. Reserve its pager even
+            // when no shared budget was supplied, before touching the disk.
+            let layout = match storage.disk_cache_layout {
+                mount_rs_sdk::DiskCacheLayout::Auto => budget.map(|b| b.layout).unwrap_or_default(),
+                explicit => explicit,
+            };
+            if storage.disk_cache.is_some() && layout != mount_rs_sdk::DiskCacheLayout::Files {
                 ram = ram
                     .checked_add(mount_rs_sdk::DiskCacheBudget::HYBRID_PAGER_BYTES)
                     .ok_or_else(|| ConfigError::at(path, "RAM capacity overflow"))?;
@@ -2107,6 +2123,7 @@ fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, C
             })
         })
         .transpose()?;
+    let mut disk_cache_layout = mount_rs_sdk::DiskCacheLayout::Auto;
     let disk_cache = object
         .get("disk_cache")
         .map(|value| {
@@ -2114,7 +2131,13 @@ fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, C
             let fields = value
                 .as_object()
                 .ok_or_else(|| ConfigError::at(path, "must be an object"))?;
-            reject_unknown(fields, &["root", "scope", "max_bytes", "max_entries"], path)?;
+            reject_unknown(
+                fields,
+                &["root", "scope", "max_bytes", "max_entries", "hybrid"],
+                path,
+            )?;
+            disk_cache_layout =
+                mount_rs_sdk::DiskCacheLayout::from_hybrid(optional_bool(fields, "hybrid", path)?);
             let scope = required_string(fields, "scope", path)?;
             if scope.is_empty() {
                 return Err(ConfigError::at(path, "scope must not be empty"));
@@ -2147,6 +2170,7 @@ fn parse_storage(value: &Value, base_dir: &Path) -> Result<SplitStorageConfig, C
         )?
         .unwrap_or(false),
         disk_cache,
+        disk_cache_layout,
         runtime: exclusive.then_some(SplitRuntimeOptions {
             read_parallelism: {
                 let value = object
@@ -3333,11 +3357,26 @@ mod tests {
         let mut source: Value = serde_json::from_str(SPLIT_MEMORY).unwrap();
         source["driver"]["storage"]["disk_cache"] = serde_json::json!({"root":"cache","scope":"volume-generation","max_bytes":4096,"max_entries":8});
         let parsed = parse_config_str(&source.to_string(), Path::new("/config-root")).unwrap();
-        let disk = parsed.storage.unwrap().disk_cache.unwrap();
+        let storage = parsed.storage.unwrap();
+        assert_eq!(
+            storage.disk_cache_layout,
+            mount_rs_sdk::DiskCacheLayout::Auto
+        );
+        for enabled in [false, true] {
+            let mut explicit = source.clone();
+            explicit["driver"]["storage"]["disk_cache"]["hybrid"] = serde_json::json!(enabled);
+            let parsed = parse_config_str(&explicit.to_string(), Path::new(".")).unwrap();
+            assert_eq!(
+                parsed.storage.unwrap().disk_cache_layout,
+                mount_rs_sdk::DiskCacheLayout::from_hybrid(Some(enabled))
+            );
+        }
+        let disk = storage.disk_cache.unwrap();
         assert_eq!(disk.root, Path::new("/config-root/cache"));
         assert_eq!(disk.scope, "volume-generation");
         for (field, value) in [
             ("max_bytes", serde_json::json!(79)),
+            ("hybrid", serde_json::json!("true")),
             ("max_entries", serde_json::json!(0)),
             ("scope", serde_json::json!("")),
             ("extra", serde_json::json!(true)),
@@ -4443,6 +4482,19 @@ mod tests {
             "cache_capacity":{"ram_bytes":2048,"disk_bytes":4096},
             "drives":[drive("a"),drive("b")]
         }});
+        let with_pagers = 2048 + 2 * mount_rs_sdk::DiskCacheBudget::HYBRID_PAGER_BYTES;
+        for budget in [None, Some(serde_json::json!({"workers":4,"fill_copies":2}))] {
+            if let Some(budget) = budget {
+                source["http"]["disk_cache_budget"] = budget;
+            }
+            source["http"]["cache_capacity"]["ram_bytes"] = (with_pagers - 1).into();
+            assert!(parse_config_str(&source.to_string(), Path::new(".")).is_err());
+            source["http"]["cache_capacity"]["ram_bytes"] = with_pagers.into();
+            assert!(parse_config_str(&source.to_string(), Path::new(".")).is_ok());
+        }
+        source["http"]["disk_cache_budget"] =
+            serde_json::json!({"workers":4,"fill_copies":2,"hybrid":false});
+        source["http"]["cache_capacity"]["ram_bytes"] = 2048.into();
         assert!(parse_config_str(&source.to_string(), Path::new(".")).is_ok());
         for limits in [
             serde_json::json!({"ram_bytes":2047,"disk_bytes":4096}),
@@ -4457,6 +4509,14 @@ mod tests {
         source["http"]["disk_cache_budget"] =
             serde_json::json!({"workers":4,"fill_copies":2,"hot_bytes":4096,"hybrid":true});
         let total = 2048 + 4096 + 2 * mount_rs_sdk::DiskCacheBudget::HYBRID_PAGER_BYTES;
+        let mut mixed = source.clone();
+        mixed["http"]["drives"][0]["driver"]["storage"]["disk_cache"]["hybrid"] = false.into();
+        let mixed_total = total - mount_rs_sdk::DiskCacheBudget::HYBRID_PAGER_BYTES;
+        mixed["http"]["cache_capacity"] =
+            serde_json::json!({"ram_bytes":mixed_total,"disk_bytes":4096});
+        assert!(parse_config_str(&mixed.to_string(), Path::new(".")).is_ok());
+        mixed["http"]["cache_capacity"]["ram_bytes"] = (mixed_total - 1).into();
+        assert!(parse_config_str(&mixed.to_string(), Path::new(".")).is_err());
         source["http"]["cache_capacity"] = serde_json::json!({"ram_bytes":total,"disk_bytes":4096});
         assert!(parse_config_str(&source.to_string(), Path::new(".")).is_ok());
         source["http"]["cache_capacity"]["ram_bytes"] = serde_json::json!(total - 1);
@@ -5283,23 +5343,38 @@ mod tests {
             .unwrap();
         assert_eq!((budget.workers, budget.fill_copies), (8, 4));
         assert!(!budget.background_read_fills && !budget.io_uring);
-        assert_eq!((budget.open_files, budget.segment_bytes), (0, 0));
+        assert_eq!((budget.open_files, budget.segment_bytes), (None, 0));
+        let no_files =
+            parse_disk_budget(&serde_json::json!({"workers":2,"fill_copies":2,"open_files":0}))
+                .unwrap();
+        assert_eq!(no_files.open_files, Some(0));
         let explicit = parse_disk_budget(&serde_json::json!({
             "workers":4, "fill_copies":2, "background_read_fills":true, "io_uring":true, "open_files":128,"segment_bytes":8388608,"hybrid":true,"hot_bytes":65536
         }))
         .unwrap();
         assert!(explicit.background_read_fills && explicit.io_uring);
-        assert!(explicit.hybrid && explicit.hot_bytes == 65536);
-        assert!(
+        use mount_rs_sdk::DiskCacheLayout;
+        assert_eq!(budget.layout, DiskCacheLayout::Auto);
+        assert_eq!(explicit.layout, DiskCacheLayout::Hybrid);
+        assert_eq!(explicit.hot_bytes, 65536);
+        let implicit =
             parse_disk_budget(&serde_json::json!({"workers":2,"fill_copies":2,"hot_bytes":8192}))
-                .is_err()
+                .unwrap();
+        assert_eq!(implicit.layout, DiskCacheLayout::Auto);
+        assert_eq!(implicit.hot_bytes, 8192);
+        assert!(
+            parse_disk_budget(
+                &serde_json::json!({"workers":2,"fill_copies":2,"hot_bytes":8192,"hybrid":false})
+            )
+            .is_err()
         );
         assert_eq!(
             (explicit.open_files, explicit.segment_bytes),
-            (128, 8388608)
+            (Some(128), 8388608)
         );
         for invalid in [
             serde_json::json!({"workers":8,"fill_copies":4,"io_uring":"yes"}),
+            serde_json::json!({"workers":8,"fill_copies":4,"open_files":-1}),
             serde_json::json!({"workers":0,"fill_copies":4}),
             serde_json::json!({"workers":513,"fill_copies":4}),
             serde_json::json!({"workers":8}),

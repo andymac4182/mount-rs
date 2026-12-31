@@ -164,7 +164,7 @@ the [logical reuse counts](shifted.csv).
 
 ## Shared cache
 
-The [cache fanout check](../../../crates/mount-rs-blob-cache/src/repository/tests.rs)
+The [cache fanout check](../../../crates/mount-rs-block-cache/src/blob/repository/tests.rs)
 read the same 32 blocks of 4 KiB through eight authorized branches.
 The [two test runs](cache.csv) used one outstanding read at a time
 against identical in-memory payloads, with prefetch disabled. Counts

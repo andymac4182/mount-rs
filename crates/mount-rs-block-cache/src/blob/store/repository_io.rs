@@ -75,7 +75,7 @@ impl CachedBlockStore {
         let Some(writer) = self.repository_writer() else {
             return self.put(bytes).await;
         };
-        let inflight = self.begin_put();
+        let inflight = self.begin_put().await;
         let id = writer.put_shared(bytes).await?;
         self.stage_pending(&id, bytes);
         self.complete_put(inflight);
@@ -94,7 +94,7 @@ impl CachedBlockStore {
         if !writer.accepts_batches() {
             return Ok(None);
         }
-        let inflight = self.begin_put();
+        let inflight = self.begin_put().await;
         let response = match (barrier, expected) {
             (true, expected) => writer.try_put_barrier_batch(expected, parts).await,
             (false, Some(expected)) => writer.try_put_verified_batch(expected, parts).await,
@@ -173,7 +173,9 @@ impl CachedBlockStore {
             self.metrics
                 .backing_fetches
                 .fetch_add(misses.len() as u64, Ordering::Relaxed);
+            let publication = self.publication.read().await;
             self.backing.read_batch(&mut misses).await?;
+            let mut fallback = Vec::new();
             for read in misses {
                 // A read at zero may be just a prefix. In that case use the
                 // ordinary full-block path, which also catches corrupt data.
@@ -181,10 +183,15 @@ impl CachedBlockStore {
                     .verify(read.id, read.buffer)
                     .is_err()
                 {
-                    self.read_into(read.id, 0, read.buffer).await?;
+                    fallback.push(read);
                 } else if !self.dirty() && self.current().is_some() {
                     self.fill(&scope, read.id, &mut FillBytes::Borrowed(read.buffer), None);
                 }
+            }
+            // The full-block path may itself need a publication lease.
+            drop(publication);
+            for read in fallback {
+                self.read_into(read.id, 0, read.buffer).await?;
             }
         }
         Ok(())

@@ -1,4 +1,4 @@
-# Owner-local block caching
+# Block caching for mount-rs
 
 `mount-rs-block-cache` wraps an immutable `BlockStore`. The SDK uses the same
 `CacheLayers::open` path as direct callers. With no options it returns the original
@@ -8,11 +8,12 @@ flushes and deletions through the returned store.
 | Requirement | Configuration |
 | --- | --- |
 | RAM without disk, large blocks, idle expiry or a per-volume limit | Set `block_cache` with positive byte and entry limits. |
-| Persistent copies in individual files | Set `disk_cache` with an existing private root, scope and local limits. |
-| Persistent SQLite records and segments | Set `disk_cache` and use `with_hybrid(true)` on a fresh scope. |
+| Persistent SQLite records and segments | Set `disk_cache` with an existing private root, a new scope and local limits. This is the default disk format. |
+| Persistent copies in individual files | Use `with_hybrid(false)` on a fresh scope. |
 | One RAM allowance shared by hybrid stores | Set `with_hot_bytes` **before cloning the budget** and omit `block_cache`. |
+| Shared repository content, read-ahead and authenticated peers | Enable `blob` and use [the repository and peer API](BLOB.md). |
 
-The default crate features include both implementations. For a RAM-only
+The default crate features include `ram` and `disk`. For a RAM-only
 dependency, disable default features and select `ram`. For persistent caching,
 including the hybrid hot tier, select `disk`. The optional Linux `io-uring`
 feature enables explicit ring setup. Enabling a feature never opens a cache.
@@ -30,7 +31,6 @@ async fn example(
     private_root: std::path::PathBuf,
 ) -> mount_rs_core::Result<()> {
     let budget = DiskCacheBudget::new(4, 4)?
-        .with_hybrid(true)
         .with_open_files(128)
         .with_hot_bytes(32 << 20);
     let layers = CacheLayers {
@@ -47,13 +47,16 @@ async fn example(
     let id = blocks.put(b"example").await?;
     assert_eq!(blocks.get(&id).await?, b"example");
     let stats = controls.disk_cache_stats().await?.unwrap();
+    assert!(stats.hybrid);
     assert_eq!(stats.read_probes, 1);
     Ok(())
 }
 ```
 
 One SQLite owner per drive stores payloads up to 16 KiB inline. Larger records
-use segments. The optional shared RAM tier admits verified disk hits through
+use segments. A budget keeps up to eight hybrid segment readers open across
+its clones. `with_open_files(0)` disables retention. The SQLite pager target
+is 12 MiB per hybrid scope. The optional shared RAM tier admits verified disk hits through
 64 KiB, charging payload length plus an 80-byte header. Both RAM paths support
 range reads and sharing complete resident blocks. A caller holding a shared
 block keeps its allocation alive after eviction.
@@ -65,7 +68,15 @@ persistent entries and their attached hot copies. Quiesce I/O and clear both
 for a cold application-cache measurement. The operating system may still cache
 file data.
 
-## Changing layouts
+## Existing caches and layout changes
+
+`DiskCacheLayout::Auto` detects the layout under the directory lock. New
+disk caches use hybrid. Existing per-key files, including packed locators,
+reopen in place. An explicit `with_hybrid(true)` or `with_hybrid(false)`
+requires the selected format. A conflicting catalog fails to open. Inspect
+`DiskCacheStats.hybrid` for the active layout. The optional hot budget stays
+off unless configured and applies only to hybrid stores. Neither a disk
+directory nor a RAM allowance is created for an unconfigured store.
 
 1. Stop the owner and drop all store and control handles to release its lock.
 2. Use a **fresh scope** for the same authoritative generation and refill on
@@ -76,4 +87,7 @@ file data.
 
 See the [HTTP cache settings](../../docs/serve-http-runbook.md#disk-cache-scheduling)
 for capacity planning and the [cache comparison](../../docs/benchmarks/cache-layout/README.md)
-for measurements. The peer and distributed blob cache is separate.
+for measurements. The `blob` feature uses the same SQLite and segment
+engine. It adds backing verification, scope registration and publication
+rules for shared repositories and peers. Its configured RAM budget is the
+only payload tier for those clients.

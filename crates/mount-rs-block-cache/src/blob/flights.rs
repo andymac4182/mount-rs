@@ -1,6 +1,6 @@
 //! Share concurrent block fetches. The caller rechecks the cache after
 //! taking the turn and can fetch independently if a probe window is full.
-use crate::CacheKey;
+use crate::blob::CacheKey;
 use mesh_cache::flights::{Flights as Table, PROBES, Share as Flight};
 use mesh_cache::turn::KeyTurn;
 

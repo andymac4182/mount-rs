@@ -28,14 +28,18 @@ for configuration and sizing.
 
 ### Storage choices
 
-The default stores one file per block. For a small working set,
-`with_open_files(128)` retains up to 128 read descriptors across all clones
-of a budget. For a large working set, `with_segment_bytes(8 << 20)` packs
-blocks into append-only files and keeps one small locator file per key.
-Both options can be used together.
+New disk scopes default to hybrid. Existing caches reopen using the
+detected layout, including packed file locators. Inspect `DiskCacheStats.hybrid`
+for the active format. `with_hybrid(false)` requests individual files.
+Combine it with `with_segment_bytes(8 << 20)` to keep a locator file per key.
+`with_hybrid(true)` requires the SQLite catalog. Conflicting formats fail
+to open. Stop the owner and use a fresh scope to switch or roll back.
+An inactive cache can miss invalidations.
 
-Use a **fresh, private local scope** for the hybrid layout. Retire the previous
-scope before deleting backing data. An inactive scope misses invalidations.
+A cloned budget shares up to eight retained hybrid segment descriptors.
+Individual files default to no retention. `with_open_files(128)` allows up
+to 128 descriptors across both layouts. `with_open_files(0)` disables reuse.
+
 One dedicated worker per drive owns a SQLite WAL database. Payloads up to
 16 KiB live in the database. Larger payloads live in segments with locators
 in that database. The default hybrid segment target is the smaller of 8 MiB
@@ -44,7 +48,6 @@ override it. One large record can occupy a segment on its own.
 
 ```rust,ignore
 let budget = DiskCacheBudget::new(4, 4)?
-    .with_hybrid(true)
     .with_open_files(128)
     .with_hot_bytes(8 << 20);
 let disk = DiskCachedBlockStore::open_with_budget(

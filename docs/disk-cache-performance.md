@@ -4,7 +4,9 @@ See the [RAM policy and capacity results](benchmarks/cache-layout/ram.md),
 [macOS and Linux measurements](benchmarks/cache-layout/results.md) and
 [comparison of grouped and individual writes](benchmarks/cache-layout/write-batching.md).
 
-Keep portable reads as the default. They use a vectored read into the header
+New disk caches default to hybrid. The SQLite worker serves inline payloads
+through 16 KiB. Segment and per-key file reads use portable I/O by default.
+They use a vectored read into the header
 and final payload, then verify both hashes. The optional Linux path sends an
 opened file to one Tokio Uring runtime per shared budget for payloads above
 64 KiB. Smaller reads stay on the admitted worker. The ring uses READV with

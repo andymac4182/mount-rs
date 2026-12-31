@@ -139,6 +139,13 @@ pub(super) struct Entry {
     pub source: Source,
 }
 impl Entry {
+    pub(super) fn new(touched: u64, size: u64, source: Source) -> Arc<Self> {
+        Arc::new(Self {
+            touched: AtomicU64::new(touched),
+            size,
+            source,
+        })
+    }
     #[cfg(all(test, unix))]
     pub fn segment(&self) -> Arc<Location> {
         let Source::Segment { pointer, .. } = &self.source else {
@@ -211,16 +218,16 @@ impl Writer {
     pub fn lookup(&self, path: &Path) -> io::Result<Option<Arc<Location>>> {
         let mut data = [0; 32];
         regular_options().open(path)?.read_exact(&mut data)?;
-        Ok(self.decode(&data))
+        Ok(self.decode(&data, MAX_PAYLOAD))
     }
-    pub fn decode(&self, data: &[u8]) -> Option<Arc<Location>> {
+    pub fn decode(&self, data: &[u8], max_payload: usize) -> Option<Arc<Location>> {
         if data.len() != 32 || &data[..8] != POINTER {
             return None;
         }
         let number = |n| u64::from_le_bytes(data[n..n + 8].try_into().unwrap());
         let (file, length) = self.files.get(&number(8))?;
         let (offset, len) = (number(16), number(24));
-        if !(HEADER as u64..=(HEADER + MAX_PAYLOAD) as u64).contains(&len)
+        if !(HEADER as u64..=(HEADER + max_payload) as u64).contains(&len)
             || offset.checked_add(len).is_none_or(|end| end > *length)
         {
             return None;
@@ -401,7 +408,7 @@ impl Reader {
         key: &str,
         index: &ReadIndex,
         started: std::time::Instant,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<VerifiedRecord> {
         let (file, offset, standalone) = match &entry.source {
             Source::Segment { pointer, .. } => loop {
                 let loc = pointer.load_full();

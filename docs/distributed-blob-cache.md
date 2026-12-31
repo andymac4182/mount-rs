@@ -75,7 +75,26 @@ Add `cache` to the existing version-1 service JSON. All paths are resolved relat
 }
 ```
 
-The disk path must be a dedicated directory. The server uses an ownership marker, exclusive lock, private permissions and relative no-follow file opens; unrelated directories are rejected. Disk entries survive a process restart and are verified on read. Disk budget includes the checksum header. RAM limits count retained payload bytes; shared pending admission and maintenance payloads have a separate staging budget of `max(ram_bytes, max_blob_bytes)`, including a per-entry bookkeeping charge. Returned caller buffers and bounded metadata/task bookkeeping are additional memory, so these values are not a whole-process RSS cap.
+The [blob module](../crates/mount-rs-block-cache/BLOB.md) shares the disk
+engine with split stores. Use a dedicated private directory. The server
+checks an ownership marker, obtains an exclusive lock and verifies disk
+records on read. New disk caches default to hybrid. One SQLite worker
+stores payloads up to 16 KiB and locators for larger records in segments.
+The directory is shared across the server's authorized scopes. Shutdown
+reports the active format in `blob_cache_disk.hybrid`.
+
+Existing file caches keep their original format. Set `"hybrid": false`
+in the server's cache object for per-key files, or `true` to require hybrid.
+Use a fresh directory for a format change or rollback. The server cache
+has independent limits from `http.disk_cache_budget`. Use `disk_bytes: 0`
+for RAM-only admission. Disk usage charges payload plus 80 bytes per
+hybrid record or 32 bytes per old file. Reserve extra disk for pages, WAL
+and compaction, plus a 12 MiB SQLite pager target per hybrid directory.
+
+RAM limits count retained payload bytes. Shared pending and maintenance
+payloads have a separate staging budget of `max(ram_bytes, max_blob_bytes)`
+including a per-entry bookkeeping charge. Caller buffers and metadata
+require additional memory.
 
 The cache is used for split-storage drives with `concurrent_writes` enabled, which establishes a verified immutable backing identity. Ordinary memory, host and monolithic SQLite drivers keep their existing mounting behavior. An undersized block limit skips cache admission for larger backing blobs. The entry limit also bounds registered drive scopes; exhausted scope registration falls back to uncached backing access.
 
@@ -104,7 +123,7 @@ Writes batch pending admission until the existing backing flush. After that barr
 
 The production `checked_buffer_reservation` arithmetic used by shared staging admission was verified with Kani 0.68.0 / CBMC 6.11.0: **0 of 74 failed checks, 3 of 3 covers satisfied**. It uses arbitrary full-width 64-bit `usize` inputs and verifies exact acceptance, no overflow, positive charge for empty payloads, and the budget bound. Run `scripts/verify-cache-formal`; this does not prove QUIC/TLS, Redis, filesystem failure semantics, atomic scheduling, or backing durability.
 
-The isolated 4KiB RAM-hit allocator profile served **100,000 reads with zero backing GETs**. Both the uncached synthetic memory provider and warm cache perform **2 allocations/read** under the existing boxed-future/`Vec` contract. Separating the ready hit future from the cold-path future reduced cached allocated bytes from **4,656 to 4,200/read** (the provider baseline is 4,112). The extra 88 bytes are future/result representation, not another allocation. The final run observed about 2.27 million warm reads/s on this laptop (the preceding run was about 2.75 million); this is a component microbenchmark, excludes metadata/RPC/network/storage, and is not evidence of end-to-end 100,000 IOPS or production capacity. Run `cargo-shared run -p mount-rs-blob-cache --example cache_profile --release --offline --locked`.
+The isolated 4KiB RAM-hit allocator profile served **100,000 reads with zero backing GETs**. Both the uncached synthetic memory provider and warm cache perform **2 allocations/read** under the existing boxed-future/`Vec` contract. Separating the ready hit future from the cold-path future reduced cached allocated bytes from **4,656 to 4,200/read** (the provider baseline is 4,112). The extra 88 bytes are future/result representation, not another allocation. The final run observed about 2.27 million warm reads/s on this laptop (the preceding run was about 2.75 million); this is a component microbenchmark, excludes metadata/RPC/network/storage, and is not evidence of end-to-end 100,000 IOPS or production capacity. Run `./scripts/cargo-shared run -p mount-rs-block-cache --features blob --example cache_profile --release --offline --locked`.
 
 Run `CARGO_TARGET_DIR=/path/to/isolated-target scripts/test-cache-redis.py` for the explicit plain directory and TLS/auth tests. The script starts only isolated loopback Redis processes, generates fixture credentials, and terminates owned processes on success or failure. The runner also checks grouped lookups after lease removal and the two-member read shortcut. Standard Cargo tests skip these isolated Redis fixtures.
 

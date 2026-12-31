@@ -4,14 +4,15 @@
 
 Start with the [macOS and Linux comparison](results.md) and
 [server settings](../../serve-http-runbook.md#disk-cache-scheduling).
-The file layout remains the default and can reuse existing cache scopes.
-For many small blocks, try hybrid on a **new, private local scope** for
-one immutable backing generation. Measure it with the application RAM
+New disk scopes default to hybrid. Existing file and packed caches reopen
+in place. To compare layouts, use a **fresh, private local scope** for
+each one and keep the same backing generation. Measure with the application RAM
 tier off first. That isolates the benefit of SQLite and the segments.
 Operating system and SQLite page caches can still serve the reads.
 
 | Question | Evidence |
 |---|---|
+| How fast is the new default for blobs and split stores? | [Matched reads, writes and restart costs](unified.md) |
 | Why did small reads slow down? | [Scheduling and contention](queues.md), [waiting for new worker slots](fairness.md) and [Linux ring handoff](initial-results.md#small-requests-with-io_uring-enabled) |
 | Should one drive use several SQLite files? | [One, two and four scopes under the same worker budget](scopes.md) |
 | Why do some Linux misses take longer? | [Checkpoint timing, WAL size and the worker experiment](linux-checkpoints.md) |

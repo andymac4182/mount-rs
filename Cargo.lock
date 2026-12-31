@@ -1854,12 +1854,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "mount-rs-blob-cache"
+name = "mount-rs-block-cache"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
+ "futures-lite",
  "hex",
  "imbl",
  "libc",
@@ -1868,33 +1869,16 @@ dependencies = [
  "meshmallow-cache",
  "meshmallow-cache-distributed",
  "mount-rs-core",
+ "mount-rs-memory",
  "quinn",
  "rcgen",
+ "rusqlite",
+ "rustix",
  "rustls",
  "sha2 0.11.3",
  "tempfile",
  "tokio",
  "tokio-rustls",
-]
-
-[[package]]
-name = "mount-rs-block-cache"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "async-trait",
- "futures-lite",
- "hex",
- "imbl",
- "libc",
- "meshmallow-cache",
- "mount-rs-core",
- "mount-rs-memory",
- "rusqlite",
- "rustix",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
  "tokio-uring",
 ]
 
@@ -1903,7 +1887,7 @@ name = "mount-rs-branches"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "mount-rs-blob-cache",
+ "mount-rs-block-cache",
  "mount-rs-chunked",
  "mount-rs-core",
  "mount-rs-memory",
@@ -1953,7 +1937,7 @@ dependencies = [
  "libc",
  "mount-rs-auto",
  "mount-rs-aws-s3",
- "mount-rs-blob-cache",
+ "mount-rs-block-cache",
  "mount-rs-branches",
  "mount-rs-chunked",
  "mount-rs-cluster",

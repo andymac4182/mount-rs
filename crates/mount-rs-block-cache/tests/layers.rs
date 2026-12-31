@@ -65,12 +65,11 @@ async fn explicit_layers_clear_separately_and_delete_together() {
                 max_bytes: 2 << 20,
                 max_entries: 128,
             }),
-            budget: DiskCacheBudget::default()
-                .with_hybrid(true)
-                .with_hot_bytes(1 << 20),
+            budget: DiskCacheBudget::default().with_hot_bytes(1 << 20),
         };
         let backing = Arc::new(MemoryBlockStore::new());
         let (store, controls) = layers.clone().open(backing.clone()).await.unwrap();
+        assert!(controls.disk_cache_stats().await.unwrap().unwrap().hybrid);
         let bytes = vec![73; 65536];
         let id = store.put(&bytes).await.unwrap();
         assert_eq!(backing.get(&id).await.unwrap(), bytes);

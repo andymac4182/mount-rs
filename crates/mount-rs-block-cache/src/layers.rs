@@ -10,7 +10,8 @@ use std::time::Duration;
 /// Owner-local caches for one backing generation, in read order.
 ///
 /// To use only the shared hybrid RAM tier, omit `block_cache` and set
-/// [`DiskCacheBudget::with_hybrid`] and [`DiskCacheBudget::with_hot_bytes`].
+/// [`DiskCacheBudget::with_hot_bytes`] on an automatically detected or
+/// explicitly selected hybrid scope.
 /// Setting both RAM budgets explicitly reserves two independent caches.
 #[derive(Clone, Default)]
 pub struct CacheLayers {

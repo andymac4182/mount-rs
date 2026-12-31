@@ -19,8 +19,8 @@ and 2.21× on Linux. Large blocks saw much smaller gains.
 ### Configuration
 
 Use a **fresh, private, local cache scope** for one immutable backing
-generation. Keep the default file layout when existing scopes must remain
-readable. To try hybrid with the same budget, set
+generation. Existing file caches reopen in place. Fresh scopes now use hybrid.
+To require hybrid with the same budget, set
 [`http.disk_cache_budget`](../../serve-http-runbook.md#disk-cache-scheduling)
 to the following object.
 

@@ -16,6 +16,15 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
     for args in [
         &["prefetch", "main", "/file"][..],
         &["cache-status"],
+        &[
+            "cat",
+            "main",
+            "/file",
+            "--packed-dir",
+            "packs",
+            "--cache-layout",
+            "hybrid",
+        ],
         &["cache-trim", "--cache-dir", "cache"],
         &["prefetch", "main", "/file", "--cache-dir", "cache"],
         &[
@@ -48,6 +57,9 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
     };
     for args in [
         &["compact"][..],
+        &["cache-status", "--cache-layout", "other"],
+        &["cache-status", "--cache-memory-bytes", "-1"],
+        &["cache-status", "--cache-memory-bytes", "many"],
         &["init"],
         &["sync", "--remote"],
         &["recover-checkpoint", "receipt.json"],
@@ -68,6 +80,8 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
     }
     with_cache(&["mount", "main", "view", "--writeback", "memory"]).unwrap();
     with_cache(&["cache-status"]).unwrap();
+    with_cache(&["cache-status", "--cache-layout", "files"]).unwrap();
+    with_cache(&["cache-status", "--cache-layout", "hybrid"]).unwrap();
     with_cache(&["cache-trim"]).unwrap();
     parse(&[
         "--packed-s3",
@@ -81,6 +95,44 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
         "/file",
     ])
     .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_only_prefetch_round_trips_both_sides_of_the_inline_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let packs = dir.path().join("packs");
+    let cache = dir.path().join("cache");
+    let run = |args: &[&str], input: &[u8], cached: bool| {
+        let mut flags = vec!["--packed-dir", packs.to_str().unwrap()];
+        if cached {
+            flags.extend([
+                "--cache-dir",
+                cache.to_str().unwrap(),
+                "--cache-memory-bytes",
+                "0",
+            ]);
+        }
+        flags.extend_from_slice(args);
+        invoke(&repo, &flags, input, 0).stdout
+    };
+    run(&["init"], b"", false);
+    for size in [16384, 16385] {
+        let path = format!("/block-{size}");
+        let bytes = vec![0x5a; size];
+        run(&["put", "main", &path], &bytes, false);
+        let prefetch = || {
+            serde_json::from_slice::<Value>(&run(&["prefetch", "main", &path], b"", true)).unwrap()
+        };
+        assert_eq!(prefetch()["backing_fetches"], 1);
+        let warm = prefetch();
+        assert_eq!(warm["backing_fetches"], 0);
+        assert_eq!(warm["local_hits"], 1);
+        assert_eq!(warm["resident"]["hybrid"], true);
+        assert_eq!(warm["resident"]["memory_bytes"], 0);
+        assert_eq!(run(&["cat", "main", &path], b"", true), bytes);
+    }
 }
 
 #[cfg(unix)]
@@ -115,6 +167,35 @@ fn standby_warmup_matches_the_configured_scope_and_can_be_trimmed() {
     assert_eq!(cached("other", &warmup)["backing_fetches"], 1);
     let status = cached("database", &["cache-status"]);
     assert_eq!(status["resident"]["entries"], 2);
+    assert_eq!(status["resident"]["hybrid"], true);
+    assert!(cache.join("blocks.sqlite").is_file());
+    let legacy = dir.path().join("old");
+    let with_layout = |args: &[&str]| {
+        let mut flags = vec!["--cache-dir", legacy.to_str().unwrap()];
+        flags.extend_from_slice(args);
+        flags.extend_from_slice(&warmup);
+        serde_json::from_slice::<Value>(&packed(&flags, b"")).unwrap()
+    };
+    let file = with_layout(&["--cache-layout", "files"]);
+    assert_eq!(file["resident"]["hybrid"], false);
+    assert!(!legacy.join("blocks.sqlite").exists());
+    assert_eq!(with_layout(&[])["local_hits"], 1);
+    invoke(
+        &repo,
+        &[
+            "--packed-dir",
+            packs.to_str().unwrap(),
+            "--cache-dir",
+            legacy.to_str().unwrap(),
+            "--cache-layout",
+            "hybrid",
+            "cache-status",
+        ],
+        b"",
+        1,
+    );
+    assert_eq!(with_layout(&[])["local_hits"], 1);
+    assert!(!legacy.join("blocks.sqlite").exists());
     let trimmed = cached("database", &["cache-trim"]);
     assert_eq!(trimmed["before"], status["resident"]);
     assert_eq!(trimmed["resident"]["entries"], 0);
@@ -217,6 +298,14 @@ fn prefetch_warms_a_fork_across_processes_and_isolates_recovered_catalogs() {
     assert_eq!(cold["backing_fetches"], 2);
     assert_eq!(cold["pack_bytes_read"], data.len());
     assert_eq!(cold["resident"]["entries"], 2);
+    assert_eq!(cold["resident"]["hybrid"], true);
+    assert!(cache.join("blocks.sqlite").is_file());
+    assert!(std::fs::read_dir(&cache).unwrap().any(|f| {
+        f.unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".segment-")
+    }));
     assert!(cold["resident"]["disk_bytes"].as_u64().unwrap() >= data.len() as u64);
     assert_eq!(cold["maintenance_dropped"], 0);
     let warm: Value =
@@ -263,7 +352,7 @@ fn prefetch_warms_a_fork_across_processes_and_isolates_recovered_catalogs() {
 #[cfg(unix)]
 #[tokio::test]
 async fn cache_directory_is_private_exclusive_and_separate_from_mounts_and_storage() {
-    use mount_rs_blob_cache::{LocalCache, LocalCacheConfig};
+    use mount_rs_block_cache::blob::{LocalCache, LocalCacheConfig};
     use std::os::unix::fs::{PermissionsExt, symlink};
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");

@@ -3,7 +3,7 @@
 //! The repository coordinator owns the full BlockStore. Hand consumers a
 //! RepositoryFile for an authorized, pinned metadata view, never a raw store.
 //! A hit must pass the same authorization check as a miss.
-use crate::{
+use crate::blob::{
     CacheMetrics, CacheScope, CachedBlockStore, DistributedRuntime, IntegrityPolicy, LocalCache,
 };
 use async_trait::async_trait;
@@ -70,7 +70,7 @@ impl RepositoryCache {
             IntegrityPolicy::ObjectStoreSha256OrOpaque => "object-store",
             IntegrityPolicy::PgliteMd5 => "pglite-md5",
         };
-        let digest = crate::raw_digest(&[encoding.as_bytes(), identity.drive.as_bytes()]);
+        let digest = crate::blob::raw_digest(&[encoding.as_bytes(), identity.drive.as_bytes()]);
         identity.drive = format!("{TAG}{}", hex::encode(digest));
         let max_blob_bytes = local.max_blob_bytes();
         let mut store = CachedBlockStore::new(backing, local, identity, policy);
@@ -418,7 +418,7 @@ impl RepositoryFile {
             .slots
             .acquire()
             .await
-            .map_err(|_| crate::error())?;
+            .map_err(|_| crate::blob::error())?;
         self.grant.prefetch(offset, length, false).await
     }
 

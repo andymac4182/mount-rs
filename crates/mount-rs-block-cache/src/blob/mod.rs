@@ -78,6 +78,17 @@ pub enum IntegrityPolicy {
 }
 impl IntegrityPolicy {
     pub fn verify(self, id: &BlockId, bytes: &[u8]) -> Result<()> {
+        self.verify_with(id, bytes, || Sha256::digest(bytes).into())
+    }
+
+    // The callback computes this payload's digest or returns one already
+    // verified against exactly these bytes by the record reader.
+    fn verify_with(
+        self,
+        id: &BlockId,
+        bytes: &[u8],
+        sha256: impl FnOnce() -> [u8; 32],
+    ) -> Result<()> {
         let expected = match self {
             Self::Opaque => return Ok(()),
             Self::Sha256Prefixed => id.0.strip_prefix('b'),
@@ -106,7 +117,7 @@ impl IntegrityPolicy {
             }
         }
         .ok_or_else(error)?;
-        verify_hex(expected.as_bytes(), &Sha256::digest(bytes))
+        verify_hex(expected.as_bytes(), &sha256())
     }
 }
 fn verify_hex(expected: &[u8], digest: &[u8]) -> Result<()> {

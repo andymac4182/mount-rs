@@ -1,4 +1,4 @@
-use crate::*;
+use crate::blob::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -443,21 +443,20 @@ impl QuicPeerTransport {
             if let Some(bytes) = self.cache.get_memory_shared_hashed(&key) {
                 Some(Bytes::from_owner(bytes))
             } else if let Some(read) = self.cache.disk_read(key) {
-                let disk_charge = charge.clone();
-                bounded_cache_work(self.cache.clone(), move |cache| {
-                    let _charge = disk_charge;
-                    cache.read_indexed(read, &block, policy).map(Bytes::from)
-                })
-                .await?
+                self.cache
+                    .read_async(read, &block, policy, Some(charge.clone()))
+                    .await?
+                    .map(Bytes::from)
             } else {
                 None
             }
         } else {
+            let epoch = self.cache.fill_epoch();
             let shared: Arc<[u8]> = Arc::from(bytes);
             let disk_charge = charge.clone();
             bounded_cache_work(self.cache.clone(), move |cache| {
                 let _charge = disk_charge;
-                cache.insert_shared(&scope, &block, shared, policy)
+                cache.insert_if_current(&scope, &block, shared, policy, Some(epoch))
             })
             .await??;
             Some(Bytes::new())

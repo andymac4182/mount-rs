@@ -1,4 +1,6 @@
 //! Component diagnostic. Run in release mode on an otherwise idle test volume.
+//! The default matches the configured disk cache. Use portable for per-key
+//! files, hybrid for the historical 128-descriptor hybrid comparison.
 //! CACHE_CLIENTS and CACHE_REPEAT control concurrency and duration. Set
 //! CACHE_STREAM to synchronize just the start. CACHE_SIZE filters cases,
 //! CACHE_KEYS sets the wide or fill capacity and CACHE_BLOCK_BYTES overrides
@@ -25,11 +27,13 @@ mod cache_support;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
-    let backend = std::env::args().nth(1).unwrap_or_else(|| "portable".into());
-    let budget = DiskCacheBudget::new(4, 4).unwrap();
+    let backend = std::env::args().nth(1).unwrap_or_else(|| "default".into());
+    // Keep named historical controls stable when production defaults change.
+    let budget = DiskCacheBudget::new(4, 4).unwrap().with_hybrid(false);
     let segment_bytes =
         std::env::var("CACHE_SEGMENT_BYTES").map_or(0, |s| s.parse::<u64>().unwrap());
     let budget = match backend.as_str() {
+        "default" => DiskCacheBudget::default(),
         "portable" => budget,
         "hybrid" => budget
             .with_open_files(128)
@@ -53,7 +57,7 @@ async fn main() {
         "ring" => budget.with_io_uring().unwrap(),
         "background" => budget.with_background_read_fills(true),
         _ => panic!(
-            "expected hybrid, tiered, portable, held, packed, background, ring, held-ring or packed-ring"
+            "expected default, hybrid, tiered, portable, held, packed, background, ring, held-ring or packed-ring"
         ),
     };
     println!(

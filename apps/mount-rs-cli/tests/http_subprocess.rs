@@ -3457,6 +3457,7 @@ fn cache_report_exposes_per_drive_read_tiers() {
         ] {
             assert_eq!(report["ram"][counter], 0, "{counter}");
         }
+        assert_eq!(report["disk"]["hybrid"], true);
         assert_eq!(report["disk"]["misses"], 0);
         assert_eq!(report["disk"]["disabled"], false);
         assert!(report["disk"]["resident_entries"].as_u64().unwrap() > 0);
@@ -3476,7 +3477,7 @@ fn hybrid_disk_hit_after_http_restart_populates_the_hot_tier() {
         30_000,
         serde_json::json!({
             "cache_report_interval_seconds": 1,
-            "disk_cache_budget": {"workers": 4, "fill_copies": 4, "hybrid": true, "hot_bytes": 8192}
+            "disk_cache_budget": {"workers": 4, "fill_copies": 4, "hot_bytes": 8192}
         }),
     );
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -3517,6 +3518,7 @@ fn hybrid_disk_hit_after_http_restart_populates_the_hot_tier() {
     loop {
         let report = reader.cache_report("durable", deadline);
         let disk = &report["disk"];
+        assert_eq!(disk["hybrid"], true);
         assert_eq!(disk["disabled"], false);
         assert_eq!(disk["io_failures"], 0);
         assert_eq!(disk["corruptions"], 0);

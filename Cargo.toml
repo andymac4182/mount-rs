@@ -37,7 +37,6 @@ members = [
     "transports/mount-rs-auto",
     "apps/mount-rs-cli",
     "crates/mount-rs-sdk",
-    "crates/mount-rs-blob-cache",
     "crates/mount-rs-block-cache",
     "transports/mount-rs-http",
     "crates/mount-rs-service",

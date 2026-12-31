@@ -263,9 +263,13 @@ can repack indexed members without dropping logical IDs. Keep the handle
 from `PackedBlockStore::start_compactor` while periodic compaction is wanted.
 Inspect its status for failures and await shutdown before teardown.
 
-The [repository cache](../crates/mount-rs-blob-cache/README.md) shares
+The [repository cache](../crates/mount-rs-block-cache/BLOB.md) shares
 immutable content across authorized branches of the same repository,
 partition, cluster and verified backing. It cannot grant file access.
+A fresh `--cache-dir` stores small records in SQLite and larger records in
+segments. Existing file directories reopen in place. Check `resident.hybrid`
+with `cache-status` or require a format with `--cache-layout hybrid|files`.
+Choose a fresh directory when changing formats.
 
 ## Serving agent workspaces
 

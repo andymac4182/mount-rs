@@ -11,7 +11,21 @@ import time
 
 
 def cases(args):
-    if args.fills:
+    if args.defaults:
+        for case, size, clients, repeat in [
+            ("warm", 4096, 1, 10),
+            ("warm", 4096, 8, 2),
+            ("wide", 4096, 8, 2),
+            ("warm", 65536, 8, 1),
+            ("warm", 1048576, 8, 1),
+            ("fill", 4096, 8, 1),
+            ("mixed", 4096, 8, 1),
+        ]:
+            yield case, {
+                "SIZE": size, "BLOCK_BYTES": size, "CLIENTS": clients,
+                "REPEAT": repeat, "KEYS": 1024 if case == "wide" else 64, "STREAM": 1,
+            }
+    elif args.fills:
         for size in (4096, 65536):
             for case in ("fill", "duplicate"):
                 yield case, {"SIZE": size, "BLOCK_BYTES": size}
@@ -115,6 +129,7 @@ def main():
     parser.add_argument("original", type=Path)
     parser.add_argument("candidate", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--defaults", action="store_true", help="per-key files versus the default disk configuration")
     mode.add_argument("--fills", action="store_true", help="compare distinct misses and duplicate puts")
     mode.add_argument("--segments", action="store_true", help="compare segment targets at 64 KiB")
     mode.add_argument("--traffic", action="store_true", help="single client and steady traffic")
@@ -134,7 +149,12 @@ def main():
         ("final", args.candidate, "portable"),
         ("final", args.candidate, "hybrid"),
     ]
-    if args.segments:
+    if args.defaults:
+        controls = [
+            ("files", args.original, "portable"),
+            ("default", args.candidate, "default"),
+        ]
+    elif args.segments:
         capacity = 64 * (65536 + 80)
         targets = {
             "origin": 0,

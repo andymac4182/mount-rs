@@ -537,7 +537,10 @@ impl DriverRuntime {
                     (None, None) => startup_future(|| Filesystem::split(split)).await?,
                     (None, Some(policies)) => {
                         let storage = storage.expect("runtime policies come from storage");
-                        let budget = shared.disk_budget.unwrap_or_default();
+                        let mut budget = shared.disk_budget.unwrap_or_default();
+                        if storage.disk_cache_layout != mount_rs_sdk::DiskCacheLayout::Auto {
+                            budget = budget.with_layout(storage.disk_cache_layout);
+                        }
                         if storage.verify_backing_blocks {
                             startup_future(|| {
                                 Filesystem::split_with_verified_blocks(
@@ -1527,12 +1530,15 @@ async fn serve_http_command(config_path: &Path) -> Result<(), CliError> {
     let disk_budget = http
         .disk_cache_budget
         .map(|limits| {
-            let budget = mount_rs_sdk::DiskCacheBudget::new(limits.workers, limits.fill_copies)?
-                .with_open_files(limits.open_files)
-                .with_segment_bytes(limits.segment_bytes)
-                .with_hybrid(limits.hybrid)
-                .with_hot_bytes(limits.hot_bytes)
-                .with_background_read_fills(limits.background_read_fills);
+            let mut budget =
+                mount_rs_sdk::DiskCacheBudget::new(limits.workers, limits.fill_copies)?
+                    .with_segment_bytes(limits.segment_bytes)
+                    .with_layout(limits.layout)
+                    .with_hot_bytes(limits.hot_bytes)
+                    .with_background_read_fills(limits.background_read_fills);
+            if let Some(limit) = limits.open_files {
+                budget = budget.with_open_files(limit);
+            }
             if limits.io_uring {
                 budget.with_io_uring()
             } else {
@@ -1961,7 +1967,7 @@ async fn report_cache_stats(
                     "read_dispatch_nanoseconds": s.read_dispatch_nanoseconds,
                     "read_file_nanoseconds": s.read_file_nanoseconds,
                     "read_checksum_nanoseconds": s.read_checksum_nanoseconds,
-                    "hot_hits": s.hot_hits, "descriptor_hits": s.descriptor_hits,
+                    "hybrid": s.hybrid, "hot_hits": s.hot_hits, "descriptor_hits": s.descriptor_hits,
                     "compactions": s.compactions, "compaction_bytes_written": s.compaction_bytes_written,
                     "coalesced_reads": s.coalesced_reads, "skipped_read_fills": s.skipped_read_fills,
                     "duplicate_puts": s.duplicate_puts,
@@ -3345,62 +3351,74 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn configured_disk_cache_is_used_by_the_cli_runtime() {
-        let root =
-            std::env::temp_dir().join(format!("mount-rs-cli-disk-{}", unique_default_owner()));
-        std::fs::create_dir(&root).unwrap();
-        let options = CliOptions {
-            driver: DriverChoice::SplitStore,
-            storage: Some(Box::new(SplitStorageConfig {
-                verify_backing_blocks: false,
-                disk_cache: Some(mount_rs_sdk::DiskCacheOptions {
-                    root: root.clone(),
-                    scope: "cli-test-generation".into(),
-                    max_bytes: 4096,
-                    max_entries: 8,
-                }),
-                runtime: Some(Default::default()),
-                metadata: StorageProvider::Memory,
-                blocks: StorageProvider::Memory,
-                chunk_size_bytes: 4096,
-                lease_ttl_ms: None,
-                concurrent_writes: false,
-                inode_updates: false,
-                writeback: false,
-                delegated: false,
-                checkout_path: None,
-                owner: Some("disk-test-owner".into()),
-            })),
-            ..CliOptions::default()
-        };
-        let runtime = DriverRuntime::open_inner(
-            &options,
-            1000,
-            1000,
-            None,
-            SharedResources {
-                disk_budget: Some(mount_rs_sdk::DiskCacheBudget::new(1, 1).unwrap()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-        let driver = runtime.driver();
-        let handle = driver.open("/file", "w+", 0o600).await.unwrap();
-        handle.write(b"disk", Some(0)).await.unwrap();
-        let mut bytes = [0; 4];
-        handle.read(&mut bytes, Some(0)).await.unwrap();
-        assert_eq!(&bytes, b"disk");
-        let filesystem = runtime.local().expect("expected local driver");
-        assert_eq!(
-            filesystem.disk_cache_stats().await.unwrap().unwrap().hits,
-            1
-        );
-        handle.close().await.unwrap();
-        drop(handle);
-        drop(driver);
-        runtime.shutdown().await.unwrap();
-        drop(runtime);
-        std::fs::remove_dir_all(root).unwrap();
+        use mount_rs_sdk::DiskCacheLayout::{Auto, Files, Hybrid};
+        for (shared, drive, expected) in [
+            (Auto, Auto, true),
+            (Files, Auto, false),
+            (Hybrid, Files, false),
+            (Files, Hybrid, true),
+        ] {
+            let root =
+                std::env::temp_dir().join(format!("mount-rs-cli-disk-{}", unique_default_owner()));
+            std::fs::create_dir(&root).unwrap();
+            let options = CliOptions {
+                driver: DriverChoice::SplitStore,
+                storage: Some(Box::new(SplitStorageConfig {
+                    disk_cache_layout: drive,
+                    verify_backing_blocks: false,
+                    disk_cache: Some(mount_rs_sdk::DiskCacheOptions {
+                        root: root.clone(),
+                        scope: "cli-test-generation".into(),
+                        max_bytes: 4096,
+                        max_entries: 8,
+                    }),
+                    runtime: Some(Default::default()),
+                    metadata: StorageProvider::Memory,
+                    blocks: StorageProvider::Memory,
+                    chunk_size_bytes: 4096,
+                    lease_ttl_ms: None,
+                    concurrent_writes: false,
+                    inode_updates: false,
+                    writeback: false,
+                    delegated: false,
+                    checkout_path: None,
+                    owner: Some("disk-test-owner".into()),
+                })),
+                ..CliOptions::default()
+            };
+            let runtime = DriverRuntime::open_inner(
+                &options,
+                1000,
+                1000,
+                None,
+                SharedResources {
+                    disk_budget: Some(
+                        mount_rs_sdk::DiskCacheBudget::new(1, 1)
+                            .unwrap()
+                            .with_layout(shared),
+                    ),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let driver = runtime.driver();
+            let handle = driver.open("/file", "w+", 0o600).await.unwrap();
+            handle.write(b"disk", Some(0)).await.unwrap();
+            let mut bytes = [0; 4];
+            handle.read(&mut bytes, Some(0)).await.unwrap();
+            assert_eq!(&bytes, b"disk");
+            let filesystem = runtime.local().expect("expected local driver");
+            let stats = filesystem.disk_cache_stats().await.unwrap().unwrap();
+            assert_eq!(stats.hybrid, expected);
+            assert_eq!(stats.hits, 1);
+            handle.close().await.unwrap();
+            drop(handle);
+            drop(driver);
+            runtime.shutdown().await.unwrap();
+            drop(runtime);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     struct RegistrationProbe {
@@ -3505,6 +3523,7 @@ mod tests {
             transport: TransportChoice::Nfs,
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,
@@ -3563,6 +3582,7 @@ mod tests {
             transport: TransportChoice::Nfs,
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,
@@ -3618,6 +3638,7 @@ mod tests {
             transport: TransportChoice::Nfs,
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,
@@ -3727,6 +3748,7 @@ mod tests {
             transport: TransportChoice::Nfs,
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,
@@ -3917,6 +3939,7 @@ mod tests {
         let options = CliOptions {
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,
@@ -4301,6 +4324,7 @@ mod tests {
         let options = CliOptions {
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,
@@ -4338,6 +4362,7 @@ mod tests {
         let options = CliOptions {
             driver: DriverChoice::SplitStore,
             storage: Some(Box::new(SplitStorageConfig {
+                disk_cache_layout: Default::default(),
                 verify_backing_blocks: false,
                 disk_cache: None,
                 runtime: None,

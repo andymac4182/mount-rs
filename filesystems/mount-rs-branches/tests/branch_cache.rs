@@ -10,7 +10,7 @@ async fn verified_repository_warms_both_branches_without_exposing_the_backing() 
 
 #[tokio::test]
 async fn repository_cache_retains_packed_batches_and_never_admits_a_prefix() {
-    use mount_rs_blob_cache::{
+    use mount_rs_block_cache::blob::{
         CacheScope, IntegrityPolicy, LocalCache, LocalCacheConfig, RepositoryCache, ScopeIdentity,
     };
     use mount_rs_core::storage::{BlockInput, BlockRead, BlockStore};
@@ -134,7 +134,7 @@ async fn repository_cache_retains_packed_batches_and_never_admits_a_prefix() {
 
 #[tokio::test]
 async fn matching_physical_authority_cannot_substitute_another_repository() {
-    use mount_rs_blob_cache::{
+    use mount_rs_block_cache::blob::{
         CacheScope, CachedBlockStore, IntegrityPolicy, LocalCache, LocalCacheConfig,
         RepositoryCache, ScopeIdentity,
     };
@@ -225,7 +225,7 @@ async fn matching_physical_authority_cannot_substitute_another_repository() {
 
 #[tokio::test]
 async fn shared_clean_cache_never_publishes_another_branchs_pending_journal() {
-    use mount_rs_blob_cache::{
+    use mount_rs_block_cache::blob::{
         CacheScope, IntegrityPolicy, LocalCache, LocalCacheConfig, RepositoryCache, ScopeIdentity,
     };
     use mount_rs_branches::{LandMode, MergeOptions, Repository};

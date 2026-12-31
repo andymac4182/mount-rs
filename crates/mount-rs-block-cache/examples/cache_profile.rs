@@ -3,8 +3,13 @@
 //! with `time` to disable allocator counters. Other sources are `peer-full`,
 //! `ram`, `disk`, `empty` and `saturated`. The peer and backing are local
 //! fixtures. These timings exclude networking, Redis and provider I/O.
+//! Use `cache_profile layouts 6` for six alternating pairs of file and
+//! default hybrid runs with recovery, verified disk hits and RAM hits.
+#[path = "cache_profile/layouts.rs"]
+mod layouts;
+
 use async_trait::async_trait;
-use mount_rs_blob_cache::*;
+use mount_rs_block_cache::blob::*;
 use mount_rs_core::{
     Result,
     storage::{BlockId, BlockStore, ConcurrentBackingId},
@@ -133,7 +138,7 @@ async fn miss_profile(case: &str, n: u64, count: bool) {
     let local = LocalCache::new(LocalCacheConfig {
         directory: dir.path().join("cache"),
         memory_bytes: if ram { 2 * BLOCK } else { 0 },
-        disk_bytes: 2 * (BLOCK + 32),
+        disk_bytes: 2 * (BLOCK + 80),
         max_entries: 32,
         max_blob_bytes: BLOCK,
     })
@@ -185,7 +190,7 @@ async fn miss_profile(case: &str, n: u64, count: bool) {
         local
             .insert(&scope, &id, &payload, IntegrityPolicy::Opaque)
             .unwrap();
-        assert_eq!(local.usage(), (0, BLOCK + 32, 1));
+        assert_eq!(local.usage(), (0, BLOCK + 80, 1));
     } else {
         assert!(local.reserve_pending(BLOCK).is_none());
     }
@@ -251,9 +256,19 @@ async fn miss_profile(case: &str, n: u64, count: bool) {
     local.shutdown().await;
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, pairs] = args.as_slice()
+        && mode == "layouts"
+    {
+        layouts::compare(pairs.parse().unwrap());
+        return;
+    }
+    profile(args);
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn profile(args: Vec<String>) {
     if let [case, n, mode] = args.as_slice() {
         assert!(mode == "count" || mode == "time");
         miss_profile(case, n.parse().unwrap(), mode == "count").await;

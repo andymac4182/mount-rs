@@ -1,10 +1,50 @@
 # Sharing cached blocks between filesystem branches
 
-Use `CachedBlockStore` for an individual drive. Use `RepositoryCache` when
+Enable the `blob` feature of `mount-rs-block-cache` and import
+`mount_rs_block_cache::blob::{CachedBlockStore, LocalCache, LocalCacheConfig, RepositoryCache}`.
+This replaces the former `mount-rs-blob-cache` dependency. The crate-root
+`CachedBlockStore` remains the per-volume RAM adapter. The `blob` module
+includes the repository adapter and the existing authenticated peer protocol.
+Default builds of the cache crate leave the peer dependencies out.
+
+Use `blob::CachedBlockStore` for an individual drive. Use `RepositoryCache` when
 one trusted repository coordinator owns all branches and has verified a single
 immutable block provider. The cache can reuse content across writable
 checkouts and historical views. It cannot establish which paths a client may
 read.
+
+See the [matched layout benchmarks](../../docs/benchmarks/cache-layout/unified.md)
+for warm reads, insertion throughput and reopen costs.
+
+## Storage and upgrades
+
+`LocalCache::new` uses the [shared hybrid engine](README.md) for a fresh
+private directory with a positive `disk_bytes` limit. One SQLite worker
+owns the catalog across all scopes in that directory. Records through
+16 KiB are inline. Larger payloads use segments with an eight-descriptor
+read pool. Each logical disk entry costs payload length plus 80 bytes.
+Allow extra space for SQLite pages, WAL, obsolete segment records and
+compaction. Budget a 12 MiB SQLite pager target outside `memory_bytes`.
+A zero disk limit skips persistent admission. Opening an existing disk
+cache with this limit retires its persistent entries. Use `cache-status`
+for a non-evicting inspection. A zero memory limit keeps nonempty
+payloads out of the RAM tier.
+
+A directory created by the former crate keeps its individual files and
+32-byte checksums. `LocalCache::layout()` returns the active format or
+`None` for memory-only use. `LocalCache::open_with_layout(config, layout)`
+accepts `DiskCacheLayout::Files` or `DiskCacheLayout::Hybrid` to require
+a specific format. Older binaries reject the hybrid marker. To switch
+or roll back, stop the owner and choose a fresh private directory.
+Never reactivate a retired cache after backing deletions. Do not share
+a blob directory with a split-store disk scope.
+
+Use `invalidate`, `invalidate_scope` and `trim` to remove local copies
+and handle errors. Invalidation waits for current disk publications,
+fences queued copies and checkpoints the SQLite WAL before backing
+reclamation. A checkpoint failure prevents the corresponding backing
+delete. Cache fills remain best effort. The peer wire protocol and
+scope digests are unchanged.
 
 ## Open and authorize
 
@@ -78,7 +118,7 @@ without predicting file order from opaque IDs.
 ## Reproduce the fanout check
 
 ```sh
-./scripts/cargo-shared test --locked -p mount-rs-blob-cache repository::tests -- --nocapture
+./scripts/cargo-shared test --locked -p mount-rs-block-cache --features blob blob::repository::tests -- --nocapture
 ```
 
 The matched profile reads 32 distinct 4 KiB blocks from each of eight

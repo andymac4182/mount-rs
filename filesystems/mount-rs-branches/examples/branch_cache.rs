@@ -6,7 +6,7 @@
 use mount_rs_core::{ErrorCode, FsDriver, FsError, Result};
 #[cfg(unix)]
 use {
-    mount_rs_blob_cache::{
+    mount_rs_block_cache::blob::{
         CacheScope, IntegrityPolicy, LocalCache, LocalCacheConfig, PrefetchPolicy, RepositoryCache,
         ScopeIdentity,
     },

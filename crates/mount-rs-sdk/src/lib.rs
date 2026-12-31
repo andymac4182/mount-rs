@@ -15,7 +15,7 @@ pub use mount_rs_auto::{
     AutoMount, AutoMountError, AutoMountOptions, AutoProbe, AutoTransport, Transport,
     TransportProbe, probe_transports,
 };
-pub use mount_rs_block_cache::{BlockCacheStats, DiskCacheBudget, DiskCacheStats};
+pub use mount_rs_block_cache::{BlockCacheStats, DiskCacheBudget, DiskCacheLayout, DiskCacheStats};
 pub use mount_rs_chunked::{AtimePolicy, OwnershipMode};
 pub use mount_rs_core::{
     Capabilities, DirEntry, ErrorCode, FileHandle, FsDriver, Loopback, MkdirOptions, OpenFlags,

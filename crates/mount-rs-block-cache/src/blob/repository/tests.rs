@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LocalCacheConfig, ScopeIdentity};
+use crate::blob::{LocalCacheConfig, ScopeIdentity};
 use mount_rs_core::{
     S_IFREG, Stats,
     chunking::{Chunker, FixedSizeChunker},
@@ -65,7 +65,7 @@ impl BlockStore for Backing {
             .unwrap()
             .get(id)
             .cloned()
-            .ok_or_else(crate::error)
+            .ok_or_else(crate::blob::error)
     }
     async fn flush(&self) -> Result<()> {
         Ok(())
@@ -251,7 +251,7 @@ async fn cache_hits_require_same_authority_repository_and_tenant_and_never_alias
     let mut forged = f.scope.clone();
     forged.identity.drive = format!(
         "{TAG}{}",
-        hex::encode(crate::raw_digest(&[b"sha256-b", b"repo"]))
+        hex::encode(crate::blob::raw_digest(&[b"sha256-b", b"repo"]))
     );
     assert!(
         f.local

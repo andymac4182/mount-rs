@@ -142,8 +142,8 @@ keys are rejected. Relative paths resolve against the config file's directory.
 | `tcp_nodelay` | boolean | `true` | | Disables Nagle on accepted connections. |
 | `http2_prior_knowledge` | boolean | `false` | | `true` makes the listener cleartext HTTP/2 only (no HTTP/1.1). Leave `false` at launch; the reference proxy configs below speak HTTP/1.1 upstream. With HTTP/2 a stalled download releases its file handle but its connection is not dropped. |
 | `drives` | array | required | at least one drive; `[]` only with `forwarding` | See below. |
-| `cache_capacity` | object | none | `{"ram_bytes": n, "disk_bytes": n}`, both required, >= 0 | Validation only: startup is refused when the sum of the drives' configured cache reservations exceeds these numbers. RAM includes block caches, one shared hot allowance, and a 12 MiB SQLite page cache target per hybrid disk drive. |
-| `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives. Optional `hybrid`, `hot_bytes`, `open_files`, `segment_bytes`, `background_read_fills` and `io_uring` control [disk cache scheduling](#disk-cache-scheduling). All default to off. |
+| `cache_capacity` | object | none | `{"ram_bytes": n, "disk_bytes": n}`, both required, >= 0 | Validation only: startup is refused when the sum of the drives' configured cache reservations exceeds these numbers. RAM includes block caches, one shared hot allowance, and a 12 MiB SQLite page cache target for each automatically selected or explicitly hybrid disk drive. |
+| `disk_cache_budget` | object | none | `{"workers": 1-512, "fill_copies": 1-512}`, both required | Shared disk-cache worker budget for split-store drives. Optional `hybrid`, `hot_bytes`, `open_files`, `segment_bytes`, `background_read_fills` and `io_uring` control [disk cache scheduling](#disk-cache-scheduling). New disk scopes use hybrid even without this object. Shared hot RAM and io_uring require explicit settings. |
 | `tidb_metadata_pool_limit` | integer | none | >= 1 | Shares one TiDB connection pool of this size between drives that use the same TiDB connection variable. Only for TiDB metadata. |
 | `require_distinct_tidb_keys` | boolean | `false` | | Require unique TiDB metadata keys and unique TiDB block keys across drives, regardless of connection variable. The two tables can use the same key. |
 | `tidb_block_pool_limit` | integer | none | >= 1 | Shares a separate TiDB block pool of this size per connection variable. Omit to retain private block pools. |
@@ -161,8 +161,13 @@ Without this object each drive keeps its own four workers and four fill slots,
 with synchronous read fills. These settings apply to the host disk cache.
 The distributed blob cache has separate limits.
 
-- For an opt-in hybrid cache on a **fresh, private local scope**, try
-  `{"workers":4,"fill_copies":4,"hybrid":true,"open_files":128,"hot_bytes":8388608}`.
+- A configured disk cache defaults to hybrid on a new private scope.
+  Existing per-key caches reopen with their original layout. Inspect
+  `disk.hybrid` in `mount_cache_stats`. Set `http.disk_cache_budget.hybrid`
+  to `false` for individual files or `true` to require hybrid. A drive's
+  `driver.storage.disk_cache.hybrid` takes precedence. Conflicting formats
+  fail to open. For one shared hot allowance on new drives, try
+  `{"workers":4,"fill_copies":4,"open_files":128,"hot_bytes":8388608}`.
   One dedicated worker owns an exclusive SQLite WAL connection per drive.
   Blocks up to 16 KiB are inline. Larger blocks use segments with locators
   in SQLite. The segment target defaults to the smaller of 8 MiB and one
@@ -172,7 +177,9 @@ The distributed blob cache has separate limits.
   deleting backing data. Reusing an inactive cache across deletions can
   resurrect invalid blocks. Rollback also requires a fresh scope. Never
   copy the database without its WAL.
-- Optional `hot_bytes` requires hybrid mode. This shared RAM allowance holds
+- Optional `hot_bytes` applies to hybrid drives, including automatically
+  selected ones. The same budget cannot explicitly disable hybrid storage
+  and request hot bytes. This shared RAM allowance holds
   verified payloads up to 64 KiB after their first disk read, including
   both SQLite records and segment records. Larger blocks bypass the tier.
   Each entry costs its payload plus 80 header bytes, excluding index
@@ -193,8 +200,10 @@ The distributed blob cache has separate limits.
   SQLite pages, free pages, WAL and segment garbage. SQLite targets a
   12 MiB page cache per drive in addition to any configured RAM tier.
   Use a local filesystem with working file locks. A damaged database can prevent opening a scope.
-- `open_files` is a positive shared limit on retained read descriptors.
-  For example, add `"open_files":128` for a small hot set. Positional reads
+- Each budget retains up to eight hybrid segment descriptors by default.
+  Individual files have no retention by default. `open_files` sets the
+  shared limit for both layouts. Zero disables retention. For example,
+  use `"open_files":128` for a larger working set. Positional reads
   share descriptors without changing a cursor. Check `descriptor_hits` in
   `mount_cache_stats`. Budget separately for active readers, the scope lock,
   segment writers, temporary files and Linux ring descriptor duplicates.
@@ -204,8 +213,9 @@ The distributed blob cache has separate limits.
   A larger record occupies its own segment. Outside hybrid mode each key still has a 32-byte
   locator file for restart and durable deletion. Segment data is never
   recovered by scanning for old block contents. Existing ordinary blocks
-  remain readable. Turning segments off discards packed cache entries on
-  reopen. Before downgrading to an older binary, use a fresh cache scope.
+  remain readable. Automatic detection retains packed file locators even
+  when the segment size is omitted. Explicit file mode with no segment
+  size discards packed entries on reopen. Before downgrading to an older binary, use a fresh cache scope.
 - Allow disk headroom with segments enabled. The configured byte and entry
   limits apply to live records and reservations. They exclude locator files,
   filesystem allocation overhead, garbage and compaction scratch space.

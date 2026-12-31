@@ -22,7 +22,7 @@ directory that does not exist yet.
 The script covers the four volume sizes below, [lazy edits](lazy-overwrite.md),
 [chunk reuse and uploaded bytes](../content-chunking.md),
 [packed object traffic](../../providers/mount-rs-packed-blocks/README.md) and
-[shared reads](../../crates/mount-rs-blob-cache/README.md). The cache fanout
+[shared reads](../../crates/mount-rs-block-cache/BLOB.md). The cache fanout
 test uses the test profile. The examples use the release profile. Each
 workload uses its own temporary storage and requires no cloud credentials.
 

@@ -17,7 +17,7 @@ def adapt(source):
         "            0, 0, 0, 0, after.fill_attempts - before.fill_attempts\n        );\n"
     ) + source[source.index('        if backend.starts_with("packed") {'):]
     return source.replace(
-        "hybrid, tiered, portable, held, packed, background, ring, held-ring or packed-ring",
+        "default, hybrid, tiered, portable, held, packed, background, ring, held-ring or packed-ring",
         "portable, background or ring",
     )
 
@@ -39,6 +39,12 @@ if __name__ == "__main__":
         )
     else:
         sys.exit("usage: baseline.py [--reopen]")
+    # This historical implementation has only the per-key file format.
+    source = source.replace(".with_hybrid(false)", "")
+    source = source.replace('        "default" => DiskCacheBudget::default(),\n', "")
+    source = source.replace('            "default" => budget,\n', "")
+    source = source.replace('unwrap_or_else(|| "default".into())', 'unwrap_or_else(|| "portable".into())')
+    source = source.replace("expected default, portable or hybrid", "expected portable")
     # Keep the reference example self-contained for a pristine old checkout.
     helper = (examples / "cache_support/mod.rs").read_text()
     sys.stdout.write(source.replace("mod cache_support;", "mod cache_support {\n" + helper + "}"))

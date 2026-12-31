@@ -14,7 +14,7 @@ mod cache_support;
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() {
     let mut args = std::env::args().skip(1);
-    let layout = args.next().expect("expected portable or hybrid");
+    let layout = args.next().expect("expected default, portable or hybrid");
     let size: usize = args.next().unwrap().parse().unwrap();
     let keys: usize = args.next().unwrap().parse().unwrap();
     assert!(args.next().is_none() && (8..=16 << 20).contains(&size));
@@ -26,9 +26,10 @@ async fn main() {
     let open = || {
         let budget = DiskCacheBudget::new(4, 4).unwrap();
         let budget = match layout.as_str() {
-            "portable" => budget,
+            "portable" => budget.with_hybrid(false),
+            "default" => budget,
             "hybrid" => budget.with_hybrid(true).with_open_files(128),
-            _ => panic!("expected portable or hybrid"),
+            _ => panic!("expected default, portable or hybrid"),
         };
         DiskCachedBlockStore::open_with_budget(
             backing.clone(),

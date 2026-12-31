@@ -1,13 +1,18 @@
-//! Owner-local caches for immutable [block stores](mount_rs_core::storage::BlockStore).
+//! Local and distributed caches for immutable [block stores](mount_rs_core::storage::BlockStore).
 //!
 //! The `ram` feature provides the per-store write-through cache. The `disk`
 //! feature provides both ordinary files and hybrid SQLite/segment storage,
 //! including the optional shared hot budget. With both features enabled,
 //! `CacheLayers` opens the configured combination in one call. Route every
 //! delete through the outermost store and use a fresh scope for a new backing
-//! generation or layout.
+//! generation or layout. New disk scopes default to SQLite and segments.
+//! The `blob` feature adds repository and distributed caching on this engine.
 
 #![cfg_attr(all(doctest, feature = "ram", feature = "disk"), doc = include_str!("../README.md"))]
+
+/// Repository, branch and peer caches for verified backing stores.
+#[cfg(feature = "blob")]
+pub mod blob;
 
 #[cfg(feature = "ram")]
 pub mod ram;
@@ -23,6 +28,31 @@ pub const MAX_WRITE_PUTS: usize = 64;
 mod disk_cache;
 #[cfg(feature = "disk")]
 pub use disk_cache::{DiskCacheBudget, DiskCacheOptions, DiskCacheStats, DiskCachedBlockStore};
+
+/// On-disk record format. Choosing a format never enables disk caching by itself.
+#[cfg(feature = "disk")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DiskCacheLayout {
+    /// Create a hybrid cache. Reopen existing caches in their original format.
+    #[default]
+    Auto,
+    /// Require SQLite for inline records and the segment catalog.
+    Hybrid,
+    /// Require the original per-key files (including per-key segment locators).
+    Files,
+}
+
+#[cfg(feature = "disk")]
+impl DiskCacheLayout {
+    /// Map an optional configuration override to the corresponding layout policy.
+    pub fn from_hybrid(enabled: Option<bool>) -> Self {
+        match enabled {
+            None => Self::Auto,
+            Some(true) => Self::Hybrid,
+            Some(false) => Self::Files,
+        }
+    }
+}
 
 /// Largest payload accepted by local block files and disk cache records.
 #[cfg(feature = "disk")]

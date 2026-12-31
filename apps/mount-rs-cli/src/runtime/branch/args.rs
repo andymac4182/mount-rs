@@ -49,10 +49,11 @@ Storage options
                                      Packed objects with AWS credentials from the environment
   --pack-size BYTES                  Target size for new packs (default 4194304)
   --cache-dir DIR                    Private cache for packed reads and maintenance
+  --cache-layout hybrid|files        Require a format (new disk caches default to hybrid)
   --cache-cluster ID                 Match a standby's cache cluster (default mount-rs-cli)
   --cache-partition ID               Match its cache partition (default local)
   --cache-read-ahead-bytes BYTES     Opt in to sequential read-ahead for cached cat
-  --cache-memory-bytes BYTES         Resident memory budget (default 67108864)
+  --cache-memory-bytes BYTES         Resident bytes (default 67108864, 0 for disk only)
   --cache-disk-bytes BYTES           Persistent disk budget (default 1073741824)
   --writeback memory|journal|remote  Writable mount or file operation
   --journal PATH                     Dedicated local directory for journal mode
@@ -119,6 +120,7 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
                 | "--region"
                 | "--pack-size"
                 | "--cache-dir"
+                | "--cache-layout"
                 | "--cache-cluster"
                 | "--cache-partition"
                 | "--cache-read-ahead-bytes"
@@ -504,15 +506,29 @@ fn cache_options(
     action: &Action,
     backing: &Backing,
 ) -> Result<Option<cache::Options>, ParseError> {
-    let memory = number::<usize>(flags, "--cache-memory-bytes")?;
+    let memory = flags
+        .get("--cache-memory-bytes")
+        .map(|raw| {
+            raw.parse::<usize>()
+                .map_err(|_| usage("--cache-memory-bytes requires a non-negative integer"))
+        })
+        .transpose()?;
     let disk = number::<usize>(flags, "--cache-disk-bytes")?;
     let read_ahead_bytes = number::<u64>(flags, "--cache-read-ahead-bytes")?;
+    use mount_rs_block_cache::DiskCacheLayout;
+    let layout = match flags.get("--cache-layout").map(String::as_str) {
+        None => DiskCacheLayout::Auto,
+        Some("hybrid") => DiskCacheLayout::Hybrid,
+        Some("files") => DiskCacheLayout::Files,
+        _ => return Err(usage("--cache-layout must be hybrid or files")),
+    };
     let cluster = flags.get("--cache-cluster");
     let partition = flags.get("--cache-partition");
     let maintenance = matches!(action, Action::CacheStatus | Action::CacheTrim);
     let Some(directory) = flags.get("--cache-dir") else {
         if memory.is_some()
             || disk.is_some()
+            || layout != DiskCacheLayout::Auto
             || cluster.is_some()
             || partition.is_some()
             || read_ahead_bytes.is_some()
@@ -550,6 +566,7 @@ fn cache_options(
         ));
     }
     let options = cache::Options {
+        layout,
         directory: directory.into(),
         memory_bytes: memory.unwrap_or(64 * 1024 * 1024),
         disk_bytes: disk.unwrap_or(1024 * 1024 * 1024),

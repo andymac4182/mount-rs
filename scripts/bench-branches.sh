@@ -45,8 +45,8 @@ run_workload delayed.csv -p mount-rs-packed-blocks --example pack_workload -- --
 run_workload cache.txt -p mount-rs-branches --example branch_cache
 run_workload shifted.csv -p mount-rs-chunked --example shifted_chunks
 echo "Running cache fanout check"
-if ! ./scripts/cargo-shared test --locked -p mount-rs-blob-cache --lib \
-    repository::tests::branch_fanout_request_profile -- --exact --nocapture \
+if ! ./scripts/cargo-shared test --locked -p mount-rs-block-cache --features blob --lib \
+    blob::repository::tests::branch_fanout_request_profile -- --exact --nocapture \
     > "$out/fanout.txt" 2> "$out/fanout.log"; then
     tail -n 20 "$out/fanout.log" >&2
     tail -n 20 "$out/fanout.txt" >&2

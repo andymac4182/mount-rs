@@ -38,7 +38,7 @@ async-trait = "0.1"
 mount-rs-auto = { path = "../../transports/mount-rs-auto" }
 mount-rs-aws-s3 = { path = "../../providers/mount-rs-aws-s3" }
 mount-rs-core = { path = "../..", features = ["aws-lc-provider"] }
-mount-rs-blob-cache = { path = "../../crates/mount-rs-blob-cache" }
+mount-rs-block-cache = { path = "../../crates/mount-rs-block-cache", default-features = false, features = ["blob"] }
 mount-rs-branches = { path = "../../filesystems/mount-rs-branches" }
 mount-rs-chunked = { path = "../../filesystems/mount-rs-chunked" }
 mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", optional = true }

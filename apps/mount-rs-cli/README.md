@@ -297,8 +297,15 @@ repository still verifies the backing identity and may read index data.
 The cache key includes the catalog identity and verified backing. A restored
 catalog has a new identity and starts cold even with the same packed store.
 
-Defaults are 64 MiB of memory and 1 GiB of disk. Use positive byte counts
-with `--cache-memory-bytes` and `--cache-disk-bytes`. The cache tracks up
+New branch cache directories use the [hybrid cache](../../crates/mount-rs-block-cache/BLOB.md).
+Payloads through 16 KiB live in SQLite and larger records use segments.
+Existing cache directories keep their format. Check `resident.hybrid` with
+`cache-status`. Use `--cache-layout hybrid` or `--cache-layout files` to require
+a format. Stop the owner and choose a fresh directory to switch.
+
+Defaults are 64 MiB of memory and 1 GiB of disk. Use `--cache-memory-bytes 0`
+for disk-only reads without a resident payload tier. SQLite and the OS can
+still cache pages. `--cache-disk-bytes` must be positive. The cache tracks up
 to 65,536 entries. Check `resident` for cache-wide usage after the command.
 The `blocks` and `bytes` fields count warmed blocks, including hits. Disk
 admission is best effort. Large requests can evict earlier blocks. Check
@@ -1168,6 +1175,16 @@ and `serve-http` drives, including the drives of a cluster owner. Native
 remote-mount acceptance (the `remote` driver, below) remains incomplete; this
 cache setting does not supply that lifecycle.
 
+A new disk scope uses hybrid storage even without `http.disk_cache_budget`.
+It keeps payloads through 16 KiB in SQLite and larger payloads in segments.
+Existing per-key files and packed locators reopen in place. The optional
+boolean `disk_cache.hybrid` overrides the shared HTTP setting for that drive.
+Set it to `false` for per-key files or `true` to require hybrid. An incompatible
+scope fails to open. Stop the owner and use a fresh scope to change layouts.
+Hybrid scopes retain up to eight segment descriptors per budget across
+all its drives. Set `http.disk_cache_budget.open_files` to adjust that
+shared limit or set it to zero to disable retention.
+
 Limits cover encoded cache bytes (including 80-byte entry headers) and entry
 count. `max_bytes` must be at least 80 and `max_entries` positive. Omission keeps
 disk caching disabled. This is currently Unix-only and preserves authoritative
@@ -1190,13 +1207,14 @@ the following settings under `http` and omit each drive's `block_cache`.
 "disk_cache_budget": {
   "workers": 4,
   "fill_copies": 4,
-  "hybrid": true,
   "open_files": 128,
   "hot_bytes": 33554432
 }
 ```
 
-`hot_bytes` is optional and requires `hybrid`. It covers verified disk hits up
+`hot_bytes` is optional and applies to hybrid drives. It works with automatic
+layout selection and cannot accompany `"hybrid": false` in the same budget.
+It covers verified disk hits up
 to 64 KiB per block. Use `block_cache` for per-drive RAM, larger blocks or
 idle expiry. Configuring both enables two independent RAM caches. The
 [HTTP runbook](../../docs/serve-http-runbook.md#disk-cache-scheduling)
@@ -1211,8 +1229,8 @@ open. Both non-negative integer fields are required:
 "cache_capacity": { "ram_bytes": 536870912, "disk_bytes": 17179869184 }
 ```
 
-The RAM check sums each drive's `block_cache.max_bytes`, 12 MiB per hybrid
-disk cache for SQLite pagers and one shared `hot_bytes` allowance. The disk
+The RAM check sums each drive's `block_cache.max_bytes`, 12 MiB per automatic
+or explicitly hybrid disk cache for SQLite pagers and one shared `hot_bytes` allowance. The disk
 check sums `disk_cache.max_bytes` across drives. The parser rejects overflow
 or totals above the configured limits. Allow separate headroom for metadata,
 allocator overhead, SQLite files and journals, temporary copies, live reads

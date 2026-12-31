@@ -498,7 +498,7 @@ struct LocalWorkspace {
 #[derive(Default)]
 pub(super) struct Hosted {
     services: Vec<Arc<dyn Close>>,
-    standby_caches: Vec<mount_rs_blob_cache::RepositoryCache>,
+    standby_caches: Vec<mount_rs_block_cache::blob::RepositoryCache>,
     local_workspaces: Vec<LocalWorkspace>,
     workspace_mounts: Vec<mount_rs_auto::AutoMount>,
     #[cfg(target_os = "linux")]

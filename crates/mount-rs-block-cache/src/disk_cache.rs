@@ -1,4 +1,5 @@
 //! Best-effort persistent cache for one immutable backing-store generation.
+use crate::DiskCacheLayout;
 use async_trait::async_trait;
 use mount_rs_core::drain_gate::{DrainGate, OwnedDrainShared};
 use mount_rs_core::storage::{BlockExtent, BlockId, BlockStore, SharedBlock, copy_block_range};
@@ -13,17 +14,28 @@ use std::sync::{Arc, Weak};
 mod dispatch;
 mod hot;
 mod hybrid;
+#[cfg(feature = "blob")]
+pub(crate) mod records;
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
 mod ring;
 mod storage;
 use storage::{Descriptors, Entry, Segments, Source, Writer};
+
+/// Bytes whose record header, key, length and SHA-256 have been verified.
+/// The blob policy can additionally compare the verified digest to the
+/// backing ID without hashing large payloads a second time.
+pub(crate) struct VerifiedRecord {
+    pub(crate) bytes: Vec<u8>,
+    #[cfg(feature = "blob")]
+    pub(crate) sha256: [u8; 32],
+}
 
 #[derive(Clone, Default)]
 struct Reader {
     reads: Arc<dispatch::Reads>,
     descriptors: Option<Arc<Descriptors>>,
     segment_bytes: u64,
-    hybrid: bool,
+    layout: DiskCacheLayout,
     hot: Option<Arc<hot::HotCache>>,
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     ring: Option<ring::Ring>,
@@ -69,6 +81,8 @@ impl DiskCacheOptions {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskCacheStats {
+    /// Actual storage format, after resolving the scope's layout on open.
+    pub hybrid: bool,
     /// Completed disk critical sections, including stats/clear/delete calls.
     /// A stats snapshot excludes the critical section taking that snapshot.
     pub lock_sections: u64,
@@ -132,6 +146,9 @@ pub struct DiskCacheBudget {
     fills: Arc<tokio::sync::Semaphore>,
     fill_workers: Arc<tokio::sync::Semaphore>,
     reader: Reader,
+    /// Default retention applies to hybrid segments only. Explicit limits
+    /// also apply to file layouts and zero explicitly disables retention.
+    retention_explicit: bool,
     background_read_fills: bool,
 }
 impl DiskCacheBudget {
@@ -160,8 +177,11 @@ impl DiskCacheBudget {
         ))
     }
     /// Share at most this many retained read descriptors across all drives.
+    /// By default, a budget retains up to eight hybrid segment descriptors
+    /// and no individual files.
     /// Passing zero disables retention. In-flight operations own separate leases.
     pub fn with_open_files(mut self, limit: usize) -> Self {
+        self.retention_explicit = true;
         self.reader.descriptors = (limit != 0).then(|| Arc::new(Descriptors::new(limit)));
         self
     }
@@ -171,9 +191,15 @@ impl DiskCacheBudget {
         self.reader.segment_bytes = bytes;
         self
     }
-    /// Store small records and segment locators in one WAL database per drive.
-    pub fn with_hybrid(mut self, enabled: bool) -> Self {
-        self.reader.hybrid = enabled;
+    /// Require hybrid storage or the per-key file layout. Without an override,
+    /// new scopes use hybrid and previously written scopes keep their format.
+    pub fn with_hybrid(self, enabled: bool) -> Self {
+        self.with_layout(DiskCacheLayout::from_hybrid(Some(enabled)))
+    }
+
+    /// Set the on-disk format policy without changing worker or RAM limits.
+    pub fn with_layout(mut self, layout: DiskCacheLayout) -> Self {
+        self.reader.layout = layout;
         self
     }
     /// Optional shared byte budget for verified hybrid payloads up to 64 KiB.
@@ -195,7 +221,8 @@ impl DiskCacheBudget {
             workers: Arc::new(tokio::sync::Semaphore::new(workers)),
             fills: Arc::new(tokio::sync::Semaphore::new(fill_copies)),
             background_read_fills: false,
-            reader: Reader::default(),
+            reader: Reader::hybrid_defaults(),
+            retention_explicit: false,
             // A fill must acquire this before joining the common FIFO.
             // Leave one slot for reads/invalidation unless the budget is serial.
             fill_workers: Arc::new(tokio::sync::Semaphore::new(
@@ -247,14 +274,7 @@ impl ReadIndex {
     fn update(&self, key: &str, sequence: Option<(u64, u64, Source)>) {
         let mut entries = (**self.entries.load()).clone();
         if let Some((sequence, size, source)) = sequence {
-            entries.insert(
-                Arc::from(key),
-                Arc::new(Entry {
-                    touched: AtomicU64::new(sequence),
-                    size,
-                    source,
-                }),
-            );
+            entries.insert(Arc::from(key), Entry::new(sequence, size, source));
         } else {
             entries.remove(key);
         }
@@ -536,6 +556,13 @@ fn elapsed_ns(start: std::time::Instant) -> u64 {
 }
 
 impl Reader {
+    fn hybrid_defaults() -> Self {
+        Self {
+            descriptors: Some(Arc::new(Descriptors::new(8))),
+            ..Self::default()
+        }
+    }
+
     fn lookup_key(&self, id: &BlockId) -> [u8; 64] {
         if self.hot.is_some()
             && let Some(key) = hot::recent_key(id)
@@ -600,14 +627,14 @@ impl Reader {
         index
             .file_ns
             .fetch_add(elapsed_ns(started), Ordering::Relaxed);
-        Self::verify(key, index, header, bytes)
+        Self::verify(key, index, header, bytes).map(|record| record.bytes)
     }
     fn verify(
         key: &str,
         index: &ReadIndex,
         header: [u8; HEADER],
         bytes: Vec<u8>,
-    ) -> std::io::Result<Vec<u8>> {
+    ) -> std::io::Result<VerifiedRecord> {
         let size = bytes.len();
         let checksum = std::time::Instant::now();
         let valid = &header[..8] == MAGIC
@@ -620,13 +647,65 @@ impl Reader {
         if !valid {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
-        Ok(bytes)
+        Ok(VerifiedRecord {
+            bytes,
+            #[cfg(feature = "blob")]
+            sha256: header[48..].try_into().unwrap(),
+        })
     }
 }
+// Resolve the format before deleting temporary or over-budget entries.
+// A mixed or incompatible directory must fail without altering either index.
+fn detect_layout(root: &Path, layout: DiskCacheLayout) -> Result<(bool, bool)> {
+    let (mut catalog, mut sidecar, mut files, mut segments) = (false, false, false, false);
+    for item in fs::read_dir(root).map_err(error)? {
+        let item = item.map_err(error)?;
+        let name = item.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| error("unexpected cache filename"))?;
+        if name == "lock" || name.starts_with(".cache-tmp-") {
+            continue;
+        }
+        if valid_key(name) {
+            files = true;
+        } else if storage::segment_id(name).is_some() {
+            segments = true;
+        } else if hybrid::database_file(name, &item.path()).map_err(error)? {
+            catalog |= name == hybrid::NAME;
+            sidecar |= name != hybrid::NAME;
+        } else {
+            return Err(error("unexpected file in private cache directory"));
+        }
+    }
+    if sidecar && !catalog {
+        return Err(error("hybrid cache sidecar without a catalog"));
+    }
+    if (catalog && (files || layout == DiskCacheLayout::Files))
+        || (files && layout == DiskCacheLayout::Hybrid)
+    {
+        return Err(error("disk cache layout conflict, use a fresh scope"));
+    }
+    let hybrid = match layout {
+        DiskCacheLayout::Hybrid => true,
+        DiskCacheLayout::Files => false,
+        DiskCacheLayout::Auto => !files,
+    };
+    // Preserve packed file locators when reopening with automatic sizing.
+    Ok((hybrid, layout == DiskCacheLayout::Auto && files && segments))
+}
+
 impl Disk {
     #[cfg(all(test, unix))]
     fn open(root: &Path, scope: &str, max_bytes: u64, max_entries: usize) -> Result<Self> {
-        Self::open_layout(root, scope, max_bytes, max_entries, 0, false)
+        Self::open_layout(
+            root,
+            scope,
+            max_bytes,
+            max_entries,
+            0,
+            DiskCacheLayout::Files,
+        )
     }
     fn open_layout(
         root: &Path,
@@ -634,7 +713,7 @@ impl Disk {
         max_bytes: u64,
         max_entries: usize,
         segment_bytes: u64,
-        hybrid: bool,
+        layout: DiskCacheLayout,
     ) -> Result<Self> {
         if !cfg!(unix) {
             return Err(FsError::enotsup("disk cache directory synchronization"));
@@ -666,13 +745,12 @@ impl Disk {
         }
         lock.try_lock()
             .map_err(|_| error("disk cache directory is already owned or cannot be locked"))?;
-        if !hybrid && root.join(hybrid::NAME).try_exists().map_err(error)? {
-            return Err(error("hybrid cache needs hybrid mode or a fresh scope"));
-        }
-        let segment_bytes = if hybrid && segment_bytes == 0 {
-            // Leave several independently reclaimable files on small drives.
-            // Otherwise a single hot record can force a full-cache rewrite.
-            (max_bytes / 8).min(8 << 20)
+        // Detect the layout only after taking ownership. Never silently switch
+        // past an existing catalog, even if SQLite cannot open it. An inactive
+        // set of files would not see later invalidations.
+        let (hybrid, packed) = detect_layout(&root, layout)?;
+        let segment_bytes = if (hybrid || packed) && segment_bytes == 0 {
+            hybrid::segment_bytes(max_bytes)
         } else {
             segment_bytes
         };
@@ -691,7 +769,10 @@ impl Disk {
             reserved_entries: 0,
             evicted: Vec::new(),
             index: Arc::default(),
-            stats: DiskCacheStats::default(),
+            stats: DiskCacheStats {
+                hybrid,
+                ..Default::default()
+            },
         };
         for item in fs::read_dir(&disk.root).map_err(error)? {
             let item = item.map_err(error)?;
@@ -891,11 +972,14 @@ impl Disk {
     }
 }
 fn encode_header(key: &str, bytes: &[u8]) -> [u8; HEADER] {
+    encode_header_with_digest(key, bytes.len(), &Sha256::digest(bytes).into())
+}
+fn encode_header_with_digest(key: &str, size: usize, digest: &[u8; 32]) -> [u8; HEADER] {
     let mut header = [0; HEADER];
     header[..8].copy_from_slice(MAGIC);
     header[8..40].copy_from_slice(&Sha256::digest(key.as_bytes()));
-    header[40..48].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-    header[48..].copy_from_slice(&Sha256::digest(bytes));
+    header[40..48].copy_from_slice(&(size as u64).to_le_bytes());
+    header[48..].copy_from_slice(digest);
     header
 }
 /// Writes one cache entry and renames it into place under `key`. Needs no
@@ -1140,15 +1224,19 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
             .acquire_owned()
             .await
             .map_err(error)?;
-        let hybrid = budget.reader.hybrid;
+        let layout = budget.reader.layout;
         let segment_bytes = budget.reader.segment_bytes;
         let mut disk = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            Disk::open_layout(&root, &scope, max_bytes, max_entries, segment_bytes, hybrid)
+            Disk::open_layout(&root, &scope, max_bytes, max_entries, segment_bytes, layout)
         })
         .await
         .map_err(error)??;
-        if hybrid && budget.reader.hot.is_some() {
+        let mut reader = budget.reader;
+        if disk.index.db.is_none() && !budget.retention_explicit {
+            reader.descriptors = None;
+        }
+        if disk.index.db.is_some() && reader.hot.is_some() {
             // Counters belong to this drive even if it shares the RAM budget.
             Arc::get_mut(&mut disk.index).unwrap().hot = Some(Box::default());
         }
@@ -1161,7 +1249,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
             workers: budget.workers,
             fills: budget.fills,
             fill_workers: budget.fill_workers,
-            reader: budget.reader,
+            reader,
             flights: Flights::default(),
             background_read_fills: budget.background_read_fills,
             max_payload: usize::try_from(max_bytes.saturating_sub(HEADER as u64))
@@ -1364,7 +1452,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 if (data.len() + HEADER) as u64 != entry.size {
                     return Err(std::io::ErrorKind::InvalidData.into());
                 }
-                Reader::verify(key, index, header, data)
+                Reader::verify(key, index, header, data).map(|record| record.bytes)
             });
             index
                 .service_ns
@@ -1415,7 +1503,9 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                     let result = (|| {
                         if reader.descriptors.is_some() || !matches!(entry.source, Source::File(_))
                         {
-                            return reader.positioned(&root, &entry, &key, &index, started);
+                            return reader
+                                .positioned(&root, &entry, &key, &index, started)
+                                .map(|record| record.bytes);
                         }
                         let path = root.join(&key);
                         if !fs::symlink_metadata(&path)?.is_file() {
@@ -1844,10 +1934,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn defaults_use_sqlite_and_segments_and_reopen_each_existing_layout() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let open = |scope: &'static str| {
+            DiskCachedBlockStore::open(backing.clone(), root.path(), scope, 1 << 20, 16)
+        };
+        let default = open("new").await.unwrap();
+        assert!(default.stats().await.unwrap().hybrid);
+        assert!(default.root.join(hybrid::NAME).is_file());
+        let small = default.put(b"small").await.unwrap();
+        let large = default.put(&[8; hybrid::INLINE + 1]).await.unwrap();
+        {
+            let entries = default.index.entries.load();
+            assert!(matches!(
+                entries[digest(small.0.as_bytes()).as_str()].source,
+                Source::Inline { .. }
+            ));
+            assert!(matches!(
+                entries[digest(large.0.as_bytes()).as_str()].source,
+                Source::Segment { .. }
+            ));
+        }
+        drop(default);
+        let cache = open("new").await.unwrap();
+        assert_eq!(cache.get(&small).await.unwrap(), b"small");
+        assert_eq!(cache.get(&large).await.unwrap(), [8; hybrid::INLINE + 1]);
+        assert_eq!(cache.get(&large).await.unwrap(), [8; hybrid::INLINE + 1]);
+        assert_eq!(cache.stats().await.unwrap().descriptor_hits, 1);
+        cache.delete(&large).await.unwrap();
+        drop(cache);
+        let cache = open("new").await.unwrap();
+        assert_eq!(cache.stats().await.unwrap().resident_entries, 1);
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        assert!(cache.get(&large).await.is_err());
+
+        // An upgrade with no explicit format must not hide an older cache
+        // and leave its files available for a stale hit after rollback.
+        let legacy = open_files(backing.clone(), root.path(), "old", 4096, 8)
+            .await
+            .unwrap();
+        let id = legacy.put(b"legacy").await.unwrap();
+        drop(legacy);
+        let reopened = open("old").await.unwrap();
+        assert!(!reopened.stats().await.unwrap().hybrid);
+        assert!(reopened.reader.descriptors.is_none());
+        assert!(!reopened.root.join(hybrid::NAME).exists());
+        assert_eq!(reopened.get(&id).await.unwrap(), b"legacy");
+        assert_eq!(reopened.stats().await.unwrap().hits, 1);
+        reopened.delete(&id).await.unwrap();
+        drop(reopened);
+        let packed = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "packed",
+            4096,
+            8,
+            DiskCacheBudget::default()
+                .with_hybrid(false)
+                .with_segment_bytes(1024),
+        )
+        .await
+        .unwrap();
+        let packed_id = packed.put(b"packed").await.unwrap();
+        drop(packed);
+        let packed = open("packed").await.unwrap();
+        assert!(!packed.stats().await.unwrap().hybrid);
+        assert_eq!(packed.get(&packed_id).await.unwrap(), b"packed");
+        assert_eq!(packed.stats().await.unwrap().hits, 1);
+        let old = open_files(backing, root.path(), "old", 4096, 8)
+            .await
+            .unwrap();
+        assert!(old.get(&id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_mixed_disk_directory_never_discards_either_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let cache = DiskCachedBlockStore::open(backing.clone(), dir.path(), "mixed", 8192, 4)
+            .await
+            .unwrap();
+        let id = cache.put(b"valid").await.unwrap();
+        let conflicting = cache.root.join(digest(b"old"));
+        let db = cache.root.join(hybrid::NAME);
+        drop(cache);
+        fs::write(&conflicting, b"unchanged").unwrap();
+        for layout in [
+            DiskCacheLayout::Auto,
+            DiskCacheLayout::Files,
+            DiskCacheLayout::Hybrid,
+        ] {
+            let result = DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                dir.path(),
+                "mixed",
+                8192,
+                4,
+                DiskCacheBudget::default().with_layout(layout),
+            )
+            .await;
+            assert!(result.is_err());
+            assert!(db.is_file());
+            assert_eq!(fs::read(&conflicting).unwrap(), b"unchanged");
+        }
+        fs::remove_file(conflicting).unwrap();
+        let cache = DiskCachedBlockStore::open(backing, dir.path(), "mixed", 8192, 4)
+            .await
+            .unwrap();
+        assert_eq!(cache.get(&id).await.unwrap(), b"valid");
+        assert_eq!(cache.stats().await.unwrap().hits, 1);
+    }
+
+    #[tokio::test]
+    async fn default_hybrid_descriptor_pool_is_shared_and_can_be_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let budget = DiskCacheBudget::default();
+        let open = |name: &'static str, shared| {
+            DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                name,
+                1 << 20,
+                16,
+                shared,
+            )
+        };
+        let a = open("a", budget.clone()).await.unwrap();
+        let b = open("b", budget.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(
+            a.reader.descriptors.as_ref().unwrap(),
+            b.reader.descriptors.as_ref().unwrap()
+        ));
+        let c = open("c", budget.with_open_files(0)).await.unwrap();
+        assert!(c.reader.descriptors.is_none());
+        assert!(c.stats().await.unwrap().hybrid);
+    }
+
+    #[tokio::test]
     async fn duplicate_put_does_not_mark_an_unread_file_verified() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "corrupt", 1024, 8)
+        let cache = open_files(backing.clone(), root.path(), "corrupt", 1024, 8)
             .await
             .unwrap();
         let id = cache.put(b"valid").await.unwrap();
@@ -2425,7 +2654,10 @@ mod tests {
             "positional",
             65536,
             8,
-            DiskCacheBudget::new(1, 1).unwrap().with_open_files(4),
+            DiskCacheBudget::new(1, 1)
+                .unwrap()
+                .with_hybrid(false)
+                .with_open_files(4),
         )
         .await
         .unwrap();
@@ -2485,7 +2717,7 @@ mod tests {
         }
         drop(cache);
         assert!(
-            DiskCachedBlockStore::open(backing.clone(), root.path(), "hybrid", 1 << 20, 12)
+            open_files(backing.clone(), root.path(), "hybrid", 1 << 20, 12)
                 .await
                 .is_err()
         );
@@ -2961,7 +3193,10 @@ mod tests {
     async fn ring_verifies_empty_and_large_entries_and_refetches_corruption() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let budget = DiskCacheBudget::default().with_io_uring().unwrap();
+        let budget = DiskCacheBudget::default()
+            .with_hybrid(false)
+            .with_io_uring()
+            .unwrap();
         assert!(budget.reader.ring_for(64 << 10).is_none());
         assert!(budget.reader.ring_for((64 << 10) + 1).is_some());
         let cache = DiskCachedBlockStore::open_with_budget(
@@ -2996,39 +3231,48 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a Linux runner permitting io_uring_setup"]
     async fn ring_verifies_packed_offsets_and_neighbors() {
-        let root = tempfile::tempdir().unwrap();
-        let backing = Arc::new(Backing::default());
-        let budget = DiskCacheBudget::default()
-            .with_open_files(1)
-            .with_segment_bytes(1 << 20)
-            .with_io_uring()
+        for layout in [DiskCacheLayout::Files, DiskCacheLayout::Auto] {
+            let root = tempfile::tempdir().unwrap();
+            let backing = Arc::new(Backing::default());
+            let budget = DiskCacheBudget::default()
+                .with_layout(layout)
+                .with_open_files(1)
+                .with_segment_bytes(1 << 20)
+                .with_io_uring()
+                .unwrap();
+            let cache = DiskCachedBlockStore::open_with_budget(
+                backing.clone(),
+                root.path(),
+                "offsets",
+                1 << 20,
+                8,
+                budget,
+            )
+            .await
             .unwrap();
-        let cache = DiskCachedBlockStore::open_with_budget(
-            backing.clone(),
-            root.path(),
-            "offsets",
-            1 << 20,
-            8,
-            budget,
-        )
-        .await
-        .unwrap();
-        // Exercise two neighboring offsets above the small-read bypass.
-        let left = vec![1; (64 << 10) + 1];
-        let right = vec![2; 128 << 10];
-        let a = cache.put(&left).await.unwrap();
-        let b = cache.put(&right).await.unwrap();
-        let (x, y) = tokio::join!(cache.get(&a), cache.get(&b));
-        assert_eq!(x.unwrap(), left);
-        assert_eq!(y.unwrap(), right);
-        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                cache.stats().await.unwrap().hybrid,
+                layout == DiskCacheLayout::Auto
+            );
+            // Exercise two neighboring offsets above the small-read bypass.
+            let left = vec![1; (64 << 10) + 1];
+            let right = vec![2; 128 << 10];
+            let a = cache.put(&left).await.unwrap();
+            let b = cache.put(&right).await.unwrap();
+            let (x, y) = tokio::join!(cache.get(&a), cache.get(&b));
+            assert_eq!(x.unwrap(), left);
+            assert_eq!(y.unwrap(), right);
+            assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[tokio::test]
     async fn descriptor_lru_is_shared_and_never_reuses_a_deleted_generation() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let budget = DiskCacheBudget::default().with_open_files(2);
+        let budget = DiskCacheBudget::default()
+            .with_hybrid(false)
+            .with_open_files(2);
         let one = DiskCachedBlockStore::open_with_budget(
             backing.clone(),
             root.path(),
@@ -3072,6 +3316,7 @@ mod tests {
         let backing = Arc::new(Backing::default());
         let budget = DiskCacheBudget::new(3, 2)
             .unwrap()
+            .with_hybrid(false)
             .with_open_files(2)
             .with_segment_bytes(4 * 81);
         let open = || {
@@ -3120,7 +3365,9 @@ mod tests {
     async fn truncated_segment_drops_only_incomplete_records() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let budget = DiskCacheBudget::default().with_segment_bytes(4096);
+        let budget = DiskCacheBudget::default()
+            .with_hybrid(false)
+            .with_segment_bytes(4096);
         let open = || {
             DiskCachedBlockStore::open_with_budget(
                 backing.clone(),
@@ -3191,7 +3438,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
         let id = backing.put(b"deleted later").await.unwrap();
-        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "scope", 1024, 8)
+        let cache = open_files(backing.clone(), root.path(), "scope", 1024, 8)
             .await
             .unwrap();
         // A miss that has its answer from the backing store and has not yet
@@ -3224,7 +3471,7 @@ mod tests {
         );
         assert!(cache.get(&id).await.is_err(), "deleted data resurfaced");
         drop(cache);
-        let reopened = DiskCachedBlockStore::open(backing, root.path(), "scope", 1024, 8)
+        let reopened = open_files(backing, root.path(), "scope", 1024, 8)
             .await
             .unwrap();
         assert!(
@@ -3269,10 +3516,9 @@ mod tests {
     async fn persists_verified_hits_and_excludes_another_owner() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let cache =
-            DiskCachedBlockStore::open(backing.clone(), root.path(), "volume-generation", 1024, 8)
-                .await
-                .unwrap();
+        let cache = open_files(backing.clone(), root.path(), "volume-generation", 1024, 8)
+            .await
+            .unwrap();
         let id = cache.put(b"persistent").await.unwrap();
         // The previous writer appended these fields individually. Keep its on-disk format.
         let mut expected = b"MNTCACH1".to_vec();
@@ -3285,20 +3531,19 @@ mod tests {
             expected
         );
         assert!(
-            DiskCachedBlockStore::open(backing.clone(), root.path(), "volume-generation", 1024, 8)
+            open_files(backing.clone(), root.path(), "volume-generation", 1024, 8)
                 .await
                 .is_err()
         );
         assert_eq!(cache.clone().get(&id).await.unwrap(), b"persistent");
         assert_eq!(cache.stats().await.unwrap().fill_attempts, 1);
         drop(cache);
-        let reopened =
-            DiskCachedBlockStore::open(backing.clone(), root.path(), "volume-generation", 1024, 8)
-                .await
-                .unwrap();
+        let reopened = open_files(backing.clone(), root.path(), "volume-generation", 1024, 8)
+            .await
+            .unwrap();
         assert_eq!(reopened.get(&id).await.unwrap(), b"persistent");
         assert_eq!(backing.gets.load(Ordering::SeqCst), 0);
-        let other = DiskCachedBlockStore::open(
+        let other = open_files(
             backing.clone(),
             root.path(),
             "different-generation",
@@ -3330,6 +3575,25 @@ mod tests {
         assert_eq!(other.stats().await.unwrap().read_probes, 1);
         assert!(cache_path(root.path(), "volume-generation", &id).is_file());
     }
+    // These tests inspect or damage individual legacy record files.
+    async fn open_files(
+        backing: Arc<Backing>,
+        root: &Path,
+        scope: &str,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> Result<DiskCachedBlockStore<Backing>> {
+        DiskCachedBlockStore::open_with_budget(
+            backing,
+            root,
+            scope,
+            max_bytes,
+            max_entries,
+            DiskCacheBudget::default().with_hybrid(false),
+        )
+        .await
+    }
+
     fn cache_path(root: &Path, scope: &str, id: &BlockId) -> PathBuf {
         root.join(digest(scope.as_bytes()))
             .join(digest(id.0.as_bytes()))
@@ -3338,7 +3602,7 @@ mod tests {
     async fn corruption_refetches_and_never_masks_missing_backing() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "scope", 1024, 8)
+        let cache = open_files(backing.clone(), root.path(), "scope", 1024, 8)
             .await
             .unwrap();
         let id = cache.put(b"correct").await.unwrap();
@@ -3356,7 +3620,7 @@ mod tests {
     async fn byte_entry_bounds_reopen_pruning_and_oversize_bypass() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "scope", 170, 2)
+        let cache = open_files(backing.clone(), root.path(), "scope", 170, 2)
             .await
             .unwrap();
         let a = cache.put(b"aaaaa").await.unwrap();
@@ -3371,7 +3635,7 @@ mod tests {
         assert_eq!(cache.get(&large).await.unwrap(), [7; 171]);
         assert!(!cache_path(root.path(), "scope", &large).exists());
         drop(cache);
-        let cache = DiskCachedBlockStore::open(backing, root.path(), "scope", 85, 1)
+        let cache = open_files(backing, root.path(), "scope", 85, 1)
             .await
             .unwrap();
         assert_eq!(cache.stats().await.unwrap().resident_entries, 1);
@@ -3553,7 +3817,7 @@ mod tests {
             "scope",
             1024,
             8,
-            DiskCacheBudget::new(2, 2).unwrap(),
+            DiskCacheBudget::new(2, 2).unwrap().with_hybrid(false),
         )
         .await
         .unwrap();
@@ -3606,13 +3870,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_read_fill_clear_and_delete_preserve_bytes_and_bounds() {
-        exercise_churn(DiskCacheBudget::default()).await;
+        exercise_churn(DiskCacheBudget::default().with_hybrid(false)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_packed_reads_survive_compaction_and_delete() {
         exercise_churn(
             DiskCacheBudget::default()
+                .with_hybrid(false)
                 .with_open_files(1)
                 .with_segment_bytes(16384),
         )
@@ -3770,10 +4035,9 @@ mod tests {
     #[cfg(unix)]
     async fn symlink_entries_are_removed_without_reading_the_target() {
         let root = tempfile::tempdir().unwrap();
-        let cache =
-            DiskCachedBlockStore::open(Arc::new(Backing::default()), root.path(), "scope", 1024, 8)
-                .await
-                .unwrap();
+        let cache = open_files(Arc::new(Backing::default()), root.path(), "scope", 1024, 8)
+            .await
+            .unwrap();
         let id = cache.put(b"safe").await.unwrap();
         let outside = root.path().join("outside");
         fs::write(&outside, b"unchanged").unwrap();
@@ -3788,7 +4052,7 @@ mod tests {
     async fn invalidation_removes_files_durably_while_the_index_stays_available() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "scope", 1 << 20, 64)
+        let cache = open_files(backing.clone(), root.path(), "scope", 1 << 20, 64)
             .await
             .unwrap();
         let mut ids = Vec::new();
@@ -3820,7 +4084,7 @@ mod tests {
         assert!(!stats.disabled);
         // A restart finds nothing to resurrect.
         drop(cache);
-        let reopened = DiskCachedBlockStore::open(backing, root.path(), "scope", 1 << 20, 64)
+        let reopened = open_files(backing, root.path(), "scope", 1 << 20, 64)
             .await
             .unwrap();
         assert_eq!(reopened.stats().await.unwrap().resident_entries, 0);
@@ -3829,7 +4093,7 @@ mod tests {
     async fn failed_eviction_disables_cache_and_failed_invalidation_preserves_backing() {
         let root = tempfile::tempdir().unwrap();
         let backing = Arc::new(Backing::default());
-        let cache = DiskCachedBlockStore::open(backing.clone(), root.path(), "scope", 85, 1)
+        let cache = open_files(backing.clone(), root.path(), "scope", 85, 1)
             .await
             .unwrap();
         let id = cache.put(b"first").await.unwrap();

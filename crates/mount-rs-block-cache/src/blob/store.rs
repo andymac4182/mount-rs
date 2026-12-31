@@ -1,6 +1,6 @@
 mod repository_io;
 
-use crate::*;
+use crate::blob::*;
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use mesh_cache_distributed::maintenance;
@@ -191,7 +191,7 @@ pub struct DistributedRuntime {
     advertisement_period: Option<Duration>,
     // Active I/O budget. Same-key followers wait in their own flight.
     misses: Semaphore,
-    flights: crate::flights::Flights,
+    flights: crate::blob::flights::Flights,
     stopping: AtomicBool,
     stop: tokio::sync::watch::Sender<bool>,
     worker: tokio::task::JoinHandle<()>,
@@ -267,7 +267,7 @@ impl DistributedRuntime {
             transport,
             local,
             misses: Semaphore::new(config.max_inflight_misses),
-            flights: crate::flights::Flights::new(config.max_inflight_misses),
+            flights: crate::blob::flights::Flights::new(config.max_inflight_misses),
             config,
             policy,
             queue,
@@ -372,7 +372,10 @@ pub struct CachedBlockStore {
     scope: ArcSwapOption<(Arc<CacheScope>, CacheKey)>,
     distributed: Option<Arc<DistributedRuntime>>,
     metrics: Arc<CacheMetrics>,
-    pending: crate::pending::PendingList<PendingBlob>,
+    pending: crate::blob::pending::PendingList<PendingBlob>,
+    /// Drain puts, cold fetches and flushes before reclaiming backing
+    /// blocks. RAM and local disk hits stay outside this gate.
+    publication: mount_rs_core::drain_gate::DrainGate,
     /// A verified repository can publish successful immutable PUTs immediately
     /// if its backing acknowledges them only after the persistence barrier.
     barrier_on_put: bool,
@@ -384,10 +387,14 @@ pub struct CachedBlockStore {
     flushed_gen: AtomicU64,
 }
 /// Counts one put in `inflight` until it returns or is cancelled.
-struct InflightPut<'a>(&'a AtomicUsize, u64);
+struct InflightPut<'a> {
+    inflight: &'a AtomicUsize,
+    generation: u64,
+    _publication: mount_rs_core::drain_gate::DrainShared<'a>,
+}
 impl Drop for InflightPut<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 // The three read callbacks share this borrowed context. A spawned
@@ -530,7 +537,8 @@ impl CachedBlockStore {
             scope: ArcSwapOption::empty(),
             distributed: None,
             metrics: Arc::new(CacheMetrics::default()),
-            pending: crate::pending::PendingList::new(),
+            pending: crate::blob::pending::PendingList::new(),
+            publication: Default::default(),
             barrier_on_put: false,
             inflight: AtomicUsize::new(0),
             put_gen: AtomicU64::new(0),
@@ -567,13 +575,20 @@ impl CachedBlockStore {
         let flushed = self.flushed_gen.load(Ordering::SeqCst);
         self.put_gen.load(Ordering::SeqCst) != flushed
     }
-    fn begin_put(&self) -> InflightPut<'_> {
+    async fn begin_put(&self) -> InflightPut<'_> {
+        // The provider may make a put visible before acknowledging it.
+        // A delete in that gap must also cover the late cache publication.
+        let publication = self.publication.read().await;
         // In flight first, then counted: a flush that reads a `put_gen`
         // including this put and then sees nothing in flight knows this put
         // has returned. The guard also leaves on cancellation, after which
         // the count it added keeps the store dirty until a later flush.
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        InflightPut(&self.inflight, self.put_gen.fetch_add(1, Ordering::SeqCst))
+        InflightPut {
+            inflight: &self.inflight,
+            generation: self.put_gen.fetch_add(1, Ordering::SeqCst),
+            _publication: publication,
+        }
     }
     fn complete_put(&self, put: InflightPut<'_>) {
         if self.barrier_on_put {
@@ -581,8 +596,8 @@ impl CachedBlockStore {
             // An out-of-order completion leaves the miss path conservative
             // until a normal explicit flush covers the gap.
             let _ = self.flushed_gen.compare_exchange(
-                put.1,
-                put.1.wrapping_add(1),
+                put.generation,
+                put.generation.wrapping_add(1),
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
@@ -697,6 +712,7 @@ impl CachedBlockStore {
         // each other, here and in the cache fills below: a block's id is
         // checked against its bytes before it is queued, so the same id
         // always carries the same bytes.
+        let _publication = self.publication.read().await;
         let pending = self.pending.take();
         let completed = barrier.await?;
         if quiet {
@@ -714,22 +730,11 @@ impl CachedBlockStore {
             .as_ref()
             .map(|d| d.config.deadline)
             .unwrap_or(Duration::from_millis(500));
-        timeout(deadline, async {
-            let permit = self.cache.io_permit().await.ok()?;
-            let cache = self.cache.clone();
-            let id = id.clone();
-            let policy = self.policy;
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                cache.read_indexed(read, &id, policy)
-            })
+        timeout(deadline, self.cache.read_async(read, id, self.policy, None))
             .await
+            .ok()?
             .ok()
             .flatten()
-        })
-        .await
-        .ok()
-        .flatten()
     }
     fn fill(
         &self,
@@ -750,6 +755,9 @@ impl CachedBlockStore {
             self.metrics.cache_errors.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        if !self.cache.fits_on_disk(bytes.len()) {
+            return;
+        }
         // Optional disk copies never delay backing acknowledgement. Both payload and
         // non-cancellable worker remain charged until the blocking closure finishes.
         let Ok(permit) = self.cache.io_permits.clone().try_acquire_owned() else {
@@ -766,6 +774,7 @@ impl CachedBlockStore {
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let epoch = self.cache.fill_epoch();
         let bytes = bytes.share();
         let cache = self.cache.clone();
         let scope = scope.clone();
@@ -775,7 +784,10 @@ impl CachedBlockStore {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _reservation = reservation;
-            if cache.insert_shared(&scope, &id, bytes, policy).is_err() {
+            if cache
+                .insert_if_current(&scope, &id, bytes, policy, Some(epoch))
+                .is_err()
+            {
                 metrics.cache_errors.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -903,6 +915,7 @@ impl CachedBlockStore {
             self.metrics.backing_fetches.fetch_add(1, Ordering::Relaxed);
             return read(Cow::Owned(self.backing.get(id).await?));
         }
+        let _publication = self.publication.read().await;
         if let Some(d) = &self.distributed
             && let Some(bytes) = self.peer_read(d, scope, id).await
         {
@@ -983,7 +996,7 @@ impl BlockStore for CachedBlockStore {
         self.backing.get_for_migration(id).await
     }
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        let inflight = self.begin_put();
+        let inflight = self.begin_put().await;
         let id = self.backing.put(bytes).await?;
         self.stage_pending(&id, bytes);
         self.complete_put(inflight);
@@ -1027,7 +1040,9 @@ impl BlockStore for CachedBlockStore {
         self.flush_covering(self.backing.flush()).await
     }
     async fn delete(&self, id: &BlockId) -> Result<()> {
-        self.backing.delete(id).await?;
+        // First make local invalidation restart-safe. If the provider fails
+        // or this future is cancelled, a cold miss can still fetch its bytes.
+        let _publication = self.publication.write().await;
         self.pending.retain(|b| &b.id != id);
         if let Some(scope) = self.current() {
             let permit = self.cache.io_permit().await?;
@@ -1038,16 +1053,16 @@ impl BlockStore for CachedBlockStore {
                 cache.invalidate(&scope, &id)
             })
             .await
-            .map_err(|_| error())?;
+            .map_err(|_| error())??;
         }
-        Ok(())
+        self.backing.delete(id).await
     }
     async fn reconcile(
         &self,
         live: &BTreeSet<BlockId>,
         grace: Duration,
     ) -> Result<BlockReconcileReport> {
-        let report = self.backing.reconcile(live, grace).await?;
+        let _publication = self.publication.write().await;
         self.pending.retain(|b| live.contains(&b.id));
         if let Some(scope) = self.current() {
             let permit = self.cache.io_permit().await?;
@@ -1057,14 +1072,15 @@ impl BlockStore for CachedBlockStore {
                 cache.invalidate_scope(&scope)
             })
             .await
-            .map_err(|_| error())?;
+            .map_err(|_| error())??;
         }
-        Ok(report)
+        self.backing.reconcile(live, grace).await
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
+    mod hybrid;
     mod indexed_reads;
 
     use super::*;
@@ -1181,7 +1197,7 @@ mod tests {
             let mut backing = Backing::new();
             Arc::get_mut(&mut backing).unwrap().barrier_on_put = ready;
             let (_dir, cache, ordinary) = fixture(backing.clone());
-            let repo = crate::RepositoryCache::open(
+            let repo = crate::blob::RepositoryCache::open(
                 backing.clone(),
                 cache,
                 CacheScope {
@@ -1224,7 +1240,7 @@ mod tests {
             .bind_repository(ConcurrentBackingId::from_bytes([1; 16]).unwrap())
             .await
             .unwrap();
-        let unfinished = store.begin_put();
+        let unfinished = store.begin_put().await;
         store.put(b"later").await.unwrap();
         assert!(store.dirty());
         drop(unfinished);
@@ -1263,7 +1279,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(store.metrics.snapshot().maintenance_dropped, 1);
-        assert_eq!(cache.usage(), (0, short.len() + 32, 1));
+        assert_eq!(
+            cache.usage(),
+            (
+                0,
+                short.len() + crate::disk_cache::records::RECORD_HEADER,
+                1
+            )
+        );
         assert_eq!(cache.get_disk(&scope, &id, store.policy).unwrap(), short);
     }
 
@@ -2121,7 +2144,10 @@ mod tests {
         poll_read(&mut one).await;
         poll_read(&mut two).await;
         assert_eq!(leader.await.unwrap(), b"gone");
-        store.cache.invalidate(&store.current().unwrap(), &id);
+        store
+            .cache
+            .invalidate(&store.current().unwrap(), &id)
+            .unwrap();
         poll_read(&mut two).await;
         assert_eq!(backing.gets.load(Ordering::Relaxed), 2);
         poll_read(&mut one).await;
@@ -2438,7 +2464,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&range[..], &payload[177..194]);
-        cache.invalidate(&scope, &id);
+        cache.invalidate(&scope, &id).unwrap();
         range.fill(19);
         let err = store
             .read_into(&id, payload.len() - 16, &mut range)
@@ -2446,10 +2472,10 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::Eio);
         assert_eq!(range, [19; 17]);
-        cache.invalidate(&scope, &id);
+        cache.invalidate(&scope, &id).unwrap();
         store.read_into(&id, 4079, &mut range).await.unwrap();
         assert_eq!(&range[..], &payload[4079..]);
-        cache.invalidate(&scope, &id);
+        cache.invalidate(&scope, &id).unwrap();
         assert_eq!(store.get(&id).await.unwrap(), payload);
         assert_eq!(peer.calls.load(Ordering::Relaxed), 4);
         assert_eq!(backing.gets.load(Ordering::Relaxed), 0);

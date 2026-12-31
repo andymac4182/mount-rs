@@ -109,7 +109,7 @@ fn indexed_reads_keep_the_exact_scope_digest_across_cold_and_stale_fallbacks() {
         let (public, hex) = Directory::lookup_pair(&current, &id);
         assert_eq!(*pair, *public);
         assert_eq!(raw, LocalCache::scope_hash(&current));
-        assert_eq!(crate::local::hex_key_bytes(&raw), hex);
+        assert_eq!(crate::blob::local::hex_key_bytes(&raw), hex);
         assert_eq!(pair[0].as_slice(), current.digest().as_bytes());
         seen.insert(raw);
     }
@@ -121,7 +121,7 @@ fn indexed_reads_preserve_rank_limit_and_original_peer_storage() {
     use std::borrow::Borrow;
     let id = BlockId("different-scope".into());
     let scope = scope();
-    let hash = crate::local::hex_key_bytes(&LocalCache::scope_hash(&scope));
+    let hash = crate::blob::local::hex_key_bytes(&LocalCache::scope_hash(&scope));
     for count in [2, 5, 64] {
         let table = FixedDiscovery::new(
             (0..count).map(|i| PeerId(format!("p-{i:02}"))).collect(),

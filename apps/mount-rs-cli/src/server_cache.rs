@@ -12,6 +12,8 @@ pub(crate) struct CacheServiceConfig {
     pub disk_path: PathBuf,
     pub ram_bytes: usize,
     pub disk_bytes: usize,
+    /// Omit to detect existing directories and use hybrid for fresh ones.
+    pub hybrid: Option<bool>,
     pub max_entries: usize,
     pub peer_listen: SocketAddr,
     pub ca_certificate: PathBuf,
@@ -201,7 +203,7 @@ impl CacheServiceConfig {
 }
 
 use arc_swap::ArcSwap;
-use mount_rs_blob_cache::{
+use mount_rs_block_cache::blob::{
     CachedBlockStore, DistributedRuntime, IntegrityPolicy, LocalCache, ScopeIdentity,
 };
 use mount_rs_core::{Result, storage::BlockStore};
@@ -210,7 +212,7 @@ use std::sync::Arc;
 // Added to once per drive opened. Periodic reports and shutdown can
 // snapshot these counters without waiting for the peer or an upload.
 type DriveMetrics =
-    Arc<ArcSwap<BTreeMap<(String, String), Arc<mount_rs_blob_cache::CacheMetrics>>>>;
+    Arc<ArcSwap<BTreeMap<(String, String), Arc<mount_rs_block_cache::blob::CacheMetrics>>>>;
 
 pub(crate) struct DriveCacheDecorator {
     pub cache: Arc<LocalCache>,
@@ -258,7 +260,7 @@ impl BlockStoreDecorator for DriveCacheDecorator {
     }
 }
 
-use mount_rs_blob_cache::{
+use mount_rs_block_cache::blob::{
     Discovery, DiscoveryMode, DistributedConfig, FixedDiscovery, LocalCacheConfig, PeerEndpoint,
     PeerId, PeerPlacement, QuicPeerConfig, QuicPeerTransport, RedisConfig, RedisDiscovery,
     RedisTlsConfig,
@@ -308,8 +310,8 @@ impl ServerCache {
         drive: &str,
         authority: mount_rs_core::storage::ConcurrentBackingId,
         backing: Arc<dyn BlockStore>,
-    ) -> Result<mount_rs_blob_cache::RepositoryCache> {
-        let scope = mount_rs_blob_cache::CacheScope {
+    ) -> Result<mount_rs_block_cache::blob::RepositoryCache> {
+        let scope = mount_rs_block_cache::blob::CacheScope {
             identity: ScopeIdentity {
                 cluster: self.cluster.clone(),
                 partition: partition.to_owned(),
@@ -317,7 +319,7 @@ impl ServerCache {
             },
             backing: authority,
         };
-        let cache = mount_rs_blob_cache::RepositoryCache::open(
+        let cache = mount_rs_block_cache::blob::RepositoryCache::open(
             backing,
             self.local.clone(),
             scope,
@@ -341,13 +343,16 @@ impl ServerCache {
     ) -> std::result::Result<Self, CliError> {
         config.validate()?;
         let deadline = Duration::from_millis(config.deadline_ms);
-        let local = LocalCache::new(LocalCacheConfig {
-            directory: relative(path, &config.disk_path),
-            memory_bytes: config.ram_bytes,
-            disk_bytes: config.disk_bytes,
-            max_entries: config.max_entries,
-            max_blob_bytes: config.max_blob_bytes,
-        })?;
+        let local = LocalCache::open_with_layout(
+            LocalCacheConfig {
+                directory: relative(path, &config.disk_path),
+                memory_bytes: config.ram_bytes,
+                disk_bytes: config.disk_bytes,
+                max_entries: config.max_entries,
+                max_blob_bytes: config.max_blob_bytes,
+            },
+            mount_rs_block_cache::DiskCacheLayout::from_hybrid(config.hybrid),
+        )?;
         let key_bytes = std::fs::read(relative(path, &config.private_key))
             .map_err(|_| CliError::runtime("cannot read cache TLS key"))?;
         let key = pem::private_key(&mut key_bytes.as_slice())
@@ -491,7 +496,7 @@ impl ServerCache {
             metrics: self.metrics.clone(),
         }
     }
-    fn counters(metrics: &mount_rs_blob_cache::CacheMetrics) -> serde_json::Value {
+    fn counters(metrics: &mount_rs_block_cache::blob::CacheMetrics) -> serde_json::Value {
         let stats = metrics.snapshot();
         serde_json::json!({
             "local_hits": stats.local_hits,
@@ -521,6 +526,7 @@ impl ServerCache {
             "blob_cache_disk {}",
             serde_json::json!({
                 "integrity_failures": self.local.disk_integrity_failures(),
+                "hybrid": self.local.layout() == Some(mount_rs_block_cache::DiskCacheLayout::Hybrid),
                 "resident": {"memory_bytes": memory_bytes, "disk_bytes": disk_bytes, "entries": entries},
             })
         );
@@ -583,11 +589,11 @@ mod tests {
         use async_trait::async_trait;
         struct MissingPeer;
         #[async_trait]
-        impl mount_rs_blob_cache::PeerTransport for MissingPeer {
+        impl mount_rs_block_cache::blob::PeerTransport for MissingPeer {
             async fn get(
                 &self,
                 _: &PeerId,
-                _: &mount_rs_blob_cache::CacheScope,
+                _: &mount_rs_block_cache::blob::CacheScope,
                 _: &mount_rs_core::storage::BlockId,
             ) -> Result<Option<Vec<u8>>> {
                 Ok(None)
@@ -595,7 +601,7 @@ mod tests {
             async fn put(
                 &self,
                 _: &PeerId,
-                _: &mount_rs_blob_cache::CacheScope,
+                _: &mount_rs_block_cache::blob::CacheScope,
                 _: &mount_rs_core::storage::BlockId,
                 _: &[u8],
             ) -> Result<()> {
@@ -611,6 +617,10 @@ mod tests {
             max_blob_bytes: 4096,
         })
         .unwrap();
+        assert_eq!(
+            cache.layout(),
+            Some(mount_rs_block_cache::DiskCacheLayout::Hybrid)
+        );
         let runtime = DistributedRuntime::new(
             FixedDiscovery::new(vec![PeerId("self".into())], 1).unwrap(),
             Arc::new(MissingPeer),
