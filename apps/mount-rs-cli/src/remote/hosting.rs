@@ -105,6 +105,7 @@ pub(super) struct WorkerConfig {
     authority: String,
     source: Endpoint,
     writeback: Option<UploadConfig>,
+    lease_seconds: Option<u64>,
     #[serde(default)]
     deferred: bool,
 }
@@ -276,6 +277,26 @@ fn options(deferred: bool) -> Result<ChunkedOptions, CliError> {
             .with_writeback(deferred)
             .with_read_lease_cache_window(Duration::from_secs(2)),
     )
+}
+
+fn validate_worker_lease(lease_seconds: Option<u64>) -> Result<(), CliError> {
+    // Keep the two-second read trust window and leave at least five
+    // seconds for a renewal. The protocol admits at most 120 seconds.
+    if lease_seconds.is_some_and(|seconds| !(10..=120).contains(&seconds)) {
+        return Err(CliError::usage(
+            "branch worker lease_seconds must be between 10 and 120",
+        ));
+    }
+    Ok(())
+}
+
+fn worker_options(deferred: bool, lease_seconds: Option<u64>) -> Result<ChunkedOptions, CliError> {
+    validate_worker_lease(lease_seconds)?;
+    let options = options(deferred)?;
+    Ok(match lease_seconds {
+        Some(seconds) => options.with_lease_ttl(Duration::from_secs(seconds)),
+        None => options,
+    })
 }
 
 #[async_trait::async_trait]
@@ -633,6 +654,7 @@ impl Hosted {
         start: &mut Startup<'_>,
         cfg: &WorkerConfig,
     ) -> Result<(), CliError> {
+        validate_worker_lease(cfg.lease_seconds)?;
         let definition = &start
             .snapshot
             .partitions
@@ -717,7 +739,7 @@ impl Hosted {
         queue_status: Option<fn(&B) -> WritebackStatus>,
     ) -> Result<(), CliError> {
         let deferred = cfg.deferred || cfg.writeback.is_some();
-        let settings = options(deferred)?;
+        let settings = worker_options(deferred, cfg.lease_seconds)?;
         // A short catalog stall can outlast the local five-second renewal
         // budget. Keep awaiting the exact RPC instead of abandoning a token
         // that may already have committed. Cached read trust stays at 2 s.
@@ -780,7 +802,25 @@ fn lock_coordinator(path: &Path) -> Result<std::fs::File, CliError> {
 
 #[cfg(test)]
 mod tests {
-    use super::lock_coordinator;
+    use super::{lock_coordinator, worker_options};
+    use std::time::Duration;
+
+    #[test]
+    fn worker_lease_configuration_preserves_default_and_read_trust() {
+        assert_eq!(
+            worker_options(false, None).unwrap().lease_ttl,
+            Duration::from_secs(30)
+        );
+        for seconds in [10, 12, 120] {
+            let options = worker_options(true, Some(seconds)).unwrap();
+            assert_eq!(options.lease_ttl, Duration::from_secs(seconds));
+            assert_eq!(options.read_lease_cache_window, Duration::from_secs(2));
+            assert!(options.writeback);
+        }
+        for seconds in [0, 9, 121, u64::MAX] {
+            assert!(worker_options(false, Some(seconds)).is_err());
+        }
+    }
 
     #[test]
     fn coordinator_lock_excludes_same_directory_and_survives_restart() {

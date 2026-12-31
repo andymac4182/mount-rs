@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Restart the real coordinator and gateway against the same durable volume."""
 import argparse
+import math
 from contextlib import closing, contextmanager
 import os
 from pathlib import Path
@@ -84,7 +85,7 @@ def ownership(c):
         return db.execute("SELECT id, fence, owner FROM heads WHERE name='main'").fetchone()
 
 
-def exercise(c):
+def exercise(c, lease_seconds=None, max_recovery_seconds=None):
     config = c.coordinator()
     config["branch_repositories"][0]["exclusive_coordinator"] = True
     with supervise(c, "catalog", config) as (next_catalog, catalog_exits):
@@ -95,6 +96,8 @@ def exercise(c):
                     "a second listener accessed the volume while its owner was paused")
         gateway = c.gateway("east")
         gateway["exit_on_branch_worker_failure"] = True
+        if lease_seconds is not None:
+            gateway["branch_workers"][0]["lease_seconds"] = lease_seconds
         with supervise(c, "east", gateway) as (next_gateway, gateway_exits):
             first_gateway = next_gateway()
             with c.mount("east") as root:
@@ -126,14 +129,20 @@ def exercise(c):
                     "gateway did not receive a new fenced lease")
             with c.mount("east") as root:
                 transaction(root / "ledger", [1], 2)
+                recovered = time.monotonic() - start
             published(c, [1, 2])
         # New process, fresh kernel mount, no cache. Check the same storage
         # after the automatic replacement has done another durable commit.
         with c.serve("west", c.gateway("west", cached=False)):
             with c.mount("west") as root:
                 transaction(root / "ledger", [1, 2])
+    if max_recovery_seconds is not None:
+        require(recovered < max_recovery_seconds,
+                f"acknowledged recovery took {recovered:.3f}s, target < {max_recovery_seconds:g}s")
     report(result="pass", ledger=[1, 2], old_fence=old_fence, new_fence=new_fence,
            coordinator_restart_seconds=restarted, gateway_takeover_seconds=ready,
+           recovered_commit_seconds=recovered,
+           target_seconds=max_recovery_seconds,
            second_coordinator_denied=True, early_takeover_denied=True, cold_reopen=True)
 
 
@@ -143,13 +152,23 @@ def main():
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--transport", choices=("fuse", "nfs"), required=True)
     parser.add_argument("--packed", action="store_true")
+    parser.add_argument("--lease-seconds", type=int)
+    parser.add_argument("--max-recovery-seconds", type=float,
+                        help="require a fresh mount and acknowledged SQLite commit before this deadline")
     args = parser.parse_args()
+    if args.lease_seconds is not None and not 10 <= args.lease_seconds <= 120:
+        parser.error("--lease-seconds requires 10..120")
+    if args.max_recovery_seconds is not None and not (
+            math.isfinite(args.max_recovery_seconds) and args.max_recovery_seconds > 0):
+        parser.error("--max-recovery-seconds must be positive and finite")
     if os.geteuid() == 0:
         parser.error("run as an unprivileged user")
     os.umask(0o077)
     work = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="coordinator-failover-")).resolve()
-    report_run(args.binary, work, transport=args.transport, packed=args.packed)
-    exercise(Cluster(args.binary, work, args.transport, packed=args.packed, buffered=True))
+    report_run(args.binary, work, transport=args.transport, packed=args.packed,
+               lease_seconds=args.lease_seconds or 30)
+    exercise(Cluster(args.binary, work, args.transport, packed=args.packed, buffered=True),
+             args.lease_seconds, args.max_recovery_seconds)
 
 
 if __name__ == "__main__":

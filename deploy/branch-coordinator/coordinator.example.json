@@ -9,7 +9,7 @@
       "partition": "hosting",
       "repository": "REPLACE_WITH_REPOSITORY_ID",
       "path": "/var/lib/mount-rs/repo",
-      "backing": {"kind": "sqlite"},
+      "backing": {"kind": "packed", "path": "/var/lib/mount-rs/packs"},
       "exclusive_coordinator": true
     }
   ]

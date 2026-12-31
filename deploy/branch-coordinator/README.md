@@ -26,11 +26,14 @@ the volume, use [checkpoint recovery](../../docs/branch-checkpoints.md).
 
 1. Populate the PVC before deploying the StatefulSet. Use a temporary
    provisioning pod as UID/GID 10001 and remove it before starting the
-   coordinator. Initialize the repository once and write the access
-   catalog using the [branch hosting guide](../../docs/branch-hosting.md).
+   coordinator. Initialize the repository once with `--packed-dir /var/lib/mount-rs/packs`
+   and write the access catalog using the [branch hosting guide](../../docs/branch-hosting.md).
    Use `/var/lib/mount-rs/repo` for the repository and
-   `/var/lib/mount-rs/access.sqlite3` for the access catalog. Keep local packs and any local
-   journal reservations and files on the same PVC.
+   `/var/lib/mount-rs/access.sqlite3` for the access catalog. Keep local packs
+   and local writeback journals on the same PVC. Use packed backing for node
+   moves. The SQLite block store binds its authority to a device number,
+   inode and auxiliary path. A PVC that reattaches under a different device
+   number can be rejected with `ESTALE`.
 2. Create the `mount-rs-coordinator-config` Secret in the deployment
    namespace. Start from [coordinator.example.json](coordinator.example.json),
    replace the repository ID, and save it as `coordinator.json`.
@@ -58,6 +61,17 @@ the volume, use [checkpoint recovery](../../docs/branch-checkpoints.md).
    reattachment. The gateway exits when any branch worker reports a
    terminal failure. Put independently managed drives in separate
    gateway processes if they need separate failure handling.
+
+## Lease tuning
+
+A gateway worker can set `"lease_seconds": 12` in its `branch_workers`
+entry. Use the same policy on all candidate gateways. A shorter lease
+also shortens when a gateway fails closed on a missed renewal, from
+up to 15 seconds with the default 30-second lease to 6 seconds with
+a 12-second lease. The two-second read trust window stays unchanged.
+Measure transient stalls and clock offset between nodes before rolling
+out the faster profile. Set it before failure. Restarting a standby
+with a shorter lease does not shorten a lease already issued.
 
 ## Recovery behavior
 

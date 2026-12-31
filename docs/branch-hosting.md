@@ -50,7 +50,11 @@ exclusive ownership and query that ID on the recovered database. Return
 the recorded result if present. Retry only a confirmed missing operation
 using the same ID. Coordinate any effects outside the database separately.
 
-The default lease is 30 seconds. The hosting profile renews in the background
+The default lease is 30 seconds. In a gateway's `branch_workers` entry,
+`lease_seconds` accepts 10 to 120 seconds. A shorter lease reduces the
+wait after a failure and the timeout for a delayed renewal. Configure all
+gateways before the outage. An existing lease retains its expiration.
+The hosting profile renews in the background
 with a two-second local trust window. Local wall time and elapsed time
 bound cached decisions. A remote worker can wait up to half the lease
 for a heartbeat reply. A slow response never restarts the trust window

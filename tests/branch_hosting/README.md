@@ -328,6 +328,12 @@ python3 -B "$tests/cross_host.py" "${common[@]}" \
   --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE"
 python3 -B "$tests/cross_host.py" "${common[@]}" --crash \
   --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE"
+python3 -B "$tests/cross_host.py" "${common[@]}" --crash \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE" \
+  --lease-seconds 12 --max-handoff-seconds 30
+python3 -B "$tests/coordinator_cross_kernel.py" "${common[@]}" \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE" \
+  --lease-seconds 12 --max-recovery-seconds 30
 ```
 
 The guest gets a separate cache, TLS identity and credentials. It must
@@ -337,6 +343,31 @@ before the SQLite handle closes. It requires rejection on the Mac while
 the guest lease is live and recovery after expiry. This exercises two
 kernels on one physical machine. Qualify
 independent machines and actual storage failure domains separately.
+
+The short-lease gateway variant measures a conservative upper bound from
+before guest setup through the first acknowledged commit after takeover.
+The coordinator variant kills the Mac coordinator, copies its fenced
+packed backing and catalog to the Linux guest, and switches a stable UDP
+route. It times through a new SQLite commit via the Linux coordinator
+and checks a cold reopen without caches. The copy models a volume move
+after fencing. It does not measure CSI detach, reattachment or storage
+failure across physical nodes.
+
+Measured time from coordinator kill to the first acknowledged commit
+on a fresh mount, using packed backing on one Apple host with a Linux
+Docker Desktop guest.
+
+| Coordinator placement | 30-second lease | 12-second lease |
+| --- | --- | --- |
+| macOS process replacement | 30.11 s, 30.21 s | 11.96 s, 12.21 s |
+| macOS to Linux after fenced file transfer | 30.84 s | 11.98 s, 11.99 s |
+
+Each measured run advanced the writer fence from 1 to 2 and recovered
+both acknowledged rows on a cache-free mount. The macOS process runs
+also checked that another coordinator was rejected and takeover was
+denied while the previous lease was outstanding. The separate Linux FUSE
+gateway crash drill reached the first acknowledged commit on the Mac
+within 13.54 seconds, including guest setup.
 
 ## Automatic coordinator replacement
 
@@ -351,6 +382,7 @@ one reads through a separate gateway with the cache disabled.
 ```bash
 python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}"
 python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed --lease-seconds 12 --max-recovery-seconds 30
 ```
 
 The four local drills passed on Linux FUSE 7.0.14 and macOS NFS 27.0.0,
@@ -359,6 +391,9 @@ within 0.62 seconds, and the gateway became writable after 30.09 to
 30.32 seconds from the coordinator kill. All four replacement gateways
 advanced the writer fence from 1 to 2 after refusing takeover during
 the outstanding lease. Every cold reopen found both commits.
+The optional deadline measures from coordinator failure through an
+acknowledged SQLite commit on a fresh mount. It fails the trial if that
+time reaches the deadline, even when the gateway became ready earlier.
 
 Use `--transport nfs` on macOS. This drill uses one physical host and
 the same persistent directory after restart. See the
