@@ -28,8 +28,9 @@ use mount_rs_core::{
 use mount_rs_remote_protocol::{
     Operation, OperationName, branch_delta,
     worker::{
-        Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES, MAX_PAGED_SNAPSHOT_BYTES,
-        MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
+        BARRIER_BATCH_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES,
+        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply,
+        WorkerRequest as Request,
     },
 };
 use sha2::{Digest, Sha256};
@@ -78,6 +79,7 @@ struct WorkerInner {
     name: String,
     branch_id: u64,
     authority: ConcurrentBackingId,
+    protocol_version: u32,
     metrics: WorkerMetrics,
     acknowledged_revision: AtomicU64,
     // One transfer cursor and one published base per writer. Independent
@@ -167,19 +169,59 @@ impl RemoteWorker {
         {
             return Err(FsError::new(ErrorCode::Einval));
         }
-        let worker = Self(Arc::new(WorkerInner {
+        let mut worker = Self(Arc::new(WorkerInner {
             connection,
             drive,
             repository: repository.to_owned(),
             name: name.to_owned(),
             branch_id,
             authority,
+            protocol_version: WORKER_VERSION,
             metrics: WorkerMetrics::default(),
             acknowledged_revision: AtomicU64::new(0),
             metadata: TurnLock::default(),
         }));
-        worker.verify_concurrent_backing(authority).await?;
+        match worker.describe_backing(BARRIER_BATCH_VERSION).await {
+            Ok(()) => {
+                Arc::get_mut(&mut worker.0)
+                    .expect("unshared worker during protocol negotiation")
+                    .protocol_version = BARRIER_BATCH_VERSION;
+            }
+            Err(error) if error.is(ErrorCode::Enotsup) => {
+                worker.describe_backing(WORKER_VERSION).await?;
+            }
+            Err(error) => return Err(error),
+        }
         Ok(worker)
+    }
+
+    async fn describe_backing(&self, requested_version: u32) -> Result<()> {
+        match self
+            .request(Request::Describe {
+                version: requested_version,
+            })
+            .await?
+        {
+            Reply::Description {
+                version,
+                repository,
+                authority,
+                branch_id,
+                name,
+            } if version == requested_version
+                && repository == self.0.repository
+                && authority == self.0.authority.to_hex()
+                && branch_id == self.0.branch_id
+                && name == self.0.name =>
+            {
+                Ok(())
+            }
+            Reply::Description { .. } => {
+                self.0.connection.close();
+                Err(FsError::new(ErrorCode::Estale).with_syscall("branch worker binding"))
+            }
+            _ => Err(self.invalid_reply()),
+        }
     }
 
     pub fn metrics(&self) -> &WorkerMetrics {
@@ -664,36 +706,13 @@ impl BlockStore for RemoteWorker {
         if expected != self.0.authority {
             return Err(FsError::new(ErrorCode::Estale));
         }
-        match self
-            .request(Request::Describe {
-                version: WORKER_VERSION,
-            })
-            .await?
-        {
-            Reply::Description {
-                version,
-                repository,
-                authority,
-                branch_id,
-                name,
-            } if version == WORKER_VERSION
-                && repository == self.0.repository
-                && authority == expected.to_hex()
-                && branch_id == self.0.branch_id
-                && name == self.0.name =>
-            {
-                Ok(())
-            }
-            Reply::Description { .. } => {
-                self.0.connection.close();
-                Err(FsError::new(ErrorCode::Estale).with_syscall("branch worker binding"))
-            }
-            _ => Err(self.invalid_reply()),
-        }
+        self.describe_backing(self.0.protocol_version).await
     }
 
     async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-        let mut ids = self.upload(&[BlockInput::Borrowed(bytes)], None).await?;
+        let mut ids = self
+            .upload(&[BlockInput::Borrowed(bytes)], None, false)
+            .await?;
         ids.pop().ok_or_else(|| self.invalid_reply())
     }
 
@@ -737,6 +756,7 @@ impl RemoteWorker {
         &self,
         mut parts: &[BlockInput<'_>],
         expected: Option<ConcurrentBackingId>,
+        barrier: bool,
     ) -> Result<Vec<BlockId>> {
         if expected.is_some_and(|id| id != self.0.authority) {
             return Err(FsError::new(ErrorCode::Estale));
@@ -761,6 +781,7 @@ impl RemoteWorker {
                 .request(Request::Put {
                     blocks,
                     authority: expected.map(|id| id.to_hex()),
+                    barrier: barrier && self.0.protocol_version == BARRIER_BATCH_VERSION,
                 })
                 .await?
             else {
@@ -798,7 +819,7 @@ impl SharedBlockWriter for RemoteWorker {
     }
 
     async fn try_put_batch(&self, parts: &[BlockInput<'_>]) -> Result<Option<Vec<BlockId>>> {
-        self.upload(parts, None).await.map(Some)
+        self.upload(parts, None, false).await.map(Some)
     }
 
     async fn try_put_verified_batch(
@@ -806,7 +827,15 @@ impl SharedBlockWriter for RemoteWorker {
         expected: ConcurrentBackingId,
         parts: &[BlockInput<'_>],
     ) -> Result<Option<Vec<BlockId>>> {
-        self.upload(parts, Some(expected)).await.map(Some)
+        self.upload(parts, Some(expected), false).await.map(Some)
+    }
+
+    async fn try_put_barrier_batch(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+        parts: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        self.upload(parts, expected, true).await.map(Some)
     }
 }
 
@@ -867,7 +896,7 @@ mod tests {
 
     fn description() -> Reply {
         Reply::Description {
-            version: WORKER_VERSION,
+            version: BARRIER_BATCH_VERSION,
             name: "scratch".into(),
             repository: "repo".into(),
             authority: authority().to_hex(),
@@ -906,7 +935,7 @@ mod tests {
     ) -> (RemoteWorker, Arc<Fake>) {
         let (worker, fake) = connect(move |r| match r {
             Request::Describe {
-                version: WORKER_VERSION,
+                version: BARRIER_BATCH_VERSION,
             } => Some(description()),
             Request::Acquire { owner, ttl_ms } => {
                 assert_eq!(owner, "owner");
@@ -1371,11 +1400,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_blocking_a_barrier_keeps_its_backing_check_and_priority() {
+        let (worker, _) = worker(|request| match request {
+            Request::Put {
+                blocks,
+                authority: Some(id),
+                barrier: true,
+            } => {
+                assert_eq!(id, authority().to_hex());
+                Some(Reply::Stored {
+                    ids: blocks
+                        .iter()
+                        .map(|bytes| digest(&STANDARD.decode(bytes).unwrap()))
+                        .collect(),
+                })
+            }
+            _ => panic!("expected a batch needed by a barrier"),
+        })
+        .await;
+        let parts = [
+            BlockInput::Borrowed(b"first"),
+            BlockInput::Borrowed(b"second"),
+        ];
+        let ids = worker
+            .try_put_barrier_batch(Some(authority()), &parts)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ids, [BlockId(digest(b"first")), BlockId(digest(b"second"))]);
+    }
+
+    #[tokio::test]
     async fn every_split_of_a_queued_batch_names_the_exact_backing() {
         let (worker, fake) = worker(|request| {
             let Request::Put {
                 blocks,
                 authority: Some(id),
+                barrier: false,
             } = request
             else {
                 panic!("unexpected request")
@@ -1420,6 +1481,7 @@ mod tests {
             let Request::Put {
                 blocks,
                 authority: None,
+                barrier: false,
             } = r
             else {
                 panic!("unexpected request")

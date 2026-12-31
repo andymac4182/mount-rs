@@ -14,11 +14,11 @@ use super::write_error;
 use async_trait::async_trait;
 use mount_rs_core::diagnostics::profile::{self, Event};
 use mount_rs_core::storage::{
-    BlockId, BlockRead, BlockStore, CheckoutRequest, ConcurrentBackingId, ConcurrentModeState,
-    DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState, DirectoryGrant,
-    InodeMetadataSnapshot, InodeModeState, InodeVersion, LoadedInode, LoadedMetadata,
-    MetadataStore, Namespace, NodeMetadata, WriterLease, copy_block_range, decode_inode_namespace,
-    validate_node_kind,
+    BlockId, BlockInput, BlockRead, BlockStore, CheckoutRequest, ConcurrentBackingId,
+    ConcurrentModeState, DelegatedCheckin, DelegatedPublish, DelegatedRecovery, DelegationState,
+    DirectoryGrant, InodeMetadataSnapshot, InodeModeState, InodeVersion, LoadedInode,
+    LoadedMetadata, MetadataStore, Namespace, NodeMetadata, SharedBlockWriter, WriterLease,
+    copy_block_range, decode_inode_namespace, validate_node_kind,
 };
 #[cfg(unix)]
 use mount_rs_core::storage::{encode_inode_namespace, validate_inode_publication};
@@ -2305,7 +2305,11 @@ impl CommitQueued {
         Database::fold(self.namespace_changes, state)?;
         let connection = &mut state.connection;
         let store = |connection: &mut Connection| {
-            SqliteBlockStore::put_once_on(connection, puts, self.group.content_addressed)
+            SqliteBlockStore::put_once_on(
+                connection,
+                puts.iter().map(|put| put.bytes.as_slice()),
+                self.group.content_addressed,
+            )
         };
         if self.group.pooled {
             short_wait(connection, store)
@@ -2439,17 +2443,18 @@ impl SqliteBlockStore {
         })
     }
 
-    fn put_once_on(
+    fn put_once_on<'a>(
         connection: &mut Connection,
-        blocks: &[QueuedPut],
+        blocks: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
         content_addressed: bool,
     ) -> Result<Vec<BlockId>> {
         let mut trace = mount_rs_core::diagnostics::RequestTrace::new("sqlite", "put_batch");
-        let mut ids = Vec::with_capacity(blocks.len());
+        let count = blocks.len();
+        let mut ids = Vec::with_capacity(count);
         if content_addressed {
             // Hash on the worker, outside the SQLite write transaction. This
             // also keeps the per-request queue entry unchanged for all stores.
-            ids.extend(blocks.iter().map(|put| private::content_id(&put.bytes)));
+            ids.extend(blocks.clone().map(private::content_id));
         }
         let was_autocommit = connection.is_autocommit();
         let transaction = match connection.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2471,7 +2476,7 @@ impl SqliteBlockStore {
             let mut insert = transaction
                 .prepare_cached("INSERT INTO mount_rs_blocks(id,bytes) VALUES(?1,?2)")
                 .map_err(write_error)?;
-            for waiting in blocks {
+            for bytes in blocks {
                 let mut id: String = generate
                     .query_row([], |row| row.get(0))
                     .map_err(write_error)?;
@@ -2483,9 +2488,7 @@ impl SqliteBlockStore {
                 if let Some(first) = ids.first() {
                     id.replace_range(..4, &first.0[..4]);
                 }
-                let inserted = insert
-                    .execute(params![id, waiting.bytes])
-                    .map_err(write_error)?;
+                let inserted = insert.execute(params![id, bytes]).map_err(write_error)?;
                 if inserted != 1 {
                     return Err(FsError::new(ErrorCode::Eio)
                         .with_syscall("put block")
@@ -2494,7 +2497,7 @@ impl SqliteBlockStore {
                 ids.push(BlockId(id));
             }
         }
-        trace.stage("inserted", format_args!("blocks={}", blocks.len()));
+        trace.stage("inserted", format_args!("blocks={count}"));
         if let Err(error) = transaction.commit() {
             return Err(sqlite_busy_known_noncommit(
                 &error,
@@ -2503,7 +2506,7 @@ impl SqliteBlockStore {
             )
             .unwrap_or_else(|| write_error(error)));
         }
-        trace.finish(format_args!("blocks={}", blocks.len()));
+        trace.finish(format_args!("blocks={count}"));
         Ok(ids)
     }
 }
@@ -5107,6 +5110,63 @@ impl SqliteBlockStore {
 }
 
 #[async_trait]
+impl SharedBlockWriter for SqliteBlockStore {
+    fn accepts_batches(&self) -> bool {
+        self.1.content_addressed
+    }
+
+    async fn try_put_barrier_batch(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+        inputs: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        if expected.is_some()
+            || !self.accepts_batches()
+            || !(2..=256).contains(&inputs.len())
+            || inputs
+                .iter()
+                .map(|input| input.as_ref().len())
+                .fold(0usize, usize::saturating_add)
+                > PRIVATE_PUT_BYTES
+        {
+            return Ok(None);
+        }
+
+        // A branch worker sends a complete group in one request. Queue
+        // that group as one FULL transaction so its receipt can cover
+        // every immutable block without an fsync per block.
+        let payloads: Vec<_> = inputs.iter().map(|input| input.as_ref().to_vec()).collect();
+        let namespace_changes = self.0.namespace_changes;
+        let pooled = self.1.pooled;
+        retry_locked(payloads, |payloads| {
+            self.0.owner.run(move |state| {
+                Database::fold(namespace_changes, state)?;
+                let store = |connection: &mut Connection| {
+                    Self::put_once_on(connection, payloads.iter().map(Vec::as_slice), true)
+                };
+                let result = if pooled {
+                    short_wait(&mut state.connection, store)
+                } else {
+                    store(&mut state.connection)
+                };
+                match result {
+                    Ok(ids) => Ok(Attempt::Done(Some(ids))),
+                    Err(error) if error.is(ErrorCode::Eagain) => {
+                        Ok(Attempt::Locked(payloads, error))
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+        })
+        .await
+    }
+
+    async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
+        self.put(bytes).await
+    }
+}
+
+#[async_trait]
 impl BlockStore for SqliteBlockStore {
     fn uses_sha256_block_ids(&self) -> bool {
         self.1.content_addressed
@@ -5114,6 +5174,10 @@ impl BlockStore for SqliteBlockStore {
 
     fn repository_id(&self) -> Option<&str> {
         self.0.repository_id.as_deref()
+    }
+
+    fn shared_writer(&self) -> Option<&dyn SharedBlockWriter> {
+        self.1.content_addressed.then_some(self)
     }
 
     fn durable(&self) -> bool {

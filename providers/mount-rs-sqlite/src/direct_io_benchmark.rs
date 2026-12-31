@@ -536,7 +536,14 @@ fn grouped_block_pager_work() {
         || {
             store.0.with(|connection| {
                 for _ in 0..BATCHES {
-                    ids.extend(SqliteBlockStore::put_once_on(connection, &batch, false).unwrap());
+                    ids.extend(
+                        SqliteBlockStore::put_once_on(
+                            connection,
+                            batch.iter().map(|block| block.bytes.as_slice()),
+                            false,
+                        )
+                        .unwrap(),
+                    );
                 }
             });
         },

@@ -86,6 +86,7 @@ impl CachedBlockStore {
         &self,
         parts: &[BlockInput<'_>],
         expected: Option<ConcurrentBackingId>,
+        barrier: bool,
     ) -> Result<Option<Vec<BlockId>>> {
         let Some(writer) = self.repository_writer() else {
             return Ok(None);
@@ -94,19 +95,20 @@ impl CachedBlockStore {
             return Ok(None);
         }
         let inflight = self.begin_put();
-        let response = if let Some(expected) = expected {
-            let response = writer.try_put_verified_batch(expected, parts).await;
-            if response.is_err() {
-                // A failed backing check bars hits for every clone.
-                self.deactivate();
-            }
-            let ids = response?;
-            self.check_repository(expected)?;
-            ids
-        } else {
-            writer.try_put_batch(parts).await?
+        let response = match (barrier, expected) {
+            (true, expected) => writer.try_put_barrier_batch(expected, parts).await,
+            (false, Some(expected)) => writer.try_put_verified_batch(expected, parts).await,
+            (false, None) => writer.try_put_batch(parts).await,
         };
-        let Some(ids) = response else {
+        if expected.is_some() && response.is_err() {
+            // A failed backing check bars hits for every clone.
+            self.deactivate();
+        }
+        let ids = response?;
+        if let Some(expected) = expected {
+            self.check_repository(expected)?;
+        }
+        let Some(ids) = ids else {
             // A declined batch has not submitted anything.
             self.complete_put(inflight);
             return Ok(None);

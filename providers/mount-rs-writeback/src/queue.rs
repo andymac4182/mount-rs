@@ -478,11 +478,18 @@ impl<B: BlockStore + 'static> Queue<B> {
         } else {
             Vec::new()
         };
+        let barrier = items[0].seq <= self.lock().expedite_through;
         let mut batch = None;
         if let Some(writer) = writer {
-            batch = writer
-                .try_put_verified_batch(self.authority, &parts)
-                .await?;
+            batch = if barrier {
+                writer
+                    .try_put_barrier_batch(Some(self.authority), &parts)
+                    .await?
+            } else {
+                writer
+                    .try_put_verified_batch(self.authority, &parts)
+                    .await?
+            };
         }
         if batch.is_none() {
             self.backing
@@ -491,7 +498,11 @@ impl<B: BlockStore + 'static> Queue<B> {
             if items.len() > 1
                 && let Some(writer) = writer
             {
-                batch = writer.try_put_batch(&parts).await?;
+                batch = if barrier {
+                    writer.try_put_barrier_batch(None, &parts).await?
+                } else {
+                    writer.try_put_batch(&parts).await?
+                };
             }
         }
         if let Some(ids) = batch {

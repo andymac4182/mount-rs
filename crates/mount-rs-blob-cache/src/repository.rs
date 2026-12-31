@@ -253,7 +253,9 @@ impl SharedBlockWriter for RepositoryCache {
     }
 
     async fn try_put_batch(&self, parts: &[BlockInput<'_>]) -> Result<Option<Vec<BlockId>>> {
-        self.checked()?.repository_put_batch(parts, None).await
+        self.checked()?
+            .repository_put_batch(parts, None, false)
+            .await
     }
 
     async fn try_put_verified_batch(
@@ -261,11 +263,30 @@ impl SharedBlockWriter for RepositoryCache {
         expected: ConcurrentBackingId,
         parts: &[BlockInput<'_>],
     ) -> Result<Option<Vec<BlockId>>> {
-        if expected != self.scope.backing {
+        self.put_batch(parts, Some(expected), false).await
+    }
+
+    async fn try_put_barrier_batch(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+        parts: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        self.put_batch(parts, expected, true).await
+    }
+}
+
+impl RepositoryCache {
+    async fn put_batch(
+        &self,
+        parts: &[BlockInput<'_>],
+        expected: Option<ConcurrentBackingId>,
+        barrier: bool,
+    ) -> Result<Option<Vec<BlockId>>> {
+        if expected.is_some_and(|expected| expected != self.scope.backing) {
             return Err(FsError::new(ErrorCode::Estale).with_syscall("repository cache"));
         }
         self.checked()?
-            .repository_put_batch(parts, Some(expected))
+            .repository_put_batch(parts, expected, barrier)
             .await
     }
 }

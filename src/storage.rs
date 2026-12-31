@@ -1397,6 +1397,20 @@ pub trait SharedBlockWriter: Send + Sync {
         Ok(None)
     }
 
+    /// Upload a batch needed by an explicit barrier or a full writeback
+    /// budget. This is an urgency hint. The same durability and backing
+    /// checks apply as for the ordinary batch methods.
+    async fn try_put_barrier_batch(
+        &self,
+        expected: Option<ConcurrentBackingId>,
+        parts: &[BlockInput<'_>],
+    ) -> Result<Option<Vec<BlockId>>> {
+        match expected {
+            Some(expected) => self.try_put_verified_batch(expected, parts).await,
+            None => self.try_put_batch(parts).await,
+        }
+    }
+
     /// Optionally submit multiple complete blocks together. Return one
     /// durable ID per input in order, or None before submitting anything
     /// to let the caller use separate puts. On error some blocks may be

@@ -5,6 +5,7 @@ use mount_rs_core::storage::WriterLease;
 use serde::{Deserialize, Serialize};
 
 pub const WORKER_VERSION: u32 = 1;
+pub const BARRIER_BATCH_VERSION: u32 = 2;
 pub const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 pub const PART_BYTES: usize = 1024 * 1024;
 /// Total encoded namespace budget for incremental snapshot transfers. Deltas
@@ -90,6 +91,10 @@ pub enum WorkerRequest {
         /// Check this identity immediately before accepting a queued batch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authority: Option<String>,
+        /// An explicit barrier or a full writeback budget is waiting for
+        /// this batch. Only sent to peers that advertise version 2.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        barrier: bool,
     },
     FlushCurrent {
         lease: Lease,

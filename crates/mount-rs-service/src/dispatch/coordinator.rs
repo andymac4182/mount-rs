@@ -15,8 +15,9 @@ use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_remote_protocol::{
     branch_delta,
     worker::{
-        Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES, MAX_PAGED_SNAPSHOT_BYTES,
-        MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
+        BARRIER_BATCH_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES,
+        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply,
+        WorkerRequest as Request,
     },
 };
 use receipts::Receipts;
@@ -323,7 +324,7 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
 
     async fn handle(&self, session: &WorkerSession, req: Request) -> Wire<Reply> {
         if let Request::Describe { version } = req {
-            if version != WORKER_VERSION {
+            if !matches!(version, WORKER_VERSION | BARRIER_BATCH_VERSION) {
                 return Err(error("ENOTSUP"));
             }
             self.repo
@@ -476,14 +477,18 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
                     data: STANDARD.encode(bytes),
                 })
             }
-            Request::Put { blocks, authority } => {
+            Request::Put {
+                blocks,
+                authority,
+                barrier,
+            } => {
                 if let Some(expected) = authority {
                     if expected != self.repo.authority().to_hex() {
                         return Err(stale());
                     }
                     self.repo.verify_worker_backing().await.map_err(fs_error)?;
                 }
-                active.put(blocks).await
+                active.put(blocks, barrier).await
             }
         }
     }
@@ -703,7 +708,7 @@ impl Owner {
         })
     }
 
-    async fn put(&mut self, encoded: Vec<String>) -> Wire<Reply> {
+    async fn put(&mut self, encoded: Vec<String>, barrier: bool) -> Wire<Reply> {
         if encoded.is_empty() || encoded.len() > MAX_BATCH {
             return Err(invalid());
         }
@@ -729,7 +734,12 @@ impl Owner {
                 .iter()
                 .map(|bytes| BlockInput::Borrowed(bytes))
                 .collect();
-            grouped = writer.try_put_batch(&input).await.map_err(fs_error)?;
+            grouped = if barrier {
+                writer.try_put_barrier_batch(None, &input).await
+            } else {
+                writer.try_put_batch(&input).await
+            }
+            .map_err(fs_error)?;
         }
         let ids = if let Some(ids) = grouped {
             ids

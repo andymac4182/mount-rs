@@ -12,9 +12,9 @@ pub(super) fn content_id(bytes: &[u8]) -> BlockId {
 
 /// The surrounding immediate transaction serializes inserts and duplicate
 /// checks across connections. A matching key alone never proves equality.
-pub(super) fn insert_blocks(
+pub(super) fn insert_blocks<'a>(
     tx: &rusqlite::Transaction<'_>,
-    blocks: &[QueuedPut],
+    blocks: impl Iterator<Item = &'a [u8]>,
     ids: &[BlockId],
 ) -> Result<()> {
     let mut insert = tx
@@ -23,18 +23,14 @@ pub(super) fn insert_blocks(
         )
         .map_err(write_error)?;
     let mut existing = tx.prepare_cached(GET_BLOCK).map_err(backend_error)?;
-    for (put, id) in blocks.iter().zip(ids) {
-        if insert
-            .execute(params![id.0, put.bytes])
-            .map_err(write_error)?
-            == 1
-        {
+    for (bytes, id) in blocks.zip(ids) {
+        if insert.execute(params![id.0, bytes]).map_err(write_error)? == 1 {
             continue;
         }
         // Compare in place while SQLite owns the row, without another full
         // block allocation. Never overwrite data under an existing identity.
         let same = existing.query_row([&id.0], |row| {
-            Ok(matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Blob(data) if data == put.bytes.as_slice()))
+            Ok(matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Blob(data) if data == bytes))
         }).map_err(backend_error)?;
         if !same {
             return Err(FsError::new(ErrorCode::Eio)
@@ -259,6 +255,61 @@ mod tests {
         assert_eq!(reopened.repository_id(), Some(owner.as_str()));
         assert_eq!(run(reopened.put(b"private")).unwrap(), id);
         assert_eq!(run(reopened.get(&id)).unwrap(), b"private");
+        drop(reopened);
+        remove_test_database(&path).unwrap();
+    }
+
+    #[test]
+    fn durable_batch_returns_ordered_ids_and_rolls_back_on_a_bad_duplicate() {
+        let path = unique_database_path();
+        let store = SqliteBlockStore::create_private(&path).unwrap();
+        let existing = run(store.put(b"existing")).unwrap();
+        // An immutable key that already names different bytes is an I/O
+        // error, even if an earlier block in the batch could be inserted.
+        let corrupt_id = existing.clone();
+        run(store.0.run(move |db| {
+            db.execute(
+                "UPDATE mount_rs_blocks SET bytes=?1 WHERE id=?2",
+                params![b"invalid".as_slice(), corrupt_id.0],
+            )
+            .map_err(backend_error)?;
+            Ok(())
+        }))
+        .unwrap();
+        let fresh = BlockInput::Borrowed(b"fresh");
+        assert_eq!(
+            run(store.try_put_barrier_batch(None, &[fresh, BlockInput::Borrowed(b"existing")]))
+                .unwrap_err()
+                .code,
+            ErrorCode::Eio
+        );
+        assert_eq!(
+            run(store.get(&content_id(b"fresh"))).unwrap_err().code,
+            ErrorCode::Enoent,
+        );
+
+        let ids = run(store.try_put_barrier_batch(
+            None,
+            &[
+                BlockInput::Borrowed(b"first"),
+                BlockInput::Borrowed(b"second"),
+                BlockInput::Borrowed(b"first"),
+            ],
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            ids,
+            [
+                content_id(b"first"),
+                content_id(b"second"),
+                content_id(b"first")
+            ]
+        );
+        drop(store);
+        let reopened = SqliteBlockStore::open_private(&path).unwrap();
+        assert_eq!(run(reopened.get(&ids[0])).unwrap(), b"first");
+        assert_eq!(run(reopened.get(&ids[1])).unwrap(), b"second");
         drop(reopened);
         remove_test_database(&path).unwrap();
     }
