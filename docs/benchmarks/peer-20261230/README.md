@@ -403,3 +403,19 @@ visibility. Its [storage artifact](https://github.com/andymac4182/mount-rs/actio
 records 3,306 write, read, and delete operations per second at 64 concurrent
 callers. All 400 4 KiB lifecycles completed and all reads verified their
 payloads.
+
+At `59f585a7`, the locked all-target workspace suites and strict Clippy
+passed on [Linux](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178022316)
+and [Windows](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178022596).
+Linux also passed the independent lockfile and lock inventory checks.
+
+The hosted macOS run passed three privileged native NFS tests, six CLI
+lifecycle tests, and the SQLite-over-NFS test. The FoundationDB-enabled
+CLI NFS build also passed. [Native NFS job](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178022401)
+All four concurrent SQLite tests passed. [Concurrent SQLite job](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178022357)
+
+The mixed-release Redis failover checks passed with the candidate as
+node A and with the candidate as nodes B and C. Those placements
+preserved all 76 and 72 writes acknowledged across failover, respectively.
+Each takeover acquired the drive once with the next fencing token.
+[Mixed-release job](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178022382)
