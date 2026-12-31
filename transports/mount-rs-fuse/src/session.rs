@@ -510,6 +510,13 @@ mod directory_tests {
     }
 }
 
+pub(crate) struct PreparedCreate {
+    header: crate::RequestHeader,
+    flags: OpenFlags,
+    mode: u32,
+    pub(crate) path: String,
+}
+
 struct OpenFile {
     node: u64,
     // Late readers of the same replaced inode share its positional read
@@ -904,6 +911,147 @@ impl FuseSession {
             return Ok((stats, WORKSPACE_CACHE_TTL));
         }
         Ok((stats, Duration::MAX))
+    }
+
+    fn parse_create(&self, request: &Request<'_>) -> Result<PreparedCreate> {
+        let flags = self.backend_open_flags(u32_at(request.body, 0)?);
+        let mode = u32_at(request.body, 4)? & 0o7777;
+        let (name, _) = string(
+            request
+                .body
+                .get(16..)
+                .ok_or_else(|| FsError::new(ErrorCode::Einval))?,
+        )?;
+        Ok(PreparedCreate {
+            header: request.header.clone(),
+            flags,
+            mode,
+            path: self.child(request.header.nodeid, name)?,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_create(&self, request: &Request<'_>) -> Option<PreparedCreate> {
+        if request.header.opcode != crate::FUSE_CREATE
+            || request.header.unique == 0
+            || self.negotiated.is_none()
+            || self.destroyed
+            || !self.driver.supports_parallel_create_entries()
+            || validate_body(
+                crate::FUSE_CREATE,
+                request.body,
+                Some(self.protocol_context()),
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let create = self.parse_create(request).ok()?;
+        (create.flags.create && create.flags.exclusive).then_some(create)
+    }
+
+    async fn open_create(
+        &self,
+        create: &PreparedCreate,
+    ) -> Result<Option<(Arc<dyn FileHandle>, Stats)>> {
+        if create.flags.create && create.flags.exclusive {
+            self.driver
+                .try_create_entry(
+                    &create.path,
+                    create.flags,
+                    create.mode,
+                    create.header.uid,
+                    create.header.gid,
+                )
+                .await
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn create_group(
+        &mut self,
+        creates: Vec<PreparedCreate>,
+    ) -> std::result::Result<Vec<SessionReply>, crate::ProtocolError> {
+        for create in &creates {
+            self.invalidate_name(&create.path, false);
+        }
+        // An exclusive create cannot replace an existing entry or create a
+        // parent directory. Distinct validated paths have no dependencies.
+        let opened =
+            futures_util::future::join_all(creates.iter().map(|create| self.open_create(create)))
+                .await;
+        let mut replies = Vec::with_capacity(creates.len());
+        for (create, opened) in creates.into_iter().zip(opened) {
+            let unique = create.header.unique;
+            let result = match opened {
+                Ok(opened) => self.finish_create(create, opened).await,
+                Err(error) => Err(error),
+            };
+            replies.push(match result {
+                Ok(body) => SessionReply::success(unique, body)?,
+                Err(error) => SessionReply::error(unique, error.code),
+            });
+        }
+        Ok(replies)
+    }
+
+    async fn finish_create(
+        &mut self,
+        create: PreparedCreate,
+        combined: Option<(Arc<dyn FileHandle>, Stats)>,
+    ) -> Result<Vec<u8>> {
+        let PreparedCreate {
+            header,
+            flags,
+            mode,
+            path,
+        } = create;
+        let (handle, entry) = if let Some((handle, stats)) = combined {
+            if let Some(cache) = &mut self.workspace_metadata {
+                cache.insert(&path, &stats);
+            }
+            (
+                handle,
+                self.entry_from_stats(&path, &stats, WORKSPACE_CACHE_TTL),
+            )
+        } else {
+            let created = if flags.create {
+                self.driver
+                    .try_open_with_create_owner(&path, flags, mode, header.uid, header.gid)
+                    .await?
+            } else {
+                None
+            };
+            let (handle, needs_owner) = match created {
+                Some(handle) => (handle, false),
+                None => (
+                    self.driver.open_flags(&path, flags, mode).await?,
+                    flags.create,
+                ),
+            };
+            let entry = if needs_owner {
+                self.created_entry(&path, &header).await
+            } else {
+                self.entry(&path).await
+            };
+            (handle, entry)
+        };
+        let mut body = match entry {
+            Ok(body) => body,
+            Err(error) => {
+                let _ = handle.close().await;
+                return Err(error);
+            }
+        };
+        let id = self.next_handle;
+        self.next_handle += 1;
+        self.register_handle(id, u64_at(&body, 0)?, Some(handle));
+        body.extend(id.to_le_bytes());
+        body.extend(self.open_flags(false).to_le_bytes());
+        body.extend([0; 4]);
+        Ok(body)
     }
 
     async fn created_entry(
@@ -1843,76 +1991,11 @@ impl FuseSession {
                 }
                 Ok(vec![])
             }
-            35 => {
-                let flags = self.backend_open_flags(u32_at(r.body, 0)?);
-                let mode = u32_at(r.body, 4)? & 0o7777;
-                let (name, _) = string(
-                    r.body
-                        .get(16..)
-                        .ok_or_else(|| FsError::new(ErrorCode::Einval))?,
-                )?;
-                let path = self.child(r.header.nodeid, name)?;
-                self.invalidate_name(&path, false);
-                // Publish the caller's ownership with a new inode when
-                // supported. A separate lchown needs another commit and
-                // can target a different inode if the name was replaced.
-                let combined = if flags.create && flags.exclusive {
-                    self.driver
-                        .try_create_entry(&path, flags, mode, r.header.uid, r.header.gid)
-                        .await?
-                } else {
-                    None
-                };
-                let (handle, entry) = if let Some((handle, stats)) = combined {
-                    if let Some(cache) = &mut self.workspace_metadata {
-                        cache.insert(&path, &stats);
-                    }
-                    (
-                        handle,
-                        self.entry_from_stats(&path, &stats, WORKSPACE_CACHE_TTL),
-                    )
-                } else {
-                    let created = if flags.create {
-                        self.driver
-                            .try_open_with_create_owner(
-                                &path,
-                                flags,
-                                mode,
-                                r.header.uid,
-                                r.header.gid,
-                            )
-                            .await?
-                    } else {
-                        None
-                    };
-                    let (handle, needs_owner) = match created {
-                        Some(handle) => (handle, false),
-                        None => (
-                            self.driver.open_flags(&path, flags, mode).await?,
-                            flags.create,
-                        ),
-                    };
-                    let entry = if needs_owner {
-                        self.created_entry(&path, &r.header).await
-                    } else {
-                        self.entry(&path).await
-                    };
-                    (handle, entry)
-                };
-                let mut body = match entry {
-                    Ok(body) => body,
-                    Err(error) => {
-                        let _ = handle.close().await;
-                        return Err(error);
-                    }
-                };
-                let id = self.next_handle;
-                self.next_handle += 1;
-                self.register_handle(id, u64_at(&body, 0)?, Some(handle));
-                body.extend(id.to_le_bytes());
-                body.extend(self.open_flags(false).to_le_bytes());
-                body.extend([0; 4]);
-                Ok(body)
+            crate::FUSE_CREATE => {
+                let create = self.parse_create(&r)?;
+                self.invalidate_name(&create.path, false);
+                let opened = self.open_create(&create).await?;
+                self.finish_create(create, opened).await
             }
             FUSE_READLINK => {
                 let path = self.inodes.require_path(r.header.nodeid)?.to_owned();

@@ -1457,6 +1457,71 @@ async fn run_session_loop(
             read_tasks.abort_all();
             break;
         }
+        if let Some(first) = session.prepare_create(&request) {
+            let mut creates = vec![first];
+            // Keep the first conflicting or unrelated request for normal
+            // dispatch. Never reorder a create across a namespace mutation.
+            while creates.len() < 8 {
+                let Some(frame) = device.read_frame_into(&mut receive).now_or_never() else {
+                    break;
+                };
+                if let Ok(Some(bytes)) = frame
+                    && let Ok(request) = crate::Request::decode(bytes, session.max_request)
+                    && let Some(create) = session.prepare_create(&request)
+                    && !creates.iter().any(|pending| pending.path == create.path)
+                {
+                    creates.push(create);
+                    continue;
+                }
+                buffered = Some(frame.map(|bytes| bytes.map(<[u8]>::len)));
+                break;
+            }
+            stats.requests += creates.len() as u64 - 1;
+            let mut trace = mount_rs_core::diagnostics::RequestTrace::new("fuse", "create_group");
+            trace.stage("submit", format_args!("count={}", creates.len()));
+            let dispatch = session.create_group(creates);
+            tokio::pin!(dispatch);
+            let result = tokio::select! {
+                biased;
+                _ = state.stop.wait() => {
+                    let limit = (state.options.unmount_timeout / 3).min(READ_TASK_DRAIN_TIMEOUT);
+                    match tokio::time::timeout(limit, dispatch).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            failure = Some(FuseTransportError::from_message(
+                                FuseTransportErrorKind::Task,
+                                "timed out draining in-flight FUSE creates".to_owned(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+                result = &mut dispatch => result,
+            };
+            let replies = match result {
+                Ok(replies) => replies,
+                Err(error) => {
+                    failure = Some(FuseTransportError::from_message(
+                        FuseTransportErrorKind::Protocol,
+                        error.to_string(),
+                    ));
+                    break;
+                }
+            };
+            for reply in replies {
+                if let Err(error) =
+                    write_reply_until_stop(&device, &state, &reply.encode(&mut [])).await
+                {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            if failure.is_some() {
+                break;
+            }
+            continue;
+        }
+
         if request.header.opcode == crate::FUSE_WRITE && writes.push(session, &request) {
             buffered = writes.collect_ready(&device, session, &mut receive);
             let count = writes.jobs.len();
@@ -3712,6 +3777,28 @@ mod tests {
             self.inner.stable_inode_ids()
         }
 
+        fn supports_parallel_create_entries(&self) -> bool {
+            true
+        }
+
+        async fn try_create_entry(
+            &self,
+            path: &str,
+            flags: mount_rs_core::OpenFlags,
+            mode: u32,
+            _uid: u32,
+            _gid: u32,
+        ) -> mount_rs_core::Result<Option<(Arc<dyn mount_rs_core::FileHandle>, mount_rs_core::Stats)>>
+        {
+            let handle = self.inner.open_flags(path, flags, mode).await?;
+            let stats = handle.stat().await?;
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            self.barrier.wait().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(Some((handle, stats)))
+        }
+
         async fn stat(&self, path: &str) -> mount_rs_core::Result<mount_rs_core::Stats> {
             self.inner.stat(path).await
         }
@@ -3886,6 +3973,55 @@ mod tests {
         }
         let task = tokio::spawn(run_session(session, device, Arc::clone(&state)));
         (peer, state, task)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exclusive_creates_overlap_but_duplicate_names_keep_their_order() {
+        use std::sync::atomic::AtomicUsize;
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(IoBarrierDriver {
+            inner: Arc::new(mount_rs_memfs::MemoryFs::empty()),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: max_active.clone(),
+            barrier: barrier.clone(),
+            entered: Arc::new(tokio::sync::Notify::new()),
+        });
+        let (session, _) = write_test_session(driver, &[]).await;
+        let frame = |unique, name: &[u8]| {
+            let mut body = [0; 16].to_vec();
+            body[..4].copy_from_slice(&(libc::O_RDWR | libc::O_CREAT | libc::O_EXCL).to_le_bytes());
+            body[4..8].copy_from_slice(&0o600u32.to_le_bytes());
+            body.extend_from_slice(name);
+            test_frame(crate::FUSE_CREATE, unique, 1, &body)
+        };
+        let frames = [
+            frame(101, b"first\0"),
+            frame(102, b"second\0"),
+            frame(103, b"first\0"),
+            test_frame(1, 104, 1, b"second\0"),
+            test_frame(crate::FUSE_DESTROY, 105, 0, &[]),
+        ];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut peer, state, task) = queued_session(session, &frames).await;
+            barrier.wait().await;
+            assert_eq!(max_active.load(Ordering::SeqCst), 2);
+            for unique in [101, 102, 103, 104] {
+                let reply = read_test_reply(&mut peer).await;
+                let header = crate::protocol::decode_out_header(&reply).unwrap();
+                assert_eq!(header.unique, unique);
+                if unique == 103 {
+                    assert_eq!(reply, crate::error_reply(unique, ErrorCode::Eexist));
+                } else {
+                    assert_eq!(header.error, 0);
+                }
+            }
+            task.await.unwrap();
+            assert!(state.transport_error.get().is_none());
+        })
+        .await
+        .expect("independent creates should reach the backend together");
     }
 
     #[cfg(target_os = "linux")]

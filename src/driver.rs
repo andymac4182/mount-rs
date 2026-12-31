@@ -647,6 +647,12 @@ pub trait FsDriver: Send + Sync {
         Ok(None)
     }
 
+    /// Distinct exclusive creates can be submitted concurrently, with each
+    /// creation and its returned attributes bound atomically to one handle.
+    fn supports_parallel_create_entries(&self) -> bool {
+        false
+    }
+
     /// Create an exclusive entry and return attributes from its opened handle.
     /// A driver that cannot combine the operations returns None without opening.
     async fn try_create_entry(

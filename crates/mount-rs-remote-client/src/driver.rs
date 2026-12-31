@@ -515,6 +515,10 @@ impl FsDriver for RemoteFsDriver {
         self.open_handle(json!({"path":path,"flags":flags,"mode":mode}))
             .await
     }
+    fn supports_parallel_create_entries(&self) -> bool {
+        self.create_entry
+    }
+
     async fn try_create_entry(
         &self,
         path: &str,
