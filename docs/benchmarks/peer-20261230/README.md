@@ -319,3 +319,8 @@ N-API check and strict observability Clippy all passed. The observability,
 SDK, OTLP HTTP and CLI suites passed 423 tests with 54 ignored and zero
 failures. The [hosted observability job](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748438)
 is tracked separately.
+
+The [hosted macOS workspace job at `be98397b`](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073749251)
+passed formatting, strict all-targets Clippy and the locked workspace
+suite with 3,518 tests passed, 236 ignored and zero failures across 269
+suites. The hosted Linux and Windows Rust jobs passed on the same revision.
