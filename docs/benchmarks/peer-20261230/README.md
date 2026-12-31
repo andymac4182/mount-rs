@@ -312,3 +312,10 @@ workspace Clippy, and the locked all-target suite with 3,566 passed, 243 ignored
 and zero failures in 269 suites. The block-volume replay regression passed.
 The [native Linux NFS probe at `3a8a4dcd`](https://github.com/andymac4182/mount-rs/actions/runs/52989846152/job/164069392497)
 is separate from the opt-in NBD mount fixture.
+
+The macOS arm64 observability qualification command set passed locally at
+`bd7530ea`. Formatting, the locked workspace check, the observability-enabled
+N-API check and strict observability Clippy all passed. The observability,
+SDK, OTLP HTTP and CLI suites passed 423 tests with 54 ignored and zero
+failures. The [hosted observability job](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748438)
+is tracked separately.
