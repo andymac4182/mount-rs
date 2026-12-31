@@ -3167,7 +3167,7 @@ where
             self.check_inode_runtime()?;
             let lease = self.renew_for_publication(&mut pending).await?;
             let revision = self
-                .publish_exclusive_metadata(persisted, &lease, snapshot.as_ref().clone())
+                .publish_exclusive_metadata(persisted, &lease, snapshot.as_ref().clone(), false)
                 .await?;
             // Update the persisted base before a heartbeat can attempt
             // recovery. Leave the live namespace and generation untouched.
@@ -5059,9 +5059,25 @@ where
                 self.inner.options.concurrent_writes
             ),
         );
+        let mut flush_during_publish = false;
         if !blocks_flushed {
             trace.stage("block_flush_start", format_args!(""));
-            let result = self.inner.blocks.flush().await;
+            if self.inner.options.writeback
+                && !self.inner.options.concurrent_writes
+                && !self.inner.options.delegated
+                && let Some(writeback) = self.inner.blocks.namespace_writeback()
+            {
+                flush_during_publish = writeback
+                    .drain_for_publish(self.inner.metadata.as_ref())
+                    .await
+                    .map_err(|error| with_context(error, "block-flush", None))?;
+            }
+            let result = if flush_during_publish {
+                trace.stage("block_flush_in_publish", format_args!(""));
+                Ok(())
+            } else {
+                self.inner.blocks.flush().await
+            };
             trace.stage(
                 "block_flush_end",
                 format_args!(
@@ -5183,7 +5199,12 @@ where
         let lease = self.renew_for_publication(&mut pending).await?;
         let mut publication = PublicationGuard::new(&self.inner.state);
         let revision = self
-            .publish_exclusive_metadata(expected_revision, &lease, namespace.clone())
+            .publish_exclusive_metadata(
+                expected_revision,
+                &lease,
+                namespace.clone(),
+                flush_during_publish,
+            )
             .await?;
         // Allocate the new snapshot and free the replaced one outside the
         // state lock: both are proportional to the volume, and lock-free
@@ -5226,18 +5247,18 @@ where
         expected_revision: u64,
         lease: &WriterLease,
         namespace: Namespace,
+        flush_blocks: bool,
     ) -> Result<u64> {
-        let revision = match self
-            .inner
-            .metadata
-            .publish(expected_revision, lease, namespace)
-            .await
-        {
-            Ok(revision) => revision,
-            Err(error) => {
-                return Err(self.fail_closed(with_context(error, "metadata-publish", None)));
-            }
+        let metadata = &self.inner.metadata;
+        let result = if flush_blocks {
+            metadata
+                .publish_with_block_flush(expected_revision, lease, namespace)
+                .await
+        } else {
+            metadata.publish(expected_revision, lease, namespace).await
         };
+        let revision = result
+            .map_err(|error| self.fail_closed(with_context(error, "metadata-publish", None)))?;
         if !self.inner.metadata.publish_includes_flush_barrier()
             && let Err(error) = self.inner.metadata.flush().await
         {

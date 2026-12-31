@@ -145,6 +145,18 @@ impl<B: BlockStore + 'static> NamespaceWriteback for WritebackStore<B> {
         .await
     }
 
+    async fn drain_for_publish(&self, metadata: &dyn MetadataStore) -> Result<bool> {
+        if self.queue.options.durability != crate::Durability::Memory {
+            return Ok(false);
+        }
+        self.queue.drain_pending().await?;
+        Ok(self
+            .queue
+            .backing
+            .publish_flush_target()
+            .is_some_and(|target| metadata.flushes_blocks_during_publish(&target)))
+    }
+
     async fn stage(&self, expected_revision: u64, candidate: &Namespace) -> Result<()> {
         let Some(journal) = &self.queue.journal else {
             self.queue.mark_namespace(true);

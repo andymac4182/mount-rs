@@ -380,14 +380,18 @@ impl<B: BlockStore + 'static> Queue<B> {
         }
     }
 
-    pub async fn flush(&self) -> Result<Option<FencedBlockFlush>> {
+    pub(super) async fn drain_pending(&self) -> Result<()> {
         let through = {
             let mut state = self.lock();
             state.expedite_through = state.latest;
             state.latest
         };
         self.expedite.notify_waiters();
-        self.drain(through).await?;
+        self.drain(through).await
+    }
+
+    pub async fn flush(&self) -> Result<Option<FencedBlockFlush>> {
+        self.drain_pending().await?;
         timeout(
             self.options.upload_timeout,
             self.backing.flush_for_commit(Some(self.authority)),

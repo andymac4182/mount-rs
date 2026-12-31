@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub const WORKER_VERSION: u32 = 1;
 pub const BARRIER_BATCH_VERSION: u32 = 2;
+pub const PUBLISH_FLUSH_VERSION: u32 = 3;
 pub const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 pub const PART_BYTES: usize = 1024 * 1024;
 /// Total encoded namespace budget for incremental snapshot transfers. Deltas
@@ -82,6 +83,9 @@ pub enum WorkerRequest {
         offset: usize,
         total: usize,
         data: String,
+        /// Run the payload and backing barrier before publishing the final part.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flush_blocks: bool,
     },
     Get {
         id: String,

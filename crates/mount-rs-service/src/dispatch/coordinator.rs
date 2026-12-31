@@ -9,15 +9,16 @@ use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mount_rs_branches::{Head, Repository};
 use mount_rs_core::storage::{
-    BlockId, BlockInput, BlockStore, MetadataStore, Namespace, NodeData, WriterLease,
+    BlockId, BlockInput, BlockStore, ConcurrentBackingId, MetadataStore, Namespace, NodeData,
+    WriterLease,
 };
 use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_remote_protocol::{
     branch_delta,
     worker::{
         BARRIER_BATCH_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES,
-        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply,
-        WorkerRequest as Request,
+        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, PUBLISH_FLUSH_VERSION, WORKER_VERSION,
+        WorkerReply as Reply, WorkerRequest as Request,
     },
 };
 use receipts::Receipts;
@@ -324,7 +325,10 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
 
     async fn handle(&self, session: &WorkerSession, req: Request) -> Wire<Reply> {
         if let Request::Describe { version } = req {
-            if !matches!(version, WORKER_VERSION | BARRIER_BATCH_VERSION) {
+            if !matches!(
+                version,
+                WORKER_VERSION | BARRIER_BATCH_VERSION | PUBLISH_FLUSH_VERSION
+            ) {
                 return Err(error("ENOTSUP"));
             }
             self.repo
@@ -453,9 +457,13 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
                 offset,
                 total,
                 data,
+                flush_blocks,
             } => {
                 active.check(&lease)?;
-                active.publish(expected, offset, total, data).await
+                let authority = flush_blocks.then(|| self.repo.authority());
+                active
+                    .publish(expected, offset, total, data, authority)
+                    .await
             }
             Request::Get { id } => {
                 let key = BlockId(id);
@@ -770,6 +778,7 @@ impl Owner {
         offset: usize,
         total: usize,
         data: String,
+        flush_authority: Option<ConcurrentBackingId>,
     ) -> Wire<Reply> {
         let (revision, base) = self.base.as_ref().ok_or_else(stale)?;
         if expected != *revision || self.outgoing.is_some() || self.outgoing_pages.is_some() {
@@ -801,6 +810,10 @@ impl Owner {
         transfer.bytes.extend_from_slice(&bytes);
         transfer.offset += bytes.len();
         if transfer.offset < total {
+            if flush_authority.is_some() {
+                self.incoming = None;
+                return Err(invalid());
+            }
             return Ok(Reply::Accepted {
                 offset: transfer.offset,
             });
@@ -881,6 +894,12 @@ impl Owner {
         // Before a receipt is available the corresponding PUT has already
         // flushed. SQLite rechecks the exact fence and head after storing
         // the pages, within the same transaction as advancing the head.
+        if let Some(authority) = flush_authority {
+            self.blocks
+                .flush_for_commit(Some(authority))
+                .await
+                .map_err(fs_error)?;
+        }
         let revision = self
             .metadata
             .publish(expected, &self.token, next.clone())

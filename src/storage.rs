@@ -1258,6 +1258,23 @@ pub trait MetadataStore: Send + Sync {
     fn publish_includes_flush_barrier(&self) -> bool {
         false
     }
+    /// This metadata session can verify and flush the indicated block store
+    /// immediately before its fenced publication.
+    fn flushes_blocks_during_publish(&self, _target: &BlockFlushTarget) -> bool {
+        false
+    }
+
+    /// Flush accepted blocks and publish the namespace in one provider call.
+    /// Call only after draining any local queue paired with this session.
+    async fn publish_with_block_flush(
+        &self,
+        _expected_revision: u64,
+        _lease: &WriterLease,
+        _namespace: Namespace,
+    ) -> Result<u64> {
+        Err(FsError::enotsup("combined block flush and publication"))
+    }
+
     /// Publish an immutable candidate shared with the caller's pending cache.
     /// Has exactly the same fencing, atomicity and durability contract as
     /// `publish`. Stores may override this to avoid a full namespace clone;
@@ -1446,6 +1463,12 @@ pub trait NamespaceWriteback: Send + Sync {
         lease: &mut WriterLease,
         ttl: Duration,
     ) -> Result<()>;
+    /// Expedite and drain blocks before a paired metadata publication.
+    /// True transfers the block barrier to the exact metadata session.
+    async fn drain_for_publish(&self, _metadata: &dyn MetadataStore) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Replace the pending candidate only after all its blocks have been
     /// accepted at the selected durability level.
     async fn stage(&self, expected_revision: u64, candidate: &Namespace) -> Result<()>;
@@ -1477,6 +1500,13 @@ pub trait BlockStore: Send + Sync {
     /// A wrapper may delegate only if it forwards flush unconditionally
     /// without additional work, error handling or instrumentation.
     fn flush_target(&self) -> Option<BlockFlushTarget> {
+        None
+    }
+
+    /// Identify a provider that can flush blocks on its matching metadata
+    /// publication. Wrappers may forward this only when this does not skip
+    /// their own required durability work.
+    fn publish_flush_target(&self) -> Option<BlockFlushTarget> {
         None
     }
 

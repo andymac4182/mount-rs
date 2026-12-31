@@ -11,9 +11,9 @@ use mount_rs_core::park_cell::ParkCell;
 use mount_rs_core::{
     ErrorCode, FsError, Result,
     storage::{
-        BlockExtent, BlockId, BlockInput, BlockRead, BlockReconcileReport, BlockStore,
-        ConcurrentBackingId, FencedBlockFlush, NodeData, NodeMetadata, SharedBlockWriter,
-        validate_node_kind,
+        BlockExtent, BlockFlushTarget, BlockId, BlockInput, BlockRead, BlockReconcileReport,
+        BlockStore, ConcurrentBackingId, FencedBlockFlush, NodeData, NodeMetadata,
+        SharedBlockWriter, validate_node_kind,
     },
 };
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -209,6 +209,11 @@ impl BlockStore for RepositoryCache {
 
     async fn flush(&self) -> Result<()> {
         self.checked()?.flush().await
+    }
+
+    fn publish_flush_target(&self) -> Option<BlockFlushTarget> {
+        self.store
+            .repository_publish_flush_target(self.scope.backing)
     }
 
     async fn flush_for_commit(

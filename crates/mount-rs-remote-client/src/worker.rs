@@ -29,8 +29,8 @@ use mount_rs_remote_protocol::{
     Operation, OperationName, branch_delta,
     worker::{
         BARRIER_BATCH_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES,
-        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply,
-        WorkerRequest as Request,
+        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, PUBLISH_FLUSH_VERSION, WORKER_VERSION,
+        WorkerReply as Reply, WorkerRequest as Request,
     },
 };
 use sha2::{Digest, Sha256};
@@ -181,16 +181,17 @@ impl RemoteWorker {
             acknowledged_revision: AtomicU64::new(0),
             metadata: TurnLock::default(),
         }));
-        match worker.describe_backing(BARRIER_BATCH_VERSION).await {
-            Ok(()) => {
-                Arc::get_mut(&mut worker.0)
-                    .expect("unshared worker during protocol negotiation")
-                    .protocol_version = BARRIER_BATCH_VERSION;
+        for version in [PUBLISH_FLUSH_VERSION, BARRIER_BATCH_VERSION, WORKER_VERSION] {
+            match worker.describe_backing(version).await {
+                Ok(()) => {
+                    Arc::get_mut(&mut worker.0)
+                        .expect("unshared worker during protocol negotiation")
+                        .protocol_version = version;
+                    break;
+                }
+                Err(error) if error.is(ErrorCode::Enotsup) && version != WORKER_VERSION => {}
+                Err(error) => return Err(error),
             }
-            Err(error) if error.is(ErrorCode::Enotsup) => {
-                worker.describe_backing(WORKER_VERSION).await?;
-            }
-            Err(error) => return Err(error),
         }
         Ok(worker)
     }
@@ -475,7 +476,13 @@ impl RemoteWorker {
         })
     }
 
-    async fn send_delta(&self, expected: u64, lease: &WriterLease, delta: &[u8]) -> Result<u64> {
+    async fn send_delta(
+        &self,
+        expected: u64,
+        lease: &WriterLease,
+        delta: &[u8],
+        flush_blocks: bool,
+    ) -> Result<u64> {
         let total = delta.len();
         if total > MAX_METADATA_BYTES {
             return Err(FsError::new(ErrorCode::Efbig));
@@ -490,6 +497,7 @@ impl RemoteWorker {
                     offset,
                     total,
                     data: STANDARD.encode(part),
+                    flush_blocks: flush_blocks && next == total,
                 })
                 .await?;
             match reply {
@@ -621,27 +629,31 @@ impl MetadataStore for RemoteWorker {
         Ok(())
     }
 
+    fn flushes_blocks_during_publish(&self, target: &BlockFlushTarget) -> bool {
+        self.0.protocol_version == PUBLISH_FLUSH_VERSION && target.matches(self.0.as_ref())
+    }
+
     async fn publish(
         &self,
         expected: u64,
         lease: &WriterLease,
         namespace: Namespace,
     ) -> Result<u64> {
-        let mut state = self.0.metadata.lock().await;
-        state.require(lease)?;
-        let base = state
-            .base
-            .as_ref()
-            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
-        if state.revision != expected {
-            return Err(FsError::new(ErrorCode::Eagain));
+        self.publish_namespace(expected, lease, namespace, false)
+            .await
+    }
+
+    async fn publish_with_block_flush(
+        &self,
+        expected: u64,
+        lease: &WriterLease,
+        namespace: Namespace,
+    ) -> Result<u64> {
+        if self.0.protocol_version != PUBLISH_FLUSH_VERSION {
+            return Err(FsError::enotsup("combined block flush and publication"));
         }
-        let delta = branch_delta::encode(base, &namespace)?;
-        let revision = self.send_delta(expected, lease, &delta).await?;
-        state.revision = revision;
-        state.base = Some(namespace);
-        self.0.acknowledged_revision.store(revision, Relaxed);
-        Ok(revision)
+        self.publish_namespace(expected, lease, namespace, true)
+            .await
     }
 
     async fn flush(&self) -> Result<()> {
@@ -651,6 +663,11 @@ impl MetadataStore for RemoteWorker {
 
 #[async_trait]
 impl BlockStore for RemoteWorker {
+    fn publish_flush_target(&self) -> Option<BlockFlushTarget> {
+        (self.0.protocol_version == PUBLISH_FLUSH_VERSION)
+            .then(|| BlockFlushTarget::new(self.0.clone()))
+    }
+
     async fn flush_for_commit(
         &self,
         expected: Option<ConcurrentBackingId>,
@@ -752,6 +769,32 @@ impl BlockStore for RemoteWorker {
 }
 
 impl RemoteWorker {
+    async fn publish_namespace(
+        &self,
+        expected: u64,
+        lease: &WriterLease,
+        namespace: Namespace,
+        flush_blocks: bool,
+    ) -> Result<u64> {
+        let mut state = self.0.metadata.lock().await;
+        state.require(lease)?;
+        let base = state
+            .base
+            .as_ref()
+            .ok_or_else(|| FsError::new(ErrorCode::Estale))?;
+        if state.revision != expected {
+            return Err(FsError::new(ErrorCode::Eagain));
+        }
+        let delta = branch_delta::encode(base, &namespace)?;
+        let revision = self
+            .send_delta(expected, lease, &delta, flush_blocks)
+            .await?;
+        state.revision = revision;
+        state.base = Some(namespace);
+        self.0.acknowledged_revision.store(revision, Relaxed);
+        Ok(revision)
+    }
+
     async fn upload(
         &self,
         mut parts: &[BlockInput<'_>],
@@ -781,7 +824,7 @@ impl RemoteWorker {
                 .request(Request::Put {
                     blocks,
                     authority: expected.map(|id| id.to_hex()),
-                    barrier: barrier && self.0.protocol_version == BARRIER_BATCH_VERSION,
+                    barrier: barrier && self.0.protocol_version >= BARRIER_BATCH_VERSION,
                 })
                 .await?
             else {
@@ -875,8 +918,17 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let request = serde_json::from_value(operation.body).unwrap();
             let paged = matches!(request, Request::LoadPaged { .. });
+            let unsupported_version = matches!(
+                request,
+                Request::Describe {
+                    version: PUBLISH_FLUSH_VERSION
+                }
+            );
             let result = match (self.handler)(request) {
                 Some(reply) => Ok(serde_json::to_value(reply).unwrap()),
+                None if unsupported_version => Err(WireError {
+                    code: "ENOTSUP".into(),
+                }),
                 None if paged => Err(WireError {
                     code: "EINVAL".into(),
                 }),
@@ -896,7 +948,7 @@ mod tests {
 
     fn description() -> Reply {
         Reply::Description {
-            version: BARRIER_BATCH_VERSION,
+            version: PUBLISH_FLUSH_VERSION,
             name: "scratch".into(),
             repository: "repo".into(),
             authority: authority().to_hex(),
@@ -935,7 +987,7 @@ mod tests {
     ) -> (RemoteWorker, Arc<Fake>) {
         let (worker, fake) = connect(move |r| match r {
             Request::Describe {
-                version: BARRIER_BATCH_VERSION,
+                version: PUBLISH_FLUSH_VERSION,
             } => Some(description()),
             Request::Acquire { owner, ttl_ms } => {
                 assert_eq!(owner, "owner");
@@ -1045,6 +1097,7 @@ mod tests {
                     offset: 0,
                     total,
                     data,
+                    flush_blocks: false,
                 } => {
                     assert_eq!(lease.expires_at_ms, 50000);
                     let delta = STANDARD.decode(data).unwrap();
@@ -1380,7 +1433,7 @@ mod tests {
             })
             .await;
             let lease = worker.acquire_writer("owner", TTL).await.unwrap();
-            let result = worker.send_delta(10, &lease, &delta).await;
+            let result = worker.send_delta(10, &lease, &delta, false).await;
             if which == 4 {
                 assert_eq!(result.unwrap(), 12);
             } else {
@@ -1397,6 +1450,63 @@ mod tests {
                 if which < 2 { 3 } else { 4 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn combined_flush_marks_only_the_final_publish_part() {
+        let (worker, fake) = worker(|request| {
+            let Request::Publish {
+                offset,
+                total,
+                flush_blocks,
+                ..
+            } = request
+            else {
+                panic!("unexpected worker request");
+            };
+            assert_eq!(total, PART_BYTES + 7);
+            assert_eq!(flush_blocks, offset == PART_BYTES);
+            Some(if flush_blocks {
+                Reply::Published { revision: 11 }
+            } else {
+                Reply::Accepted { offset: PART_BYTES }
+            })
+        })
+        .await;
+        let lease = worker.acquire_writer("owner", TTL).await.unwrap();
+        assert!(worker.flushes_blocks_during_publish(&worker.publish_flush_target().unwrap()));
+        let other = BlockFlushTarget::new(Arc::new(()));
+        assert!(!worker.flushes_blocks_during_publish(&other));
+        assert_eq!(
+            worker
+                .send_delta(10, &lease, &vec![8; PART_BYTES + 7], true)
+                .await
+                .unwrap(),
+            11
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn version_two_workers_keep_the_separate_block_barrier() {
+        let (result, fake) = connect(|request| match request {
+            Request::Describe {
+                version: BARRIER_BATCH_VERSION,
+            } => {
+                let mut reply = description();
+                let Reply::Description { version, .. } = &mut reply else {
+                    unreachable!()
+                };
+                *version = BARRIER_BATCH_VERSION;
+                Some(reply)
+            }
+            _ => None,
+        })
+        .await;
+        let worker = result.unwrap();
+        assert!(worker.publish_flush_target().is_none());
+        assert_eq!(worker.0.protocol_version, BARRIER_BATCH_VERSION);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

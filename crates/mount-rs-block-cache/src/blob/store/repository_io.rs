@@ -1,7 +1,9 @@
 //! Repository-only bulk paths. Keep the ordinary drive's admission and
 //! publication rules, including the same in-flight counters for every put.
 use super::*;
-use mount_rs_core::storage::{BlockInput, BlockRead, FencedBlockFlush, SharedBlockWriter};
+use mount_rs_core::storage::{
+    BlockFlushTarget, BlockInput, BlockRead, FencedBlockFlush, SharedBlockWriter,
+};
 
 impl CachedBlockStore {
     pub(crate) async fn bind_repository(&mut self, expected: ConcurrentBackingId) -> Result<()> {
@@ -15,6 +17,17 @@ impl CachedBlockStore {
     pub(crate) fn repository_put_barrier(&self) -> bool {
         self.barrier_on_put
     }
+    pub(crate) fn repository_publish_flush_target(
+        &self,
+        expected: ConcurrentBackingId,
+    ) -> Option<BlockFlushTarget> {
+        // A cancelled or out-of-order put retains the full cache barrier.
+        if self.barrier_on_put && !self.dirty() && self.check_repository(expected).is_ok() {
+            return self.backing.publish_flush_target();
+        }
+        None
+    }
+
     pub(crate) async fn flush_repository(
         &self,
         expected: Option<ConcurrentBackingId>,
