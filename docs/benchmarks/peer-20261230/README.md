@@ -349,3 +349,18 @@ workloads. Active process CPU per pair per second was 33.45 µs for 9P and
 84.46 µs for HTTP/3. HTTP/3 p99 was 2.966 ms on the earlier runner. The
 repeat confirms the throughput floor and captures the spread in observed
 latency between the two hosted runs.
+
+The [repeat at `b773992d`](https://github.com/andymac4182/mount-rs/actions/runs/53011679083/job/164142936872)
+used identical workload code and the same Ubuntu runner image version on
+another runner. All 60 seconds passed for each workload at 20,000 live
+connections. The [repeat samples](capacity-verified-repeat.jsonl) include
+the verified counts and resource measurements.
+
+| Workload | Verified replies | Lowest one-second count | p99 latency | Idle RSS per pair | Active RSS per pair | CPU per reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9P over TCP | 767,984 | 12,784 | 2.136 ms | 9.71 KiB | 9.86 KiB | 38.84 µs |
+| Authenticated HTTP/3 | 719,992 | 11,984 | 2.925 ms | 96.97 KiB | 109.00 KiB | 105.18 µs |
+
+HTTP/3 verified 20,000 distinct links with no errors or late replies and
+eight unsent operations. The 12.454 ms p99 from the previous run did not
+recur. The reason for the difference between runs is undetermined.
