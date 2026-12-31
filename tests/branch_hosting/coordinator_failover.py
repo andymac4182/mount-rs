@@ -85,15 +85,50 @@ def ownership(c):
         return db.execute("SELECT id, fence, owner FROM heads WHERE name='main'").fetchone()
 
 
-def exercise(c, lease_seconds=None, max_recovery_seconds=None):
-    config = c.coordinator()
-    config["branch_repositories"][0]["exclusive_coordinator"] = True
+@contextmanager
+def coordinators(c, config, pending_standby):
+    if pending_standby:
+        # Each instance has its own process and configuration file. The
+        # standby reaches the volume lock before it attempts to bind.
+        with (c.serve("catalog", config) as primary,
+              supervise(c, "standby", config) as (next_standby, standby_exits)):
+            with stopped(primary):
+                deadline = time.monotonic() + 10
+                while not standby_exits:
+                    require(time.monotonic() < deadline, "standby did not check the lock")
+                    time.sleep(0.05)
+                status, output = standby_exits[0]
+                require(status == 1 and "branch coordinator already running (EBUSY)" in output,
+                        "standby did not defer to the paused primary")
+
+            def promote():
+                primary.stop(crash=True)
+                return next_standby()
+
+            yield primary, promote
+        return
+
     with supervise(c, "catalog", config) as (next_catalog, catalog_exits):
-        first_catalog = next_catalog()
+        primary = next_catalog()
         other = dict(config, listen=address())
-        with stopped(first_catalog):
+        with stopped(primary):
             require("branch coordinator already running (EBUSY)" in c.reject("serve-remote", other),
                     "a second listener accessed the volume while its owner was paused")
+
+        def restart():
+            primary.child.kill()
+            require(primary.child.wait(timeout=10) == -signal.SIGKILL, "catalog did not crash")
+            new = next_catalog()
+            require(catalog_exits[0][0] == -signal.SIGKILL, "supervisor missed the crash")
+            return new
+
+        yield primary, restart
+
+
+def exercise(c, lease_seconds=None, max_recovery_seconds=None, pending_standby=False):
+    config = c.coordinator()
+    config["branch_repositories"][0]["exclusive_coordinator"] = True
+    with coordinators(c, config, pending_standby) as (first_catalog, promote):
         gateway = c.gateway("east")
         gateway["exit_on_branch_worker_failure"] = True
         if lease_seconds is not None:
@@ -107,12 +142,9 @@ def exercise(c, lease_seconds=None, max_recovery_seconds=None):
             require(old_fence > 0 and old_owner, "old gateway lacks a writer lease")
 
             start = time.monotonic()
-            first_catalog.child.kill()
-            require(first_catalog.child.wait(timeout=10) == -signal.SIGKILL, "catalog did not crash")
-            new_catalog = next_catalog()
+            new_catalog = promote()
             restarted = time.monotonic() - start
             require(new_catalog.child.pid != first_catalog.child.pid, "catalog was not replaced")
-            require(catalog_exits[0][0] == -signal.SIGKILL, "supervisor missed the crash")
             require(c.control("status", drive="main")["id"] == branch_id,
                     "replacement changed branch identity")
 
@@ -142,7 +174,7 @@ def exercise(c, lease_seconds=None, max_recovery_seconds=None):
     report(result="pass", ledger=[1, 2], old_fence=old_fence, new_fence=new_fence,
            coordinator_restart_seconds=restarted, gateway_takeover_seconds=ready,
            recovered_commit_seconds=recovered,
-           target_seconds=max_recovery_seconds,
+           target_seconds=max_recovery_seconds, pending_standby=pending_standby,
            second_coordinator_denied=True, early_takeover_denied=True, cold_reopen=True)
 
 
@@ -152,6 +184,8 @@ def main():
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--transport", choices=("fuse", "nfs"), required=True)
     parser.add_argument("--packed", action="store_true")
+    parser.add_argument("--pending-standby", action="store_true",
+                        help="start a separate standby supervisor before crashing the primary")
     parser.add_argument("--lease-seconds", type=int)
     parser.add_argument("--max-recovery-seconds", type=float,
                         help="require a fresh mount and acknowledged SQLite commit before this deadline")
@@ -168,7 +202,7 @@ def main():
     report_run(args.binary, work, transport=args.transport, packed=args.packed,
                lease_seconds=args.lease_seconds or 30)
     exercise(Cluster(args.binary, work, args.transport, packed=args.packed, buffered=True),
-             args.lease_seconds, args.max_recovery_seconds)
+             args.lease_seconds, args.max_recovery_seconds, args.pending_standby)
 
 
 if __name__ == "__main__":

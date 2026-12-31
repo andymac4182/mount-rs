@@ -383,6 +383,8 @@ one reads through a separate gateway with the cache disabled.
 python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}"
 python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed
 python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed --lease-seconds 12 --max-recovery-seconds 30
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed \
+  --pending-standby --lease-seconds 12 --max-recovery-seconds 30
 ```
 
 The four local drills passed on Linux FUSE 7.0.14 and macOS NFS 27.0.0,
@@ -394,6 +396,20 @@ the outstanding lease. Every cold reopen found both commits.
 The optional deadline measures from coordinator failure through an
 acknowledged SQLite commit on a fresh mount. It fails the trial if that
 time reaches the deadline, even when the gateway became ready earlier.
+
+With `--pending-standby`, a separate supervisor attempts to start the
+second coordinator before the primary fails. Both copies use the same
+local repository and UDP endpoint. The test pauses the primary and
+requires the standby to reject startup at the volume lock before trying
+to bind. After the primary is killed, the supervisor retries and the
+standby binds the same UDP endpoint. There is no catalog copy or restore.
+
+Three local macOS NFS trials reached the first acknowledged SQLite
+commit in 12.14–12.23 seconds. Three Linux FUSE trials reached it in
+12.36–12.57 seconds. Both series used the 12-second lease and packed
+backing. The standby rejected premature takeover in all six trials,
+advanced the writer fence from 1 to 2 and recovered both rows on a
+cache-free mount.
 
 Use `--transport nfs` on macOS. This drill uses one physical host and
 the same persistent directory after restart. See the
