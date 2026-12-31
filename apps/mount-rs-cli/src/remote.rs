@@ -551,7 +551,7 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         (_, transport) => transport,
     };
     let mut mounted = Vec::new();
-    for (driver, mountpoint) in drivers.into_iter().zip(&paths) {
+    for (driver, mountpoint) in drivers.iter().cloned().zip(&paths) {
         let options = mount_rs_auto::AutoMountOptions {
             transport,
             nfs: (config.database && transport == mount_rs_auto::AutoTransport::Nfs)
@@ -580,6 +580,14 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         }
     }
     wait_for_multiple_nfs_shutdown(&mounted, &mut signal).await;
+    if config.workspace {
+        for driver in &drivers {
+            driver
+                .drain_workspace_io()
+                .await
+                .map_err(|_| CliError::runtime("workspace I/O drain unconfirmed"))?;
+        }
+    }
     if config.database || config.workspace {
         // All mounts on this connection are private writable checkouts.
         // The server releases the entire session in one acknowledged drain.

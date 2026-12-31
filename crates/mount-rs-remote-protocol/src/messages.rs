@@ -146,6 +146,7 @@ pub enum OperationName {
     HandleSync,
     HandleDatasync,
     HandleClose,
+    WorkspaceIo,
     Write,
     Mkdir,
     Rmdir,
@@ -187,6 +188,7 @@ impl OperationName {
             | Self::BranchWorker
             | Self::Open
             | Self::HandleWrite
+            | Self::WorkspaceIo
             | Self::HandleTruncate
             | Self::HandleSync
             | Self::HandleDatasync

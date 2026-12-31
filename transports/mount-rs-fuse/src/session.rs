@@ -2100,7 +2100,7 @@ impl FuseSession {
                 }
                 self.release_pin(node).await;
                 if let Some(owned) = handle.owned {
-                    owned.close().await?;
+                    owned.release().await?;
                 }
                 Ok(vec![])
             }

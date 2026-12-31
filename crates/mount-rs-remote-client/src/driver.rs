@@ -14,11 +14,15 @@ use mount_rs_remote_protocol::{Operation, OperationName};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::connection::{ClientError, RemoteConnection};
+use crate::{
+    connection::{ClientError, RemoteConnection},
+    workspace_io::WorkspaceIo,
+};
 
 const MAX_IO: usize = 1024 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 4096;
 
+#[derive(Clone)]
 pub struct RemoteFsDriver {
     connection: Arc<RemoteConnection>,
     drive_id: Arc<str>,
@@ -32,6 +36,7 @@ pub struct RemoteFsDriver {
     exclusive_session: bool,
     workspace: bool,
     create_entry: bool,
+    workspace_io: Option<WorkspaceIo>,
     clean_read_close: bool,
 }
 
@@ -89,10 +94,13 @@ impl RemoteFsDriver {
         let workspace =
             exclusive_session && value.get("workspace").and_then(Value::as_bool) == Some(true);
         let create_entry = workspace && value["create_entry"].as_bool() == Some(true);
+        let drive_id: Arc<str> = drive_id.into();
+        let workspace_io = (workspace && value["workspace_io"].as_bool() == Some(true))
+            .then(|| WorkspaceIo::new(connection.clone(), drive_id.clone()));
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
-            drive_id: drive_id.into(),
+            drive_id,
             capabilities,
             guarded_reads,
             guarded_mutations,
@@ -103,6 +111,7 @@ impl RemoteFsDriver {
             exclusive_session,
             workspace,
             create_entry,
+            workspace_io,
             clean_read_close,
         })
     }
@@ -114,6 +123,13 @@ impl RemoteFsDriver {
 
     pub fn workspace(&self) -> bool {
         self.workspace
+    }
+
+    pub async fn drain_workspace_io(&self) -> mount_rs_core::Result<()> {
+        if let Some(io) = &self.workspace_io {
+            io.drain().await.map_err(fs_error)?;
+        }
+        Ok(())
     }
 
     async fn call<T: DeserializeOwned>(
@@ -129,6 +145,7 @@ impl RemoteFsDriver {
             connection: Arc::clone(&self.connection),
             drive_id: Arc::clone(&self.drive_id),
             id,
+            workspace_io: self.workspace_io.clone(),
             closed: AtomicBool::new(false),
         })
     }
@@ -222,6 +239,7 @@ struct RemoteHandle {
     connection: Arc<RemoteConnection>,
     drive_id: Arc<str>,
     id: u64,
+    workspace_io: Option<WorkspaceIo>,
     /// Set by close before it sends. A call that reaches the server after
     /// the close finds the handle gone and gets `EBADF` there; one that is
     /// ahead of it is ordered against the close by the provider's own
@@ -274,6 +292,14 @@ impl FileHandle for RemoteHandle {
         if self.closed.load(Ordering::Acquire) {
             return Err(FsError::new(ErrorCode::Ebadf));
         }
+        if let (Some(io), Some(position)) = (&self.workspace_io, position)
+            && buffer.len() <= inline::MAX_BYTES
+        {
+            return io
+                .write(&self.connection, self.id, position, buffer)
+                .await
+                .map_err(fs_error);
+        }
         self.connection
             .write(
                 &self.drive_id,
@@ -283,6 +309,20 @@ impl FileHandle for RemoteHandle {
             )
             .await
             .map_err(fs_error)
+    }
+
+    fn write_requires_completion(&self) -> bool {
+        self.workspace_io.is_some()
+    }
+
+    async fn release(&self) -> mount_rs_core::Result<()> {
+        let Some(io) = &self.workspace_io else {
+            return self.close().await;
+        };
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return Err(FsError::new(ErrorCode::Ebadf));
+        }
+        io.close(self.id).await.map_err(fs_error)
     }
 
     async fn stat(&self) -> mount_rs_core::Result<Stats> {
@@ -607,6 +647,7 @@ impl FsDriver for RemoteFsDriver {
         .await
     }
     async fn syncfs(&self) -> mount_rs_core::Result<()> {
+        self.drain_workspace_io().await?;
         self.call(OperationName::Syncfs, Value::Null).await
     }
 }
@@ -673,6 +714,21 @@ mod tests {
                     .unwrap_or_else(|| json!({"kind":"applied"})),
                 OperationName::Open => self.open_reply.clone().unwrap_or(json!(7)),
                 OperationName::OpenRead => self.inline.clone().expect("unsupported extension"),
+                OperationName::WorkspaceIo => {
+                    let items: Vec<mount_rs_remote_protocol::workspace_io::Item> =
+                        serde_json::from_value(operation.body.clone()).unwrap();
+                    let replies: Vec<mount_rs_remote_protocol::workspace_io::Reply> = items
+                        .into_iter()
+                        .map(|item| match item {
+                            mount_rs_remote_protocol::workspace_io::Item::Close { .. } => Ok(None),
+                            mount_rs_remote_protocol::workspace_io::Item::Write {
+                                data_base64,
+                                ..
+                            } => Ok(Some(inline::decode(&data_base64).unwrap().len())),
+                        })
+                        .collect();
+                    json!(replies)
+                }
                 OperationName::Write if self.bad_write_reply => json!("unexpected"),
                 _ => Value::Null,
             };
@@ -714,6 +770,32 @@ mod tests {
             self.writes.lock().unwrap().push(data.len());
             Ok(data.len())
         }
+    }
+
+    #[tokio::test]
+    async fn workspace_queue_reports_each_write_and_drains_releases_in_order() {
+        let transport = Arc::new(FakeTransport::default());
+        let connection = RemoteConnection::from_transport(transport.clone());
+        let io = WorkspaceIo::new(connection.clone(), "drive".into());
+        io.close(1).await.unwrap();
+        let (first, second) = tokio::join!(
+            io.write(&connection, 2, 0, b"one"),
+            io.write(&connection, 3, 5, b"four"),
+        );
+        assert_eq!(first.unwrap(), 3);
+        assert_eq!(second.unwrap(), 4);
+        io.drain().await.unwrap();
+        let requests = transport.seen.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].name, OperationName::WorkspaceIo);
+        let items = requests[0].body.as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item["handle"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
     }
 
     #[tokio::test]

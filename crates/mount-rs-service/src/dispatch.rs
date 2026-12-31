@@ -946,6 +946,18 @@ impl DriveDispatcher {
                     grant_ids: grants,
                     operation: operation.name,
                     request_id,
+                    workspace_io: (operation.name == OperationName::WorkspaceIo && result.is_ok())
+                        .then(|| {
+                            let items = operation
+                                .body
+                                .as_array()
+                                .expect("validated workspace batch");
+                            let writes = items.iter().filter(|item| item["op"] == "write").count();
+                            crate::request_metadata::WorkspaceIoCounts {
+                                writes,
+                                closes: items.len() - writes,
+                            }
+                        }),
                     outcome: result
                         .as_ref()
                         .map(|_| "ok")
@@ -1026,6 +1038,7 @@ impl DriveDispatcher {
                         if registered.workspace() {
                             value["workspace"] = Value::Bool(true);
                             value["create_entry"] = Value::Bool(true);
+                            value["workspace_io"] = Value::Bool(true);
                         }
                         value["clean_read_close"] = Value::Bool(driver.supports_clean_read_close());
                     }
@@ -1151,6 +1164,12 @@ impl DriveDispatcher {
                             .insert_reserved(drive_id, catalog.revision, handle, Some(reservation))
                             .await?,
                     )
+                }
+                OperationName::WorkspaceIo => {
+                    if !registered.workspace() {
+                        return Err(error("ENOTSUP"));
+                    }
+                    workspace_io(handles, drive_id, catalog.revision, body).await
                 }
                 OperationName::HandleRead
                 | OperationName::HandleStat
@@ -1460,6 +1479,59 @@ fn position(body: &Value) -> Result<Option<u64>, WireError> {
     }
 }
 pub(crate) const MAX_WRITE_BYTES: usize = 1024 * 1024;
+
+async fn workspace_io(
+    handles: &SessionHandles,
+    drive: &str,
+    revision: u64,
+    body: &Value,
+) -> Result<Value, WireError> {
+    use mount_rs_remote_protocol::workspace_io::{Item, MAX_ITEMS, Reply};
+    let values = body.as_array().ok_or_else(|| error("EINVAL"))?;
+    if values.is_empty() || values.len() > MAX_ITEMS {
+        return Err(error("EINVAL"));
+    }
+    // Validate the full envelope before removing handles or writing data.
+    let items: Vec<Item> = serde_json::from_value(body.clone()).map_err(|_| error("EINVAL"))?;
+    let prepared = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Write {
+                handle,
+                position,
+                data_base64,
+            } => {
+                let data = inline::decode(&data_base64).map_err(|_| error("EINVAL"))?;
+                Ok((handle.get(), Some((position, data))))
+            }
+            Item::Close { handle } => Ok((handle.get(), None)),
+        })
+        .collect::<Result<Vec<_>, WireError>>()?;
+    let mut results: Vec<Reply> = Vec::with_capacity(prepared.len());
+    for (id, write) in prepared {
+        let result = match (handles.lookup(id, drive, revision, write.is_none()), write) {
+            (Some(handle), Some((position, data))) => handle
+                .write(&data, Some(position))
+                .await
+                .map_err(fs_error)
+                .and_then(|count| {
+                    if count <= data.len() {
+                        Ok(Some(count))
+                    } else {
+                        Err(error("EIO"))
+                    }
+                }),
+            (Some(handle), None) => handles
+                .close_handle(handle)
+                .await
+                .map(|()| None)
+                .map_err(fs_error),
+            (None, _) => Err(error("EBADF")),
+        };
+        results.push(result);
+    }
+    encode(results)
+}
 
 fn bytes(body: &Value) -> Result<Vec<u8>, WireError> {
     let values = body
@@ -1896,6 +1968,37 @@ mod tests {
     fn counted() -> (Arc<AtomicUsize>, Arc<dyn FileHandle>) {
         let closed = Arc::new(AtomicUsize::new(0));
         (closed.clone(), Arc::new(CountedHandle(closed)))
+    }
+
+    #[tokio::test]
+    async fn workspace_batch_validates_before_closing_and_keeps_drive_scope() {
+        let handles = SessionHandles::default();
+        handles.refresh_revision(1).await;
+        let (closed, handle) = counted();
+        let id = handles.insert("data", 1, handle).await.unwrap();
+        let close = serde_json::json!({"op":"close","handle":id});
+        let bad = serde_json::json!([close.clone(), {
+            "op":"write","handle":id,"position":0,"data_base64":"!"
+        }]);
+        assert_eq!(
+            workspace_io(&handles, "data", 1, &bad)
+                .await
+                .unwrap_err()
+                .code,
+            "EINVAL"
+        );
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        let batch = serde_json::json!([close]);
+        let rejected: Vec<mount_rs_remote_protocol::workspace_io::Reply> =
+            serde_json::from_value(workspace_io(&handles, "other", 1, &batch).await.unwrap())
+                .unwrap();
+        assert_eq!(rejected[0].as_ref().unwrap_err().code, "EBADF");
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        let applied: Vec<mount_rs_remote_protocol::workspace_io::Reply> =
+            serde_json::from_value(workspace_io(&handles, "data", 1, &batch).await.unwrap())
+                .unwrap();
+        assert_eq!(applied, [Ok(None)]);
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

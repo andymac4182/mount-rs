@@ -147,7 +147,12 @@ def check_workspace_io(mount, gateway, client_writeback):
     root.mkdir()
     data = b"original page" * 640
     source = root / "data"
-    calls = gateway.operations()["handle_write"]
+    def write_requests():
+        return sum(row["operation"] == "handle_write" or
+                   row.get("workspace_io", {}).get("writes", 0) > 0
+                   for row in gateway.events("remote_access") if row["outcome"] == "ok")
+
+    calls = write_requests()
     descriptor = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         for offset in range(0, len(data), 32):
@@ -157,7 +162,7 @@ def check_workspace_io(mount, gateway, client_writeback):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
-    requests = gateway.operations()["handle_write"] - calls
+    requests = write_requests() - calls
     if client_writeback:
         require(0 < requests < len(data) // 64, "kernel did not batch the short writes")
 
@@ -308,7 +313,12 @@ def main():
                 probe_path, probe_data = check_workspace_io(mount, gateway, args.client_writeback)
         activity = gateway.activity()
         require(len(activity) == 1 and activity[0]["drained"], "mounted Git data did not drain")
-        report(cache=gateway.stats(), workers=activity, requests=gateway.operations())
+        batches = [row["workspace_io"] for row in gateway.events("remote_access")
+                   if "workspace_io" in row]
+        report(cache=gateway.stats(), workers=activity, requests=gateway.operations(),
+               workspace_batches=dict(requests=len(batches),
+                                      writes=sum(row["writes"] for row in batches),
+                                      closes=sum(row["closes"] for row in batches)))
         with c.serve("west", c.gateway("west", cached=False)), c.mount("west") as mount:
             if args.workspace:
                 require((mount / probe_path).read_bytes() == probe_data,

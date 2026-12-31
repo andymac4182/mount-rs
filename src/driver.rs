@@ -353,6 +353,12 @@ pub trait FileHandle: Send + Sync {
         Ok(())
     }
     async fn close(&self) -> Result<()>;
+
+    /// Release a transport-owned handle whose close result has no caller.
+    /// A workspace may queue this release and drain it before handoff.
+    async fn release(&self) -> Result<()> {
+        self.close().await
+    }
 }
 
 /// A whole-file replacement whose bytes are supplied as they arrive, begun

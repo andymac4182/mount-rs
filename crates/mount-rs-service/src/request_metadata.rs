@@ -112,6 +112,14 @@ pub(crate) struct AuditRecord<'a> {
     pub operation: OperationName,
     pub request_id: u64,
     pub outcome: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_io: Option<WorkspaceIoCounts>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WorkspaceIoCounts {
+    pub writes: usize,
+    pub closes: usize,
 }
 // One caller holds its writer lock for a whole event. Stack buffering bounds
 // serialization fragments without an owned JSON tree, grant vector or String.

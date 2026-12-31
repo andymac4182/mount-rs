@@ -84,6 +84,7 @@ fn with_audit_records(grants: &[&str], mut check: impl FnMut(AuditRecord<'_>)) {
             },
             operation: OperationName::HandleWrite,
             request_id: 42,
+            workspace_io: None,
             outcome: "ok",
         };
         check(record);
