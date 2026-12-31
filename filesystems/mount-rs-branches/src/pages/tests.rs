@@ -384,6 +384,43 @@ fn invalid_deltas_and_unmatched_base_are_rejected() {
 }
 
 #[test]
+fn review_certifies_disjoint_file_edits_without_reading_file_layouts() {
+    let db = database();
+    let base = fixture(512, 1024);
+    let old = store(&db, &base, None).unwrap();
+    let mut target = base.clone();
+    target.nodes.get_mut(&201).unwrap().stats.gid = 7;
+    let target_root = store(&db, &target, Some((&old, &base))).unwrap();
+    let mut source = base.clone();
+    source.nodes.get_mut(&301).unwrap().stats.gid = 9;
+    let source_root = store(&db, &source, Some((&old, &base))).unwrap();
+    let pages = Pages::new(&db);
+    assert!(
+        pages
+            .disjoint_file_edits(&old, &target_root, &source_root)
+            .unwrap()
+    );
+    assert!(pages.io.get().reads <= 16, "{:?}", pages.io.get());
+
+    source.nodes.get_mut(&201).unwrap().stats.gid = 11;
+    let overlap = store(&db, &source, Some((&old, &base))).unwrap();
+    assert!(
+        !pages
+            .disjoint_file_edits(&old, &target_root, &overlap)
+            .unwrap()
+    );
+
+    let mut moved = base.clone();
+    dir(&mut moved)[0].name = "moved".into();
+    let moved_root = store(&db, &moved, Some((&old, &base))).unwrap();
+    assert!(
+        !pages
+            .disjoint_file_edits(&old, &target_root, &moved_root)
+            .unwrap()
+    );
+}
+
+#[test]
 fn relative_load_and_diff_skip_shared_paths_even_across_height_changes() {
     let db = database();
     let before = fixture(512, 1024);

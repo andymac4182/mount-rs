@@ -21,6 +21,58 @@ async fn put(repo: &Repository, branch: &str, path: &str, data: &[u8]) {
 }
 
 #[tokio::test]
+async fn restore_path_detaches_links_and_rejects_an_active_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init(dir.path(), options("repo")).await.unwrap();
+    put(&repo, "main", "/file", b"original").await;
+    let original = repo.snapshot("main", "before").await.unwrap();
+    let fs = repo.checkout("main", options("owner")).await.unwrap();
+    fs.write_file("/file", b"changed").await.unwrap();
+    fs.link("/file", "/alias").await.unwrap();
+    fs.symlink("/file", "/symbolic").await.unwrap();
+    assert_eq!(
+        repo.restore_path("main", "before", "/file", None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Ebusy,
+    );
+    fs.shutdown().await.unwrap();
+    let source_error = repo
+        .restore_path("main", "main", "/symbolic", None)
+        .await
+        .unwrap_err();
+    assert_eq!(source_error.code, ErrorCode::Einval);
+
+    let receipt = repo
+        .restore_path("main", "before", "/file", None)
+        .await
+        .unwrap();
+    assert_eq!(receipt.origin, Some(original.revision));
+    let view = repo.view("main").await.unwrap();
+    assert_eq!(view.read_file("/file").await.unwrap(), b"original");
+    assert_eq!(view.read_file("/alias").await.unwrap(), b"changed");
+    let file = view.stat("/file").await.unwrap();
+    let alias = view.stat("/alias").await.unwrap();
+    assert_ne!(file.ino, alias.ino);
+    assert_eq!(file.nlink, 1);
+    assert_eq!(alias.nlink, 1);
+
+    let fs = repo.checkout("main", options("owner")).await.unwrap();
+    fs.write_file("/file", b"edited again").await.unwrap();
+    fs.chmod("/file", 0o640).await.unwrap();
+    fs.shutdown().await.unwrap();
+    repo.restore_path("main", "before", "/file", None)
+        .await
+        .unwrap();
+    let view = repo.view("main").await.unwrap();
+    assert_eq!(view.read_file("/file").await.unwrap(), b"original");
+    let restored = view.stat("/file").await.unwrap();
+    assert_eq!(restored.ino, file.ino);
+    assert_eq!(restored.mode & 0o777, 0o640);
+}
+
+#[tokio::test]
 async fn repeated_landings_replay_only_unintegrated_source_revisions() {
     for mode in [LandMode::Squash, LandMode::Rebase] {
         let dir = tempfile::tempdir().unwrap();
@@ -291,6 +343,87 @@ async fn overwrite_follows_links_extends_and_preserves_immutable_history() {
             .await
             .unwrap(),
         b"a12def\0\0\0X"
+    );
+}
+
+#[tokio::test]
+async fn compact_file_preserves_sparse_bytes_links_and_a_pinned_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let fastcdc = ChunkedOptions::fastcdc("compaction", 64, 256, 1024)
+        .unwrap()
+        .with_atime_policy(AtimePolicy::NoAtime);
+    let repo = Repository::init(dir.path(), fastcdc.clone()).await.unwrap();
+    let fs = repo.checkout("main", fastcdc).await.unwrap();
+    fs.write_file("/note", b"abcdefghijklmnop").await.unwrap();
+    fs.link("/note", "/alias").await.unwrap();
+    fs.shutdown().await.unwrap();
+    drop(fs);
+    for offset in (1..16).step_by(2) {
+        repo.overwrite("main", "/note", offset, b"!", None)
+            .await
+            .unwrap();
+    }
+    let tail = repo
+        .overwrite("main", "/note", 256, b"tail", None)
+        .await
+        .unwrap();
+    let pinned = repo.view("main").await.unwrap();
+    let expected = pinned.read_file("/note").await.unwrap();
+    let attrs = pinned.stat("/note").await.unwrap();
+    assert_eq!(&expected[..16], b"a!c!e!g!i!k!m!o!");
+    assert!(expected[16..256].iter().all(|byte| *byte == 0));
+
+    let active = repo.checkout("main", options("active")).await.unwrap();
+    assert_eq!(
+        repo.compact_file("main", "/note", 0, Some(tail.revision.id))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Ebusy
+    );
+    active.shutdown().await.unwrap();
+    drop(active);
+    let result = repo
+        .compact_file("main", "/alias", 0, Some(tail.revision.id))
+        .await
+        .unwrap();
+    assert_eq!(result.extents_before, 16);
+    assert_eq!(result.extents_after, 1);
+    assert_eq!(result.bytes, 16);
+    assert_eq!(result.next_offset, Some(256));
+    assert_eq!(result.revision.parents, vec![tail.revision.id]);
+    assert_eq!(result.pages.changed_inodes, 1);
+    let current = repo.view("main").await.unwrap();
+    assert_eq!(current.stat("/note").await.unwrap(), attrs);
+    assert_eq!(current.read_file("/note").await.unwrap(), expected);
+    assert_eq!(current.read_file("/alias").await.unwrap(), expected);
+    assert_eq!(pinned.read_file("/note").await.unwrap(), expected);
+    assert_eq!(
+        repo.compact_file("main", "/note", 8, Some(tail.revision.id))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Eagain
+    );
+
+    let done = repo
+        .compact_file("main", "/note", 256, Some(result.revision.id))
+        .await
+        .unwrap();
+    assert_eq!(done.next_offset, None);
+    assert_eq!(done.revision, result.revision);
+    assert_eq!(done.pages.inserted, 0);
+
+    let reopened = Repository::open(dir.path()).await.unwrap();
+    assert_eq!(
+        reopened
+            .view("main")
+            .await
+            .unwrap()
+            .read_file("/alias")
+            .await
+            .unwrap(),
+        expected
     );
 }
 

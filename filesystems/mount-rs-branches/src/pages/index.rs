@@ -52,7 +52,7 @@ impl Pages<'_> {
         self.walk(&self.root(root)?, inode, |_, _| {})
     }
 
-    fn walk(
+    pub(super) fn walk(
         &self,
         root: &Root,
         inode: u64,
@@ -339,6 +339,54 @@ impl Root {
 }
 
 impl Pages<'_> {
+    /// Certify the simple case without materializing either version's files or
+    /// directory entries. Page publications already validate the topology.
+    pub(super) fn disjoint_file_edits(
+        &self,
+        base: &str,
+        target: &str,
+        source: &str,
+    ) -> Result<bool> {
+        let base = self.root(base)?;
+        let mut changes = BTreeSet::new();
+        for root in [target, source] {
+            let head = self.root(root)?;
+            let mut header = head.volume.clone();
+            header.next_inode = base.volume.next_inode;
+            if header != base.volume || head.files != base.files {
+                return Ok(false);
+            }
+            let mut eligible = true;
+            self.compare(
+                0,
+                Some(base.subtree()),
+                Some(head.subtree()),
+                &mut |number, before, after| {
+                    if !eligible {
+                        return Ok(());
+                    }
+                    let (Some(before), Some(after)) = (before, after) else {
+                        eligible = false;
+                        return Ok(());
+                    };
+                    let old = self.inode(&before, number)?.record;
+                    let new = self.inode(&after, number)?.record;
+                    eligible = matches!(old.kind, InodeKind::File { .. })
+                        && matches!(new.kind, InodeKind::File { .. })
+                        && old.stats.birthtime_ms == new.stats.birthtime_ms
+                        && old.stats.nlink > 0
+                        && old.stats.nlink == new.stats.nlink
+                        && changes.insert(number);
+                    Ok(())
+                },
+            )?;
+            if !eligible {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn children(&self, root: Option<Subtree>, level: u32) -> Result<BTreeMap<u8, Subtree>> {
         let Some((height, id)) = root else {
             return Ok(BTreeMap::new());

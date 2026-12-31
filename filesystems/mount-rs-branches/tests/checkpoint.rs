@@ -39,6 +39,31 @@ fn next_range(path: &Path) -> u64 {
 }
 
 #[tokio::test]
+async fn direct_read_layout_stays_pinned_and_clips_to_requested_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Repository::init_with(&dir.path().join("repo"), packed(dir.path()), options())
+        .await
+        .unwrap();
+    write(&repo, "main", "/file", b"abcdefg").await;
+    let pinned = repo.view("main").await.unwrap();
+    write(&repo, "main", "/file", b"replacement").await;
+
+    let (length, extents) = pinned.file_read_extents("/file", 4, 8).await.unwrap();
+    assert_eq!(length, 3);
+    assert_eq!(extents.len(), 1);
+    assert_eq!(extents[0].file_offset, 4);
+    assert_eq!(extents[0].block_offset, 4);
+    assert_eq!(extents[0].length, 3);
+    let current = repo.view("main").await.unwrap();
+    let (_, next_extents) = current.file_read_extents("/file", 4, 3).await.unwrap();
+    assert_ne!(extents[0].block, next_extents[0].block);
+    assert_eq!(
+        pinned.file_read_extents("/file", 7, 8).await.unwrap(),
+        (0, Vec::new())
+    );
+}
+
+#[tokio::test]
 async fn fresh_host_recovers_graph_pages_lineages_and_deleted_high_water_marks() {
     let host = tempfile::tempdir().unwrap();
     let external = tempfile::tempdir().unwrap();

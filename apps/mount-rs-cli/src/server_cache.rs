@@ -19,6 +19,8 @@ pub(crate) struct CacheServiceConfig {
     pub private_key: PathBuf,
     pub discovery: DiscoverySelection,
     pub peers: Vec<PeerConfig>,
+    /// Cap optional placement on remote cache peers. The default is two.
+    pub remote_copies: Option<usize>,
     #[serde(default)]
     pub redis: Option<DirectoryConfig>,
     #[serde(default = "default_blob_size")]
@@ -80,6 +82,10 @@ pub(crate) struct PeerConfig {
     /// SHA256 of the DER leaf certificate, not the PEM file.
     pub certificate_sha256: String,
     pub partitions: BTreeSet<String>,
+    #[serde(default)]
+    pub prefer_reads: bool,
+    #[serde(default)]
+    pub prefer_placement: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -129,6 +135,7 @@ impl CacheServiceConfig {
             || self.peer_transfer_bytes > 1024 * 1024 * 1024
             || self.peer_transfer_bytes / 2 < 2 * (self.max_blob_bytes + 4121)
             || self.peers.len() > 256
+            || self.remote_copies.is_some_and(|copies| copies > 2)
             || (self.ram_bytes == 0 && self.disk_bytes == 0)
             || self.ram_bytes.checked_add(self.disk_bytes).is_none()
         {
@@ -253,7 +260,8 @@ impl BlockStoreDecorator for DriveCacheDecorator {
 
 use mount_rs_blob_cache::{
     Discovery, DiscoveryMode, DistributedConfig, FixedDiscovery, LocalCacheConfig, PeerEndpoint,
-    PeerId, QuicPeerConfig, QuicPeerTransport, RedisConfig, RedisDiscovery, RedisTlsConfig,
+    PeerId, PeerPlacement, QuicPeerConfig, QuicPeerTransport, RedisConfig, RedisDiscovery,
+    RedisTlsConfig,
 };
 use std::{collections::BTreeMap, path::Path, time::Duration};
 pub(crate) struct ServerCache {
@@ -437,7 +445,15 @@ impl ServerCache {
         } else {
             FixedDiscovery::new_with_mode(members, config.peer_query_limit, mode)?
         };
-        let runtime = DistributedRuntime::new(
+        let preferred = |select: fn(&PeerConfig) -> bool| {
+            config
+                .peers
+                .iter()
+                .filter(|peer| select(peer))
+                .map(|peer| (PeerId(peer.id.clone()), peer.partitions.clone()))
+                .collect()
+        };
+        let runtime = DistributedRuntime::new_with_placement(
             discovery,
             peers.clone(),
             PeerId(config.node_id.clone()),
@@ -448,6 +464,11 @@ impl ServerCache {
                 placement_concurrency: config.placement_concurrency,
                 hedge_delay: Duration::from_millis(config.hedge_delay_ms),
                 max_inflight_misses: config.max_inflight,
+            },
+            PeerPlacement {
+                reads: preferred(|peer| peer.prefer_reads),
+                writes: preferred(|peer| peer.prefer_placement),
+                remote_copies: config.remote_copies,
             },
         )?;
         Ok(Self {
@@ -495,9 +516,13 @@ impl ServerCache {
         }
         self.local.shutdown().await;
         // All Drives and incoming peer requests share this disk index.
+        let (memory_bytes, disk_bytes, entries) = self.local.usage();
         eprintln!(
             "blob_cache_disk {}",
-            serde_json::json!({"integrity_failures": self.local.disk_integrity_failures()})
+            serde_json::json!({
+                "integrity_failures": self.local.disk_integrity_failures(),
+                "resident": {"memory_bytes": memory_bytes, "disk_bytes": disk_bytes, "entries": entries},
+            })
         );
         {
             let metrics = self.metrics.load_full();

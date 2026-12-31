@@ -15,6 +15,8 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
     };
     for args in [
         &["prefetch", "main", "/file"][..],
+        &["cache-status"],
+        &["cache-trim", "--cache-dir", "cache"],
         &["prefetch", "main", "/file", "--cache-dir", "cache"],
         &[
             "cat",
@@ -54,10 +56,19 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
         &["prefetch", "main", "/file", "18446744073709551615", "1"],
         &["prefetch", "main", "/file", "--cache-dir", "duplicate"],
         &["prefetch", "main", "relative"],
+        &[
+            "prefetch",
+            "main",
+            "/file",
+            "--cache-read-ahead-bytes",
+            "4096",
+        ],
     ] {
         assert!(with_cache(args).is_err(), "{args:?}");
     }
     with_cache(&["mount", "main", "view", "--writeback", "memory"]).unwrap();
+    with_cache(&["cache-status"]).unwrap();
+    with_cache(&["cache-trim"]).unwrap();
     parse(&[
         "--packed-s3",
         "s3://test-bucket/prefix",
@@ -70,6 +81,44 @@ fn cache_flags_are_limited_to_packed_reads_and_mounts() {
         "/file",
     ])
     .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn standby_warmup_matches_the_configured_scope_and_can_be_trimmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let packs = dir.path().join("packs");
+    let cache = dir.path().join("cache");
+    let packed = |args: &[&str], input: &[u8]| {
+        let mut flags = vec!["--packed-dir", packs.to_str().unwrap()];
+        flags.extend_from_slice(args);
+        invoke(&repo, &flags, input, 0).stdout
+    };
+    let cached = |partition: &str, args: &[&str]| -> Value {
+        let mut flags = vec![
+            "--cache-dir",
+            cache.to_str().unwrap(),
+            "--cache-cluster",
+            "test-pool",
+            "--cache-partition",
+            partition,
+        ];
+        flags.extend_from_slice(args);
+        serde_json::from_slice(&packed(&flags, b"")).unwrap()
+    };
+    packed(&["init"], b"");
+    packed(&["put", "main", "/database"], b"SQLite test data");
+    let warmup = ["prefetch", "main", "/database"];
+    assert_eq!(cached("database", &warmup)["backing_fetches"], 1);
+    assert_eq!(cached("database", &warmup)["local_hits"], 1);
+    assert_eq!(cached("other", &warmup)["backing_fetches"], 1);
+    let status = cached("database", &["cache-status"]);
+    assert_eq!(status["resident"]["entries"], 2);
+    let trimmed = cached("database", &["cache-trim"]);
+    assert_eq!(trimmed["before"], status["resident"]);
+    assert_eq!(trimmed["resident"]["entries"], 0);
+    assert_eq!(cached("database", &warmup)["backing_fetches"], 1);
 }
 
 #[cfg(unix)]
@@ -183,6 +232,18 @@ fn prefetch_warms_a_fork_across_processes_and_isolates_recovered_catalogs() {
     assert_eq!(changed["backing_fetches"], 1);
     assert_eq!(changed["local_hits"], 1);
     assert!(cached(&catalog, &["cat", "saved", "/file"]) == data);
+    assert!(
+        cached(
+            &catalog,
+            &[
+                "cat",
+                "saved",
+                "/file",
+                "--cache-read-ahead-bytes",
+                "1048576"
+            ],
+        ) == data
+    );
     data[0] = b'!';
     assert!(cached(&catalog, &["cat", "work", "/file"]) == data);
     // Same physical store, different repository ID. The recovered catalog

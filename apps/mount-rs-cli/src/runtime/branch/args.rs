@@ -1,6 +1,8 @@
 //! This parser never opens a repository, creates a directory or reads stdin.
 
-use super::{Action, Backing, BranchCommand, IntegrationStep, Mutation, Resolution, cache};
+use super::{
+    Action, Backing, BranchCommand, ChunkPolicy, IntegrationStep, Mutation, Resolution, cache,
+};
 use crate::{ParseError, TransportChoice};
 use mount_rs_aws_s3::AwsS3Config;
 use mount_rs_branches::{LandMode, MergeOptions, MergePolicy};
@@ -13,15 +15,20 @@ pub(super) const HELP: &str = r#"Usage
   mount-rs branch --repo DIR ACTION [ARGUMENTS]
 
 Repository and revision operations
-  init [--fastcdc | --block-bytes N]  Create main (fixed power of two, 4096 to 4194304)
+  init [--fastcdc | [--sliced-writes] [--block-bytes N]]
   list                               Show branches and snapshots
   status [REF]                       Show the selected revision (default main)
   history REF [--limit COUNT]        List revisions (default 100)
+  history REF --path PATH [--limit COUNT]
+                                     List first-parent changes to an exact path
   snapshot SOURCE NAME               Pin a read-only revision
   fork SOURCE NAME                   Create a writable branch sharing SOURCE
   delete NAME                        Remove a branch or a snapshot
   restore TARGET SOURCE              Publish SOURCE as a new revision of TARGET
+  restore TARGET SOURCE --path PATH [--expected-revision ID]
+                                     Restore one regular file from SOURCE
   diff BASE HEAD                     Show changes from BASE to HEAD
+  diff BASE HEAD --path PATH          Compare metadata and layout of one exact path
   preview TARGET SOURCE [OPTIONS]    Report merge conflicts without publishing
   merge TARGET SOURCE [OPTIONS]      Integrate SOURCE, keeping both parents
   land TARGET SOURCE [OPTIONS]       Replay changes onto TARGET
@@ -30,6 +37,8 @@ Repository and revision operations
   sync --remote [--live]             Save a packed checkpoint (live saves published state)
   recover-checkpoint RECEIPT_FILE    Restore from packed storage to a new --repo directory
   compact                            Repack indexed data on packed storage
+  compact-file BRANCH PATH [--offset BYTE] [--passes COUNT] [--expected-revision ID]
+                                     Compact one bounded batch of file extents
   gc                                 Reclaim unreachable repository data
 
 Storage options
@@ -37,7 +46,10 @@ Storage options
   --packed-s3 s3://BUCKET/PREFIX --region REGION
                                      Packed objects with AWS credentials from the environment
   --pack-size BYTES                  Target size for new packs (default 4194304)
-  --cache-dir DIR                    Private cache for packed prefetch, cat and mount
+  --cache-dir DIR                    Private cache for packed reads and maintenance
+  --cache-cluster ID                 Match a standby's cache cluster (default mount-rs-cli)
+  --cache-partition ID               Match its cache partition (default local)
+  --cache-read-ahead-bytes BYTES     Opt in to sequential read-ahead for cached cat
   --cache-memory-bytes BYTES         Resident memory budget (default 67108864)
   --cache-disk-bytes BYTES           Persistent disk budget (default 1073741824)
   --writeback memory|journal|remote  Writable mount or file operation
@@ -61,7 +73,11 @@ Files and mounts
   overwrite BRANCH PATH OFFSET [--expected-revision ID]
                                      Patch an existing file from stdin (up to 64 MiB)
   cat REF PATH                       Copy bytes to stdout
+  direct-read REF PATH OFFSET LENGTH TTL
+                                     Issue signed reads for a packed S3 file range
   prefetch REF PATH [OFFSET LENGTH]  Warm a file or a byte range with --cache-dir
+  cache-status                       Show residency in a private --cache-dir
+  cache-trim                         Evict all cached copies from a private --cache-dir
   ls REF [PATH]                      List directory entries (default /)
   mkdir BRANCH PATH                  Create a directory
   rm BRANCH PATH                     Remove a file
@@ -101,6 +117,9 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
                 | "--region"
                 | "--pack-size"
                 | "--cache-dir"
+                | "--cache-cluster"
+                | "--cache-partition"
+                | "--cache-read-ahead-bytes"
                 | "--cache-memory-bytes"
                 | "--cache-disk-bytes"
                 | "--writeback"
@@ -133,22 +152,26 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         .split_first()
         .ok_or_else(|| usage("missing branch action"))?;
     let action = match (cmd.as_str(), rest) {
-        ("init", []) => Action::Init {
-            fastcdc: false,
-            block_bytes: 1024 * 1024,
-        },
         ("init", [option]) if option == "--fastcdc" => Action::Init {
-            fastcdc: true,
+            policy: ChunkPolicy::FastCdc,
             block_bytes: 1024 * 1024,
         },
-        ("init", [flag, size]) if flag == "--block-bytes" => {
-            let block_bytes = size
-                .parse::<usize>()
-                .ok()
-                .filter(|n| (4096..=4194304).contains(n) && n.is_power_of_two())
-                .ok_or_else(|| usage("invalid fixed block size"))?;
+        ("init", flags) => {
+            let (policy, flags) = match flags {
+                [option, rest @ ..] if option == "--sliced-writes" => (ChunkPolicy::Sliced, rest),
+                _ => (ChunkPolicy::Fixed, flags),
+            };
+            let block_bytes = match flags {
+                [] => 1024 * 1024,
+                [flag, size] if flag == "--block-bytes" => size
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (4096..=4194304).contains(n) && n.is_power_of_two())
+                    .ok_or_else(|| usage("invalid fixed block size"))?,
+                _ => return Err(usage("invalid init options")),
+            };
             Action::Init {
-                fastcdc: false,
+                policy,
                 block_bytes,
             }
         }
@@ -157,18 +180,32 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         ("status", [name]) => Action::Status(reference(name)?),
         ("history", [name]) => Action::History(reference(name)?, 100),
         ("history", [name, flag, count]) if flag == "--limit" => {
-            let limit = count
-                .parse::<usize>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| usage("--limit requires a positive integer"))?;
-            Action::History(reference(name)?, limit)
+            Action::History(reference(name)?, revision_limit(count)?)
+        }
+        ("history", [name, flag, path, tail @ ..]) if flag == "--path" => {
+            let limit = match tail {
+                [] => 100,
+                [flag, count] if flag == "--limit" => revision_limit(count)?,
+                _ => return Err(usage("expected --limit COUNT after PATH")),
+            };
+            Action::HistoryPath(reference(name)?, virtual_path(path)?, limit)
         }
         ("snapshot", [source, name]) => Action::Snapshot(reference(source)?, branch_name(name)?),
         ("fork", [source, name]) => Action::Fork(reference(source)?, branch_name(name)?),
         ("delete", [name]) => Action::Delete(selector(name)?),
         ("restore", [target, source]) => Action::Restore(selector(target)?, reference(source)?),
+        ("restore", [target, source, flag, path, tail @ ..]) if flag == "--path" => {
+            Action::RestorePath {
+                target: selector(target)?,
+                source: reference(source)?,
+                path: virtual_path(path)?,
+                expected_revision: expected_revision(tail)?,
+            }
+        }
         ("diff", [base, head]) => Action::Diff(reference(base)?, reference(head)?),
+        ("diff", [base, head, flag, path]) if flag == "--path" => {
+            Action::DiffPath(reference(base)?, reference(head)?, virtual_path(path)?)
+        }
         ("merge" | "land" | "preview", [target, source, flags @ ..]) => Action::Integrate(
             selector(target)?,
             reference(source)?,
@@ -176,6 +213,35 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         ),
         ("gc", []) => Action::Gc,
         ("compact", []) => Action::Compact,
+        ("compact-file", [target, path, tail @ ..]) => {
+            let (offset, tail) = match tail {
+                [flag, offset, tail @ ..] if flag == "--offset" => (
+                    offset
+                        .parse::<u64>()
+                        .map_err(|_| usage("invalid byte offset"))?,
+                    tail,
+                ),
+                _ => (0, tail),
+            };
+            let (passes, tail) = match tail {
+                [flag, count, tail @ ..] if flag == "--passes" => (
+                    count
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|count| (1..=32).contains(count))
+                        .ok_or_else(|| usage("file compaction requires 1 to 32 passes"))?,
+                    tail,
+                ),
+                _ => (1, tail),
+            };
+            Action::CompactFile {
+                target: selector(target)?,
+                path: virtual_path(path)?,
+                offset,
+                passes,
+                expected_revision: expected_revision(tail)?,
+            }
+        }
         ("sync", []) => Action::Sync(None),
         ("sync", [flag]) if flag == "--remote" => Action::Checkpoint { live: false },
         ("sync", [remote, live]) if remote == "--remote" && live == "--live" => {
@@ -186,6 +252,26 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
             Action::RecoverCheckpoint(PathBuf::from(file))
         }
         ("cat", [name, path]) => Action::Cat(reference(name)?, virtual_path(path)?),
+        ("direct-read", [name, path, offset, length, ttl]) => {
+            let offset = offset.parse::<u64>().map_err(|_| usage("invalid offset"))?;
+            let length = length.parse::<u64>().map_err(|_| usage("invalid length"))?;
+            let expires_seconds = ttl.parse().map_err(|_| usage("invalid TTL"))?;
+            if !(1..=8 * 1024 * 1024).contains(&length) || offset.checked_add(length).is_none() {
+                return Err(usage("direct-read requires an interval of 1 byte to 8 MiB"));
+            }
+            if !(1..=300).contains(&expires_seconds) {
+                return Err(usage("direct-read TTL must be 1–300 seconds"));
+            }
+            Action::DirectRead {
+                reference: reference(name)?,
+                path: virtual_path(path)?,
+                offset,
+                length,
+                expires_seconds,
+            }
+        }
+        ("cache-status", []) => Action::CacheStatus,
+        ("cache-trim", []) => Action::CacheTrim,
         ("prefetch", [name, path, tail @ ..]) => {
             let range = match tail {
                 [] => None,
@@ -212,11 +298,6 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         ("ls", [name]) => Action::Ls(reference(name)?, "/".into()),
         ("ls", [name, path]) => Action::Ls(reference(name)?, virtual_path(path)?),
         ("overwrite", [name, path, offset, tail @ ..]) => {
-            let expected_revision = match tail {
-                [] => None,
-                [flag, id] if flag == "--expected-revision" => Some(validate_id(id)?),
-                _ => return Err(usage("expected --expected-revision ID after OFFSET")),
-            };
             let offset = offset
                 .parse::<u64>()
                 .map_err(|_| usage("OFFSET must be a nonnegative byte offset"))?;
@@ -224,7 +305,7 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
                 branch: selector(name)?,
                 path: virtual_path(path)?,
                 offset,
-                expected_revision,
+                expected_revision: expected_revision(tail)?,
             }
         }
         ("put" | "mkdir" | "rm" | "rmdir", [name, path]) => {
@@ -270,6 +351,9 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         _ => return Err(usage(format!("invalid arguments for branch {cmd}"))),
     };
     let backing = backing(&settings)?;
+    if matches!(action, Action::DirectRead { .. }) && !matches!(backing, Backing::PackedS3(..)) {
+        return Err(usage("direct-read requires --packed-s3 and --region"));
+    }
     if backing == Backing::Sqlite
         && matches!(
             action,
@@ -310,6 +394,22 @@ fn validate_id(id: &str) -> Result<u64, ParseError> {
         .ok()
         .filter(|n| *n > 0 && *n <= i64::MAX as u64 && n.to_string() == id)
         .ok_or_else(|| usage("expected a positive revision or branch ID"))
+}
+
+fn revision_limit(value: &str) -> Result<usize, ParseError> {
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| usage("--limit requires a positive integer"))
+}
+
+fn expected_revision(args: &[String]) -> Result<Option<u64>, ParseError> {
+    match args {
+        [] => Ok(None),
+        [flag, id] if flag == "--expected-revision" => validate_id(id).map(Some),
+        _ => Err(usage("expected --expected-revision ID")),
+    }
 }
 
 fn selector(name: &str) -> Result<String, ParseError> {
@@ -392,8 +492,19 @@ fn cache_options(
 ) -> Result<Option<cache::Options>, ParseError> {
     let memory = number::<usize>(flags, "--cache-memory-bytes")?;
     let disk = number::<usize>(flags, "--cache-disk-bytes")?;
+    let read_ahead_bytes = number::<u64>(flags, "--cache-read-ahead-bytes")?;
+    let cluster = flags.get("--cache-cluster");
+    let partition = flags.get("--cache-partition");
+    let maintenance = matches!(action, Action::CacheStatus | Action::CacheTrim);
     let Some(directory) = flags.get("--cache-dir") else {
-        if memory.is_some() || disk.is_some() || matches!(action, Action::Prefetch { .. }) {
+        if memory.is_some()
+            || disk.is_some()
+            || cluster.is_some()
+            || partition.is_some()
+            || read_ahead_bytes.is_some()
+            || maintenance
+            || matches!(action, Action::Prefetch { .. })
+        {
             return Err(usage("specify --cache-dir for prefetch and cache limits"));
         }
         return Ok(None);
@@ -401,17 +512,36 @@ fn cache_options(
     if *backing == Backing::Sqlite
         || !matches!(
             action,
-            Action::Prefetch { .. } | Action::Cat(..) | Action::Mount { .. }
+            Action::Prefetch { .. }
+                | Action::Cat(..)
+                | Action::Mount { .. }
+                | Action::CacheStatus
+                | Action::CacheTrim
         )
     {
         return Err(usage(
-            "--cache-dir requires packed storage and prefetch, cat or mount",
+            "--cache-dir requires packed storage and a cache or read operation",
+        ));
+    }
+    for id in [cluster, partition].into_iter().flatten() {
+        if id.len() > 256 || id.chars().any(char::is_control) {
+            return Err(usage("invalid cache cluster or partition"));
+        }
+    }
+    if read_ahead_bytes.is_some_and(|bytes| bytes > 64 * 1024 * 1024)
+        || (read_ahead_bytes.is_some() && !matches!(action, Action::Cat(..)))
+    {
+        return Err(usage(
+            "cache read-ahead requires cat and a window up to 64 MiB",
         ));
     }
     let options = cache::Options {
         directory: directory.into(),
         memory_bytes: memory.unwrap_or(64 * 1024 * 1024),
         disk_bytes: disk.unwrap_or(1024 * 1024 * 1024),
+        cluster: cluster.cloned().unwrap_or_else(|| "mount-rs-cli".into()),
+        partition: partition.cloned().unwrap_or_else(|| "local".into()),
+        read_ahead_bytes,
     };
     if options.memory_bytes > isize::MAX as usize || options.disk_bytes > isize::MAX as usize {
         return Err(usage(
@@ -595,6 +725,38 @@ mod tests {
                 .chain(args.iter().copied())
                 .map(Into::into),
         )
+    }
+
+    #[test]
+    fn direct_read_requires_packed_s3_and_a_bounded_interval() {
+        let parse_read = |offset, length, expires| {
+            options(&[
+                "--packed-s3",
+                "s3://fixture-bucket/repo",
+                "--region",
+                "us-east-1",
+                "direct-read",
+                "@7",
+                "/file",
+                offset,
+                length,
+                expires,
+            ])
+        };
+        let accepted = parse_read("4096", "8192", "30").unwrap();
+        assert!(matches!(
+            accepted.action,
+            Action::DirectRead {
+                offset: 4096,
+                length: 8192,
+                expires_seconds: 30,
+                ..
+            }
+        ));
+        assert!(parse_read("18446744073709551615", "8192", "30").is_err());
+        assert!(parse_read("0", "0", "30").is_err());
+        assert!(parse_read("0", "8192", "301").is_err());
+        assert!(options(&["direct-read", "@7", "/file", "0", "8192", "30"]).is_err());
     }
 
     #[test]

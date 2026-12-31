@@ -6,6 +6,9 @@ rust-version = "1.95"
 description = "Immutable content-addressed block packs over conditional object storage"
 license = "Apache-2.0"
 
+[features]
+signed-reads = ["object_store/cloud-base"]
+
 [dependencies]
 async-io = "2.6"
 async-trait = "0.1"

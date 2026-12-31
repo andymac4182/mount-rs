@@ -17,6 +17,10 @@ arc-swap = "1.9"
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite", optional = true }
 async-trait = "0.1"
 bytes = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 mount-rs-core = { path = "../..", features = ["aws-lc-provider"] }
 mount-rs-branches = { path = "../../filesystems/mount-rs-branches" }
 mount-rs-writeback = { path = "../../providers/mount-rs-writeback" }

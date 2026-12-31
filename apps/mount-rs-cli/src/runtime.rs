@@ -915,6 +915,7 @@ where
         }
         Command::ServeHttp(path) => startup_future(|| serve_http_command(&path)).await,
         Command::BranchRemote(path) => startup_future(|| crate::remote::control(&path)).await,
+        Command::BranchWorkerStatus(path) => crate::remote::branch_worker_status(&path),
         Command::ServeRemote(path) => startup_future(|| crate::remote::serve(&path)).await,
         Command::MountRemote(path) => startup_future(|| crate::remote::mount(&path)).await,
         Command::CatalogApply(path) => startup_future(|| crate::remote::apply(&path)).await,

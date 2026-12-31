@@ -2,6 +2,7 @@
 
 mod catalog;
 mod checkpoint;
+mod file_history;
 mod import;
 mod landing;
 mod metadata;
@@ -28,10 +29,11 @@ use serde::{Deserialize, Serialize};
 
 use catalog::*;
 pub use checkpoint::Checkpoint;
+pub use file_history::{PathHistory, PathRevisionDiff, PathState};
 pub use landing::{LandMode, LandResult, LandingReview};
 pub use metadata::BranchMetadata;
 pub use mount_rs_merge::{Change, Conflict, MergeOptions, MergePolicy};
-pub use overwrite::OverwriteResult;
+pub use overwrite::{CompactFileResult, FileOverwrite, OverwriteResult};
 pub use view::BranchView;
 pub use writeback::{BranchWritebackStatus, WritebackCheckout};
 

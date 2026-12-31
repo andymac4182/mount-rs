@@ -14,7 +14,7 @@ use mount_rs_core::driver::{
     GuardedReadResult, PathGuard, PathIdentity,
 };
 use mount_rs_core::path::normalize_path;
-use mount_rs_core::storage::{BlockStore, NodeData, NodeMetadata};
+use mount_rs_core::storage::{BlockExtent, BlockStore, NodeData, NodeMetadata};
 use mount_rs_core::turn_cell::TurnCell;
 use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_core::types::{Capabilities, DirEntry, MkdirOptions, Stats, StatsFs};
@@ -44,6 +44,42 @@ impl<B: BlockStore + Clone + 'static> BranchView<B> {
 
     pub fn revision(&self) -> &Revision {
         &self.revision
+    }
+
+    /// Resolve one bounded file interval from this pinned revision. Returned
+    /// extents are clipped to the requested range and EOF. Holes have no
+    /// extent. Keep the view alive until a trusted consumer finishes using
+    /// the layout. The caller must authorize paths before delegating access
+    /// to the bytes, including any targets reached through symlink parents.
+    pub async fn file_read_extents(
+        &self,
+        path: &str,
+        offset: u64,
+        length: u64,
+    ) -> Result<(u64, Vec<BlockExtent>)> {
+        const MAX_LENGTH: u64 = 8 * 1024 * 1024;
+        if !(1..=MAX_LENGTH).contains(&length) || offset.checked_add(length).is_none() {
+            return Err(error(ErrorCode::Einval, "file read extents", path));
+        }
+        let path = normalize_path(path);
+        self.query(move |reader| {
+            let (stats, _) = reader.resolve(&path, false, "file read extents")?;
+            if !stats.is_file() {
+                let code = if stats.is_directory() {
+                    ErrorCode::Eisdir
+                } else {
+                    ErrorCode::Einval
+                };
+                return Err(error(code, "file read extents", &path));
+            }
+            let count = length.min(stats.size.saturating_sub(offset));
+            if count == 0 {
+                return Ok((0, Vec::new()));
+            }
+            let extents = pages::range(reader.db, reader.root, stats.ino, offset, count)?;
+            Ok((count, extents))
+        })
+        .await
     }
 
     /// Resolve a regular file and materialize its full layout for a trusted

@@ -5,6 +5,23 @@ blocks when a whole-file replacement shifts the contents, for example after
 inserting a header. Either layout supports copy-on-write branches. Chunk size
 controls how file bytes are split. A storage pack may contain many chunks.
 
+## Enable sliced positional writes
+
+For frequent small overwrites, choose fixed whole-file boundaries with
+sliced positional writes when creating the repository:
+
+```sh
+mount-rs branch --repo ./example-repo init --sliced-writes --block-bytes 65536
+```
+
+A 4 KiB overwrite inside a 64 KiB block stores the changed 4 KiB. The
+prefix and suffix keep references to the old block. Full-file replacement
+and streamed uploads keep the configured fixed boundaries. In Rust use
+`ChunkedOptions::fixed_sliced(owner, chunk_size)`. Every reader and writer
+of the repository must understand the persisted `fixed-size-sliced`
+version 1 configuration. Reopening an existing repository keeps its
+original policy.
+
 ## Enable FastCDC
 
 Choose the policy at repository creation. The branch CLI defaults to fixed
@@ -28,6 +45,34 @@ chunks just the incoming range and retains references to unaffected slices
 of the old blocks. A sparse write beyond EOF leaves a hole. This avoids
 reading old payloads but many small edits can fragment the extent list.
 Replacing the whole file rechunks it.
+
+## Compact fragmented files
+
+Run extent maintenance separately from the database or agent's write path.
+During an idle period, use the branch's exact incarnation and published
+revision:
+
+```sh
+mount-rs branch --repo ./example-repo compact-file 'worker#2' /data.db \
+  --passes 8 --expected-revision 42
+```
+
+Each pass looks for at least eight adjacent extents and can rewrite one
+contiguous run, up to the smaller of 256 KiB and the file's chunk-size
+limit. Holes, file attributes, hard links and pinned revisions keep their
+original behavior. With `--passes`, the command gives a background
+maintenance job a bounded amount of work. It checks each pass against the
+incarnation and revision from the previous pass. An active writer or head
+change stops the job with an error. Earlier passes may already have
+committed.
+
+Use the returned `next_offset` and `revision.id` as the next invocation's
+`--offset` and `--expected-revision`. A null offset means the scan finished.
+A pass with no candidate uploads nothing and publishes no revision.
+The bounds apply to the scan and payload rewrite. Opening and replacing
+the file's layout still needs its metadata pages. Compaction changes block
+references and can look like an overlapping edit when merging older forks.
+Prefer compacting a shared base before making new forks.
 
 ## Reproduce the prefix insertion comparison
 

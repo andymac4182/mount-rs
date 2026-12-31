@@ -72,11 +72,26 @@ def workload(args, mount, phase, label):
 
 @contextmanager
 def hosted(c, node, name="main", cached=True, *, seed=False):
-    with c.serve(node, c.gateway(node, name, cached)) as server:
+    gateway = c.gateway(node, name, cached)
+    status_dir = c.path("worker-status")
+    status_dir.mkdir()
+    gateway["branch_worker_status_directory"] = str(status_dir)
+    with c.serve(node, gateway) as server:
+        live = json.loads(c.command("branch-worker-status", gateway).stdout)
+        require(not live["stopped"] and live["workers"][0]["last_acknowledged_revision"] > 0,
+                "missing live coordinator position")
         with c.mount(node) as path:
             yield path
     activity, stats = server.activity(), server.stats()
     require(len(activity) == 1 and activity[0]["drained"], "missing successful worker drain")
+    receipt = activity[0]["receipt"]
+    head = c.branch("status", name)["head"]
+    require(receipt["repository"] == c.repository and receipt["branch_id"] == head["id"]
+            and receipt["revision"] == head["revision"] and receipt["fence"] > 0,
+            "drain receipt disagreed with the coordinator head")
+    final_status = json.loads(c.command("branch-worker-status", gateway).stdout)
+    require(final_status["stopped"] and final_status["workers"][0]["receipt"] == receipt,
+            "operator status disagreed with shutdown receipt")
     require(len(stats) == int(cached), "unexpected cache configuration")
     require(all(item["cache_errors"] == 0 for item in stats), "gateway reported a cache error")
     if cached and node == "west" and name == "main":

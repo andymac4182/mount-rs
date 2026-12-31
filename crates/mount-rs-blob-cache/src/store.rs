@@ -90,10 +90,37 @@ struct Placer {
     discovery: Arc<dyn Discovery>,
     transport: Arc<dyn PeerTransport>,
     local: PeerId,
+    policy: Arc<PeerPlacement>,
+}
+
+/// Operator-selected preferences for trusted peers. A peer can only be
+/// preferred in partitions it is authorized to serve.
+#[derive(Default)]
+pub struct PeerPlacement {
+    pub reads: Vec<(PeerId, std::collections::BTreeSet<String>)>,
+    pub writes: Vec<(PeerId, std::collections::BTreeSet<String>)>,
+    /// Limit optional remote copies to zero, one, or two. The local cache
+    /// is still populated at zero.
+    pub remote_copies: Option<usize>,
+}
+
+impl PeerPlacement {
+    fn candidates<'a>(
+        rules: &'a [(PeerId, std::collections::BTreeSet<String>)],
+        scope: &'a CacheScope,
+    ) -> impl Iterator<Item = PeerId> + 'a {
+        rules
+            .iter()
+            .filter(move |(_, partitions)| partitions.contains(&scope.identity.partition))
+            .map(|(peer, _)| peer.clone())
+    }
 }
 
 impl Placer {
-    fn targets(candidates: Vec<PeerId>, local: &PeerId) -> [Option<PeerId>; 2] {
+    fn targets(
+        candidates: impl IntoIterator<Item = PeerId>,
+        local: &PeerId,
+    ) -> [Option<PeerId>; 2] {
         // Preserve the first two distinct non-local peers even when a
         // custom discovery returns duplicates or more than two choices.
         let mut peers = candidates.into_iter().filter(|peer| peer != local);
@@ -118,8 +145,12 @@ impl Placer {
     }
 
     async fn place(&self, item: &Maintenance) {
-        let [first, second] =
-            Self::targets(self.discovery.placement(&item.scope, &item.id), &self.local);
+        let preferred = PeerPlacement::candidates(&self.policy.writes, &item.scope);
+        let fallback = self.discovery.placement(&item.scope, &item.id);
+        let [first, second] = Self::targets(preferred.chain(fallback), &self.local);
+        let copies = self.policy.remote_copies.unwrap_or(2);
+        let first = first.filter(|_| copies > 0);
+        let second = second.filter(|_| copies > 1);
         let _ = tokio::join!(
             self.put(item, first),
             self.put(item, second),
@@ -154,6 +185,7 @@ pub struct DistributedRuntime {
     transport: Arc<dyn PeerTransport>,
     local: PeerId,
     config: DistributedConfig,
+    policy: Arc<PeerPlacement>,
     queue: mpsc::Sender<Maintenance>,
     advertisements: mpsc::Sender<Advertisement>,
     advertisement_period: Option<Duration>,
@@ -171,6 +203,22 @@ impl DistributedRuntime {
         local: PeerId,
         config: DistributedConfig,
     ) -> Result<Arc<Self>> {
+        Self::new_with_placement(
+            discovery,
+            transport,
+            local,
+            config,
+            PeerPlacement::default(),
+        )
+    }
+
+    pub fn new_with_placement(
+        discovery: Arc<dyn Discovery>,
+        transport: Arc<dyn PeerTransport>,
+        local: PeerId,
+        config: DistributedConfig,
+        policy: PeerPlacement,
+    ) -> Result<Arc<Self>> {
         if config.maintenance_capacity == 0
             || config.maintenance_capacity > 4096
             || config.placement_concurrency == 0
@@ -181,6 +229,7 @@ impl DistributedRuntime {
             || config.max_peer_queries == 0
             || config.max_peer_queries > 256
             || config.deadline.is_zero()
+            || policy.remote_copies.is_some_and(|copies| copies > 2)
         {
             return Err(error());
         }
@@ -188,10 +237,12 @@ impl DistributedRuntime {
         let (advertisements, hints) = mpsc::channel::<Advertisement>(config.maintenance_capacity);
         let advertisement_period = discovery.advertisement_refresh_interval();
         let (stop, stopped) = tokio::sync::watch::channel(false);
+        let policy = Arc::new(policy);
         let placer = Arc::new(Placer {
             discovery: discovery.clone(),
             transport: transport.clone(),
             local: local.clone(),
+            policy: policy.clone(),
         });
         let schedule = maintenance::Schedule {
             concurrency: config.placement_concurrency,
@@ -218,6 +269,7 @@ impl DistributedRuntime {
             misses: Semaphore::new(config.max_inflight_misses),
             flights: crate::flights::Flights::new(config.max_inflight_misses),
             config,
+            policy,
             queue,
             advertisements,
             advertisement_period,
@@ -402,6 +454,42 @@ impl<'a> PeerRead<'a> {
         let deadline = Instant::now().checked_add(d.config.deadline)?;
         if Instant::now() >= deadline {
             return None;
+        }
+        if !d.policy.reads.is_empty() {
+            let peers = unique(
+                PeerPlacement::candidates(&d.policy.reads, self.scope).collect(),
+                &d.local,
+                d.config.max_peer_queries,
+            );
+            if !peers.is_empty() {
+                let remaining = d.config.max_peer_queries - peers.len();
+                let preferred_until = if remaining == 0 {
+                    deadline
+                } else {
+                    deadline.min(Instant::now() + d.config.deadline / 2)
+                };
+                if let Ok(Some(bytes)) =
+                    self.try_peers(preferred_until, peers.iter().cloned()).await
+                {
+                    return Some(bytes);
+                }
+                if remaining == 0 {
+                    return None;
+                }
+                let discovered = timeout_at(deadline, d.discovery.locate(self.scope, self.id))
+                    .await
+                    .ok()?
+                    .ok()?;
+                let fallback = discovered
+                    .into_iter()
+                    .filter(|peer| !peers.contains(peer))
+                    .collect();
+                return self
+                    .try_peers(deadline, unique(fallback, &d.local, remaining))
+                    .await
+                    .ok()
+                    .flatten();
+            }
         }
         if let Some(source) = &d.read_source {
             if let Some(peer) = source.only_remote(&d.local) {
@@ -2549,6 +2637,49 @@ mod tests {
         assert_eq!(peer.calls.load(Ordering::Relaxed), 2);
         runtime.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn configured_read_preference_precedes_discovery_and_respects_partition() {
+        for (authorized_partition, expected_fetches) in [("p", 0), ("elsewhere", 1)] {
+            let backing = Backing::new();
+            let id = backing.put(b"original").await.unwrap();
+            let (_dir, cache, _) = fixture(backing.clone());
+            let peer = latency_peer();
+            let runtime = DistributedRuntime::new_with_placement(
+                Arc::new(OrderedPeers),
+                peer.clone(),
+                PeerId("self".into()),
+                DistributedConfig {
+                    deadline: Duration::from_millis(100),
+                    max_peer_queries: 1,
+                    ..DistributedConfig::default()
+                },
+                PeerPlacement {
+                    reads: vec![(PeerId("fast".into()), [authorized_partition.into()].into())],
+                    remote_copies: Some(0),
+                    ..PeerPlacement::default()
+                },
+            )
+            .unwrap();
+            let store = CachedBlockStore::new(
+                backing.clone(),
+                cache,
+                ScopeIdentity {
+                    cluster: "c".into(),
+                    partition: "p".into(),
+                    drive: "d".into(),
+                },
+                IntegrityPolicy::Sha256Prefixed,
+            )
+            .with_runtime(runtime.clone());
+            store.prepare_concurrent_backing().await.unwrap();
+            assert_eq!(store.get(&id).await.unwrap(), b"original");
+            assert_eq!(peer.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(backing.gets.load(Ordering::Relaxed), expected_fetches);
+            runtime.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     async fn placement_tasks_overlap_with_a_fixed_upper_bound() {
         let backing = Backing::new();

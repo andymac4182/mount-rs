@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 pub const WORKER_VERSION: u32 = 1;
 pub const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 pub const PART_BYTES: usize = 1024 * 1024;
+/// Total encoded namespace budget for incremental snapshot transfers. Deltas
+/// and the legacy snapshot operation retain the smaller metadata budget.
+pub const MAX_PAGED_SNAPSHOT_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_BLOCK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BATCH: usize = 256;
 pub const MAX_TTL_MS: u64 = 120_000;
@@ -65,6 +68,13 @@ pub enum WorkerRequest {
         revision: u64,
         offset: usize,
     },
+    LoadPaged {
+        known: Option<u64>,
+    },
+    ContinuePaged {
+        revision: u64,
+        offset: usize,
+    },
     Publish {
         expected: u64,
         lease: Lease,
@@ -112,6 +122,12 @@ pub enum WorkerReply {
         revision: u64,
         offset: usize,
         total: usize,
+        data: String,
+    },
+    MetadataPage {
+        revision: u64,
+        offset: usize,
+        done: bool,
         data: String,
     },
     Accepted {

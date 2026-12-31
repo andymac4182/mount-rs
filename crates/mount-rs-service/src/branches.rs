@@ -21,9 +21,11 @@
 //! | --- | --- |
 //! | List, status | Read on each returned name |
 //! | Diff, preview, review | Read on both names |
-//! | Fork, snapshot | Read on source and write on the control drive |
+//! | Fork, fork_provision, snapshot | Read on source and write on the control drive |
+//! | Revoke_provision | Write on the control drive |
+//! | Read_file | Read on the named drive |
 //! | Land, land_reviewed, restore | Read on source and write on target |
-//! | Sync, overwrite | Write on the named drive |
+//! | Sync, overwrite, overwrite_batch | Write on the named drive |
 //! | Delete | Write on the named drive and control drive |
 //! | History | Read on the named drive and control drive |
 //! | GC | Write on the control drive |
@@ -43,8 +45,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use mount_rs_branches::{
-    BranchFs, Head, LandMode, LandResult, MergeOptions, Repository, WritebackCheckout,
+    BranchFs, FileOverwrite, Head, LandMode, LandResult, MergeOptions, Repository,
+    WritebackCheckout,
 };
 use mount_rs_chunked::ChunkedOptions;
 use mount_rs_core::turn_gate::TurnLock;
@@ -55,7 +59,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::{applies, authorize_drive};
-use crate::catalog::{CatalogSnapshot, CatalogStore, DriveDefinition, Permission};
+use crate::catalog::{
+    CatalogError, CatalogSnapshot, CatalogStore, DriveDefinition, GrantDefinition, Permission,
+};
 use crate::dispatch::{
     DriveDispatcher, MAX_WRITE_BYTES, SessionIdentity, checked_path, encode, error, fs_error,
 };
@@ -87,6 +93,20 @@ pub enum BranchCommand {
         control: String,
         source: String,
         name: String,
+    },
+    /// Fork, install a drive definition and attach an exact OIDC subject grant.
+    ForkProvision {
+        control: String,
+        source: String,
+        name: String,
+        drive: String,
+        subject: String,
+        permission: Permission,
+    },
+    /// Remove the grant created by ForkProvision. Other grants are unaffected.
+    RevokeProvision {
+        control: String,
+        drive: String,
     },
     Snapshot {
         control: String,
@@ -132,6 +152,19 @@ pub enum BranchCommand {
         bytes: Vec<u8>,
         expected_revision: u64,
     },
+    /// Read a bounded range from one published revision.
+    ReadFile {
+        drive: String,
+        path: String,
+        offset: u64,
+        length: usize,
+    },
+    /// Atomically publish bounded range edits to existing files on an idle branch.
+    OverwriteBatch {
+        drive: String,
+        expected_revision: u64,
+        edits: Vec<RangeEdit>,
+    },
     Land {
         target: String,
         source: String,
@@ -159,6 +192,15 @@ pub enum BranchCommand {
     },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangeEdit {
+    pub path: String,
+    pub offset: u64,
+    #[serde(deserialize_with = "bounded_bytes")]
+    pub bytes: Vec<u8>,
+}
+
 // Control requests may contain arbitrary file data. Keep arguments out
 // of traces, including paths and per-file resolution policies.
 impl std::fmt::Debug for BranchCommand {
@@ -168,12 +210,16 @@ impl std::fmt::Debug for BranchCommand {
             Self::Status { .. } => "status",
             Self::Sync { .. } => "sync",
             Self::Fork { .. } => "fork",
+            Self::ForkProvision { .. } => "fork_provision",
+            Self::RevokeProvision { .. } => "revoke_provision",
             Self::Snapshot { .. } => "snapshot",
             Self::Diff { .. } => "diff",
             Self::Preview { .. } => "preview",
             Self::Review { .. } => "review",
             Self::LandReviewed { .. } => "land_reviewed",
             Self::Overwrite { .. } => "overwrite",
+            Self::ReadFile { .. } => "read_file",
+            Self::OverwriteBatch { .. } => "overwrite_batch",
             Self::Land { .. } => "land",
             Self::Restore { .. } => "restore",
             Self::Delete { .. } => "delete",
@@ -391,6 +437,18 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
         }
     }
 
+    fn provision_grant(&self, drive: &str) -> String {
+        let key = format!(
+            "{}/{}/{}",
+            self.partition_id,
+            self.repository.repository_id(),
+            drive
+        );
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        format!("fork-{}", URL_SAFE_NO_PAD.encode(digest.as_ref()))
+    }
+
     fn scope<'a>(&'a self, catalog: &'a CatalogSnapshot) -> Scope<'a> {
         Scope {
             partition_id: &self.partition_id,
@@ -565,6 +623,110 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 }
                 encode(repo.fork(&read(&source)?, &name).await.map_err(fs_error)?)
             }
+            BranchCommand::ForkProvision {
+                control,
+                source,
+                name,
+                drive,
+                subject,
+                permission,
+            } => {
+                scope.control(session, &control, Permission::Write)?;
+                let source = read(&source)?;
+                if !named(&name)
+                    || !named(&drive)
+                    || drive.len() > 64
+                    || subject.is_empty()
+                    || subject.len() > 512
+                    || subject.chars().any(char::is_control)
+                {
+                    return Err(error("EINVAL"));
+                }
+                // Bind the grant to the operator's verified issuer policy. The sandbox
+                // obtains an expiring credential for this subject from that issuer.
+                let grant_id = self.provision_grant(&drive);
+                let mut next = catalog.clone();
+                let partition = next
+                    .partitions
+                    .get_mut(&self.partition_id)
+                    .ok_or_else(denied)?;
+                if partition.drives.contains_key(&drive) || next.grants.contains_key(&grant_id) {
+                    return Err(error("EEXIST"));
+                }
+                let definition = self.definition(&Head {
+                    id: 1,
+                    revision: 0,
+                    name: name.clone(),
+                    snapshot: false,
+                });
+                partition.drives.insert(drive.clone(), definition);
+                next.grants.insert(
+                    grant_id.clone(),
+                    GrantDefinition {
+                        partition_id: self.partition_id.clone(),
+                        policy_id: session.policy_id.clone(),
+                        drives: BTreeMap::from([(drive.clone(), permission)]),
+                        claim_conditions: BTreeMap::from([("/sub".into(), subject)]),
+                    },
+                );
+                next.validate().map_err(|_| error("EINVAL"))?;
+                let repo = repo.clone();
+                let store = self.catalog.clone();
+                let partition_id = self.partition_id.clone();
+                let expected = catalog.revision;
+                // Complete or roll back even if the initiating HTTP/QUIC request
+                // times out while the repository transaction is in progress.
+                tokio::spawn(async move {
+                    let head = repo.fork(&source, &name).await.map_err(fs_error)?;
+                    next.partitions
+                        .get_mut(&partition_id)
+                        .and_then(|partition| partition.drives.get_mut(&drive))
+                        .ok_or_else(|| error("EIO"))?
+                        .driver["id"] = json!(head.id);
+                    let selector = format!("{}#{}", head.name, head.id);
+                    match store.compare_and_swap(expected, next).await {
+                        Ok(revision) => Ok(json!({"drive": drive, "head": head, "grant": grant_id, "catalog_revision": revision})),
+                        Err(CatalogError::Conflict) => {
+                            repo.delete(&selector).await.map_err(fs_error)?;
+                            Err(error("EAGAIN"))
+                        }
+                        Err(CatalogError::Invalid(_)) => {
+                            repo.delete(&selector).await.map_err(fs_error)?;
+                            Err(error("EINVAL"))
+                        }
+                        // A storage error can follow the SQLite commit. Preserve the
+                        // branch so an ambiguous reply cannot delete a live drive.
+                        Err(_) => Err(error("EIO")),
+                    }
+                })
+                .await
+                .map_err(|_| error("EIO"))?
+            }
+            BranchCommand::RevokeProvision { control, drive } => {
+                scope.control(session, &control, Permission::Write)?;
+                scope.selector(&drive)?;
+                let grant_id = self.provision_grant(&drive);
+                let mut next = catalog.clone();
+                let grant = next.grants.get(&grant_id).ok_or_else(|| error("ENOENT"))?;
+                if grant.partition_id != self.partition_id
+                    || grant.drives.len() != 1
+                    || !grant.drives.contains_key(&drive)
+                {
+                    return Err(denied());
+                }
+                next.grants.remove(&grant_id);
+                let revision = self
+                    .catalog
+                    .compare_and_swap(catalog.revision, next)
+                    .await
+                    .map_err(|err| {
+                        error(match err {
+                            CatalogError::Conflict => "EAGAIN",
+                            _ => "EIO",
+                        })
+                    })?;
+                Ok(json!({"catalog_revision": revision}))
+            }
             BranchCommand::Snapshot {
                 control,
                 source,
@@ -642,6 +804,58 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 }
                 let result = repo
                     .overwrite(&selector, path, offset, &bytes, Some(expected_revision))
+                    .await
+                    .map_err(fs_error)?;
+                Ok(json!({"revision": result.revision.id}))
+            }
+            BranchCommand::ReadFile {
+                drive,
+                path,
+                offset,
+                length,
+            } => {
+                if length > MAX_WRITE_BYTES || offset.checked_add(length as u64).is_none() {
+                    return Err(error("EINVAL"));
+                }
+                let view = repo.view(&read(&drive)?).await.map_err(fs_error)?;
+                let path = checked_path(&path)?;
+                let file = view.open(path, "r", 0).await.map_err(fs_error)?;
+                let mut bytes = vec![0; length];
+                let count = file.read(&mut bytes, Some(offset)).await;
+                let closed = file.close().await;
+                let count = count.map_err(fs_error)?;
+                closed.map_err(fs_error)?;
+                Ok(
+                    json!({"revision": view.revision().id, "bytes": STANDARD.encode(&bytes[..count])}),
+                )
+            }
+            BranchCommand::OverwriteBatch {
+                drive,
+                expected_revision,
+                edits,
+            } => {
+                let selector = write(&drive)?;
+                if edits.is_empty()
+                    || edits.len() > 128
+                    || edits.iter().map(|edit| edit.bytes.len()).sum::<usize>() > MAX_WRITE_BYTES
+                {
+                    return Err(error("EINVAL"));
+                }
+                let edits = edits
+                    .iter()
+                    .map(|edit| {
+                        if edit.offset.checked_add(edit.bytes.len() as u64).is_none() {
+                            return Err(error("EFBIG"));
+                        }
+                        Ok(FileOverwrite {
+                            path: checked_path(&edit.path)?,
+                            offset: edit.offset,
+                            bytes: &edit.bytes,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let result = repo
+                    .overwrite_batch(&selector, &edits, Some(expected_revision))
                     .await
                     .map_err(fs_error)?;
                 Ok(json!({"revision": result.revision.id}))

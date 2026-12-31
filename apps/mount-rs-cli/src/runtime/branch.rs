@@ -3,6 +3,7 @@
 
 mod args;
 mod cache;
+mod direct_read;
 
 pub(crate) use args::parse;
 
@@ -59,21 +60,36 @@ enum Backing {
     PackedS3(AwsS3Config, String, usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkPolicy {
+    Fixed,
+    Sliced,
+    FastCdc,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
     Help,
     Init {
-        fastcdc: bool,
+        policy: ChunkPolicy,
         block_bytes: usize,
     },
     List,
     Status(String),
     History(String, usize),
+    HistoryPath(String, String, usize),
     Snapshot(String, String),
     Fork(String, String),
     Delete(String),
     Restore(String, String),
+    RestorePath {
+        target: String,
+        source: String,
+        path: String,
+        expected_revision: Option<u64>,
+    },
     Diff(String, String),
+    DiffPath(String, String, String),
     Integrate(String, String, Resolution),
     Gc,
     Sync(Option<String>),
@@ -83,6 +99,15 @@ enum Action {
     RecoverCheckpoint(PathBuf),
     Compact,
     Cat(String, String),
+    DirectRead {
+        reference: String,
+        path: String,
+        offset: u64,
+        length: u64,
+        expires_seconds: u64,
+    },
+    CacheStatus,
+    CacheTrim,
     Prefetch {
         reference: String,
         path: String,
@@ -94,6 +119,13 @@ enum Action {
         branch: String,
         path: String,
         offset: u64,
+        expected_revision: Option<u64>,
+    },
+    CompactFile {
+        target: String,
+        path: String,
+        offset: u64,
+        passes: u8,
         expected_revision: Option<u64>,
     },
     Mount {
@@ -131,14 +163,14 @@ enum Mutation {
     Move(String),
 }
 
-fn fs_options(fastcdc: bool, block_bytes: usize) -> Result<ChunkedOptions, CliError> {
+fn fs_options(policy: ChunkPolicy, block_bytes: usize) -> Result<ChunkedOptions, CliError> {
     const MIB: usize = 1024 * 1024;
     let owner = unique_default_owner();
     let (uid, gid) = effective_identity();
-    let options = if fastcdc {
-        ChunkedOptions::fastcdc(owner, MIB / 4, MIB, MIB * 4)?
-    } else {
-        ChunkedOptions::fixed(owner, block_bytes)?
+    let options = match policy {
+        ChunkPolicy::FastCdc => ChunkedOptions::fastcdc(owner, MIB / 4, MIB, MIB * 4)?,
+        ChunkPolicy::Fixed => ChunkedOptions::fixed(owner, block_bytes)?,
+        ChunkPolicy::Sliced => ChunkedOptions::fixed_sliced(owner, block_bytes)?,
     };
     Ok(options
         .with_identity(uid, gid, 0o022)
@@ -184,11 +216,30 @@ pub(crate) async fn run(command: BranchCommand) -> Result<(), CliError> {
         return print_help();
     }
     let repo = expand_path(&repo);
+    if let Action::DirectRead {
+        reference,
+        path,
+        offset,
+        length,
+        expires_seconds,
+    } = action
+    {
+        return direct_read::run(
+            &repo,
+            backing,
+            &reference,
+            &path,
+            offset,
+            length,
+            expires_seconds,
+        )
+        .await;
+    }
     let initial = match action {
         Action::Init {
-            fastcdc,
+            policy,
             block_bytes,
-        } => Some(fs_options(fastcdc, block_bytes)?),
+        } => Some(fs_options(policy, block_bytes)?),
         _ => None,
     };
     // Reject a malformed receipt before opening the backing store.
@@ -283,6 +334,9 @@ async fn execute<B: BlockStore + Clone + 'static>(
         | Action::Compact
         | Action::Checkpoint { .. }
         | Action::RecoverCheckpoint(_)
+        | Action::DirectRead { .. }
+        | Action::CacheStatus
+        | Action::CacheTrim
         | Action::Prefetch { .. } => {
             unreachable!("handled before dispatch")
         }
@@ -303,6 +357,9 @@ async fn execute<B: BlockStore + Clone + 'static>(
             )
         }
         Action::History(name, limit) => output(&repository.history(&name, limit).await?),
+        Action::HistoryPath(name, path, limit) => {
+            output(&repository.history_path(&name, &path, limit).await?)
+        }
         Action::Snapshot(source, name) => output(&repository.snapshot(&source, &name).await?),
         Action::Fork(source, name) => output(&repository.fork(&source, &name).await?),
         Action::Delete(name) => {
@@ -310,7 +367,20 @@ async fn execute<B: BlockStore + Clone + 'static>(
             output(&json!({ "deleted": name }))
         }
         Action::Restore(target, source) => output(&repository.restore(&target, &source).await?),
+        Action::RestorePath {
+            target,
+            source,
+            path,
+            expected_revision,
+        } => output(
+            &repository
+                .restore_path(&target, &source, &path, expected_revision)
+                .await?,
+        ),
         Action::Diff(base, head) => output(&repository.diff(&base, &head).await?),
+        Action::DiffPath(base, head, path) => {
+            output(&repository.diff_path(&base, &head, &path).await?)
+        }
         Action::Integrate(target, source, resolution) => {
             let Resolution {
                 step,
@@ -398,6 +468,36 @@ async fn execute<B: BlockStore + Clone + 'static>(
                     .await?,
             )
         }
+        Action::CompactFile {
+            target,
+            path,
+            offset,
+            passes,
+            expected_revision,
+        } => {
+            let mut result = repository
+                .compact_file(&target, &path, offset, expected_revision)
+                .await?;
+            let selector = format!("{}#{}", result.head.name, result.head.id);
+            for _ in 1..passes {
+                let Some(offset) = result.next_offset else {
+                    break;
+                };
+                let mut next = repository
+                    .compact_file(&selector, &path, offset, Some(result.revision.id))
+                    .await?;
+                next.pages.reads += result.pages.reads;
+                next.pages.inserted += result.pages.inserted;
+                next.pages.reused += result.pages.reused;
+                next.pages.bytes_inserted += result.pages.bytes_inserted;
+                next.pages.changed_inodes += result.pages.changed_inodes;
+                next.bytes += result.bytes;
+                next.extents_before += result.extents_before;
+                next.extents_after += result.extents_after;
+                result = next;
+            }
+            output(&result)
+        }
         Action::Mount {
             name,
             path,
@@ -436,8 +536,8 @@ impl<B: BlockStore + Clone + 'static> Writer<B> {
         name: &str,
         writeback: Option<WritebackOptions>,
     ) -> Result<Self, CliError> {
-        let options =
-            fs_options(false, 1024 * 1024)?.with_read_lease_cache_window(Duration::from_secs(1));
+        let options = fs_options(ChunkPolicy::Fixed, 1024 * 1024)?
+            .with_read_lease_cache_window(Duration::from_secs(1));
         if let Some(writeback) = writeback {
             let writer = repository
                 .checkout_with_writeback(name, options, writeback)

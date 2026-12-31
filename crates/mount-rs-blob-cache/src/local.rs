@@ -1232,6 +1232,24 @@ impl LocalCache {
         });
         let _ = self.settle(doomed);
     }
+    /// Evict all indexed copies in this cache, including unopened scopes.
+    /// Callers wanting the directory to stay empty must stop cache traffic first.
+    pub fn trim(&self) -> Result<()> {
+        let _files = park_on(self.files.write());
+        let doomed = self.step(|state| {
+            let keys = state.entries.keys().copied().collect::<Vec<_>>();
+            keys.into_iter()
+                .filter_map(|key| unindex(state, &key))
+                .collect::<Vec<_>>()
+        });
+        let _ = self.settle(doomed);
+        self.retry_quarantine();
+        if self.state.load().quarantined.is_empty() {
+            Ok(())
+        } else {
+            Err(error())
+        }
+    }
     pub fn usage(&self) -> (usize, usize, usize) {
         let state = self.state.load();
         (

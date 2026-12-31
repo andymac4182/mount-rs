@@ -106,8 +106,85 @@ pub(super) struct WorkerConfig {
     source: Endpoint,
     writeback: Option<UploadConfig>,
     lease_seconds: Option<u64>,
+    cache_warmup: Option<CacheWarmup>,
     #[serde(default)]
     deferred: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheWarmup {
+    /// Read this prefix of each path after taking the lease, before serving it.
+    paths: Vec<String>,
+    bytes_per_path: usize,
+    timeout_ms: u64,
+}
+
+/// A peer-only cache binding. This verifies its backing at startup, but does
+/// not register a mounted drive or take the coordinator's writer lease.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StandbyCacheConfig {
+    partition: String,
+    repository: String,
+    name: String,
+    branch_id: u64,
+    authority: String,
+    source: Endpoint,
+}
+
+impl CacheWarmup {
+    fn validate(&self) -> Result<(), CliError> {
+        const MAX_TOTAL: usize = 256 * 1024 * 1024;
+        if self.paths.is_empty()
+            || self.paths.len() > 64
+            || self.bytes_per_path == 0
+            || self.bytes_per_path > MAX_TOTAL / self.paths.len()
+            || !(1..=30_000).contains(&self.timeout_ms)
+            || self.paths.iter().any(|path| {
+                !path.starts_with('/') || path.len() > 4096 || path.chars().any(char::is_control)
+            })
+        {
+            return Err(CliError::usage(
+                "invalid branch cache warmup limits or paths",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn read(&self, fs: &dyn mount_rs_core::driver::FsDriver) -> mount_rs_core::Result<usize> {
+        let mut buf = vec![0; self.bytes_per_path.min(256 * 1024)];
+        let mut total = 0;
+        for path in &self.paths {
+            let handle = match fs
+                .open_flags(path, mount_rs_core::OpenFlags::READ_ONLY, 0)
+                .await
+            {
+                Ok(handle) => handle,
+                // A database may or may not have a WAL or rollback journal
+                // at the published revision.
+                Err(err) if err.code == mount_rs_core::ErrorCode::Enoent => continue,
+                Err(err) => return Err(err),
+            };
+            let mut offset = 0;
+            let read = async {
+                while offset < self.bytes_per_path {
+                    let size = buf.len().min(self.bytes_per_path - offset);
+                    let count = handle.read(&mut buf[..size], Some(offset as u64)).await?;
+                    if count == 0 {
+                        break;
+                    }
+                    offset += count;
+                }
+                Ok::<_, mount_rs_core::FsError>(())
+            }
+            .await;
+            let closed = handle.close().await;
+            read.and(closed)?;
+            total += offset;
+        }
+        Ok(total)
+    }
 }
 
 #[derive(Deserialize)]
@@ -308,15 +385,18 @@ trait Close: Send + Sync {
         None
     }
 
-    async fn finish(&self) -> Result<(), CliError>;
+    async fn finish(&self) -> (Result<(), CliError>, Option<Value>);
 }
 
 #[async_trait::async_trait]
 impl<B: BlockStore + Clone + 'static> Close for BranchService<B> {
-    async fn finish(&self) -> Result<(), CliError> {
-        self.shutdown().await.map_err(|_| {
-            CliError::runtime("branch shutdown failed, check the journal before reopening")
-        })
+    async fn finish(&self) -> (Result<(), CliError>, Option<Value>) {
+        (
+            self.shutdown().await.map_err(|_| {
+                CliError::runtime("branch shutdown failed, check the journal before reopening")
+            }),
+            None,
+        )
     }
 }
 
@@ -344,6 +424,8 @@ impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
                 "pending_blocks": stats.pending_blocks,
                 "uploading_blocks": stats.uploading_blocks,
                 "charged_bytes": stats.charged_bytes,
+                "uploaded_bytes": stats.uploaded_bytes,
+                "uploaded_blocks": stats.uploaded_blocks,
                 "backpressure_waits": stats.backpressure_waits,
                 "retries": stats.retries,
                 "error": stats.last_error.as_ref().map(|err| err.code.as_str()),
@@ -354,6 +436,8 @@ impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
             "event": "branch_worker_report",
             "partition": self.partition, "drive": self.drive,
             "driver_error": failure.as_ref().map(|err| err.code.as_str()),
+            "last_acknowledged_revision": self.worker.acknowledged_revision(),
+            "pending_namespace": self.fs.pending_namespace().ok(),
             "activity": self.worker.metrics(),
             "writeback": queue,
             "cache": cache.and_then(|cache| cache.drive_counters(&self.partition, &self.drive)),
@@ -361,28 +445,39 @@ impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
         }))
     }
 
-    async fn finish(&self) -> Result<(), CliError> {
+    async fn finish(&self) -> (Result<(), CliError>, Option<Value>) {
         // A failed owner may still succeed at giving the lease back. That
         // does not turn its previous failed barrier into a clean drain.
         let health = self.fs.health();
         let shutdown = self.fs.shutdown().await;
-        let result = health.and(shutdown);
-        eprintln!(
-            "branch_worker {}",
-            serde_json::json!({
-                "partition": self.partition, "drive": self.drive,
-                "drained": result.is_ok(), "activity": self.worker.metrics(),
-                "error": result.as_ref().err().map(|err| err.code.as_str()),
-                "failed_at": result.as_ref().err().and_then(|err| err.syscall.as_deref()),
+        let result = health.and(shutdown).and_then(|()| {
+            // A write can fail after the initial health sample and before
+            // shutdown acquires the filesystem's lifecycle gate.
+            if self.fs.pending_namespace()? {
+                return Err(mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Eio)
+                    .with_syscall("drain receipt"));
+            }
+            self.worker.released_position().ok_or_else(|| {
+                mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Eio)
+                    .with_syscall("drain receipt")
             })
-        );
-        result.map_err(Into::into)
+        });
+        let report = serde_json::json!({
+            "partition": self.partition, "drive": self.drive,
+            "drained": result.is_ok(), "activity": self.worker.metrics(),
+            "receipt": result.as_ref().ok(),
+            "error": result.as_ref().err().map(|err| err.code.as_str()),
+            "failed_at": result.as_ref().err().and_then(|err| err.syscall.as_deref()),
+        });
+        eprintln!("branch_worker {report}");
+        (result.map(|_| ()).map_err(Into::into), Some(report))
     }
 }
 
 #[derive(Default)]
 pub(super) struct Hosted {
     services: Vec<Arc<dyn Close>>,
+    standby_caches: Vec<mount_rs_blob_cache::RepositoryCache>,
     // Released only after the listener and all repository owners shut down.
     coordinator_locks: Vec<std::fs::File>,
 }
@@ -394,6 +489,7 @@ impl Hosted {
         seconds: Option<std::num::NonZeroU16>,
         exit_on_failure: bool,
         cache: Option<&ServerCache>,
+        status: Option<&super::worker_status::StatusFile>,
     ) -> Result<(), CliError> {
         use std::io::Write;
         if seconds.is_none() && !exit_on_failure {
@@ -428,27 +524,88 @@ impl Hosted {
                         std::future::pending::<()>().await;
                     }
                 } => {
-                    for owner in &self.services {
-                        if let Some(report) = owner.worker_report(cache) {
-                            let _ = writeln!(std::io::stderr(), "{report}");
-                        }
+                    if let Err(error) = self.report_workers(cache, status, true) {
+                        let _ = writeln!(std::io::stderr(), "{error}");
                     }
                 }
             }
         }
     }
 
-    pub(super) async fn shutdown(&mut self) -> Result<(), CliError> {
+    pub(super) fn report_workers(
+        &self,
+        cache: Option<&ServerCache>,
+        status: Option<&super::worker_status::StatusFile>,
+        log: bool,
+    ) -> Result<(), CliError> {
+        let reports: Vec<_> = self
+            .services
+            .iter()
+            .filter_map(|owner| owner.worker_report(cache))
+            .collect();
+        if log {
+            for report in &reports {
+                eprintln!("{report}");
+            }
+        }
+        if let Some(status) = status {
+            status.publish(false, &reports)?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn shutdown(
+        &mut self,
+        status: Option<&super::worker_status::StatusFile>,
+    ) -> Result<(), CliError> {
         let mut first = None;
+        let mut reports = Vec::new();
         while let Some(owner) = self.services.pop() {
-            if let Err(err) = owner.finish().await {
+            let (result, report) = owner.finish().await;
+            reports.extend(report);
+            if let Err(err) = result {
                 first.get_or_insert(err);
             }
+        }
+        if let Some(status) = status
+            && let Err(err) = status.publish(true, &reports)
+        {
+            first.get_or_insert(err);
         }
         first.map_or(Ok(()), Err)
     }
 
     pub(super) async fn register(&mut self, mut start: Startup<'_>) -> Result<(), CliError> {
+        let mut standby_scopes = BTreeSet::new();
+        for cfg in &start.config.branch_cache_standbys {
+            if !id(&cfg.partition) || !standby_scopes.insert((&cfg.partition, &cfg.repository)) {
+                return Err(CliError::usage("invalid or duplicate standby cache scope"));
+            }
+            let cache = start
+                .cache
+                .ok_or_else(|| CliError::usage("standby cache binding requires a server cache"))?;
+            let authority = ConcurrentBackingId::from_hex(&cfg.authority)?;
+            let worker = RemoteWorker::connect(
+                cfg.source.dial(start.path).await?,
+                cfg.source.drive.clone(),
+                &cfg.repository,
+                &cfg.name,
+                cfg.branch_id,
+                authority,
+            )
+            .await?;
+            self.standby_caches.push(
+                cache
+                    .repository(
+                        &cfg.partition,
+                        &cfg.repository,
+                        &cfg.repository,
+                        authority,
+                        Arc::new(worker),
+                    )
+                    .await?,
+            );
+        }
         let mut pending = BTreeSet::new();
         for (partition, definition) in &start.snapshot.partitions {
             for (drive, d) in &definition.drives {
@@ -655,6 +812,14 @@ impl Hosted {
         cfg: &WorkerConfig,
     ) -> Result<(), CliError> {
         validate_worker_lease(cfg.lease_seconds)?;
+        if let Some(warmup) = &cfg.cache_warmup {
+            if start.cache.is_none() {
+                return Err(CliError::usage(
+                    "branch cache warmup requires a server cache",
+                ));
+            }
+            warmup.validate()?;
+        }
         let definition = &start
             .snapshot
             .partitions
@@ -761,6 +926,27 @@ impl Hosted {
             partition: cfg.partition.clone(),
             drive: cfg.drive.clone(),
         }));
+        if let Some(warmup) = &cfg.cache_warmup {
+            let began = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_millis(warmup.timeout_ms),
+                warmup.read(fs.as_ref()),
+            )
+            .await;
+            let (bytes, error) = match result {
+                Ok(Ok(bytes)) => (Some(bytes), None),
+                Ok(Err(error)) => (None, Some(error.code.as_str())),
+                Err(_) => (None, Some("ETIMEDOUT")),
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "branch_cache_warmup", "drive": cfg.drive, "partition": cfg.partition,
+                    "read_bytes": bytes, "error": error, "elapsed_ms": began.elapsed().as_millis(),
+                })
+            );
+            fs.health()?;
+        }
         start
             .dispatcher
             .register_definition(&cfg.partition, &cfg.drive, definition, fs)

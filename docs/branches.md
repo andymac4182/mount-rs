@@ -141,6 +141,28 @@ checks both layouts on a 1 TiB logical file with only a few populated ranges.
 It verifies zero payload transfers during review and merge, then reads the
 changed ranges and holes from a recovered catalog.
 
+## Inspect and restore one path
+
+```sh
+branches history main --path /notes.txt --limit 10
+branches diff @12 main --path /notes.txt
+branches restore main @12 --path /notes.txt --expected-revision 19
+```
+
+Path history follows first parents and only reports changes to the named
+entry, including creation and deletion. Diff compares stored metadata and
+layout identities without reading payload blocks. A compaction can change
+the layout identity while preserving the bytes. Exact paths do not follow
+symbolic links.
+
+A path restore publishes a new revision from an idle writable branch and
+reuses the historical file's existing blocks. It preserves the ownership
+and permissions of a current file, or recreates a deleted file beneath an
+existing directory. If the current file has other hardlinks, it detaches
+the restored name and leaves the other links' contents intact. For a
+reviewed restore, select the target by `name#id`, choose an explicit
+`@REVISION` source and pass the expected target revision.
+
 ## Landing changes
 
 All operations take the target first and leave the source unchanged. Stop
@@ -162,8 +184,10 @@ the source. A moved target always prevents publication.
 The [landing planner](../filesystems/mount-rs-branches/src/landing.rs)
 serializes submissions by target across connections. It resolves the merge
 base from the revision graph and compares namespace metadata. A changed
-source need not be copied into the target. The planner currently indexes the
-complete materialized namespace. Content resolution can read and store
+source need not be copied into the target. Merge and squash review can skip
+shared metadata pages when the branches changed disjoint existing files.
+Structural changes, overlapping edits and per-path policies still use the
+complete namespace planner. Content resolution can read and store
 individual files. The final publication rechecks the target and commits the
 whole replay in one transaction. Concurrent unrelated publishers can cause
 `EAGAIN`. Inspect the current target before resubmission.
@@ -245,7 +269,8 @@ partition, cluster and verified backing. It cannot grant file access.
 
 For the CLI deployment see [branch hosting](branch-hosting.md). It connects
 remote workers to the repository owner and adds an exclusive database mount
-profile with a fenced handoff. Keep a single writer for each live database.
+profile with a fenced handoff. Use [branch HTTPS](branch-https.md) to provision
+sandbox access and edit a published branch without a mount. Keep a single writer for each live database.
 
 The [service adapter](../crates/mount-rs-service/src/branches.rs) checks
 live catalog grants against the repository identity and head incarnation.
@@ -273,6 +298,34 @@ QUIC clients use the ordinary drive protocol for files.
 See the [service tests](../crates/mount-rs-service/tests/branches.rs) for
 a catalog setup, grant changes during a live QUIC session, and journal
 status visibility.
+
+## Read packed S3 data directly
+
+An operator with access to the repository and AWS credentials can issue a
+short-lived, read-only plan for a bounded interval of a file on a pinned
+revision. Use the same packed S3 bucket and prefix as the repository.
+
+```sh
+mount-rs branch --repo /srv/repository \
+  --packed-s3 s3://example/repository --region us-east-1 \
+  direct-read @42 /dataset 0 65536 30
+```
+
+The response includes the resolved revision, file offset, length after EOF
+clipping and any signed reads. Request each URL with HTTPS GET and its exact
+`Range` header. Check for HTTP 206 and the expected range and length before
+using the bytes at the supplied file offset. Missing ranges are sparse holes.
+An interval is limited to 8 MiB and 128 extents. Split more fragmented reads
+into smaller intervals. Treat the URLs as bearer credentials and keep them out
+of logs. They expire after the requested 1 to 300 seconds or sooner if the
+signing credentials expire.
+
+Maintenance may replace and retire an old immutable pack before its grant
+expires. If a pack has been retired or a grant has expired, request a fresh
+plan for the same revision or use the normal branch read path. Retain the
+revision with a named snapshot if later plan refresh must be possible.
+The direct path trusts S3 and HTTPS for the returned slice. The normal branch
+read path verifies the full block digest before returning any slice.
 
 ## Verification
 

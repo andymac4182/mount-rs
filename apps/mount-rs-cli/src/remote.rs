@@ -1,5 +1,6 @@
 //! Remote service bootstrap and provider configuration.
 mod hosting;
+mod worker_status;
 use crate::{
     CliError,
     config::parse_config_str,
@@ -26,6 +27,7 @@ struct ServiceConfig {
     version: u32,
     catalog: PathBuf,
     listen: SocketAddr,
+    branch_https_listen: Option<SocketAddr>,
     certificate: PathBuf,
     private_key: PathBuf,
     #[serde(default = "default_connection_limit")]
@@ -43,7 +45,11 @@ struct ServiceConfig {
     #[serde(default)]
     branch_workers: Vec<hosting::WorkerConfig>,
     #[serde(default)]
+    branch_cache_standbys: Vec<hosting::StandbyCacheConfig>,
+    #[serde(default)]
     branch_worker_report_seconds: Option<std::num::NonZeroU16>,
+    #[serde(default)]
+    branch_worker_status_directory: Option<PathBuf>,
     #[serde(default)]
     exit_on_branch_worker_failure: bool,
 }
@@ -263,6 +269,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         .transpose()?;
     let mut runtimes = Vec::new();
     let mut hosted = hosting::Hosted::default();
+    let mut status = None;
     let result = async {
         let mut dispatcher = mount_rs_service::dispatch::DriveDispatcher::new(catalog.clone());
         for (partition_id, drive_id, drive, spec) in drives {
@@ -320,30 +327,89 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
             return Err(CliError::runtime("catalog changed during server startup"));
         }
         let mut signal = CtrlCHandler::install().await?;
+        let dispatcher = Arc::new(dispatcher);
+        let https_config = config.branch_https_listen.map(|listen| {
+            (
+                listen,
+                certs.clone(),
+                key.clone_key(),
+                dispatcher.clone(),
+                authenticator.clone(),
+            )
+        });
         let server = mount_rs_service::server::RemoteServer::bind_with_options(
             config.listen,
             certs,
             key,
-            Arc::new(dispatcher),
+            dispatcher,
             authenticator,
             server_options,
         )
         .await
         .map_err(|_| CliError::runtime("cannot start remote service"))?;
+        let mut report_seconds = config.branch_worker_report_seconds;
+        if let Some(directory) = &config.branch_worker_status_directory {
+            let interval = *report_seconds.get_or_insert(std::num::NonZeroU16::MIN);
+            let opened = worker_status::StatusFile::open(
+                &relative(path, directory),
+                interval,
+                &server.local_addr().to_string(),
+                path,
+            );
+            match opened {
+                Ok(file) => {
+                    if let Err(error) = hosted.report_workers(cache.as_ref(), Some(&file), false) {
+                        server.close().await;
+                        return Err(error);
+                    }
+                    status = Some(file);
+                }
+                Err(error) => {
+                    server.close().await;
+                    return Err(error);
+                }
+            }
+        }
+        let https = if let Some((listen, certs, key, dispatcher, authenticator)) = https_config {
+            match mount_rs_service::https::BranchHttpsServer::bind(
+                listen,
+                certs,
+                key,
+                dispatcher,
+                authenticator,
+            )
+            .await
+            {
+                Ok(https) => {
+                    println!("branch HTTPS listening at {}", https.local_addr());
+                    Some(https)
+                }
+                Err(_) => {
+                    server.close().await;
+                    return Err(CliError::runtime("cannot start branch HTTPS service"));
+                }
+            }
+        } else {
+            None
+        };
         println!("remote listening at {}", server.local_addr());
         let result = hosted
             .wait_for_stop(
                 &mut signal,
-                config.branch_worker_report_seconds,
+                report_seconds,
                 config.exit_on_branch_worker_failure,
                 cache.as_ref(),
+                status.as_ref(),
             )
             .await;
+        if let Some(https) = https {
+            https.close().await;
+        }
         server.close().await;
         result
     }
     .await;
-    let mut shutdown_error = hosted.shutdown().await.err();
+    let mut shutdown_error = hosted.shutdown(status.as_ref()).await.err();
     for runtime in runtimes.iter().rev() {
         if let Err(error) = runtime.shutdown().await {
             shutdown_error.get_or_insert_with(|| CliError::from(error));
@@ -356,6 +422,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
 }
 
 pub(crate) use hosting::control;
+pub(crate) use worker_status::show as branch_worker_status;
 async fn connect(
     path: &Path,
     endpoint: SocketAddr,

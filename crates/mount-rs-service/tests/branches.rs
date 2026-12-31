@@ -34,7 +34,7 @@ struct TestAuth;
 impl Authenticator for TestAuth {
     async fn authenticate(&self, token: &str, partition_id: &str) -> Result<SessionIdentity, ()> {
         let (subject, partition, expiry) = match token {
-            "operator" | "reader" | "worker" => (token, partition_id, i64::MAX),
+            "operator" | "reader" | "worker" | "sandbox" => (token, partition_id, i64::MAX),
             "expired" => ("operator", partition_id, 0),
             "another" => ("operator", "another", i64::MAX),
             _ => return Err(()),
@@ -663,3 +663,213 @@ async fn journal_status_is_private_and_sync_requires_the_owner() {
 
 #[path = "branches/review.rs"]
 mod review;
+
+#[tokio::test]
+async fn https_provision_batch_edits_and_revocation_use_live_branch_grants() {
+    use mount_rs_service::https::BranchHttpsServer;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, catalog) = fixture(root.path()).await;
+    let mut files = DriveDispatcher::new(catalog.clone());
+    service
+        .register_checkout(&mut files, "primary", options("seed"))
+        .await
+        .unwrap();
+    let operator = TestAuth.authenticate("operator", "red").await.unwrap();
+    for path in ["/first", "/second"] {
+        files
+            .dispatch(
+                &operator,
+                "primary",
+                &Operation {
+                    name: OperationName::Write,
+                    body: json!({"path":path,"data":[65,65,65]}),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    drop(files);
+    service.shutdown().await.unwrap();
+
+    let service = Arc::new(service);
+    let mut dispatcher = DriveDispatcher::new(catalog.clone());
+    dispatcher
+        .register_branch_control("admin", service)
+        .unwrap();
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let ca = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let server = BranchHttpsServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        vec![cert.cert.der().clone()],
+        key,
+        Arc::new(dispatcher),
+        Arc::new(TestAuth),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .add_root_certificate(ca)
+        .resolve("localhost", server.local_addr())
+        .build()
+        .unwrap();
+    let url = format!(
+        "https://localhost:{}/v1/branches/red/admin",
+        server.local_addr().port()
+    );
+    let post = |credential: &'static str, payload: serde_json::Value| {
+        client
+            .post(&url)
+            .bearer_auth(credential)
+            .header("content-type", "application/json")
+            .body(payload.to_string())
+    };
+    let provision = json!({"action":"fork_provision","control":"admin","source":"primary","name":"https-job",
+        "drive":"https-job","subject":"sandbox","permission":"write"});
+    let denied = post("reader", provision.clone()).send().await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let created = post("operator", provision.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let created: serde_json::Value =
+        serde_json::from_slice(&created.bytes().await.unwrap()).unwrap();
+    assert_eq!(created["drive"], "https-job");
+    assert_eq!(
+        post("operator", provision).send().await.unwrap().status(),
+        reqwest::StatusCode::CONFLICT
+    );
+    let revision = created["head"]["revision"].as_u64().unwrap();
+    let primary =
+        json!({"action":"read_file","drive":"primary","path":"/first","offset":0,"length":3});
+    assert_eq!(
+        post("sandbox", primary).send().await.unwrap().status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    let list = post("sandbox", json!({"action":"list"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&list.bytes().await.unwrap()).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["drive"], "https-job");
+    assert_eq!(
+        post("another", json!({"action":"list"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        post("bad-token", json!({"action":"list"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post(
+            "operator",
+            json!({"action":"land","target":"primary","source":"https-job","mode":"merge"})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+
+    let read =
+        json!({"action":"read_file","drive":"https-job","path":"/first","offset":0,"length":3});
+    assert_eq!(
+        post("reader", read.clone()).send().await.unwrap().status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    let update = |other| {
+        json!({"action":"overwrite_batch","drive":"https-job","expected_revision":revision,
+        "edits":[{"path":"/first","offset":1,"bytes":[66]}, {"path":other,"offset":2,"bytes":[67]}]})
+    };
+    assert_eq!(
+        post("sandbox", update("/missing"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::NOT_FOUND
+    );
+    let original = post("sandbox", read.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let original: serde_json::Value =
+        serde_json::from_slice(&original.bytes().await.unwrap()).unwrap();
+    assert_eq!(original["bytes"], "QUFB");
+    assert_eq!(original["revision"], revision);
+    post("sandbox", update("/second"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        post("sandbox", update("/second"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::CONFLICT
+    );
+    let first = post("sandbox", read.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_slice(&first.bytes().await.unwrap()).unwrap();
+    assert_eq!(first["bytes"], "QUJB");
+    assert_ne!(first["revision"], revision);
+    let second = post(
+        "sandbox",
+        json!({"action":"read_file","drive":"https-job","path":"/second","offset":0,"length":3}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    let second: serde_json::Value = serde_json::from_slice(&second.bytes().await.unwrap()).unwrap();
+    assert_eq!(second["bytes"], "QUFD");
+    assert_eq!(second["revision"], first["revision"]);
+
+    let revoke = json!({"action":"revoke_provision","control":"admin","drive":"https-job"});
+    assert_eq!(
+        post("sandbox", revoke.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    post("operator", revoke)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        post("sandbox", read).send().await.unwrap().status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
+    server.close().await;
+}

@@ -1,22 +1,33 @@
 //! Clean, local packed-block caching for the trusted repository operator.
 //! Resolve file paths at a pinned revision. No CLI input names a block.
-use super::{Action, CliError, PackedBlockStore, Repository, WritebackOptions, cat, mount, output};
+use super::{
+    Action, CliError, PackedBlockStore, Repository, TRANSFER_BYTES, WritebackOptions, cat,
+    io_error, mount, output,
+};
 #[cfg(unix)]
-use super::{canonical_mountpoint_candidate, expand_path, io_error, path_is_or_below};
+use super::{canonical_mountpoint_candidate, expand_path, path_is_or_below};
 use mount_rs_blob_cache::{
     CacheScope, IntegrityPolicy, LocalCache, LocalCacheConfig, PrefetchPolicy, RepositoryCache,
-    ScopeIdentity,
+    RepositoryFile, ScopeIdentity,
 };
-use mount_rs_core::{ErrorCode, FsError, storage::NodeData};
+use mount_rs_branches::BranchView;
+use mount_rs_core::{
+    ErrorCode, FsError,
+    storage::{NodeData, NodeMetadata},
+};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Options {
     pub directory: PathBuf,
     pub memory_bytes: usize,
     pub disk_bytes: usize,
+    pub cluster: String,
+    pub partition: String,
+    pub read_ahead_bytes: Option<u64>,
 }
 
 pub(super) async fn run(
@@ -32,8 +43,8 @@ pub(super) async fn run(
     let verified = Repository::open_with(catalog, blocks.clone()).await?;
     let scope = CacheScope {
         identity: ScopeIdentity {
-            cluster: "mount-rs-cli".into(),
-            partition: "local".into(),
+            cluster: options.cluster,
+            partition: options.partition,
             drive: verified.repository_id().into(),
         },
         backing: verified.authority(),
@@ -41,13 +52,20 @@ pub(super) async fn run(
     drop(verified);
     let directory = private_directory(&options.directory, &storage, &action)?;
     storage.push(directory.clone());
+    let maintenance = matches!(action, Action::CacheStatus | Action::CacheTrim);
     let local = tokio::task::spawn_blocking(move || {
         LocalCache::new(LocalCacheConfig {
             directory,
             memory_bytes: options.memory_bytes,
-            disk_bytes: options.disk_bytes,
-            max_entries: 65_536,
-            max_blob_bytes: 64 * 1024 * 1024,
+            // Opening a cache applies its limits. A status report should
+            // not evict valid entries because the service's limits differ.
+            disk_bytes: if maintenance {
+                isize::MAX as usize
+            } else {
+                options.disk_bytes
+            },
+            max_entries: if maintenance { 1_000_000 } else { 65_536 },
+            max_blob_bytes: if maintenance { 256 } else { 64 } * 1024 * 1024,
         })
     })
     .await
@@ -57,6 +75,20 @@ pub(super) async fn run(
             "cannot open cache (use a private, dedicated directory in one process at a time): {e}"
         ))
     })?;
+    if maintenance {
+        let trimming = matches!(action, Action::CacheTrim);
+        return tokio::task::spawn_blocking(move || {
+            let before = residency(&local);
+            if trimming {
+                local.trim()?;
+                output(&json!({"before": before, "resident": residency(&local)}))
+            } else {
+                output(&json!({"resident": before}))
+            }
+        })
+        .await
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    }
     let opened = RepositoryCache::open(
         Arc::new(blocks.clone()),
         local.clone(),
@@ -92,7 +124,26 @@ pub(super) async fn run(
                 .await
                 .map(Some);
             }
-            Action::Cat(name, path) => cat(&repository.view(&name).await?, &path).await?,
+            Action::Cat(name, path) => {
+                let pin = repository.view(&name).await?;
+                if let Some(window_bytes) = options.read_ahead_bytes {
+                    let node = pin.file_node(&path).await?;
+                    let file = pinned_file(
+                        &cache,
+                        &scope,
+                        &name,
+                        pin,
+                        node,
+                        PrefetchPolicy {
+                            window_bytes,
+                            ..PrefetchPolicy::default()
+                        },
+                    )?;
+                    stream_bytes(file).await?;
+                } else {
+                    cat(&pin, &path).await?;
+                }
+            }
             Action::Mount {
                 name,
                 path,
@@ -121,17 +172,21 @@ pub(super) async fn run(
     if let Some(warm) = result? {
         let metrics = cache.metrics().snapshot();
         let packed = blocks.stats();
-        let (memory_bytes, disk_bytes, entries) = local.usage();
         output(&json!({
             "revision": warm.revision, "offset": warm.offset, "length": warm.length,
             "blocks": warm.blocks, "bytes": warm.bytes,
             "local_hits": metrics.local_hits, "backing_fetches": metrics.backing_fetches,
             "pack_gets": packed.pack_gets, "pack_bytes_read": packed.pack_bytes_read,
             "cache_errors": metrics.cache_errors, "maintenance_dropped": metrics.maintenance_dropped,
-            "resident": {"memory_bytes":memory_bytes, "disk_bytes":disk_bytes, "entries":entries},
+            "resident": residency(&local),
         }))?;
     }
     Ok(())
+}
+
+fn residency(local: &LocalCache) -> serde_json::Value {
+    let (memory_bytes, disk_bytes, entries) = local.usage();
+    json!({"memory_bytes": memory_bytes, "disk_bytes": disk_bytes, "entries": entries})
 }
 
 struct Warm {
@@ -165,29 +220,16 @@ async fn prefetch(
         bytes: 0,
     };
     const WINDOW: usize = 8;
-    let file = cache.file(
+    let file = pinned_file(
+        cache,
         scope,
         reference,
+        pin,
         node.clone(),
         PrefetchPolicy {
             window_bytes: u64::MAX,
             max_blocks: WINDOW,
             sequential: false,
-        },
-        {
-            let expected_scope = scope.clone();
-            let expected_ref = reference.to_owned();
-            let expected_node = node.clone();
-            move |scope, branch, node| {
-                if *scope != expected_scope
-                    || branch != expected_ref
-                    || pin.revision().id != revision
-                    || !std::ptr::eq(node, expected_node.as_ref())
-                {
-                    return Err(FsError::new(ErrorCode::Eacces));
-                }
-                Ok(())
-            }
         },
     )?;
     let NodeData::File(layout) = &node.data else {
@@ -214,6 +256,50 @@ async fn prefetch(
         }
     }
     Ok(warm)
+}
+
+fn pinned_file(
+    cache: &RepositoryCache,
+    scope: &CacheScope,
+    reference: &str,
+    pin: BranchView<RepositoryCache>,
+    node: Arc<NodeMetadata>,
+    policy: PrefetchPolicy,
+) -> mount_rs_core::Result<RepositoryFile> {
+    let revision = pin.revision().id;
+    let expected_scope = scope.clone();
+    let expected_ref = reference.to_owned();
+    let expected_node = node.clone();
+    cache.file(
+        scope,
+        reference,
+        node,
+        policy,
+        move |scope, branch, node| {
+            if *scope != expected_scope
+                || branch != expected_ref
+                || pin.revision().id != revision
+                || !std::ptr::eq(node, expected_node.as_ref())
+            {
+                return Err(FsError::new(ErrorCode::Eacces));
+            }
+            Ok(())
+        },
+    )
+}
+
+async fn stream_bytes(file: RepositoryFile) -> Result<(), CliError> {
+    let mut output = tokio::io::stdout();
+    let mut buffer = vec![0; TRANSFER_BYTES];
+    let mut offset = 0;
+    loop {
+        let count = file.read_at(offset, &mut buffer).await?;
+        if count == 0 {
+            return output.flush().await.map_err(io_error);
+        }
+        output.write_all(&buffer[..count]).await.map_err(io_error)?;
+        offset += count as u64;
+    }
 }
 
 #[cfg(unix)]

@@ -416,6 +416,14 @@ the same persistent directory after restart. See the
 [CSI deployment guide](../../deploy/branch-coordinator/README.md) for
 the node-loss and storage fencing check.
 
+To measure the effect of prewarming, run the drill twice with the same binary,
+transport, and lease, using `--packed --cache-trial cold` and
+`--packed --cache-trial warm`. These trials start a separate takeover gateway
+with its own disk cache. The warm trial seeds it from the pinned published
+SQLite image before starting the failure clock. The JSON report includes
+warmup duration, cache counters, and time to the first durable commit. Both
+trials enforce fencing and verify that both commits survive a cache-free reopen.
+
 ## Compare performance
 
 ```bash

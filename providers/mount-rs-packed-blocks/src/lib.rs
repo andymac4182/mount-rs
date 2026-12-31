@@ -11,6 +11,8 @@
 //! See the crate README for the on-disk layout and maintenance protocol.
 
 mod catalog;
+#[cfg(feature = "signed-reads")]
+mod direct_read;
 mod local;
 mod maintenance;
 mod read;
@@ -35,6 +37,8 @@ use object_store::path::Path;
 use object_store::{ObjectStore, PutMode, PutOptions, PutPayload};
 use sha2::{Digest, Sha256};
 
+#[cfg(feature = "signed-reads")]
+pub use direct_read::SignedPackRead;
 pub use maintenance::CompactionReport;
 pub use worker::{CompactionStatus, CompactionWorker};
 

@@ -324,9 +324,45 @@ pub fn changed_inodes(db: &Connection, before: &str, after: &str) -> Result<Vec<
     Pages::new(db).changed(before, after)
 }
 
+pub(super) fn disjoint_file_edits(
+    db: &Connection,
+    base: &str,
+    target: &str,
+    source: &str,
+) -> Result<bool> {
+    Pages::new(db).disjoint_file_edits(base, target, source)
+}
+
 /// Return the inode from which path traversal should begin.
 pub fn root_inode(db: &Connection, root: &str) -> Result<u64> {
     Ok(Pages::new(db).root(root)?.volume.root)
+}
+
+/// Read an exact path's metadata and contents identity without fetching the
+/// extent tree or following links. The identity describes the stored layout.
+pub(crate) fn path_state(
+    db: &Connection,
+    root: &str,
+    path: &str,
+) -> Result<Option<(Stats, PageId)>> {
+    let pages = Pages::new(db);
+    let root = pages.root(root)?;
+    let mut node = pages
+        .walk(&root, root.volume.root, |_, _| {})?
+        .ok_or_else(corrupt)?;
+    for name in path.split('/').filter(|name| !name.is_empty()) {
+        if !matches!(node.record.kind, InodeKind::Directory) {
+            return Ok(None);
+        }
+        let next = pages.child_entry(&node, name)?;
+        let Some(inode) = next else { return Ok(None) };
+        node = pages.walk(&root, inode, |_, _| {})?.ok_or_else(corrupt)?;
+    }
+    let content_id = match &node.record.kind {
+        InodeKind::Symlink { target } => digest(target.as_bytes()),
+        _ => node.contents.map_or_else(String::new, |link| link.id),
+    };
+    Ok(Some((node.record.stats, content_id)))
 }
 
 /// Inode count and total allocated blocks, accounting for hard links once.
@@ -344,15 +380,21 @@ pub fn totals(db: &Connection, root: &str) -> Result<(u64, u64)> {
 pub fn child(db: &Connection, root: &str, parent: u64, name: &str) -> Result<Option<u64>> {
     let pages = Pages::new(db);
     let dir = pages.dir(root, parent)?;
-    if let Some(names) = dir.names {
-        return pages.find_name(names, name);
+    pages.child_entry(&dir, name)
+}
+
+impl Pages<'_> {
+    fn child_entry(&self, dir: &Inode, name: &str) -> Result<Option<u64>> {
+        if let Some(names) = &dir.names {
+            return self.find_name(names.clone(), name);
+        }
+        // Small directories fit in a single leaf and need no secondary index.
+        Ok(self
+            .entries(dir.contents.clone(), 0..u64::MAX)?
+            .into_iter()
+            .find(|e| e.name == name)
+            .map(|e| e.inode))
     }
-    // Small directories fit in a single leaf and need no secondary index.
-    Ok(pages
-        .entries(dir.contents, 0..u64::MAX)?
-        .into_iter()
-        .find(|e| e.name == name)
-        .map(|e| e.inode))
 }
 
 /// Fetch one complete inode without materializing the other inodes.

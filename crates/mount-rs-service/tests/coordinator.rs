@@ -182,6 +182,25 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
             "ESTALE",
         )
         .await;
+    reader
+        .rejects(json!({"op":"load_paged","known":null}), "EACCES")
+        .await;
+    let page = owner.ok(json!({"op":"load_paged","known":null})).await;
+    assert_eq!(page["result"], "metadata_page");
+    assert_eq!(page["revision"], revision);
+    assert_eq!(page["offset"], 0);
+    assert_eq!(page["done"], true);
+    assert_eq!(page["data"], head["data"]);
+    assert_eq!(
+        owner.ok(json!({"op":"load_paged","known":revision})).await["result"],
+        "unchanged"
+    );
+    owner
+        .rejects(
+            json!({"op":"continue_paged","revision":revision,"offset":0}),
+            "ESTALE",
+        )
+        .await;
     // A real block in the same backing, uploaded on another fork. The
     // main session must not read or publish it by guessing its digest.
     let mut sibling = open(1).await;

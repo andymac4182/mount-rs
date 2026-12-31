@@ -45,7 +45,7 @@ mount-rs-foundationdb = { path = "../../providers/mount-rs-foundationdb", option
 mount-rs-http = { path = "../../transports/mount-rs-http" }
 mount-rs-observability = { path = "../../crates/mount-rs-observability", optional = true }
 mount-rs-nfs = { path = "../../transports/mount-rs-nfs" }
-mount-rs-packed-blocks = { path = "../../providers/mount-rs-packed-blocks" }
+mount-rs-packed-blocks = { path = "../../providers/mount-rs-packed-blocks", features = ["signed-reads"] }
 mount-rs-sdk = { path = "../../crates/mount-rs-sdk" }
 mount-rs-service = { path = "../../crates/mount-rs-service" }
 mount-rs-remote-client = { path = "../../crates/mount-rs-remote-client" }
@@ -55,6 +55,7 @@ serde = { version = "1", features = ["derive"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 webpki-roots = "1"
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1", default-features = false, features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -66,7 +67,6 @@ mount-rs-memfs = { path = "../../filesystems/mount-rs-memfs" }
 mount-rs-sqlite = { path = "../../providers/mount-rs-sqlite" }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
-tempfile = "3"
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 # The contract tests check a real serve-http process, with and without
 # cluster features, against the HTTP transport's OpenAPI documents, using

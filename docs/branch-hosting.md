@@ -251,6 +251,60 @@ cache. Both endpoints need UDP connectivity. Bind cache listeners only on the
 intended interface. The directory and RAM budgets are per cache instance.
 Size `peer_transfer_bytes` for bidirectional concurrent transfers as well.
 
+### Warm a standby cache
+
+On a host that can open the repository and its packed backing, prefetch
+selected files from a published revision into a stopped standby's dedicated
+cache directory. This opens a pinned read view and does not take the
+database writer lease. Use the standby's configured cluster, partition,
+and cache budgets. The catalog supplies the repository and backing IDs.
+
+```sh
+mount-rs branch --repo /srv/catalog --packed-dir /srv/packs \
+  --cache-dir /srv/cache/standby --cache-cluster db-pool \
+  --cache-partition hosting prefetch @42 /database.sqlite
+```
+
+The result reports the revision, backing reads, and disk residency. Use
+`cache-status` with the same repository, backing, and cache directory
+to inspect the offline cache, and `cache-trim` to evict its cached data
+across all scopes. These commands require exclusive access to the cache
+directory. Prewarming by this method requires access to the original
+catalog and backing, so for a remote standby without that access use a
+connected cache peer.
+
+For sequential copies from a pinned branch view, `branch cat` on the same
+packed cache can opt in with `--cache-read-ahead-bytes`. The configured
+window starts speculative reads after two adjacent reads and cancels them
+on a seek. The ordinary route stays demand-driven.
+
+Configure a peer-only server with a private cache directory and a
+`branch_cache_standbys` entry containing `partition`, `repository`,
+`name`, `branch_id`, `authority`, and `source`. Use the same `source`
+endpoint format as a branch worker. The endpoint must describe the bound
+branch and backing successfully at startup. This process only registers the
+immutable cache scope. It can receive blocks while the active gateway owns
+the writer lease. Stop the peer-only server before the replacement gateway
+opens its private cache directory. Both must use matching cache budgets and
+scope. The [standby cache drill](../tests/branch_hosting/cache_standby.py)
+checks that a gateway can transfer a selected path into this cache with no
+kernel mount, and that a new process can read the cached blocks.
+
+Set `prefer_placement: true` on the intended cache peer to prioritize it
+for optional copies. Set `prefer_reads: true` on a nearby peer to try it
+before discovery, within the existing request budget. Configured
+preferences only apply to the peer's authorized partitions. The optional
+`remote_copies` setting caps remote placements at zero, one, or two.
+Placement stays best-effort and requires the destination to be serving
+the same verified cache scope.
+
+On a gateway, a branch worker can also set
+`"cache_warmup":{"paths":["/database.sqlite","/database.sqlite-wal"],"bytes_per_path":1048576,"timeout_ms":1000}`.
+After acquiring the writer lease, the gateway reads the requested file
+prefixes before accepting mounts and emits a `branch_cache_warmup` event
+with elapsed time, bytes, or an error code. Absent sidecar files are
+skipped. Keep the deadline inside your failover budget.
+
 Redis is optional. To use it for cache discovery, retain the configured
 peer list, set `"discovery":"directory"` and add these fields inside the
 gateway's cache configuration. Use a dedicated namespace per pool and a
@@ -305,12 +359,19 @@ counters. Collect stderr continuously and alert on missing samples.
 - `writeback` shows the upload queue's bytes, blocks, pressure waits,
   retries and error code when configured. An empty queue can still have
   an unpublished namespace. Only a successful barrier establishes durability.
+- `last_acknowledged_revision` records the latest coordinator reply this
+  worker observed. `pending_namespace` describes local dirty metadata
+  and is null when the worker cannot inspect its state. Queue totals
+  distinguish pending bytes from completed uploads.
 - `cache` shows the per-Drive counters when enabled. The
   `disk_integrity_failures` count covers the whole local cache and is
   repeated for every worker. Do not sum it across Drives.
 
 A gateway logs aggregate `branch_worker` activity and `blob_cache` counters
 on orderly shutdown. Inspect `drained`, `error` and `failed_at` together.
+On a successful drain, `receipt` identifies the repository, branch incarnation,
+published revision and released writer fence. The receipt is for that completed
+writer session. A replacement can advance the head immediately after release.
 If the worker is unhealthy, returning the lease cannot certify a clean
 drain. Check failed grants, lost leases, barrier failures, cache errors, backing
 requests, peer hits and dropped
@@ -327,6 +388,16 @@ still run independently. Monitor transaction latency at the application and
 alert on I/O errors and journal growth.
 Allow space for immutable history, temporary receipt indexes, database
 migration, checkpoints, WAL, queued payloads and backups.
+
+For local operator access, set `branch_worker_status_directory` to an
+existing private directory dedicated to the gateway. Run
+`mount-rs branch-worker-status --config gateway.json` to read an atomic
+snapshot of the current workers, including upload counters and the last
+acknowledged revision. With a status directory, the default report interval
+is one second. The command rejects stale running samples and detects an
+owner that exited without writing a final report. Stop the gateway cleanly
+and rerun the command to read the final receipt. Archive that output before
+another gateway starts with the same directory.
 
 ## Automatic coordinator replacement
 
@@ -398,9 +469,15 @@ out of that flow.
 
 ## Limits and engine qualification
 
-The worker protocol supports SHA-256 blocks up to 4 MiB, up to 256 blocks
-per upload within that byte limit, and segmented namespace snapshots and
-deltas up to 64 MiB encoded before base64. Metadata and extent counts can
+The worker protocol supports SHA-256 blocks up to 4 MiB and up to 256 blocks
+per upload within that byte limit. A current worker and coordinator stream
+namespace snapshots in bounded 1 MiB pages, with a 512 MiB encoded snapshot
+ceiling. Older peers use the original segmented snapshot transfer with a
+64 MiB ceiling. Upgrade backup gateways before growing a branch past 64 MiB
+of encoded namespace metadata so they can reopen the branch after failover.
+Individual namespace deltas remain limited to 64 MiB encoded
+before base64. A worker still materializes the complete namespace before the
+mount is ready. Metadata and extent counts can
 reach that limit long before the payload fills a disk. Measure representative
 file counts and update patterns. Do not assume a large sparse file and a
 densely fragmented one have similar metadata cost.

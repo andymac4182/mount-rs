@@ -28,6 +28,7 @@ pub trait Chunker: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct FixedSizeChunker {
     size: NonZeroUsize,
+    sliced_writes: bool,
 }
 
 impl FixedSizeChunker {
@@ -35,7 +36,17 @@ impl FixedSizeChunker {
         let size = NonZeroUsize::new(size).ok_or_else(|| {
             FsError::new(ErrorCode::Einval).with_message("chunk size must be positive")
         })?;
-        Ok(Self { size })
+        Ok(Self {
+            size,
+            sliced_writes: false,
+        })
+    }
+
+    /// Keep fixed boundaries for whole files, but permit positional
+    /// writes to retain slices of existing blocks.
+    pub fn with_sliced_writes(mut self) -> Self {
+        self.sliced_writes = true;
+        self
     }
 
     pub fn chunk_size(&self) -> usize {
@@ -53,7 +64,12 @@ impl FixedSizeChunker {
 impl Chunker for FixedSizeChunker {
     fn config(&self) -> ChunkerConfig {
         ChunkerConfig {
-            algorithm: "fixed-size".to_owned(),
+            algorithm: if self.sliced_writes {
+                "fixed-size-sliced"
+            } else {
+                "fixed-size"
+            }
+            .to_owned(),
             version: 1,
             parameters: BTreeMap::from([("chunk_size".to_owned(), self.size.get() as u64)]),
         }
@@ -134,6 +150,11 @@ pub fn from_config(config: &ChunkerConfig) -> Result<Box<dyn Chunker>> {
 }
 
 impl ChunkerConfig {
+    /// True for both fixed-size whole-file policies.
+    pub fn has_fixed_boundaries(&self) -> bool {
+        matches!(self.algorithm.as_str(), "fixed-size" | "fixed-size-sliced")
+    }
+
     /// Apply the same checks as `from_config` without allocating a
     /// boxed chunker just to discard it while validating each file.
     pub fn validate(&self) -> Result<()> {
@@ -162,13 +183,18 @@ fn configured(config: &ChunkerConfig) -> Result<Configured> {
         ("fixed-size", 1) if config.parameters.len() == 1 => {
             FixedSizeChunker::new(parameter("chunk_size")?).map(Configured::Fixed)
         }
+        ("fixed-size-sliced", 1) if config.parameters.len() == 1 => {
+            FixedSizeChunker::new(parameter("chunk_size")?)
+                .map(FixedSizeChunker::with_sliced_writes)
+                .map(Configured::Fixed)
+        }
         ("fastcdc-v2020", 1) if config.parameters.len() == 3 => FastCdcChunker::new(
             parameter("min_size")?,
             parameter("avg_size")?,
             parameter("max_size")?,
         )
         .map(Configured::FastCdc),
-        ("fixed-size" | "fastcdc-v2020", 1) => {
+        ("fixed-size" | "fixed-size-sliced" | "fastcdc-v2020", 1) => {
             Err(FsError::new(ErrorCode::Einval).with_message("invalid chunker parameters"))
         }
         _ => {

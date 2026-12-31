@@ -6,6 +6,7 @@
 //! a fresh connection, lease and load. No write is replayed automatically.
 
 use std::{
+    io::{BufReader, Read},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -27,8 +28,8 @@ use mount_rs_core::{
 use mount_rs_remote_protocol::{
     Operation, OperationName, branch_delta,
     worker::{
-        Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES, MAX_TTL_MS, PART_BYTES,
-        WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
+        Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES, MAX_PAGED_SNAPSHOT_BYTES,
+        MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
     },
 };
 use sha2::{Digest, Sha256};
@@ -40,6 +41,17 @@ use crate::{connection::RemoteConnection, driver::fs_error};
 /// to mounted clients. A repository cache can wrap a clone of the block side.
 #[derive(Clone)]
 pub struct RemoteWorker(Arc<WorkerInner>);
+
+/// Progress acknowledged by the coordinator for this worker session.
+/// A sample from a live session is informational, not a durability barrier.
+#[derive(Debug, serde::Serialize)]
+pub struct WorkerPosition<'a> {
+    pub repository: &'a str,
+    pub branch_id: u64,
+    pub branch: &'a str,
+    pub revision: u64,
+    pub fence: u64,
+}
 
 /// Per-connection activity. Request counts include unsuccessful attempts.
 /// Bytes count verified payloads before base64 and transport framing. No
@@ -67,6 +79,7 @@ struct WorkerInner {
     branch_id: u64,
     authority: ConcurrentBackingId,
     metrics: WorkerMetrics,
+    acknowledged_revision: AtomicU64,
     // One transfer cursor and one published base per writer. Independent
     // block requests, including cache misses, never wait for this turn.
     metadata: TurnLock<Metadata>,
@@ -78,6 +91,30 @@ struct Metadata {
     last_fence: u64,
     revision: u64,
     base: Option<Namespace>,
+    legacy_snapshot: bool,
+}
+
+struct SnapshotPages {
+    incoming: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    current: std::io::Cursor<Vec<u8>>,
+}
+
+impl Read for SnapshotPages {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.current.read(output)?;
+            if n != 0 {
+                return Ok(n);
+            }
+            let Some(bytes) = self.incoming.blocking_recv() else {
+                return Ok(0);
+            };
+            self.current = std::io::Cursor::new(bytes);
+        }
+    }
 }
 
 impl Metadata {
@@ -138,6 +175,7 @@ impl RemoteWorker {
             branch_id,
             authority,
             metrics: WorkerMetrics::default(),
+            acknowledged_revision: AtomicU64::new(0),
             metadata: TurnLock::default(),
         }));
         worker.verify_concurrent_backing(authority).await?;
@@ -146,6 +184,27 @@ impl RemoteWorker {
 
     pub fn metrics(&self) -> &WorkerMetrics {
         &self.0.metrics
+    }
+
+    /// Last revision acknowledged by the coordinator, even during an RPC.
+    pub fn acknowledged_revision(&self) -> Option<u64> {
+        let revision = self.0.acknowledged_revision.load(Relaxed);
+        (revision != 0).then_some(revision)
+    }
+
+    /// Return the last known coordinator position after the lease is released.
+    /// Only a caller that drained the filesystem can use it as a drain receipt.
+    pub fn released_position(&self) -> Option<WorkerPosition<'_>> {
+        let state = self.0.metadata.try_lock()?;
+        (state.lease.is_none() && state.revision != 0 && state.last_fence != 0).then_some(
+            WorkerPosition {
+                repository: &self.0.repository,
+                branch_id: self.0.branch_id,
+                branch: &self.0.name,
+                revision: state.revision,
+                fence: state.last_fence,
+            },
+        )
     }
 
     fn invalid_reply(&self) -> FsError {
@@ -211,6 +270,24 @@ impl RemoteWorker {
             return Err(FsError::new(ErrorCode::Estale));
         }
         let known = known.filter(|r| state.base.is_some() && *r == state.revision);
+        if !state.legacy_snapshot {
+            match self.request(Request::LoadPaged { known }).await {
+                Ok(Reply::Unchanged { revision }) if known == Some(revision) => return Ok(None),
+                Ok(reply) => {
+                    let (revision, namespace, total) =
+                        self.fetch_pages(reply, state.revision).await?;
+                    return self
+                        .install_snapshot(&mut state, revision, namespace, total)
+                        .await
+                        .map(Some);
+                }
+                // Version-one coordinators reject an unknown worker request.
+                Err(error) if error.is(ErrorCode::Einval) || error.is(ErrorCode::Enotsup) => {
+                    state.legacy_snapshot = true;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut reply = self.request(Request::Load { known }).await?;
         let (revision, total) = match reply {
             Reply::Unchanged { revision } if known == Some(revision) => return Ok(None),
@@ -259,18 +336,101 @@ impl RemoteWorker {
         }
         let namespace: Namespace =
             serde_json::from_slice(&bytes).map_err(|_| self.invalid_reply())?;
-        namespace
-            .validate()
-            .inspect_err(|_| self.0.connection.close())?;
+        self.install_snapshot(&mut state, revision, namespace, total)
+            .await
+            .map(Some)
+    }
+
+    async fn fetch_pages(
+        &self,
+        mut reply: Reply,
+        minimum_revision: u64,
+    ) -> Result<(u64, Namespace, usize)> {
+        let Reply::MetadataPage { revision, .. } = &reply else {
+            return Err(self.invalid_reply());
+        };
+        let revision = *revision;
+        if revision == 0 || revision < minimum_revision {
+            return Err(self.invalid_reply());
+        }
+        let (pages, incoming) = tokio::sync::mpsc::channel(1);
+        let parser = tokio::task::spawn_blocking(move || {
+            serde_json::from_reader::<_, Namespace>(BufReader::with_capacity(
+                64 * 1024,
+                SnapshotPages {
+                    incoming,
+                    current: std::io::Cursor::default(),
+                },
+            ))
+        });
+        let mut next = 0_usize;
+        loop {
+            let Reply::MetadataPage {
+                revision: part,
+                offset,
+                done,
+                data,
+            } = reply
+            else {
+                return Err(self.invalid_reply());
+            };
+            if part != revision || offset != next || data.len() > PART_BYTES.div_ceil(3) * 4 {
+                return Err(self.invalid_reply());
+            }
+            let decoded = STANDARD.decode(data).map_err(|_| self.invalid_reply())?;
+            if decoded.len() > PART_BYTES || (!done && decoded.len() != PART_BYTES) {
+                return Err(self.invalid_reply());
+            }
+            next += decoded.len();
+            if next > MAX_PAGED_SNAPSHOT_BYTES || (done && next == 0) {
+                return Err(self.invalid_reply());
+            }
+            pages
+                .send(decoded)
+                .await
+                .map_err(|_| self.invalid_reply())?;
+            if done {
+                break;
+            }
+            reply = self
+                .request(Request::ContinuePaged {
+                    revision,
+                    offset: next,
+                })
+                .await?;
+        }
+        drop(pages);
+        let namespace = parser
+            .await
+            .map_err(|_| self.invalid_reply())?
+            .map_err(|_| self.invalid_reply())?;
+        Ok((revision, namespace, next))
+    }
+
+    async fn install_snapshot(
+        &self,
+        state: &mut Metadata,
+        revision: u64,
+        namespace: Namespace,
+        total: usize,
+    ) -> Result<LoadedMetadata> {
+        let namespace = tokio::task::spawn_blocking(move || {
+            namespace.validate()?;
+            Ok::<_, FsError>(namespace)
+        })
+        .await
+        .map_err(|_| self.invalid_reply())?
+        .inspect_err(|_| self.0.connection.close())?;
         self.metrics()
             .snapshot_bytes
             .fetch_add(total as u64, Relaxed);
         state.revision = revision;
         state.base = Some(namespace.clone());
-        Ok(Some(LoadedMetadata {
+        self.0.acknowledged_revision.store(revision, Relaxed);
+        Ok(LoadedMetadata {
             revision,
             namespace: Some(namespace),
-        }))
+        })
     }
 
     async fn send_delta(&self, expected: u64, lease: &WriterLease, delta: &[u8]) -> Result<u64> {
@@ -438,6 +598,7 @@ impl MetadataStore for RemoteWorker {
         let revision = self.send_delta(expected, lease, &delta).await?;
         state.revision = revision;
         state.base = Some(namespace);
+        self.0.acknowledged_revision.store(revision, Relaxed);
         Ok(revision)
     }
 
@@ -658,7 +819,7 @@ mod tests {
         chunking::{Chunker, FixedSizeChunker},
         storage::{NAMESPACE_FORMAT_VERSION, NodeData, NodeMetadata},
     };
-    use mount_rs_remote_protocol::Message;
+    use mount_rs_remote_protocol::{Message, WireError};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const TTL: Duration = Duration::from_secs(30);
@@ -684,11 +845,15 @@ mod tests {
             assert_eq!(operation.name, OperationName::BranchWorker);
             self.calls.fetch_add(1, Ordering::SeqCst);
             let request = serde_json::from_value(operation.body).unwrap();
-            let reply = (self.handler)(request).ok_or(ClientError::Transport)?;
-            Ok(Message::Response {
-                request_id,
-                result: Ok(serde_json::to_value(reply).unwrap()),
-            })
+            let paged = matches!(request, Request::LoadPaged { .. });
+            let result = match (self.handler)(request) {
+                Some(reply) => Ok(serde_json::to_value(reply).unwrap()),
+                None if paged => Err(WireError {
+                    code: "EINVAL".into(),
+                }),
+                None => return Err(ClientError::Transport),
+            };
+            Ok(Message::Response { request_id, result })
         }
 
         fn close(&self) {
@@ -823,6 +988,7 @@ mod tests {
         let bytes = serde_json::to_vec(&namespace()).unwrap();
         let (worker, fake) = worker(move |req| {
             Some(match req {
+                Request::LoadPaged { known: None } => return None,
                 Request::Load { known: None } => Reply::Metadata {
                     revision: 8,
                     total: bytes.len(),
@@ -904,7 +1070,7 @@ mod tests {
         worker.release_writer(&lease).await.unwrap();
         assert!(worker.load().await.unwrap_err().is(ErrorCode::Estale));
         assert!(!fake.closed.load(Ordering::SeqCst));
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 9);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 10);
     }
 
     #[tokio::test]
@@ -1073,6 +1239,7 @@ mod tests {
         for which in 0..8 {
             let (worker, fake) = worker(move |req| {
                 Some(match req {
+                    Request::LoadPaged { .. } => return None,
                     Request::Load { .. } => Reply::Metadata {
                         revision: 9,
                         offset: 0,
@@ -1104,6 +1271,47 @@ mod tests {
             assert!(worker.load().await.unwrap_err().is(ErrorCode::Eproto));
             assert!(worker.0.metadata.lock().await.base.is_none());
             assert!(fake.closed.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn hydrates_paged_snapshot_and_rejects_an_incorrect_continuation() {
+        for invalid in [false, true] {
+            // Padding keeps this a valid namespace while forcing a full first page.
+            let mut bytes = vec![b' '; PART_BYTES];
+            bytes.extend(serde_json::to_vec(&namespace()).unwrap());
+            let (worker, fake) = worker(move |req| {
+                Some(match req {
+                    Request::LoadPaged { known: None } => Reply::MetadataPage {
+                        revision: 9,
+                        offset: 0,
+                        done: false,
+                        data: STANDARD.encode(&bytes[..PART_BYTES]),
+                    },
+                    Request::ContinuePaged {
+                        revision: 9,
+                        offset: PART_BYTES,
+                    } => Reply::MetadataPage {
+                        revision: 9,
+                        offset: if invalid { 0 } else { PART_BYTES },
+                        done: true,
+                        data: STANDARD.encode(&bytes[PART_BYTES..]),
+                    },
+                    _ => panic!("unexpected request"),
+                })
+            })
+            .await;
+            worker.acquire_writer("owner", TTL).await.unwrap();
+            let result = worker.load().await;
+            if invalid {
+                assert!(result.unwrap_err().is(ErrorCode::Eproto));
+                assert!(worker.0.metadata.lock().await.base.is_none());
+                assert!(fake.closed.load(Ordering::SeqCst));
+            } else {
+                let loaded = result.unwrap();
+                assert_eq!(loaded.revision, 9);
+                assert_eq!(loaded.namespace.unwrap().nodes, namespace().nodes);
+            }
         }
     }
 

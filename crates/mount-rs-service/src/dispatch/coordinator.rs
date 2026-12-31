@@ -15,8 +15,8 @@ use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_remote_protocol::{
     branch_delta,
     worker::{
-        Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES, MAX_TTL_MS, PART_BYTES,
-        WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
+        Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES, MAX_PAGED_SNAPSHOT_BYTES,
+        MAX_TTL_MS, PART_BYTES, WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
     },
 };
 use receipts::Receipts;
@@ -28,6 +28,15 @@ pub(super) type Routes = BTreeMap<String, BTreeMap<String, Arc<dyn Coordinator>>
 
 #[async_trait]
 pub(super) trait Coordinator: Send + Sync {
+    async fn branch_http(
+        &self,
+        _catalog: &CatalogSnapshot,
+        _identity: &SessionIdentity,
+        _command: BranchCommand,
+    ) -> Wire<Value> {
+        Err(error("EACCES"))
+    }
+
     async fn route(
         &self,
         catalog: &CatalogSnapshot,
@@ -56,6 +65,40 @@ impl DriveDispatcher {
             .ok_or_else(|| error("EACCES"))?;
         host.route(catalog, identity, operation, &handles.worker)
             .await
+    }
+
+    pub(crate) async fn branch_http(
+        &self,
+        identity: &SessionIdentity,
+        control: &str,
+        command: BranchCommand,
+    ) -> Wire<Value> {
+        let catalog = self
+            .catalog
+            .load_shared_current()
+            .await
+            .map_err(|_| error("EACCES"))?;
+        let partition = &identity.partition_id;
+        let definition = catalog
+            .partitions
+            .get(partition)
+            .and_then(|partition| partition.drives.get(control))
+            .ok_or_else(|| error("EACCES"))?;
+        let registered = self
+            .definitions
+            .get(partition)
+            .and_then(|definitions| definitions.get(control));
+        if definition.driver["kind"] != "branch_control" || registered != Some(&definition.driver) {
+            return Err(error("EACCES"));
+        }
+        // Each command checks the grants on its actual operands. A file-only
+        // subject does not need an administrative control grant just to route.
+        let service = self
+            .coordinators
+            .get(partition)
+            .and_then(|services| services.get(control))
+            .ok_or_else(|| error("EACCES"))?;
+        service.branch_http(&catalog, identity, command).await
     }
 
     fn add_coordinator(
@@ -127,6 +170,15 @@ impl DriveDispatcher {
 
 #[async_trait]
 impl<B: BlockStore + Clone + 'static> Coordinator for BranchService<B> {
+    async fn branch_http(
+        &self,
+        catalog: &CatalogSnapshot,
+        identity: &SessionIdentity,
+        command: BranchCommand,
+    ) -> Wire<Value> {
+        self.execute_as(catalog, identity, command).await
+    }
+
     async fn route(
         &self,
         catalog: &CatalogSnapshot,
@@ -162,6 +214,8 @@ struct Owner {
     base: Option<(u64, Namespace)>,
     snapshot_bound: usize,
     outgoing: Option<Transfer>,
+    paged: bool,
+    outgoing_pages: Option<SnapshotTransfer>,
     incoming: Option<Transfer>,
     // References are admitted from one pinned head and this worker's
     // successful uploads. Open unlinked files can still read old blocks.
@@ -299,6 +353,8 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
                 base: None,
                 snapshot_bound: 0,
                 outgoing: None,
+                paged: false,
+                outgoing_pages: None,
                 incoming: None,
                 readable: Receipts::default(),
             });
@@ -363,8 +419,10 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
                 active.current().await?;
                 Ok(Reply::Done)
             }
-            Request::Load { known } => active.load(known).await,
+            Request::Load { known } => active.load(known, false).await,
             Request::Continue { revision, offset } => active.segment(revision, offset),
+            Request::LoadPaged { known } => active.load(known, true).await,
+            Request::ContinuePaged { revision, offset } => active.next_page(revision, offset).await,
             Request::Publish {
                 expected,
                 lease,
@@ -430,11 +488,109 @@ fn snapshot(ns: &Namespace) -> Wire<Vec<u8>> {
     Ok(buf.0)
 }
 
+struct SnapshotPage {
+    bytes: Vec<u8>,
+    done: bool,
+}
+
+struct SnapshotTransfer {
+    revision: u64,
+    offset: usize,
+    pages: tokio::sync::mpsc::Receiver<Wire<SnapshotPage>>,
+}
+
+struct SnapshotWriter {
+    total: usize,
+    limit: usize,
+    bytes: Vec<u8>,
+    pages: Option<tokio::sync::mpsc::Sender<Wire<SnapshotPage>>>,
+}
+
+impl SnapshotWriter {
+    fn send(&mut self, done: bool) -> std::io::Result<()> {
+        if let Some(pages) = &self.pages {
+            // An idle session must not pin a blocking worker after even the
+            // longest lease could have expired. Drop the producer on expiry.
+            tokio::runtime::Handle::current()
+                .block_on(pages.send_timeout(
+                    Ok(SnapshotPage {
+                        bytes: std::mem::take(&mut self.bytes),
+                        done,
+                    }),
+                    Duration::from_millis(MAX_TTL_MS),
+                ))
+                .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::io::Write for SnapshotWriter {
+    fn write(&mut self, mut bytes: &[u8]) -> std::io::Result<usize> {
+        let len = bytes.len();
+        if len > self.limit - self.total {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.total += len;
+        if self.pages.is_some() {
+            while !bytes.is_empty() {
+                let take = bytes.len().min(PART_BYTES - self.bytes.len());
+                let (part, rest) = bytes.split_at(take);
+                self.bytes.extend_from_slice(part);
+                bytes = rest;
+                if self.bytes.len() == PART_BYTES {
+                    self.send(false)?;
+                }
+            }
+        }
+        Ok(len)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SnapshotTransfer {
+    fn start(revision: u64, namespace: Namespace) -> Self {
+        let (tx, pages) = tokio::sync::mpsc::channel(1);
+        tokio::task::spawn_blocking(move || {
+            let mut writer = SnapshotWriter {
+                total: 0,
+                limit: MAX_PAGED_SNAPSHOT_BYTES,
+                bytes: Vec::new(),
+                pages: Some(tx.clone()),
+            };
+            match serde_json::to_writer(&mut writer, &namespace) {
+                Ok(()) => {
+                    let _ = writer.send(true);
+                }
+                Err(err) if err.io_error_kind() == Some(std::io::ErrorKind::FileTooLarge) => {
+                    let _ = tokio::runtime::Handle::current().block_on(
+                        tx.send_timeout(Err(error("EFBIG")), Duration::from_millis(MAX_TTL_MS)),
+                    );
+                }
+                Err(_) => {}
+            }
+        });
+        Self {
+            revision,
+            offset: 0,
+            pages,
+        }
+    }
+}
+
 impl Owner {
-    async fn load(&mut self, known: Option<u64>) -> Wire<Reply> {
+    async fn load(&mut self, known: Option<u64>, paged: bool) -> Wire<Reply> {
         self.current().await?;
         self.incoming = None;
-        self.outgoing = None;
+        // An abandoned transfer cannot satisfy the known-revision shortcut.
+        let legacy_pending = self.outgoing.take().is_some();
+        let paged_pending = self.outgoing_pages.take().is_some();
+        if legacy_pending || paged_pending {
+            self.base = None;
+        }
         let loaded = self.metadata.load().await.map_err(fs_error)?;
         // Do not hand an expired worker a different owner's new head.
         self.current().await?;
@@ -444,7 +600,6 @@ impl Owner {
         }
         let ns = loaded.namespace.ok_or_else(stale)?;
         ns.validate().map_err(fs_error)?;
-        let bytes = snapshot(&ns)?;
         for (_, node) in &ns.nodes {
             if let NodeData::File(layout) = &node.data {
                 for ext in &layout.extents {
@@ -460,6 +615,14 @@ impl Owner {
                 }
             }
         }
+        if paged {
+            self.outgoing_pages = Some(SnapshotTransfer::start(revision, ns.clone()));
+            self.base = Some((revision, ns));
+            self.paged = true;
+            return self.next_page(revision, 0).await;
+        }
+        let bytes = snapshot(&ns)?;
+        self.paged = false;
         self.snapshot_bound = bytes.len();
         self.outgoing = Some(Transfer {
             revision,
@@ -469,6 +632,32 @@ impl Owner {
         });
         self.base = Some((revision, ns));
         self.segment(revision, 0)
+    }
+
+    async fn next_page(&mut self, revision: u64, offset: usize) -> Wire<Reply> {
+        let transfer = self.outgoing_pages.as_mut().ok_or_else(stale)?;
+        if transfer.revision != revision || transfer.offset != offset {
+            return Err(stale());
+        }
+        let page = match transfer.pages.recv().await.unwrap_or_else(|| Err(stale())) {
+            Ok(page) => page,
+            Err(error) => {
+                self.outgoing_pages = None;
+                self.base = None;
+                return Err(error);
+            }
+        };
+        transfer.offset += page.bytes.len();
+        if page.done {
+            self.snapshot_bound = transfer.offset;
+            self.outgoing_pages = None;
+        }
+        Ok(Reply::MetadataPage {
+            revision,
+            offset,
+            done: page.done,
+            data: STANDARD.encode(page.bytes),
+        })
     }
 
     fn segment(&mut self, revision: u64, offset: usize) -> Wire<Reply> {
@@ -550,7 +739,7 @@ impl Owner {
         data: String,
     ) -> Wire<Reply> {
         let (revision, base) = self.base.as_ref().ok_or_else(stale)?;
-        if expected != *revision || self.outgoing.is_some() {
+        if expected != *revision || self.outgoing.is_some() || self.outgoing_pages.is_some() {
             return Err(stale());
         }
         if total == 0
@@ -634,8 +823,25 @@ impl Owner {
             .snapshot_bound
             .saturating_add(delta.len().saturating_mul(4))
             .saturating_add(1024);
-        let bound = if estimate > MAX_METADATA_BYTES {
-            snapshot(&next)?.len()
+        let limit = if self.paged {
+            MAX_PAGED_SNAPSHOT_BYTES
+        } else {
+            MAX_METADATA_BYTES
+        };
+        let bound = if estimate > limit {
+            let count = next.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut counter = SnapshotWriter {
+                    total: 0,
+                    limit,
+                    bytes: Vec::new(),
+                    pages: None,
+                };
+                serde_json::to_writer(&mut counter, &count).map_err(|_| error("EFBIG"))?;
+                Ok::<_, WireError>(counter.total)
+            })
+            .await
+            .map_err(|_| error("EIO"))??
         } else {
             estimate
         };
@@ -650,5 +856,42 @@ impl Owner {
         self.base = Some((revision, next));
         self.snapshot_bound = bound;
         Ok(Reply::Published { revision })
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn snapshot_writer_bounds_each_page_and_completes_exact_boundary() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut writer = SnapshotWriter {
+                total: 0,
+                limit: PART_BYTES * 2,
+                bytes: Vec::new(),
+                pages: Some(tx),
+            };
+            writer.write_all(&vec![1; PART_BYTES - 1]).unwrap();
+            writer.write_all(&vec![2; PART_BYTES + 1]).unwrap();
+            assert_eq!(
+                writer.write_all(&[3]).unwrap_err().kind(),
+                std::io::ErrorKind::FileTooLarge
+            );
+            writer.send(true).unwrap();
+        });
+        let first = rx.recv().await.unwrap().unwrap();
+        assert!(!first.done);
+        assert_eq!(first.bytes.len(), PART_BYTES);
+        assert_eq!(first.bytes.last(), Some(&2));
+        let second = rx.recv().await.unwrap().unwrap();
+        assert!(!second.done);
+        assert_eq!(second.bytes, vec![2; PART_BYTES]);
+        let last = rx.recv().await.unwrap().unwrap();
+        assert!(last.done);
+        assert!(last.bytes.is_empty());
+        writer.await.unwrap();
     }
 }

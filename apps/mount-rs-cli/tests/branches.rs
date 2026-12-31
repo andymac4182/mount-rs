@@ -61,6 +61,55 @@ fn cat(repo: &Path, name: &str, path: &str) -> Vec<u8> {
     invoke(repo, &["cat", name, path], b"", 0).stdout
 }
 
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+#[test]
+fn file_history_diff_and_restore_survive_process_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    command(repo, &["init"]);
+    put(repo, "main", "/file", b"original");
+    let original = command(repo, &["snapshot", "main", "before"]);
+    put(repo, "main", "/unused", b"keep");
+    command(repo, &["rm", "main", "/file"]);
+
+    let diff = command(repo, &["diff", "before", "main", "--path", "/file"]);
+    assert_eq!(diff["changed"], true);
+    assert_eq!(diff["before"]["stats"]["size"], 8);
+    assert!(diff["after"].is_null());
+    let history = command(
+        repo,
+        &["history", "main", "--path", "/file", "--limit", "2"],
+    );
+    let history = history.as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history[0]["after"].is_null());
+    assert_eq!(history[1]["revision"]["id"], original["revision"]);
+
+    let stale = original["revision"].as_u64().unwrap().to_string();
+    invoke(
+        repo,
+        &[
+            "restore",
+            "main",
+            "before",
+            "--path",
+            "/file",
+            "--expected-revision",
+            &stale,
+        ],
+        b"",
+        1,
+    );
+    let restored = command(repo, &["restore", "main", "before", "--path", "/file"]);
+    assert_eq!(restored["origin"], original["revision"]);
+    assert_eq!(cat(repo, "main", "/file"), b"original");
+    assert_eq!(cat(repo, "main", "/unused"), b"keep");
+    assert_eq!(
+        command(repo, &["restore", "main", "before", "--path", "/file"]),
+        restored,
+    );
+}
+
 #[cfg(not(unix))]
 #[test]
 fn unsupported_private_backing_does_not_leave_a_partial_repository() {

@@ -222,6 +222,15 @@ impl ChunkedOptions {
         ))
     }
 
+    /// Use fixed whole-file chunks and write only the changed byte range
+    /// on positional overwrites.
+    pub fn fixed_sliced(owner: impl Into<String>, chunk_size: usize) -> Result<Self> {
+        Ok(Self::new(
+            owner,
+            Arc::new(FixedSizeChunker::new(chunk_size)?.with_sliced_writes()),
+        ))
+    }
+
     /// Choose FastCDC 2020 for a new namespace. Existing namespaces and
     /// files always restore their own persisted layout settings.
     pub fn fastcdc(
@@ -3337,6 +3346,16 @@ where
 
     pub fn block_store(&self) -> Arc<B> {
         Arc::clone(&self.inner.blocks)
+    }
+
+    /// Sample locally pending metadata without performing or certifying a
+    /// storage barrier. Remains available after the checkout closes.
+    pub fn pending_namespace(&self) -> Result<bool> {
+        let state = self.lock_state()?;
+        if let Some(error) = &state.failure {
+            return Err(error.clone());
+        }
+        Ok(state.pending_namespace || state.has_pending_atime())
     }
 
     /// Reconcile aged, unreferenced immutable blocks in this provider scope.
@@ -7056,6 +7075,116 @@ pub async fn overwrite_file<B: BlockStore + ?Sized>(
     Ok(())
 }
 
+/// Progress of one pass over a file's extent map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentCompaction {
+    /// Start the next pass at this file offset. Absence means end of file.
+    pub next_offset: Option<u64>,
+    pub bytes: u64,
+    pub extents_before: usize,
+    pub extents_after: usize,
+}
+
+/// Replace one dense run of small extents with a single immutable block.
+///
+/// Each call inspects at most 256 extents and moves at most 256 KiB of
+/// logical data. Holes stay holes, file attributes stay unchanged, and
+/// the node is updated only after the replacement has been stored. The
+/// caller is responsible for flushing and fencing publication.
+pub async fn compact_file_extents<B: BlockStore + ?Sized>(
+    blocks: &B,
+    node: &mut NodeMetadata,
+    offset: u64,
+) -> Result<ExtentCompaction> {
+    const MIN_RUN: usize = 8;
+    const MAX_SCAN: usize = 256;
+    const MAX_BYTES: usize = 256 * 1024;
+
+    mount_rs_core::storage::validate_node_kind(node)?;
+    let layout = file_layout(node, "compact", "")?;
+    let capacity = layout.chunker.max_chunk_size()?.min(MAX_BYTES) as u64;
+    let first = layout.extents.partition_point(|e| e.file_offset < offset);
+    let candidates = &layout.extents[first..];
+    let scan = candidates.len().min(MAX_SCAN);
+    let mut first_in_run = 0;
+    let mut end = candidates.first().map_or(0, |e| e.file_offset);
+    for (index, extent) in candidates[..scan].iter().enumerate() {
+        let extent_end = extent
+            .file_offset
+            .checked_add(extent.length)
+            .filter(|end| *end <= node.stats.size)
+            .ok_or_else(|| FsError::new(ErrorCode::Eio).with_message("invalid extent range"))?;
+        if extent.file_offset != end {
+            first_in_run = index;
+        }
+        while first_in_run < index && extent_end - candidates[first_in_run].file_offset > capacity {
+            first_in_run += 1;
+        }
+        end = extent_end;
+        let start = candidates[first_in_run].file_offset;
+        if index + 1 - first_in_run < MIN_RUN {
+            continue;
+        }
+        let mut last_in_run = index;
+        for extent in &candidates[index + 1..scan] {
+            if extent.file_offset != end || extent.length > capacity - (end - start) {
+                break;
+            }
+            end = end
+                .checked_add(extent.length)
+                .filter(|end| *end <= node.stats.size)
+                .ok_or_else(|| FsError::new(ErrorCode::Eio).with_message("invalid extent range"))?;
+            last_in_run += 1;
+        }
+        // Only compact the selected run. In particular a sparse gap
+        // doesn't turn into a stored zero range.
+        let length = end - start;
+        let mut bytes = vec![0; length as usize];
+        read_extents_into(
+            blocks,
+            &candidates[first_in_run..=last_in_run],
+            node.stats.size,
+            start,
+            &mut bytes,
+            "",
+            "compact",
+        )
+        .await?;
+        let block = blocks.put(&bytes).await?;
+        let extents = replace_extent_range(
+            &layout.extents,
+            start,
+            end,
+            vec![BlockExtent {
+                block,
+                file_offset: start,
+                block_offset: 0,
+                length,
+            }],
+        )?;
+        let next_offset = candidates.get(last_in_run + 1).map(|next| next.file_offset);
+        node.data = NodeData::File(FileLayout {
+            chunker: layout.chunker.clone(),
+            extents,
+        });
+        return Ok(ExtentCompaction {
+            next_offset,
+            bytes: length,
+            extents_before: last_in_run + 1 - first_in_run,
+            extents_after: 1,
+        });
+    }
+    Ok(ExtentCompaction {
+        // Overlap the tail so a run straddling the scan boundary can be
+        // found by the next pass.
+        next_offset: (scan < candidates.len())
+            .then(|| candidates[scan - (MIN_RUN - 1)].file_offset),
+        bytes: 0,
+        extents_before: 0,
+        extents_after: 0,
+    })
+}
+
 fn write_base_unchanged(current: &NodeMetadata, original: &NodeMetadata) -> bool {
     if std::ptr::eq(current, original) {
         return true;
@@ -7687,7 +7816,7 @@ where
     /// lifecycle read lock, which the caller holds until the stored blocks
     /// are registered.
     async fn store(&mut self, data: &[u8]) -> Result<Vec<BlockExtent>> {
-        if self.chunker.algorithm != "fixed-size" {
+        if !self.chunker.has_fixed_boundaries() {
             return self.store_content_defined(data).await;
         }
         let size = u64::try_from(self.chunk_size).map_err(|_| self.too_big())?;
@@ -7784,7 +7913,7 @@ where
         let tail_offset = self.length - self.carry.len() as u64;
         let tail = if self.carry.is_empty() {
             Vec::new()
-        } else if self.chunker.algorithm == "fixed-size" {
+        } else if self.chunker.has_fixed_boundaries() {
             store_chunk(
                 fs.inner.blocks.as_ref(),
                 &self.path,
@@ -10319,10 +10448,10 @@ async fn rewrite_layout<B: BlockStore + ?Sized>(
         });
     }
 
-    // With content-defined boundaries a positional write starts a fresh
-    // run. Keep both surviving fragments by reference, including the two
-    // slices of a single partially overwritten block. This avoids fetching
-    // unrelated payloads or materializing a sparse gap up to `position`.
+    // With sliced writes a positional edit starts a fresh run. Keep both
+    // surviving fragments by reference, including the two slices of a
+    // partially overwritten block. This avoids fetching unrelated
+    // payloads or materializing a sparse gap up to `position`.
     let chunker = from_config(&layout.chunker)?;
     if input.is_empty() {
         return Ok(layout.clone());
@@ -10857,6 +10986,107 @@ mod tests {
                 expected.as_slice()
             );
         }
+    }
+
+    #[test]
+    fn sliced_fixed_overwrite_only_stores_the_changed_page() {
+        const BLOCK: usize = 64 * 1024;
+        const PAGE: usize = 4096;
+        let blocks = Arc::new(FaultBlockStore::new());
+        let original = vec![1; BLOCK];
+        let patch = vec![2; PAGE];
+        let original_id = block_on(blocks.put(&original)).unwrap();
+        let chunker = FixedSizeChunker::new(BLOCK)
+            .unwrap()
+            .with_sliced_writes()
+            .config();
+        let restored = from_config(&chunker).unwrap();
+        assert_eq!(restored.config(), chunker);
+        assert!(chunker.has_fixed_boundaries());
+        let layout = FileLayout {
+            chunker,
+            extents: vec![BlockExtent {
+                file_offset: 0,
+                block: original_id.clone(),
+                block_offset: 0,
+                length: BLOCK as u64,
+            }],
+        };
+        blocks.puts_before_failure.store(1, Ordering::SeqCst);
+        let edited = block_on(rewrite_layout(
+            blocks.as_ref(),
+            &layout,
+            BLOCK as u64,
+            PAGE as u64,
+            &patch,
+            BLOCK as u64,
+            "/database",
+        ))
+        .unwrap();
+        assert_eq!(blocks.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(blocks.puts_before_failure.load(Ordering::SeqCst), 0);
+        assert_eq!(edited.extents.len(), 3);
+        assert_eq!(edited.extents[0].block, original_id);
+        assert_eq!(edited.extents[2].block, original_id);
+        let written = block_on(blocks.get(&edited.extents[1].block)).unwrap();
+        assert_eq!(written, patch);
+        let mut expected = original;
+        expected[PAGE..2 * PAGE].copy_from_slice(&patch);
+        assert_eq!(
+            block_on(read_layout_all(&blocks, &edited, BLOCK as u64, "/database")).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn extent_compaction_resumes_across_scan_boundary_and_keeps_node_on_failure() {
+        let blocks = FaultBlockStore::new();
+        let block = block_on(blocks.put(b"x")).unwrap();
+        let extent = |file_offset| BlockExtent {
+            file_offset,
+            block: block.clone(),
+            block_offset: 0,
+            length: 1,
+        };
+        let mut node = new_file_node(
+            2,
+            S_IFREG | 0o644,
+            0,
+            0,
+            FileLayout {
+                chunker: FastCdcChunker::new(64, 256, 1024).unwrap().config(),
+                extents: (0..254)
+                    .map(|index| index * 2)
+                    .chain(510..518)
+                    .map(extent)
+                    .collect(),
+            },
+        );
+        set_file_size(&mut node.stats, 518);
+        let original = node.clone();
+        let scan = block_on(compact_file_extents(&blocks, &mut node, 0)).unwrap();
+        assert_eq!(scan.next_offset, Some(498));
+        assert_eq!(scan.bytes, 0);
+        assert_eq!(blocks.gets.load(Ordering::SeqCst), 0);
+        assert_eq!(node, original);
+
+        blocks.puts_before_failure.store(0, Ordering::SeqCst);
+        assert!(block_on(compact_file_extents(&blocks, &mut node, 498)).is_err());
+        assert_eq!(node, original);
+        blocks.puts_before_failure.store(1, Ordering::SeqCst);
+        let compacted = block_on(compact_file_extents(&blocks, &mut node, 498)).unwrap();
+        assert_eq!(compacted.next_offset, None);
+        assert_eq!(compacted.bytes, 8);
+        assert_eq!(compacted.extents_before, 8);
+        assert_eq!(compacted.extents_after, 1);
+        let layout = file_layout(&node, "read", "/doc").unwrap();
+        assert_eq!(layout.extents.len(), 255);
+        assert_eq!(layout.extents[253].file_offset, 506);
+        assert_eq!(layout.extents[254].file_offset, 510);
+        assert_eq!(
+            block_on(blocks.get(&layout.extents[254].block)).unwrap(),
+            b"xxxxxxxx"
+        );
     }
 
     #[test]

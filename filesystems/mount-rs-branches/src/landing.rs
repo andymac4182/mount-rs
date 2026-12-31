@@ -238,11 +238,21 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
             .verify_concurrent_backing(self.authority)
             .await?;
         let (target, source) = (target.to_owned(), source.to_owned());
-        let (input, range) = self
+        let can_skip_planning =
+            matches!(mode, LandMode::Merge | LandMode::Squash) && options.paths.is_empty();
+        let (input, range, disjoint) = self
             .db(move |db| {
                 let tx = db.unchecked_transaction().map_err(backend_error)?;
                 let input = inputs(&tx, &target, &source, mode)?;
-                Ok((input, next_range(&tx)?))
+                let disjoint = can_skip_planning
+                    && input.source.id != input.base.id
+                    && pages::disjoint_file_edits(
+                        &tx,
+                        &input.base.root,
+                        &input.target.root,
+                        &input.source.root,
+                    )?;
+                Ok((input, next_range(&tx)?, disjoint))
             })
             .await?;
         let mut review = LandingReview {
@@ -251,7 +261,7 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
             base_revision: input.base.id,
             conflicts: Vec::new(),
         };
-        if input.source.id != input.base.id && mode != LandMode::FastForward {
+        if !disjoint && input.source.id != input.base.id && mode != LandMode::FastForward {
             let scratch = preview::PreviewBlocks::new(&self.blocks);
             if let Err(conflicts) = self.plan(input, range, options, handler, &scratch).await? {
                 review.conflicts = conflicts;

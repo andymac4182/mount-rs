@@ -17,7 +17,7 @@ use mount_rs_object_store_blocks::{
     ObjectStoreBlockStore, ObjectStoreBlockStoreStats, prepare_configured_backing_id,
     probe_configured_concurrent_prefix, verify_configured_backing_id,
 };
-use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::client::{ClientConfigKey, ClientOptions};
 use object_store::{ObjectStore, RetryConfig};
 
@@ -51,14 +51,19 @@ impl AwsS3Config {
 
     /// Build a signed AWS S3 client from the configured environment.
     pub fn build_store(&self) -> Result<Arc<dyn ObjectStore>> {
+        Ok(self.build_signing_store()?)
+    }
+
+    /// Build a typed client for operations that need S3's request signer.
+    pub fn build_signing_store(&self) -> Result<Arc<AmazonS3>> {
         self.build_store_with_probe_limits(false)
     }
 
     fn build_probe_store(&self) -> Result<Arc<dyn ObjectStore>> {
-        self.build_store_with_probe_limits(true)
+        Ok(self.build_store_with_probe_limits(true)?)
     }
 
-    fn build_store_with_probe_limits(&self, probe: bool) -> Result<Arc<dyn ObjectStore>> {
+    fn build_store_with_probe_limits(&self, probe: bool) -> Result<Arc<AmazonS3>> {
         self.validate()?;
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&self.bucket)
@@ -297,6 +302,40 @@ mod tests {
     use super::*;
     use mount_rs_core::storage::{BlockStore, ConcurrentBackingId};
     use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::signer::{HeaderName, HeaderValue, Method, SignedUrlOptions, Signer};
+
+    #[tokio::test]
+    async fn range_header_is_bound_to_the_s3_get_grant() {
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("fixture-bucket")
+            .with_region("us-east-1")
+            .with_access_key_id("fixture-key")
+            .with_secret_access_key("fixture-secret")
+            .build()
+            .unwrap();
+        let options = SignedUrlOptions::new().with_signed_header(
+            HeaderName::from_static("range"),
+            HeaderValue::from_static("bytes=40-79"),
+        );
+        let url = store
+            .signed_url_opts(
+                Method::GET,
+                &Path::from("repo/pack"),
+                Duration::from_secs(30),
+                &options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(url.scheme(), "https");
+        assert!(url.query_pairs().any(|(key, value)| {
+            key == "X-Amz-SignedHeaders" && value.split(';').any(|header| header == "range")
+        }));
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "X-Amz-Expires" && value == "30")
+        );
+    }
 
     #[tokio::test]
     async fn range_reads_use_the_object_store_cache_and_batch_size() {
