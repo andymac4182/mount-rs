@@ -64,6 +64,7 @@ rustix = { version = "1.1", default-features = false, features = ["fs", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+base64 = "0.23"
 crc32fast = "1"
 flate2 = "1"
 tokio = { version = "1", default-features = false, features = ["net"] }

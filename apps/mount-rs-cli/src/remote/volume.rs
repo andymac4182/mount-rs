@@ -1,5 +1,6 @@
 //! Whole-volume journal stored within one exclusively leased branch.
 use aws_lc_rs::digest::{SHA256, digest};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 use mount_rs_core::{ErrorCode, FsDriver, FsError, Result, backend_error};
 use std::io::{Read, Write};
@@ -10,6 +11,10 @@ const MAX_VOLUME: usize = 256 * 1024 * 1024;
 const BASE: &str = "/.mount-rs-volume-base";
 const JOURNAL: &str = "/.mount-rs-volume-log";
 const HEADER: usize = 52;
+const MAX_INLINE_RECORD: usize = 96 * 1024;
+// Bound the additional namespace cost on long-lived writable branches.
+const MAX_INLINE_JOURNAL: usize = 4 * 1024 * 1024;
+const INLINE_PREFIX: &str = "mount-rs-journal-v1:";
 type JournalId = [u8; 32];
 
 fn journal_id(bytes: &[u8]) -> JournalId {
@@ -57,6 +62,8 @@ pub(super) struct Volume {
     dirty: Vec<bool>,
     sequence: u64,
     previous: JournalId,
+    inline_bytes: usize,
+    inline_writes: bool,
 }
 
 impl Volume {
@@ -72,12 +79,19 @@ impl Volume {
         let mut sequence = 0;
         let mut previous = journal_id(&data);
         let limit = record_limit(data.len()) + 128 * 1024;
+        let mut inline_bytes = 0;
         for entry in entries {
             sequence += 1;
-            if entry.name != record_name(sequence) {
+            let bytes = if entry.name == record_name(sequence) {
+                read_file(fs.as_ref(), &record_path(sequence), limit).await?
+            } else if entry.name == inline_name(sequence) {
+                let value = fs.readlink(&inline_path(sequence)).await?;
+                let record = decode_inline_record(&value, inline_bytes, limit)?;
+                inline_bytes += record.len();
+                record
+            } else {
                 return Err(invalid("unexpected block journal entry"));
-            }
-            let bytes = read_file(fs.as_ref(), &record_path(sequence), limit).await?;
+            };
             replay(&mut data, sequence, previous, &bytes)?;
             previous = journal_id(&bytes);
         }
@@ -87,6 +101,9 @@ impl Volume {
             data,
             sequence,
             previous,
+            inline_bytes,
+            inline_writes: std::env::var_os("MOUNT_RS_EXPERIMENT_INLINE_JOURNAL")
+                .is_some_and(|value| value == "1"),
         })
     }
 
@@ -127,14 +144,27 @@ impl Volume {
             .checked_add(1)
             .ok_or_else(|| invalid("block journal sequence exhausted"))?;
         let record = encode(&self.data, &self.dirty, sequence, self.previous)?;
-        let mut writer = self
-            .fs
-            .begin_file_write(&record_path(sequence))
-            .await?
-            .ok_or_else(|| FsError::enotsup("atomic block journal writes"))?;
-        writer.write(&record).await?;
-        writer.commit().await?;
+        let inline = self.inline_writes
+            && record.len() <= MAX_INLINE_RECORD
+            && record.len() <= MAX_INLINE_JOURNAL - self.inline_bytes;
+        if inline {
+            // Publish the compressed extent in the private namespace log, so
+            // the record and its sequence entry share one durable transaction.
+            let value = format!("{INLINE_PREFIX}{}", STANDARD.encode(&record));
+            self.fs.symlink(&value, &inline_path(sequence)).await?;
+        } else {
+            let mut writer = self
+                .fs
+                .begin_file_write(&record_path(sequence))
+                .await?
+                .ok_or_else(|| FsError::enotsup("atomic block journal writes"))?;
+            writer.write(&record).await?;
+            writer.commit().await?;
+        }
         self.fs.syncfs().await?;
+        if inline {
+            self.inline_bytes += record.len();
+        }
         self.sequence = sequence;
         self.previous = journal_id(&record);
         self.dirty.fill(false);
@@ -148,6 +178,35 @@ fn record_name(sequence: u64) -> String {
 
 fn record_path(sequence: u64) -> String {
     format!("{JOURNAL}/{}", record_name(sequence))
+}
+
+fn inline_name(sequence: u64) -> String {
+    // A legacy reader rejects the new suffix before it can mount a partial
+    // image. Both formats still hash the same record bytes for the chain.
+    format!("{sequence:020}.inline")
+}
+
+fn inline_path(sequence: u64) -> String {
+    format!("{JOURNAL}/{}", inline_name(sequence))
+}
+
+fn decode_inline_record(value: &str, used: usize, record_limit: usize) -> Result<Vec<u8>> {
+    let encoded = value
+        .strip_prefix(INLINE_PREFIX)
+        .ok_or_else(|| invalid("invalid inline journal marker"))?;
+    let allowed = MAX_INLINE_RECORD
+        .min(record_limit)
+        .min(MAX_INLINE_JOURNAL.saturating_sub(used));
+    if encoded.len() > allowed.div_ceil(3) * 4 {
+        return Err(invalid("inline journal exceeds its size limit"));
+    }
+    let record = STANDARD
+        .decode(encoded)
+        .map_err(|_| invalid("invalid inline journal encoding"))?;
+    if record.len() > allowed {
+        return Err(invalid("inline journal exceeds its size limit"));
+    }
+    Ok(record)
 }
 
 fn record_limit(volume_bytes: usize) -> usize {
@@ -237,6 +296,8 @@ mod tests {
             dirty: vec![false; 3],
             sequence: 0,
             previous: [0; 32],
+            inline_bytes: 0,
+            inline_writes: false,
         };
         let mut request = vec![0; 3 * SECTOR];
         request[SECTOR..2 * SECTOR].fill(9);
@@ -261,6 +322,21 @@ mod tests {
             0xf2, 0x00, 0x15, 0xad,
         ];
         assert_eq!(journal_id(b"abc"), expected);
+    }
+
+    #[test]
+    fn inline_records_keep_the_same_bytes_and_enforce_the_replay_budget() {
+        let record = encode(&[9; SECTOR], &[true], 1, [0; 32]).unwrap();
+        let value = format!("{INLINE_PREFIX}{}", STANDARD.encode(&record));
+        assert_eq!(
+            decode_inline_record(&value, MAX_INLINE_JOURNAL - record.len(), SECTOR).unwrap(),
+            record
+        );
+        assert!(
+            decode_inline_record(&value, MAX_INLINE_JOURNAL - record.len() + 1, SECTOR).is_err()
+        );
+        assert!(decode_inline_record("broken", 0, SECTOR).is_err());
+        assert_ne!(inline_name(1), record_name(1));
     }
 
     #[test]
