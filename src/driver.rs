@@ -641,6 +641,19 @@ pub trait FsDriver: Send + Sync {
         Ok(None)
     }
 
+    /// Create an exclusive entry and return attributes from its opened handle.
+    /// A driver that cannot combine the operations returns None without opening.
+    async fn try_create_entry(
+        &self,
+        _path: &str,
+        _flags: crate::OpenFlags,
+        _mode: u32,
+        _uid: u32,
+        _gid: u32,
+    ) -> Result<Option<(Arc<dyn FileHandle>, Stats)>> {
+        Ok(None)
+    }
+
     /// Open using decoded flags. Transports decode their own flag namespace.
     async fn open_flags(
         &self,

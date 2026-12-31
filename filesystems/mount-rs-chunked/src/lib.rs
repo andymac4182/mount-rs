@@ -8744,7 +8744,10 @@ where
         uid: u32,
         gid: u32,
     ) -> Result<Option<Arc<dyn FileHandle>>> {
-        if !flags.create || !self.lock_free_reads() || self.inner.options.writeback {
+        if !flags.create
+            || !self.lock_free_reads()
+            || (self.inner.options.writeback && !flags.exclusive)
+        {
             return Ok(None);
         }
         self.open_flags_inner(path, flags, mode, None, Some((uid, gid)))
@@ -16508,6 +16511,38 @@ mod tests {
             let stat = other.stat().await.unwrap();
             assert_eq!((stat.uid, stat.gid), (ns.default_uid, 77));
             other.close().await.unwrap();
+            fs.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn buffered_exclusive_create_assigns_owner_before_publication() {
+        block_on(async {
+            let metadata = MemoryMetadataStore::new();
+            let fs = ChunkedFs::open(
+                metadata.clone(),
+                MemoryBlockStore::new(),
+                options("buffered-create-owner").with_writeback(true),
+            )
+            .await
+            .unwrap();
+            let before = metadata.load().await.unwrap().revision;
+            let flags = OpenFlags::parse("wx+", "/new").unwrap();
+            let handle = fs
+                .try_open_with_create_owner("/new", flags, 0o600, 31, 42)
+                .await
+                .unwrap()
+                .unwrap();
+            let stat = handle.stat().await.unwrap();
+            assert_eq!((stat.uid, stat.gid), (31, 42));
+            assert_eq!(metadata.load().await.unwrap().revision, before);
+            handle.sync().await.unwrap();
+            let published = metadata.load().await.unwrap();
+            assert_eq!(published.revision, before + 1);
+            let namespace = published.namespace.unwrap();
+            let persisted = &namespace.nodes.get(&stat.ino).unwrap().stats;
+            assert_eq!((persisted.uid, persisted.gid), (31, 42));
+            handle.close().await.unwrap();
             fs.shutdown().await.unwrap();
         });
     }

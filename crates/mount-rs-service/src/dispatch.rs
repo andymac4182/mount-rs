@@ -1025,6 +1025,7 @@ impl DriveDispatcher {
                         value["exclusive_session"] = Value::Bool(true);
                         if registered.workspace() {
                             value["workspace"] = Value::Bool(true);
+                            value["create_entry"] = Value::Bool(true);
                         }
                         value["clean_read_close"] = Value::Bool(driver.supports_clean_read_close());
                     }
@@ -1092,6 +1093,44 @@ impl DriveDispatcher {
                     let reservation = handles
                         .reserve(catalog.revision)
                         .map_err(|reason| error(reason.code()))?;
+                    if let Some(owner) = body.get("create_owner") {
+                        if !registered.workspace() {
+                            return Err(error("ENOTSUP"));
+                        }
+                        let flags: mount_rs_core::OpenFlags =
+                            serde_json::from_value(flags.clone()).map_err(|_| error("EINVAL"))?;
+                        if !flags.create
+                            || !flags.exclusive
+                            || !flags.has_valid_truncate_access()
+                            || (!flags.read && !flags.write)
+                        {
+                            return Err(error("EINVAL"));
+                        }
+                        let Some(handle) = driver
+                            .try_open_with_create_owner(
+                                path(body)?,
+                                flags,
+                                integer(body, "mode")?,
+                                integer(owner, "uid")?,
+                                integer(owner, "gid")?,
+                            )
+                            .await
+                            .map_err(fs_error)?
+                        else {
+                            return Ok(Value::Null);
+                        };
+                        let stats = match handle.stat().await {
+                            Ok(stats) => stats,
+                            Err(error) => {
+                                let _ = handle.close().await;
+                                return Err(fs_error(error));
+                            }
+                        };
+                        let id = handles
+                            .insert_reserved(drive_id, catalog.revision, handle, Some(reservation))
+                            .await?;
+                        return encode((id, stats));
+                    }
                     let handle = if let Some(flags) = flags.as_str() {
                         driver
                             .open(path(body)?, flags, integer(body, "mode")?)

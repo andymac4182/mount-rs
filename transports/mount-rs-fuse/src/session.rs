@@ -1044,13 +1044,17 @@ impl FuseSession {
     }
     async fn entry(&mut self, path: &str) -> Result<Vec<u8>> {
         let (stats, ttl) = self.workspace_stat(path).await?;
-        let id = self.inodes.bind(path, &stats);
+        self.entry_from_stats(path, &stats, ttl)
+    }
+
+    fn entry_from_stats(&mut self, path: &str, stats: &Stats, ttl: Duration) -> Result<Vec<u8>> {
+        let id = self.inodes.bind(path, stats);
         self.inodes.acquire(id)?;
         let mut body = Vec::with_capacity(128);
         Self::append_entry(
             &mut body,
             id,
-            &stats,
+            stats,
             self.session_options.entry_timeout.min(ttl),
             self.session_options.attr_timeout.min(ttl),
         );
@@ -1743,24 +1747,48 @@ impl FuseSession {
                 // Publish the caller's ownership with a new inode when
                 // supported. A separate lchown needs another commit and
                 // can target a different inode if the name was replaced.
-                let created = if flags.create {
+                let combined = if flags.create && flags.exclusive {
                     self.driver
-                        .try_open_with_create_owner(&path, flags, mode, r.header.uid, r.header.gid)
+                        .try_create_entry(&path, flags, mode, r.header.uid, r.header.gid)
                         .await?
                 } else {
                     None
                 };
-                let (handle, entry) = match created {
-                    Some(handle) => (handle, self.entry(&path).await),
-                    None => {
-                        let handle = self.driver.open_flags(&path, flags, mode).await?;
-                        let entry = if flags.create {
-                            self.created_entry(&path, &r.header).await
-                        } else {
-                            self.entry(&path).await
-                        };
-                        (handle, entry)
+                let (handle, entry) = if let Some((handle, stats)) = combined {
+                    if let Some(cache) = &mut self.workspace_metadata {
+                        cache.insert(&path, &stats);
                     }
+                    (
+                        handle,
+                        self.entry_from_stats(&path, &stats, WORKSPACE_CACHE_TTL),
+                    )
+                } else {
+                    let created = if flags.create {
+                        self.driver
+                            .try_open_with_create_owner(
+                                &path,
+                                flags,
+                                mode,
+                                r.header.uid,
+                                r.header.gid,
+                            )
+                            .await?
+                    } else {
+                        None
+                    };
+                    let (handle, needs_owner) = match created {
+                        Some(handle) => (handle, false),
+                        None => (
+                            self.driver.open_flags(&path, flags, mode).await?,
+                            flags.create,
+                        ),
+                    };
+                    let entry = if needs_owner {
+                        self.created_entry(&path, &r.header).await
+                    } else {
+                        self.entry(&path).await
+                    };
+                    (handle, entry)
                 };
                 let mut body = match entry {
                     Ok(body) => body,

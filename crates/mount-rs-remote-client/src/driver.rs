@@ -31,6 +31,7 @@ pub struct RemoteFsDriver {
     inline_file_io: bool,
     exclusive_session: bool,
     workspace: bool,
+    create_entry: bool,
     clean_read_close: bool,
 }
 
@@ -87,6 +88,7 @@ impl RemoteFsDriver {
             && value.get("clean_read_close").and_then(Value::as_bool) == Some(true);
         let workspace =
             exclusive_session && value.get("workspace").and_then(Value::as_bool) == Some(true);
+        let create_entry = workspace && value["create_entry"].as_bool() == Some(true);
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
@@ -100,6 +102,7 @@ impl RemoteFsDriver {
             inline_file_io,
             exclusive_session,
             workspace,
+            create_entry,
             clean_read_close,
         })
     }
@@ -472,6 +475,31 @@ impl FsDriver for RemoteFsDriver {
         self.open_handle(json!({"path":path,"flags":flags,"mode":mode}))
             .await
     }
+    async fn try_create_entry(
+        &self,
+        path: &str,
+        flags: mount_rs_core::OpenFlags,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> mount_rs_core::Result<Option<(Arc<dyn FileHandle>, Stats)>> {
+        if !self.create_entry || !flags.create || !flags.exclusive {
+            return Ok(None);
+        }
+        let reply: Value = self
+            .call(
+                OperationName::Open,
+                json!({"path":path,"flags":flags,"mode":mode,"create_owner":{"uid":uid,"gid":gid}}),
+            )
+            .await?;
+        if reply.is_null() {
+            return Ok(None);
+        }
+        let (id, stats): (std::num::NonZeroU64, Stats) =
+            serde_json::from_value(reply).map_err(|_| self.invalid_file_response())?;
+        Ok(Some((self.handle(id.get()), stats)))
+    }
+
     async fn open_flags(
         &self,
         path: &str,
