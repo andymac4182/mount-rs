@@ -283,6 +283,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
     }
     let sqlite_pool = drive_sqlite_pool(databases, config.sqlite_workers, config.sqlite_wal)?;
     let authenticator = hosting::authenticator(path, &config, catalog.clone())?;
+    let mut signal = CtrlCHandler::install().await?;
     let cache = config
         .cache
         .as_ref()
@@ -347,7 +348,6 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         if live.revision != snapshot.revision {
             return Err(CliError::runtime("catalog changed during server startup"));
         }
-        let mut signal = CtrlCHandler::install().await?;
         let dispatcher = Arc::new(dispatcher);
         let https_config = config.branch_https_listen.map(|listen| {
             (
@@ -413,16 +413,20 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         } else {
             None
         };
-        println!("remote listening at {}", server.local_addr());
-        let result = hosted
-            .wait_for_stop(
-                &mut signal,
-                report_seconds,
-                config.exit_on_branch_worker_failure,
-                cache.as_ref(),
-                status.as_ref(),
-            )
-            .await;
+        let result = async {
+            hosted.mount_local_workspaces().await?;
+            println!("remote listening at {}", server.local_addr());
+            hosted
+                .wait_for_stop(
+                    &mut signal,
+                    report_seconds,
+                    config.exit_on_branch_worker_failure,
+                    cache.as_ref(),
+                    status.as_ref(),
+                )
+                .await
+        }
+        .await;
         if let Some(https) = https {
             https.close().await;
         }
@@ -430,7 +434,9 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
         result
     }
     .await;
-    let mut shutdown_error = hosted.shutdown(status.as_ref()).await.err();
+    let unmount = hosted.unmount_local_workspaces(&mut signal).await;
+    let shutdown = hosted.shutdown(status.as_ref()).await;
+    let mut shutdown_error = unmount.and(shutdown).err();
     for runtime in runtimes.iter().rev() {
         if let Err(error) = runtime.shutdown().await {
             shutdown_error.get_or_insert_with(|| CliError::from(error));

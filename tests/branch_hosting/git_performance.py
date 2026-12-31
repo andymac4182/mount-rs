@@ -2,6 +2,7 @@
 """Compare real Git commands on a local filesystem and a mounted branch."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import signal
@@ -108,7 +109,7 @@ def measure(source, target, source_head, files, allow_appledouble, ref_format, t
     return timings, sidecars, head
 
 
-def check_workspace_barriers(cluster, gateway, mount):
+def check_workspace_barriers(cluster, gateway, mount, local_worker):
     def published():
         return {row["name"] for row in cluster.branch("ls", "main", "/")}
 
@@ -122,12 +123,14 @@ def check_workspace_barriers(cluster, gateway, mount):
     file_sync, data_sync, directory_sync = sync_requests()
     with marker.open("xb") as handle:
         handle.write(b"workspace durability probe")
-    require(sync_requests() == (file_sync, data_sync, directory_sync),
-            "ordinary workspace close sent a sync request")
+    if not local_worker:
+        require(sync_requests() == (file_sync, data_sync, directory_sync),
+                "ordinary workspace close sent a sync request")
     with marker.open("rb") as handle:
         os.fsync(handle.fileno())
-    require(sync_requests() == (file_sync + 1, data_sync, directory_sync),
-            "file fsync did not send exactly one workspace sync")
+    if not local_worker:
+        require(sync_requests() == (file_sync + 1, data_sync, directory_sync),
+                "file fsync did not send exactly one workspace sync")
     require(marker.name in published(), "file fsync did not publish the workspace file")
 
     marker.unlink()
@@ -136,8 +139,9 @@ def check_workspace_barriers(cluster, gateway, mount):
         os.fsync(directory)
     finally:
         os.close(directory)
-    require(sync_requests() == (file_sync + 1, data_sync, directory_sync + 1),
-            "directory fsync did not send exactly one workspace sync")
+    if not local_worker:
+        require(sync_requests() == (file_sync + 1, data_sync, directory_sync + 1),
+                "directory fsync did not send exactly one workspace sync")
     require(marker.name not in published(), "directory fsync did not publish the unlink")
     report(workspace_barriers=True)
 
@@ -225,6 +229,27 @@ def stage_native_pair(destinations, origins, root, trial, timeout):
     return clones
 
 
+@contextmanager
+def mount_worktree(cluster, local_worker):
+    config = cluster.gateway("east")
+    if local_worker:
+        mountpoint = cluster.path("local-workspace")
+        mountpoint.mkdir(mode=0o700)
+        config["branch_workers"][0]["local_mountpoint"] = mountpoint
+        with cluster.serve("east", config) as gateway:
+            require(os.path.ismount(mountpoint), "branch worker did not mount the workspace")
+            _, exported = cluster.mount_config("east")
+            cluster.reject("mount-remote", exported)
+            rejected = cluster.reject("serve-remote", cluster.gateway("west", cached=False))
+            require("EBUSY" in rejected, "another branch worker acquired the active workspace")
+            yield gateway, mountpoint
+            require(not gateway.operations(), "local workspace leaked file RPC traffic")
+        require(not os.path.ismount(mountpoint), "the local workspace stayed mounted after stop")
+    else:
+        with cluster.serve("east", config) as gateway, cluster.mount("east") as mountpoint:
+            yield gateway, mountpoint
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -242,6 +267,8 @@ def main():
                          help="use the buffered Linux workspace profile")
     profile.add_argument("--native-worktree", action="store_true",
                          help="run Git in native worktrees and store the bare origin on mount-rs")
+    parser.add_argument("--local-worker", action="store_true",
+                        help="mount directly on the branch worker host")
     parser.add_argument("--no-client-cache", action="store_true",
                         help="disable client caching for the workspace control run")
     parser.add_argument("--client-writeback", action="store_true",
@@ -257,6 +284,8 @@ def main():
         parser.error("--workspace requires --transport fuse")
     if (args.no_client_cache or args.client_writeback) and not args.workspace:
         parser.error("client cache and writeback options require --workspace")
+    if args.local_worker and (not args.workspace or args.no_client_cache or args.client_writeback):
+        parser.error("--local-worker requires --workspace and uses the local mount's cache settings")
     if args.native_worktree and (args.transport != "fuse" or args.ref_format != "files"):
         parser.error("--native-worktree requires Linux FUSE and the files ref backend")
 
@@ -269,7 +298,7 @@ def main():
                files=args.files, trials=args.trials, git=git(root, "--version", timeout=args.command_timeout),
                source_head=source_head, ref_format=args.ref_format, command_timeout=args.command_timeout,
                checkout_workers=args.checkout_workers, workspace=args.workspace,
-               native_worktree=args.native_worktree, client_cache=client_cache,
+               native_worktree=args.native_worktree, local_worker=args.local_worker, client_cache=client_cache,
                client_writeback=args.client_writeback)
     c = Cluster(args.binary, root, args.transport, packed=True, buffered=True,
                 workspace=args.workspace, client_cache=client_cache if args.workspace else None,
@@ -278,7 +307,7 @@ def main():
     verified_heads = []
     mac_nfs = sys.platform == "darwin" and args.transport == "nfs"
     with c.serve("catalog", c.coordinator()):
-        with c.serve("east", c.gateway("east")) as gateway, c.mount("east") as mount:
+        with mount_worktree(c, args.local_worker) as (gateway, mount):
             origins = {"local": root / "origin" / ".git", "mount": mount / "origin" / ".git"}
             if args.native_worktree:
                 for origin in origins.values():
@@ -309,7 +338,7 @@ def main():
                            appledouble_entries=sidecars)
                 verified_heads.append(heads[0])
             if args.workspace:
-                check_workspace_barriers(c, gateway, mount)
+                check_workspace_barriers(c, gateway, mount, args.local_worker)
                 probe_path, probe_data = check_workspace_io(mount, gateway, args.client_writeback)
         activity = gateway.activity()
         require(len(activity) == 1 and activity[0]["drained"], "mounted Git data did not drain")

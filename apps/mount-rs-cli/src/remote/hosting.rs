@@ -111,6 +111,8 @@ pub(super) struct WorkerConfig {
     deferred: bool,
     #[serde(default)]
     workspace: bool,
+    /// Mount this workspace on the worker host without exporting a file RPC Drive.
+    local_mountpoint: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -387,7 +389,7 @@ trait Close: Send + Sync {
     fn worker_report(&self, _cache: Option<&ServerCache>) -> Option<Value> {
         None
     }
-    fn terminal_worker_error(&self) -> Option<mount_rs_core::FsError> {
+    fn terminal_worker_error(&self, _all_workers: bool) -> Option<mount_rs_core::FsError> {
         None
     }
 
@@ -412,12 +414,17 @@ struct WorkerCheckout<B: BlockStore + 'static> {
     worker: RemoteWorker,
     partition: String,
     drive: String,
+    local: bool,
 }
 
 #[async_trait::async_trait]
 impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
-    fn terminal_worker_error(&self) -> Option<mount_rs_core::FsError> {
-        self.fs.health().err()
+    fn terminal_worker_error(&self, all_workers: bool) -> Option<mount_rs_core::FsError> {
+        if self.local || all_workers {
+            self.fs.health().err()
+        } else {
+            None
+        }
     }
 
     // Report known errors and cumulative counters. Never send an extra
@@ -480,15 +487,85 @@ impl<B: BlockStore + 'static> Close for WorkerCheckout<B> {
     }
 }
 
+struct LocalWorkspace {
+    mountpoint: PathBuf,
+    driver: Arc<dyn FsDriver>,
+}
+
 #[derive(Default)]
 pub(super) struct Hosted {
     services: Vec<Arc<dyn Close>>,
     standby_caches: Vec<mount_rs_blob_cache::RepositoryCache>,
+    local_workspaces: Vec<LocalWorkspace>,
+    workspace_mounts: Vec<mount_rs_auto::AutoMount>,
     // Released only after the listener and all repository owners shut down.
     coordinator_locks: Vec<std::fs::File>,
 }
 
 impl Hosted {
+    pub(super) async fn mount_local_workspaces(&mut self) -> Result<(), CliError> {
+        let paths = self
+            .local_workspaces
+            .iter()
+            .map(|workspace| workspace.mountpoint.clone())
+            .collect::<Vec<_>>();
+        crate::runtime::check_distinct_mountpoints(&paths)?;
+        for path in &paths {
+            if crate::runtime::mountpoint_is_mounted(path).await?
+                || std::fs::read_dir(path)
+                    .map_err(|error| {
+                        CliError::runtime(format!(
+                            "cannot inspect local mountpoint {}: {error}",
+                            path.display()
+                        ))
+                    })?
+                    .next()
+                    .is_some()
+            {
+                return Err(CliError::usage(format!(
+                    "local workspace mountpoint must be an empty unmounted directory: {}",
+                    path.display()
+                )));
+            }
+        }
+        for workspace in self.local_workspaces.drain(..) {
+            let mount = mount_rs_auto::mount_fuse(
+                workspace.driver,
+                &workspace.mountpoint,
+                mount_rs_auto::MountOptions {
+                    defer_close_flush: true,
+                    workspace_cache: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| CliError::runtime(format!("local workspace mount failed: {error}")))?;
+            println!("mounted local workspace {}", mount.mountpoint().display());
+            self.workspace_mounts.push(mount);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn unmount_local_workspaces(
+        &mut self,
+        signal: &mut CtrlCHandler,
+    ) -> Result<(), CliError> {
+        let mut first = None;
+        while let Some(mount) = self.workspace_mounts.pop() {
+            if let Err(error) = mount.unmount().await {
+                if mount.active() {
+                    eprintln!("mount-rs: local workspace unmount failed: {error}");
+                    retry_unmount(&mount, signal).await;
+                } else {
+                    first.get_or_insert_with(|| {
+                        CliError::runtime(format!("local workspace unmount failed: {error}"))
+                    });
+                }
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+
     pub(super) async fn wait_for_stop(
         &self,
         signal: &mut CtrlCHandler,
@@ -498,7 +575,8 @@ impl Hosted {
         status: Option<&super::worker_status::StatusFile>,
     ) -> Result<(), CliError> {
         use std::io::Write;
-        if seconds.is_none() && !exit_on_failure {
+        let watch_mounts = !self.workspace_mounts.is_empty();
+        if seconds.is_none() && !exit_on_failure && !watch_mounts {
             return signal.wait().await;
         }
         let mut reports = seconds.map(|seconds| {
@@ -518,8 +596,11 @@ impl Hosted {
             tokio::select! {
                 biased;
                 result = &mut stop => return result,
-                _ = health.tick(), if exit_on_failure => {
-                    if let Some(err) = self.services.iter().find_map(|owner| owner.terminal_worker_error()) {
+                _ = health.tick(), if exit_on_failure || watch_mounts => {
+                    if self.workspace_mounts.iter().any(|mount| !mount.active()) {
+                        return Err(CliError::runtime("a local workspace mount stopped serving"));
+                    }
+                    if let Some(err) = self.services.iter().find_map(|owner| owner.terminal_worker_error(exit_on_failure)) {
                         return Err(CliError::runtime(format!("branch worker failed ({})", err.code.as_str())));
                     }
                 }
@@ -822,6 +903,13 @@ impl Hosted {
         cfg: &WorkerConfig,
     ) -> Result<(), CliError> {
         validate_worker_lease(cfg.lease_seconds)?;
+        if let Some(mountpoint) = &cfg.local_mountpoint
+            && (!cfg.workspace || !cfg!(target_os = "linux") || mountpoint.as_os_str().is_empty())
+        {
+            return Err(CliError::usage(
+                "local_mountpoint requires a Linux branch workspace",
+            ));
+        }
         if cfg.workspace && cfg.writeback.is_none() {
             return Err(CliError::usage(
                 "branch workspace requires bounded writeback",
@@ -940,6 +1028,7 @@ impl Hosted {
             worker,
             partition: cfg.partition.clone(),
             drive: cfg.drive.clone(),
+            local: cfg.local_mountpoint.is_some(),
         }));
         if let Some(warmup) = &cfg.cache_warmup {
             let began = std::time::Instant::now();
@@ -961,6 +1050,19 @@ impl Hosted {
                 })
             );
             fs.health()?;
+        }
+        if let Some(mountpoint) = &cfg.local_mountpoint {
+            let mountpoint =
+                std::fs::canonicalize(relative(start.path, mountpoint)).map_err(|error| {
+                    CliError::runtime(format!("cannot resolve local mountpoint: {error}"))
+                })?;
+            // The native mount is the only consumer of this mutable Drive.
+            // Session-based file RPC admission must not expose it in parallel.
+            self.local_workspaces.push(LocalWorkspace {
+                mountpoint,
+                driver: fs,
+            });
+            return Ok(());
         }
         start
             .dispatcher

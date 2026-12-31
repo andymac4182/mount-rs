@@ -727,19 +727,13 @@ where
 
     let mounted = match transport {
         Transport::Fuse => {
-            let mount = mount_rs_fuse::mount::mount_with_hooks(
+            make_fuse_mount(
                 Arc::new(driver),
-                &requested_mountpoint,
+                requested_mountpoint,
                 fuse_options,
                 hooks.fuse,
             )
-            .await
-            .map_err(AutoMountError::Fuse)?;
-            let mountpoint = fuse_mountpoint(&mount, requested_mountpoint);
-            AutoMount::Fuse {
-                mount: Arc::new(mount),
-                mountpoint,
-            }
+            .await?
         }
         Transport::P9 => {
             let mount = mount_rs_9p::mount_9p(driver, &requested_mountpoint, p9_options)
@@ -766,6 +760,39 @@ where
     };
     register_mount(mounted.clone());
     Ok(mounted)
+}
+
+/// Mount an existing shared driver using native FUSE.
+pub async fn mount_fuse(
+    driver: Arc<dyn FsDriver>,
+    mountpoint: impl AsRef<Path>,
+    options: MountOptions,
+) -> Result<AutoMount, AutoMountError> {
+    mark_loaded(Transport::Fuse);
+    let mounted = make_fuse_mount(
+        driver,
+        mountpoint.as_ref().to_owned(),
+        options,
+        FuseMountHooks::default(),
+    )
+    .await?;
+    register_mount(mounted.clone());
+    Ok(mounted)
+}
+
+async fn make_fuse_mount(
+    driver: Arc<dyn FsDriver>,
+    mountpoint: PathBuf,
+    options: MountOptions,
+    hooks: FuseMountHooks,
+) -> Result<AutoMount, AutoMountError> {
+    let mount = mount_rs_fuse::mount::mount_with_hooks(driver, &mountpoint, options, hooks)
+        .await
+        .map_err(AutoMountError::Fuse)?;
+    Ok(AutoMount::Fuse {
+        mountpoint: fuse_mountpoint(&mount, mountpoint),
+        mount: Arc::new(mount),
+    })
 }
 
 #[cfg(target_os = "linux")]

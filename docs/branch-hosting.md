@@ -424,6 +424,23 @@ owner that exited without writing a final report. Stop the gateway cleanly
 and rerun the command to read the final receipt. Archive that output before
 another gateway starts with the same directory.
 
+## Mount on the workspace worker host
+
+For a private Linux workspace, set `local_mountpoint` on its
+`branch_workers` entry in the `serve-remote` configuration. Keep
+`workspace: true` and the worker's bounded `writeback` settings.
+Create an empty mount directory owned by the service user. Relative paths
+resolve from the configuration file.
+
+Applications on that host use the FUSE mount directly. The worker still
+uses the configured coordinator and distributed cache. File and directory
+syncs publish through the same worker barriers. The gateway exposes no
+file RPCs for this Drive while the local mount is configured.
+
+Stop `serve-remote` with SIGINT and wait for a successful drain before
+starting another worker on the branch. The service unmounts the workspace
+before releasing the writer lease.
+
 ## Automatic coordinator replacement
 
 The [single-coordinator Kubernetes deployment](../deploy/branch-coordinator/README.md)

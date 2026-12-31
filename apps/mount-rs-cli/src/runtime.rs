@@ -2378,7 +2378,7 @@ pub(crate) async fn prepare_mountpoints_before_driver(
     validate_concurrent_sqlite_backing_paths(options, mountpoints)
 }
 
-async fn mountpoint_is_mounted(target: &Path) -> Result<bool, CliError> {
+pub(crate) async fn mountpoint_is_mounted(target: &Path) -> Result<bool, CliError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let platform = if cfg!(target_os = "macos") {
@@ -2825,7 +2825,7 @@ fn concurrent_sqlite_backing_requested(options: &CliOptions) -> bool {
     })
 }
 
-fn check_distinct_mountpoints(paths: &[PathBuf]) -> Result<(), CliError> {
+pub(crate) fn check_distinct_mountpoints(paths: &[PathBuf]) -> Result<(), CliError> {
     for (index, path) in paths.iter().enumerate() {
         for other in paths.iter().skip(index + 1) {
             if path_is_or_below(path, other) || path_is_or_below(other, path) {
