@@ -332,3 +332,20 @@ tests, six CLI NFS lifecycle tests and the core SQLite-over-NFS test.
 The FoundationDB-enabled CLI NFS compile check passed. The fixtures
 left no mounts behind. The hosted native jobs remain separately tracked
 in [CI](https://github.com/andymac4182/mount-rs/actions/runs/52991138984).
+
+The [hosted Linux capacity run at `a3d8a4bd`](https://github.com/andymac4182/mount-rs/actions/runs/53010618701/job/164139251474)
+passed both 60-second workloads at 20,000 live connections each. The
+[verified samples](capacity-verified-main.jsonl) preserve the 60 one-second
+receipt counts, latency, and idle and active process costs.
+
+| Workload | Verified replies | Lowest one-second count | p99 latency | Idle RSS per pair | Active RSS per pair | CPU per reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native 9P | 767,989 | 12,787 | 2.224 ms | 9.71 KiB | 9.86 KiB | 52.26 µs |
+| Authenticated HTTP/3 | 719,990 | 11,802 | 12.454 ms | 96.93 KiB | 108.85 KiB | 140.76 µs |
+
+HTTP/3 verified 20,000 distinct links, with no errors or late replies and
+10 unsent operations. Idle CPU was below the sampler's resolution in both
+workloads. Active process CPU per pair per second was 33.45 µs for 9P and
+84.46 µs for HTTP/3. HTTP/3 p99 was 2.966 ms on the earlier runner. The
+repeat confirms the throughput floor and captures the spread in observed
+latency between the two hosted runs.
