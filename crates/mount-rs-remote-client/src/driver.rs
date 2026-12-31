@@ -1,9 +1,11 @@
 //! FsDriver adapter over the bounded remote request protocol.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use mount_rs_core::driver::{CreateEntryRequest, CreatedEntries};
 use mount_rs_core::{
     Capabilities, DirEntry, ErrorCode, FileHandle, FsDriver, FsError, GuardedMutation,
     GuardedMutationResult, GuardedRead, GuardedReadResult, MkdirOptions, PathIdentity, Stats,
@@ -36,6 +38,7 @@ pub struct RemoteFsDriver {
     exclusive_session: bool,
     workspace: bool,
     create_entry: bool,
+    workspace_create: bool,
     workspace_io: Option<WorkspaceIo>,
     workspace_write_stat: bool,
     clean_read_close: bool,
@@ -95,6 +98,7 @@ impl RemoteFsDriver {
         let workspace =
             exclusive_session && value.get("workspace").and_then(Value::as_bool) == Some(true);
         let create_entry = workspace && value["create_entry"].as_bool() == Some(true);
+        let workspace_create = create_entry && value["workspace_create"].as_bool() == Some(true);
         let drive_id: Arc<str> = drive_id.into();
         let workspace_io = (workspace && value["workspace_io"].as_bool() == Some(true))
             .then(|| WorkspaceIo::new(connection.clone(), drive_id.clone()));
@@ -114,6 +118,7 @@ impl RemoteFsDriver {
             exclusive_session,
             workspace,
             create_entry,
+            workspace_create,
             workspace_io,
             workspace_write_stat,
             clean_read_close,
@@ -571,6 +576,58 @@ impl FsDriver for RemoteFsDriver {
         let (id, stats): (std::num::NonZeroU64, Stats) =
             serde_json::from_value(reply).map_err(|_| self.invalid_file_response())?;
         Ok(Some((self.handle(id.get()), stats)))
+    }
+
+    async fn try_create_entries(
+        &self,
+        requests: &[CreateEntryRequest],
+    ) -> mount_rs_core::Result<Option<CreatedEntries>> {
+        use mount_rs_remote_protocol::workspace_create::{MAX_ITEMS, Reply};
+
+        if !self.workspace_create || requests.len() > MAX_ITEMS || requests.is_empty() {
+            return Ok(None);
+        }
+        let body = serde_json::to_value(requests).map_err(|_| FsError::new(ErrorCode::Einval))?;
+        let value = self
+            .connection
+            .request(
+                &self.drive_id,
+                Operation {
+                    name: OperationName::WorkspaceCreate,
+                    body,
+                },
+            )
+            .await
+            .map_err(fs_error)?;
+        let reply: Reply<Stats> =
+            serde_json::from_value(value).map_err(|_| self.invalid_file_response())?;
+        let mut ids = HashSet::with_capacity(requests.len());
+        if reply.entries.len() != requests.len()
+            || reply
+                .entries
+                .iter()
+                .any(|result| matches!(result, Ok(Some((id, _))) if !ids.insert(*id)))
+            || reply.parents.keys().any(|parent| {
+                !requests
+                    .iter()
+                    .any(|request| request.parent() == Some(parent.as_str()))
+            })
+        {
+            return Err(self.invalid_file_response());
+        }
+        let entries = reply
+            .entries
+            .into_iter()
+            .map(|result| {
+                result
+                    .map(|entry| entry.map(|(id, stats)| (self.handle(id.get()), stats)))
+                    .map_err(|error| fs_error(ClientError::Remote(error.code)))
+            })
+            .collect();
+        Ok(Some(CreatedEntries {
+            entries,
+            parents: reply.parents,
+        }))
     }
 
     async fn open_flags(

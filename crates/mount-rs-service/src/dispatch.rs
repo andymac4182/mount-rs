@@ -3,13 +3,15 @@
 use mount_rs_core::diagnostics::profile::{Event, Span};
 use mount_rs_core::turn_cell::TurnCell;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwapOption;
-use mount_rs_core::{FileHandle, FsDriver, MkdirOptions};
+use mount_rs_core::driver::CreateEntryRequest;
+use mount_rs_core::{FileHandle, FsDriver, MkdirOptions, Stats};
 use mount_rs_remote_protocol::binary::{IoRequest, IoResult};
 use mount_rs_remote_protocol::inline::{self, OpenReadResult};
 use mount_rs_remote_protocol::{
@@ -1038,6 +1040,7 @@ impl DriveDispatcher {
                         if registered.workspace() {
                             value["workspace"] = Value::Bool(true);
                             value["create_entry"] = Value::Bool(true);
+                            value["workspace_create"] = Value::Bool(true);
                             value["workspace_io"] = Value::Bool(true);
                             value["workspace_write_stat"] = Value::Bool(true);
                         }
@@ -1111,39 +1114,26 @@ impl DriveDispatcher {
                         if !registered.workspace() {
                             return Err(error("ENOTSUP"));
                         }
-                        let flags: mount_rs_core::OpenFlags =
-                            serde_json::from_value(flags.clone()).map_err(|_| error("EINVAL"))?;
-                        if !flags.create
-                            || !flags.exclusive
-                            || !flags.has_valid_truncate_access()
-                            || (!flags.read && !flags.write)
-                        {
-                            return Err(error("EINVAL"));
-                        }
-                        let Some(handle) = driver
-                            .try_open_with_create_owner(
-                                path(body)?,
-                                flags,
-                                integer(body, "mode")?,
-                                integer(owner, "uid")?,
-                                integer(owner, "gid")?,
+                        let create = CreateEntryRequest {
+                            path: path(body)?.to_owned(),
+                            flags: serde_json::from_value(flags.clone())
+                                .map_err(|_| error("EINVAL"))?,
+                            mode: integer(body, "mode")?,
+                            uid: integer(owner, "uid")?,
+                            gid: integer(owner, "gid")?,
+                        };
+                        validate_create_flags(&create)?;
+                        return encode(
+                            create_workspace_entry(
+                                driver.as_ref(),
+                                handles,
+                                drive_id,
+                                catalog.revision,
+                                &create,
+                                reservation,
                             )
-                            .await
-                            .map_err(fs_error)?
-                        else {
-                            return Ok(Value::Null);
-                        };
-                        let stats = match handle.stat().await {
-                            Ok(stats) => stats,
-                            Err(error) => {
-                                let _ = handle.close().await;
-                                return Err(fs_error(error));
-                            }
-                        };
-                        let id = handles
-                            .insert_reserved(drive_id, catalog.revision, handle, Some(reservation))
-                            .await?;
-                        return encode((id, stats));
+                            .await?,
+                        );
                     }
                     let handle = if let Some(flags) = flags.as_str() {
                         driver
@@ -1165,6 +1155,13 @@ impl DriveDispatcher {
                             .insert_reserved(drive_id, catalog.revision, handle, Some(reservation))
                             .await?,
                     )
+                }
+                OperationName::WorkspaceCreate => {
+                    if !registered.workspace() {
+                        return Err(error("ENOTSUP"));
+                    }
+                    workspace_create(driver.as_ref(), handles, drive_id, catalog.revision, body)
+                        .await
                 }
                 OperationName::WorkspaceIo => {
                     if !registered.workspace() {
@@ -1480,6 +1477,108 @@ fn position(body: &Value) -> Result<Option<u64>, WireError> {
     }
 }
 pub(crate) const MAX_WRITE_BYTES: usize = 1024 * 1024;
+
+fn validate_create_flags(create: &CreateEntryRequest) -> Result<(), WireError> {
+    let flags = create.flags;
+    if !flags.create
+        || !flags.exclusive
+        || !flags.has_valid_truncate_access()
+        || (!flags.read && !flags.write)
+    {
+        return Err(error("EINVAL"));
+    }
+    Ok(())
+}
+
+async fn create_workspace_entry(
+    driver: &dyn FsDriver,
+    handles: &SessionHandles,
+    drive: &str,
+    revision: u64,
+    create: &CreateEntryRequest,
+    reservation: OpenReservation<'_>,
+) -> Result<Option<(NonZeroU64, Stats)>, WireError> {
+    let Some(handle) = driver
+        .try_open_with_create_owner(
+            &create.path,
+            create.flags,
+            create.mode,
+            create.uid,
+            create.gid,
+        )
+        .await
+        .map_err(fs_error)?
+    else {
+        return Ok(None);
+    };
+    let stats = match handle.stat().await {
+        Ok(stats) => stats,
+        Err(error) => {
+            let _ = handle.close().await;
+            return Err(fs_error(error));
+        }
+    };
+    let id = handles
+        .insert_reserved(drive, revision, handle, Some(reservation))
+        .await?;
+    Ok(Some((
+        NonZeroU64::new(id).expect("assigned handle ID"),
+        stats,
+    )))
+}
+
+async fn workspace_create(
+    driver: &dyn FsDriver,
+    handles: &SessionHandles,
+    drive: &str,
+    revision: u64,
+    body: &Value,
+) -> Result<Value, WireError> {
+    use mount_rs_remote_protocol::workspace_create::{MAX_ITEMS, Reply};
+
+    if !body
+        .as_array()
+        .is_some_and(|items| (1..=MAX_ITEMS).contains(&items.len()))
+    {
+        return Err(error("EINVAL"));
+    }
+    let requests: Vec<CreateEntryRequest> =
+        serde_json::from_value(body.clone()).map_err(|_| error("EINVAL"))?;
+    let mut parents = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for request in &requests {
+        validate_create_flags(request)?;
+        let path = checked_path(&request.path)?;
+        if !paths.insert(path) {
+            return Err(error("EINVAL"));
+        }
+        parents.insert(request.parent().ok_or_else(|| error("EINVAL"))?);
+    }
+
+    let mut reply = Reply {
+        entries: Vec::with_capacity(requests.len()),
+        parents: BTreeMap::new(),
+    };
+    for request in &requests {
+        let result = match handles.reserve(revision) {
+            Ok(reservation) => {
+                create_workspace_entry(driver, handles, drive, revision, request, reservation).await
+            }
+            Err(reason) => Err(error(reason.code())),
+        };
+        reply.entries.push(result);
+    }
+    // Reusing a result from an earlier create would lose subsequent directory
+    // timestamp or link-count changes. Sample each parent once at the end.
+    for parent in parents {
+        if let Ok(stats) = driver.lstat(parent).await
+            && stats.is_directory()
+        {
+            reply.parents.insert(parent.to_owned(), stats);
+        }
+    }
+    encode(reply)
+}
 
 async fn workspace_io(
     handles: &SessionHandles,
@@ -1977,6 +2076,61 @@ mod tests {
     fn counted() -> (Arc<AtomicUsize>, Arc<dyn FileHandle>) {
         let closed = Arc::new(AtomicUsize::new(0));
         (closed.clone(), Arc::new(CountedHandle(closed)))
+    }
+
+    #[tokio::test]
+    async fn workspace_create_validates_before_open_and_samples_parents_after_the_batch() {
+        let fs = mount_rs_memfs::MemoryFs::empty();
+        let handles = SessionHandles::default();
+        handles.refresh_revision(1).await;
+        fs.mkdir("/dir", MkdirOptions::default()).await.unwrap();
+        fs.write_file("/dir/existing", b"untouched").await.unwrap();
+
+        let create = |path: &str| CreateEntryRequest {
+            path: path.into(),
+            flags: mount_rs_core::OpenFlags::parse("wx", path).unwrap(),
+            mode: 0o640,
+            uid: 23,
+            gid: 42,
+        };
+        let invalid = encode([create("/dir/first"), create("/dir/../escape")]).unwrap();
+        assert_eq!(
+            workspace_create(&fs, &handles, "data", 1, &invalid)
+                .await
+                .unwrap_err()
+                .code,
+            "EINVAL"
+        );
+        assert_eq!(
+            fs.lstat("/dir/first").await.unwrap_err().code,
+            mount_rs_core::ErrorCode::Enoent
+        );
+
+        let body = encode([
+            create("/dir/first"),
+            create("/dir/existing"),
+            create("/dir/last"),
+        ])
+        .unwrap();
+        let reply: mount_rs_remote_protocol::workspace_create::Reply<Stats> =
+            serde_json::from_value(
+                workspace_create(&fs, &handles, "data", 1, &body)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            reply.parents,
+            BTreeMap::from([("/dir".into(), fs.lstat("/dir").await.unwrap())])
+        );
+        assert_eq!(reply.entries[1].as_ref().unwrap_err().code, "EEXIST");
+        for (idx, path) in [(0, "/dir/first"), (2, "/dir/last")] {
+            let (id, stats) = reply.entries[idx].as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(*stats, fs.lstat(path).await.unwrap());
+            assert_eq!((stats.uid, stats.gid, stats.mode & 0o777), (23, 42, 0o640));
+            assert!(handles.lookup(id.get(), "data", 1, false).is_some());
+        }
+        handles.close_all().await;
     }
 
     #[tokio::test]

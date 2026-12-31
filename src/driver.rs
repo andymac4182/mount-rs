@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -6,6 +6,34 @@ use serde::{Deserialize, Serialize};
 use crate::error::{FsError, Result};
 use crate::path::normalize_path;
 use crate::types::{Capabilities, DirEntry, MkdirOptions, Stats, StatsFs};
+
+/// Request for an exclusive create in a privately mounted workspace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEntryRequest {
+    pub path: String,
+    pub flags: crate::OpenFlags,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl CreateEntryRequest {
+    pub fn parent(&self) -> Option<&str> {
+        let (parent, name) = self.path.rsplit_once('/')?;
+        if name.is_empty() {
+            return None;
+        }
+        Some(if parent.is_empty() { "/" } else { parent })
+    }
+}
+
+pub type CreatedEntry = (Arc<dyn FileHandle>, Stats);
+
+pub struct CreatedEntries {
+    pub entries: Vec<Result<Option<CreatedEntry>>>,
+    pub parents: BTreeMap<String, Stats>,
+}
 
 /// Stable backend identity captured when a transport first bound a handle.
 /// An inode value of zero cannot guard an operation.
@@ -674,6 +702,17 @@ pub trait FsDriver: Send + Sync {
         _uid: u32,
         _gid: u32,
     ) -> Result<Option<(Arc<dyn FileHandle>, Stats)>> {
+        Ok(None)
+    }
+
+    /// Create independent exclusive entries and observe parent attributes only
+    /// after all creates have finished. A missing result for an entry requests
+    /// ordinary open fallback. An unsupported batch returns None before any
+    /// mutation. Errors may have side effects and must never be replayed.
+    async fn try_create_entries(
+        &self,
+        _requests: &[CreateEntryRequest],
+    ) -> Result<Option<CreatedEntries>> {
         Ok(None)
     }
 

@@ -19,6 +19,8 @@ use crate::{
         FuseRequestBody, ProtocolContext, decode_request_body,
     },
 };
+#[cfg(target_os = "linux")]
+use mount_rs_core::driver::{CreateEntryRequest, CreatedEntries};
 use mount_rs_core::{
     ErrorCode, FileHandle, FsDriver, FsError, GuardedRead, GuardedReadResult, MkdirOptions,
     OpenFlags, PathGuard, PathIdentity, Result, Stats,
@@ -519,6 +521,53 @@ mod directory_tests {
                 .as_ref()
                 .unwrap()
                 .get("/file")
+                .is_none()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn workspace_create_caches_only_attributes_for_the_bound_parent() {
+        let fs = Arc::new(MemoryFs::empty());
+        fs.mkdir("/dir", MkdirOptions::default()).await.unwrap();
+        let stats = fs.lstat("/dir").await.unwrap();
+        let mut session = FuseSession::with_options(
+            fs,
+            FuseSessionOptions {
+                workspace_cache: true,
+                ..FuseSessionOptions::default()
+            },
+        );
+        session.inodes.bind("/dir", &stats);
+        let mut wrong_parent = stats.clone();
+        wrong_parent.ino += 1;
+        session.remember_create_parents(BTreeMap::from([("/dir".into(), wrong_parent)]));
+        assert!(
+            session
+                .workspace_metadata
+                .as_ref()
+                .unwrap()
+                .get("/dir")
+                .is_none()
+        );
+        session.remember_create_parents(BTreeMap::from([("/dir".into(), stats.clone())]));
+        assert_eq!(
+            session
+                .workspace_metadata
+                .as_ref()
+                .unwrap()
+                .get("/dir")
+                .unwrap()
+                .0,
+            stats
+        );
+        session.invalidate_name("/dir/child", false);
+        assert!(
+            session
+                .workspace_metadata
+                .as_ref()
+                .unwrap()
+                .get("/dir")
                 .is_none()
         );
     }
@@ -1049,16 +1098,48 @@ impl FuseSession {
         for create in &creates {
             self.invalidate_name(&create.path, false);
         }
-        // An exclusive create cannot replace an existing entry or create a
-        // parent directory. Distinct validated paths have no dependencies.
-        let opened =
-            futures_util::future::join_all(creates.iter().map(|create| self.open_create(create)))
-                .await;
+        let batched = if self.workspace_metadata.is_some() {
+            let requests = creates
+                .iter()
+                .map(|create| CreateEntryRequest {
+                    path: create.path.clone(),
+                    flags: create.flags,
+                    mode: create.mode,
+                    uid: create.header.uid,
+                    gid: create.header.gid,
+                })
+                .collect::<Vec<_>>();
+            self.driver.try_create_entries(&requests).await
+        } else {
+            Ok(None)
+        };
+        let opened = match batched {
+            Ok(Some(CreatedEntries { entries, parents })) if entries.len() == creates.len() => {
+                self.remember_create_parents(parents);
+                entries
+            }
+            Ok(Some(_)) => vec![Err(FsError::new(ErrorCode::Eproto)); creates.len()],
+            Err(error) => vec![Err(error); creates.len()],
+            Ok(None) => {
+                // Exclusive creates on distinct paths have no dependencies.
+                futures_util::future::join_all(
+                    creates.iter().map(|create| self.open_create(create)),
+                )
+                .await
+            }
+        };
         let mut replies = Vec::with_capacity(creates.len());
         for (create, opened) in creates.into_iter().zip(opened) {
             let unique = create.header.unique;
             let result = match opened {
-                Ok(opened) => self.finish_create(create, opened).await,
+                Ok(opened) => {
+                    if opened.is_none() {
+                        // The fallback can change the parent after the batch
+                        // sampled it, even when the open's reply is lost.
+                        self.invalidate_name(&create.path, false);
+                    }
+                    self.finish_create(create, opened).await
+                }
                 Err(error) => Err(error),
             };
             replies.push(match result {
@@ -1067,6 +1148,23 @@ impl FuseSession {
             });
         }
         Ok(replies)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remember_create_parents(&mut self, parents: BTreeMap<String, Stats>) {
+        if let Some(cache) = &mut self.workspace_metadata {
+            for (path, stats) in parents {
+                if stats.is_directory()
+                    && stats.ino != 0
+                    && self
+                        .inodes
+                        .at(&path)
+                        .is_some_and(|inode| inode.key == Some((stats.dev, stats.ino)))
+                {
+                    cache.insert(&path, &stats);
+                }
+            }
+        }
     }
 
     async fn finish_create(

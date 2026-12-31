@@ -8,6 +8,7 @@ pub mod inline;
 mod messages;
 #[cfg(feature = "branches")]
 pub mod worker;
+pub mod workspace_create;
 pub mod workspace_io;
 
 pub use frame::{FrameError, read_frame, write_frame};
