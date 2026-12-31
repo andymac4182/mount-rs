@@ -678,8 +678,7 @@ pub enum FuseFlushMechanism {
     Sync,
     /// Return `ENOSYS` for durable-handle `FLUSH`.
     Enosys,
-    /// Advertise `FOPEN_NOFLUSH` for durable drivers and treat `FLUSH` as a
-    /// protocol-level no-op after validating the handle.
+    /// Skip close-time barriers for durable drivers while preserving explicit sync.
     Noflush,
 }
 
@@ -1779,6 +1778,11 @@ impl FuseSession {
                     match self.session_options.flush_mechanism {
                         FuseFlushMechanism::Sync => handle.sync().await?,
                         FuseFlushMechanism::Enosys => return Err(FsError::enosys("flush")),
+                        FuseFlushMechanism::Noflush if self.kernel_writeback() => {
+                            // Linux drains and checks dirty pages before sending FLUSH.
+                            // ENOSYS lets it skip later no-op requests on this connection.
+                            return Err(FsError::enosys("flush"));
+                        }
                         FuseFlushMechanism::Noflush => {}
                     }
                 }

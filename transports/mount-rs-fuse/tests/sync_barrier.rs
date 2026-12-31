@@ -2,7 +2,11 @@ use async_trait::async_trait;
 use mount_rs_core::{
     Capabilities, ErrorCode, FileHandle, FsDriver, FsError, OpenFlags, Result, Stats,
 };
-use mount_rs_fuse::{RequestHeader, constants::FUSE_SYNCFS, session::FuseSession};
+use mount_rs_fuse::{
+    RequestHeader,
+    constants::{FUSE_SYNCFS, FUSE_WRITEBACK_CACHE},
+    session::{FuseFlushMechanism, FuseSession, FuseSessionOptions},
+};
 use mount_rs_memfs::MemoryFs;
 use std::sync::{
     Arc,
@@ -297,4 +301,41 @@ async fn flush_validates_handle_syncs_durable_files_and_is_volatile_noop() {
     flush[..8].copy_from_slice(&file_handle.to_le_bytes());
     success(&raw_request(&mut session, 25, inode, &flush).await);
     assert_eq!(volatile.handle_sync_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn buffered_writeback_skips_close_requests_without_skipping_explicit_sync() {
+    for writeback in [false, true] {
+        let driver = BarrierDriver::with_file(true).await;
+        let mut options = FuseSessionOptions {
+            flush_mechanism: FuseFlushMechanism::Noflush,
+            ..FuseSessionOptions::default()
+        };
+        if writeback {
+            options.init.flags |= FUSE_WRITEBACK_CACHE;
+        }
+        let mut session = FuseSession::with_options(driver.clone(), options);
+        let entry = raw_request(&mut session, 1, 1, b"file\0").await;
+        let inode = number(success(&entry), 0);
+        let opened = raw_request(&mut session, 14, inode, &[2, 0, 0, 0, 0, 0, 0, 0]).await;
+        let file_handle = number(success(&opened), 0).to_le_bytes();
+
+        let mut flush = [0; 24];
+        flush[..8].copy_from_slice(&file_handle);
+        let closed = raw_request(&mut session, 25, inode, &flush).await;
+        assert_eq!(
+            errno(&closed),
+            if writeback {
+                -ErrorCode::Enosys.errno()
+            } else {
+                0
+            }
+        );
+        assert_eq!(driver.handle_sync_calls.load(Ordering::SeqCst), 0);
+
+        let mut sync = [0; 16];
+        sync[..8].copy_from_slice(&file_handle);
+        success(&raw_request(&mut session, 20, inode, &sync).await);
+        assert_eq!(driver.handle_sync_calls.load(Ordering::SeqCst), 1);
+    }
 }
