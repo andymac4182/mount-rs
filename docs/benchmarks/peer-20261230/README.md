@@ -239,3 +239,25 @@ compact events reduced idle RSS by 6.14% and active RSS by 9.70% at the
 median paired change. CPU per echo increased by 1.73% and p99 fell by
 41.59%. The [uncapped comparison](cost-uncapped-collections.jsonl) measured
 a median paired throughput change of −0.14%. Compact events remain opt-in.
+
+## Capacity with the provisioned-view lock change
+
+[Native 9P run 52972994504](https://github.com/andymac4182/mount-rs/actions/runs/52972994504/job/164013281721)
+verified `c7ca74e8` on a four-vCPU AMD EPYC 7763 runner. The archived
+measurements matched SHA-256
+`f6858d2176498b537fcfa5858f9c41f16e373a1796dd61d9a4b366409a5f5a5d`.
+The [per-second records](capacity-events-session-lock.jsonl) cover
+separate 60-second loopback windows, each with 20,000 live connections.
+
+| Workload | Verified | Minimum/s | p50 / p99 ms | Idle / active KiB per pair | CPU µs per reply |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,995 | 12,782 | 1.196 / 2.222 | 9.712 / 9.866 | 50.22 |
+| HTTP/3 1 KiB echo | 719,974 | 11,566 | 1.610 / 14.659 | 96.944 / 108.915 | 139.85 |
+
+All 20,000 HTTP/3 pairs replied. No request failed, two offers went
+unsent, and 24 replies arrived after the window. Idle CPU for both
+workloads was below the sampler's resolution. The [layout pairs](cost-events-session-lock.jsonl)
+and [uncapped trials](cost-uncapped-session-lock.jsonl) used the same
+binaries. At fixed rate, compact events reduced idle RSS by 6.12% and
+active RSS by 9.67% at the median paired change. Uncapped throughput
+changed by +1.41%. Compact events remain opt-in.

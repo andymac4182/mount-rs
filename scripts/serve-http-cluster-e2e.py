@@ -24,6 +24,7 @@ versions of the server-to-server protocol, which it must refuse without
 sending the request.
 """
 import concurrent.futures as cf
+from contextlib import ExitStack
 import hashlib
 import http.client
 import json
@@ -47,12 +48,10 @@ def sh(*args, cwd):
     subprocess.run(args, cwd=cwd, check=True, capture_output=True)
 
 
-def free_udp():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+def reserve_udp(stack):
+    sock = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    sock.bind(("127.0.0.1", 0))
+    return sock
 
 
 def make_pki(work, nodes):
@@ -108,15 +107,19 @@ def start_cluster(binary, work, nodes, sessions=True, extra_http=None, ingress=(
     os.makedirs(work, exist_ok=True)
     everyone = list(nodes) + list(ingress)
     pins = make_pki(work, everyone)
-    addresses = {n: f"127.0.0.1:{free_udp()}" for n in everyone}
-    peers = [{"node": n, "boot": f"{n}-boot", "address": addresses[n],
-              "tls_server_name": "localhost", "spki_sha256": pins[n]} for n in everyone]
-    with open(os.path.join(work, "peers.all.json"), "w") as f:
-        json.dump(peers, f)
-    write_peers(work, [p for p in peers if p["node"] not in later])
     namespace = namespace or "fwd-" + uuid.uuid4().hex[:12]
     started = {}
+    reservations = ExitStack()
     try:
+        # Reserve every port at once so the kernel cannot return a port
+        # already assigned to another peer in the same group.
+        listeners = {n: reserve_udp(reservations) for n in everyone}
+        peers = [{"node": n, "boot": f"{n}-boot",
+                  "address": f"127.0.0.1:{listeners[n].getsockname()[1]}",
+                  "tls_server_name": "localhost", "spki_sha256": pins[n]} for n in everyone]
+        with open(os.path.join(work, "peers.all.json"), "w") as f:
+            json.dump(peers, f)
+        write_peers(work, [p for p in peers if p["node"] not in later])
         for n in everyone:
             os.makedirs(os.path.join(work, n), exist_ok=True)
             http = {
@@ -150,10 +153,13 @@ def start_cluster(binary, work, nodes, sessions=True, extra_http=None, ingress=(
             with open(path, "w") as f:
                 json.dump({"version": 1, "http": http}, f)
             if n not in later:
+                listeners[n].close()
                 started[n] = launch(binary, work, n)
     except BaseException:
         stop_cluster(started)
         raise
+    finally:
+        reservations.close()
     return started
 
 
