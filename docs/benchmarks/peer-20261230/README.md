@@ -368,3 +368,19 @@ the verified counts and resource measurements.
 HTTP/3 verified 20,000 distinct links with no errors or late replies and
 eight unsent operations. The 12.454 ms p99 from the previous run did not
 recur. The reason for the difference between runs is undetermined.
+
+The [capacity job at `903bc3c0`](https://github.com/andymac4182/mount-rs/actions/runs/53019310386/job/164171215167)
+exercised Agent Uplink `2f4ff5f50` after the Meshmallow package migration.
+The [verified samples](capacity-verified-meshmallow.jsonl) preserved a full
+60-second receipt window with 20,000 live connections for each workload.
+
+| Workload | Verified replies | Lowest one-second count | p99 latency | Idle RSS per pair | Active RSS per pair | CPU per reply |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9P over TCP | 767,987 | 12,787 | 2.191 ms | 9.71 KiB | 9.86 KiB | 50.34 µs |
+| Authenticated HTTP/3 | 719,974 | 11,981 | 11.440 ms | 96.90 KiB | 108.86 KiB | 133.49 µs |
+
+HTTP/3 verified all 20,000 distinct links with zero errors. Four offers
+were unsent and 22 verified replies arrived after the measured window.
+Late replies were excluded from the throughput counts. Idle CPU was below
+the sampler's resolution for both workloads. Active CPU per pair per
+second was 32.22 µs for 9P and 80.09 µs for HTTP/3.
