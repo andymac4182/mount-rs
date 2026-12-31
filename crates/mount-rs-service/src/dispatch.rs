@@ -2,6 +2,7 @@
 
 use mount_rs_core::diagnostics::profile::{Event, Span};
 use mount_rs_core::turn_cell::TurnCell;
+use mount_rs_core::turn_gate::TurnLock;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
@@ -38,7 +39,7 @@ pub struct SessionIdentity {
     pub expires_at: i64,
 }
 
-type ProvisionedViews = tokio::sync::Mutex<BTreeMap<String, (u64, Arc<RegisteredDrive>)>>;
+type ProvisionedViews = TurnLock<BTreeMap<String, (u64, Arc<RegisteredDrive>)>>;
 
 /// One session's open handles, with lock-free slot operations. A handle lives in
 /// the slot its id selects, so a lookup is one atomic load and an id check.
