@@ -62,6 +62,10 @@ Install Kani 0.68.0 and run `./scripts/verify-remote-formal`. Every invocation n
 one harness; success requires zero failed checks and satisfied cover conditions.
 A symbolic decision proof does not prove the whole async service state machine.
 
+The [Linux Remote Drives job at `3a8a4dcd`](https://github.com/andymac4182/mount-rs/actions/runs/52989846152/job/164069391992)
+passed the standalone service build, the handle admission proof, and all seven
+harness invocations in the script.
+
 | Harness | Input domain | Property and limits |
 | --- | --- | --- |
 | `remote_grant_requires_exact_scope_and_all_claims` | Two literal scope identities; zero to two resolved conditions, each missing, matching, or different; unwind 5 | Exact Partition and policy, nonempty conditions, and conjunction required. Excludes JSON pointer resolution, arbitrary strings/condition counts, grant aggregation, and JWT signatures. |
