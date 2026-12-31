@@ -428,6 +428,12 @@ manifest, and 453-component SBOM.
 [macOS artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146081/artifacts/18357375686)
 · [Linux artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146081/artifacts/18354128921)
 
+The [W08 run at `a71bb646`](https://github.com/andymac4182/mount-rs/actions/runs/53029501695)
+also passed the CLI tests, release builds, and hosted download
+verification for both targets.
+[macOS artifact](https://github.com/andymac4182/mount-rs/actions/runs/53029501695/artifacts/18358276326)
+· [Linux artifact](https://github.com/andymac4182/mount-rs/actions/runs/53029501695/artifacts/18356728902)
+
 The [FoundationDB–RustFS rerun at `a71bb646`](https://github.com/andymac4182/mount-rs/actions/runs/53029501698/job/164202365239)
 completed the composition and reopen tests, native CLI mount and reopen,
 Node N-API checks, and a durable service restart. A separate client
