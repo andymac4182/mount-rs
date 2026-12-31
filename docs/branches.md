@@ -186,7 +186,9 @@ serializes submissions by target across connections. It resolves the merge
 base from the revision graph and compares namespace metadata. A changed
 source need not be copied into the target. Merge and squash review can skip
 shared metadata pages when the branches changed disjoint existing files.
-Structural changes, overlapping edits and per-path policies still use the
+For those merges and squashes, publication reuses the source inode and
+extent pages and copies only the affected target index paths. Structural
+changes, overlapping edits, path-specific policies and replays still use the
 complete namespace planner. Content resolution can read and store
 individual files. The final publication rechecks the target and commits the
 whole replay in one transaction. Concurrent unrelated publishers can cause

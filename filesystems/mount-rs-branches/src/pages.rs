@@ -55,6 +55,19 @@ struct Root {
     blocks: u128,
 }
 
+pub(super) struct FileMerge {
+    target: Root,
+    next_inode: u64,
+    replacements: Vec<FileReplacement>,
+}
+
+struct FileReplacement {
+    inode: u64,
+    page: PageId,
+    old_blocks: u64,
+    new_blocks: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Inode {
     record: InodeRecord,
@@ -331,6 +344,24 @@ pub(super) fn disjoint_file_edits(
     source: &str,
 ) -> Result<bool> {
     Pages::new(db).disjoint_file_edits(base, target, source)
+}
+
+pub(super) fn plan_file_merge(
+    db: &Connection,
+    base: &str,
+    target: &str,
+    source: &str,
+) -> Result<Option<FileMerge>> {
+    Pages::new(db).plan_file_merge(base, target, source)
+}
+
+pub(super) fn apply_file_merge(
+    db: &Connection,
+    merge: FileMerge,
+    floor: u64,
+    ceiling: u64,
+) -> Result<PageId> {
+    Pages::new(db).apply_file_merge(merge, floor, ceiling)
 }
 
 /// Return the inode from which path traversal should begin.

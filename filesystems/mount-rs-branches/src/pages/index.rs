@@ -347,14 +347,25 @@ impl Pages<'_> {
         target: &str,
         source: &str,
     ) -> Result<bool> {
+        Ok(self.plan_file_merge(base, target, source)?.is_some())
+    }
+
+    pub(super) fn plan_file_merge(
+        &self,
+        base: &str,
+        target: &str,
+        source: &str,
+    ) -> Result<Option<FileMerge>> {
         let base = self.root(base)?;
+        let target = self.root(target)?;
+        let source = self.root(source)?;
         let mut changes = BTreeSet::new();
-        for root in [target, source] {
-            let head = self.root(root)?;
+        let mut replacements = Vec::new();
+        for (head, incoming) in [(&target, false), (&source, true)] {
             let mut header = head.volume.clone();
             header.next_inode = base.volume.next_inode;
             if header != base.volume || head.files != base.files {
-                return Ok(false);
+                return Ok(None);
             }
             let mut eligible = true;
             self.compare(
@@ -377,14 +388,77 @@ impl Pages<'_> {
                         && old.stats.nlink > 0
                         && old.stats.nlink == new.stats.nlink
                         && changes.insert(number);
+                    if eligible && incoming {
+                        replacements.push(FileReplacement {
+                            inode: number,
+                            page: after,
+                            old_blocks: old.stats.blocks,
+                            new_blocks: new.stats.blocks,
+                        });
+                    }
                     Ok(())
                 },
             )?;
             if !eligible {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(FileMerge {
+            target,
+            next_inode: base.volume.next_inode.max(source.volume.next_inode),
+            replacements,
+        }))
+    }
+
+    pub(super) fn apply_file_merge(
+        &self,
+        merge: FileMerge,
+        floor: u64,
+        ceiling: u64,
+    ) -> Result<PageId> {
+        let FileMerge {
+            mut target,
+            next_inode,
+            replacements,
+        } = merge;
+        target.volume.next_inode = next_inode.max(floor);
+        if target.volume.next_inode > ceiling {
+            return Err(FsError::new(ErrorCode::Eoverflow));
+        }
+        for replacement in &replacements {
+            target.blocks = target
+                .blocks
+                .checked_sub(u128::from(replacement.old_blocks))
+                .and_then(|blocks| blocks.checked_add(u128::from(replacement.new_blocks)))
+                .ok_or_else(corrupt)?;
+        }
+        target.index = self.replace_file_pages(target.level, target.index, &replacements)?;
+        self.put(Page::Root(target))
+    }
+
+    // Comparison emits replacements in inode order. Group them by radix
+    // digit so a large landing writes each changed index page only once.
+    fn replace_file_pages(
+        &self,
+        level: u32,
+        index: PageId,
+        replacements: &[FileReplacement],
+    ) -> Result<PageId> {
+        if replacements.is_empty() {
+            return Ok(index);
+        }
+        let mut children = self.index(&index, level)?;
+        for group in replacements.chunk_by(|a, b| digit(a.inode, level) == digit(b.inode, level)) {
+            let key = digit(group[0].inode, level);
+            let old = children.remove(&key).ok_or_else(corrupt)?;
+            let child = if level == 0 {
+                group[0].page.clone()
+            } else {
+                self.replace_file_pages(level - 1, old, group)?
+            };
+            children.insert(key, child);
+        }
+        self.put(Page::Index(children))
     }
 
     fn children(&self, root: Option<Subtree>, level: u32) -> Result<BTreeMap<u8, Subtree>> {

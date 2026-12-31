@@ -151,6 +151,10 @@ struct Prepared {
     commits: Vec<(Namespace, u64)>,
 }
 
+fn can_merge_file_pages(mode: LandMode, options: &MergeOptions) -> bool {
+    matches!(mode, LandMode::Merge | LandMode::Squash) && options.paths.is_empty()
+}
+
 impl<B: BlockStore + Clone + 'static> Repository<B> {
     pub async fn diff(&self, base: &str, head: &str) -> Result<Vec<Change>> {
         let (a, b) = (base.to_owned(), head.to_owned());
@@ -238,8 +242,7 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
             .verify_concurrent_backing(self.authority)
             .await?;
         let (target, source) = (target.to_owned(), source.to_owned());
-        let can_skip_planning =
-            matches!(mode, LandMode::Merge | LandMode::Squash) && options.paths.is_empty();
+        let can_skip_planning = can_merge_file_pages(mode, options);
         let (input, range, disjoint) = self
             .db(move |db| {
                 let tx = db.unchecked_transaction().map_err(backend_error)?;
@@ -420,6 +423,22 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
                 .await;
         }
         let range = reserved.ok_or_else(|| backend_error("landing range missing"))?;
+        if can_merge_file_pages(mode, options)
+            && let Some(page_merge) = self.plan_file_pages(&input).await?
+        {
+            self.blocks.flush().await?;
+            return self
+                .transaction(move |db| {
+                    let _guards = (pin, turn, lock);
+                    let row = checked_target(db, &input)?;
+                    let root = pages::apply_file_merge(db, page_merge, range.0, range.1)?;
+                    let revision =
+                        record_integration(db, &root, mode, input.target.id, input.source.id)?;
+                    advance(db, &row, revision.id)?;
+                    Ok(LandResult::applied(revision))
+                })
+                .await;
+        }
         let prepared = match self
             .plan(input, range, options, handler, &self.blocks)
             .await?
@@ -438,6 +457,16 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
             prepared.publish(db, mode)
         })
         .await
+    }
+
+    async fn plan_file_pages(&self, input: &Inputs) -> Result<Option<pages::FileMerge>> {
+        let (base, target, source) = (
+            input.base.root.clone(),
+            input.target.root.clone(),
+            input.source.root.clone(),
+        );
+        self.db(move |db| pages::plan_file_merge(db, &base, &target, &source))
+            .await
     }
 
     async fn plan<S: BlockStore>(
@@ -504,6 +533,21 @@ fn checked_target(db: &Connection, input: &Inputs) -> Result<Branch> {
     Ok(row)
 }
 
+fn record_integration(
+    db: &Connection,
+    root: &str,
+    mode: LandMode,
+    previous: u64,
+    source: u64,
+) -> Result<Revision> {
+    match mode {
+        LandMode::Merge => record(db, root, &[previous, source], "merge", None),
+        LandMode::Squash => record(db, root, &[previous], "squash", Some(source)),
+        LandMode::Rebase => record(db, root, &[previous], "replay", Some(source)),
+        LandMode::FastForward => Err(backend_error("unexpected prepared fast-forward")),
+    }
+}
+
 impl Prepared {
     fn publish(self, db: &Connection, mode: LandMode) -> Result<LandResult> {
         let row = checked_target(db, &self.input)?;
@@ -511,14 +555,7 @@ impl Prepared {
         let mut base = self.start;
         for (next, source) in self.commits {
             let root = pages::store(db, &next, Some((&prev.root, &base)))?;
-            prev = match mode {
-                LandMode::Merge => record(db, &root, &[prev.id, source], "merge", None)?,
-                LandMode::Squash => record(db, &root, &[prev.id], "squash", Some(source))?,
-                LandMode::Rebase => record(db, &root, &[prev.id], "replay", Some(source))?,
-                LandMode::FastForward => {
-                    return Err(backend_error("unexpected prepared fast-forward"));
-                }
-            };
+            prev = record_integration(db, &root, mode, prev.id, source)?;
             base = next;
         }
         advance(db, &row, prev.id)?;

@@ -421,6 +421,60 @@ fn review_certifies_disjoint_file_edits_without_reading_file_layouts() {
 }
 
 #[test]
+fn landing_reuses_incoming_extent_pages_and_leaves_other_subtrees_untouched() {
+    let db = database();
+    let base = fixture(4096, 8192);
+    let old = store(&db, &base, None).unwrap();
+    let mut target = base.clone();
+    target.nodes.get_mut(&201).unwrap().stats.gid = 7;
+    let target_root = store(&db, &target, Some((&old, &base))).unwrap();
+    let mut source = base.clone();
+    let stats = &mut source.nodes.get_mut(&2).unwrap().stats;
+    stats.size += 16;
+    stats.blocks = stats.size.div_ceil(512);
+    extents_mut(&mut source).push(extent(8192));
+    source.nodes.get_mut(&3).unwrap().stats.gid = 12;
+    let source_root = store(&db, &source, Some((&old, &base))).unwrap();
+
+    let pages = Pages::new(&db);
+    let plan = pages
+        .plan_file_merge(&old, &target_root, &source_root)
+        .unwrap()
+        .unwrap();
+    let planning = pages.io.get();
+    assert!(
+        planning.reads <= 21 && planning.inserted == 0,
+        "{planning:?}"
+    );
+    let floor = 1 << 30;
+    let result = pages.apply_file_merge(plan, floor, 2 * floor).unwrap();
+    let io = pages.io.get();
+    // The three target index levels are read once. The rewritten leaf
+    // matches an existing source index page, so put verifies its bytes.
+    assert!(io.reads - planning.reads <= 3 + io.reused, "{io:?}");
+    assert!(io.inserted + io.reused <= 4, "{io:?}");
+    target
+        .nodes
+        .replace_from_snapshot(source.nodes.snapshot_node(&2).unwrap());
+    target.nodes.get_mut(&3).unwrap().stats.gid = 12;
+    target.next_inode = floor;
+    assert_round_trip(&db, &result, &target);
+    assert_eq!(
+        totals(&db, &result).unwrap().1,
+        source.nodes[&2].stats.blocks
+    );
+    let incoming = pages
+        .find(&source_root, 2)
+        .unwrap()
+        .unwrap()
+        .contents
+        .unwrap();
+    let landed = pages.find(&result, 2).unwrap().unwrap().contents.unwrap();
+    assert_eq!(landed.id, incoming.id);
+    assert_round_trip(&db, &source_root, &source);
+}
+
+#[test]
 fn relative_load_and_diff_skip_shared_paths_even_across_height_changes() {
     let db = database();
     let before = fixture(512, 1024);

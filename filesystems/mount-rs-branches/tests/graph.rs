@@ -500,6 +500,55 @@ async fn simultaneous_overwrites_have_one_winner_for_the_reviewed_revision() {
 }
 
 #[tokio::test]
+async fn landing_disjoint_existing_files_preserves_target_and_source_lineage() {
+    for mode in [LandMode::Merge, LandMode::Squash] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path(), options("repo")).await.unwrap();
+        put(&repo, "main", "/target", b"base").await;
+        put(&repo, "main", "/source", b"base").await;
+        repo.fork_shared("main", "worker").await.unwrap();
+        repo.overwrite("main", "/target", 0, b"ours", None)
+            .await
+            .unwrap();
+        repo.overwrite("worker", "/source", 0, b"theirs", None)
+            .await
+            .unwrap();
+        let options = MergeOptions::default();
+        let review = repo.review("main", "worker", mode, &options).await.unwrap();
+        assert!(review.conflicts.is_empty());
+        let landed = repo
+            .land_reviewed(
+                "main",
+                "worker",
+                mode,
+                &options,
+                review.target_revision,
+                review.source_revision,
+            )
+            .await
+            .unwrap()
+            .revision
+            .unwrap();
+        assert_eq!(landed.parents.first(), Some(&review.target_revision));
+        match mode {
+            LandMode::Merge => assert_eq!(
+                landed.parents,
+                [review.target_revision, review.source_revision]
+            ),
+            LandMode::Squash => assert_eq!(landed.origin, Some(review.source_revision)),
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            repo.head("worker").await.unwrap().id,
+            review.source_revision
+        );
+        let head = repo.view("main").await.unwrap();
+        assert_eq!(head.read_file("/target").await.unwrap(), b"ours");
+        assert_eq!(head.read_file("/source").await.unwrap(), b"theirs");
+    }
+}
+
+#[tokio::test]
 async fn stale_review_cannot_land_if_either_input_moved() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Repository::init(dir.path(), options("repo")).await.unwrap();
