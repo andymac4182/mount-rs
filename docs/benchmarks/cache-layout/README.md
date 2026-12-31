@@ -16,6 +16,7 @@ Operating system and SQLite page caches can still serve the reads.
 | Should one drive use several SQLite files? | [One, two and four scopes under the same worker budget](scopes.md) |
 | Why do some Linux misses take longer? | [Checkpoint timing, WAL size and the worker experiment](linux-checkpoints.md) |
 | How much does SQLite read at startup? | [Time through the first sweep](results.md#reopening-a-populated-cache) and [page size, index and WAL measurements](catalog.md) |
+| Which RAM cache and how many bytes? | [Shared and per-drive RAM measurements](ram.md) |
 | What happens when the working set outgrows RAM? | [Promotion and eviction trials](promotions.md) |
 | How much does writing cost? | [Grouped writes, distinct fills and segment cleanup](write-batching.md) |
 | Which other designs were tested? | [SQLite and segments](hybrid.md) and [worker, cursor and buffer comparisons](performance.md) |

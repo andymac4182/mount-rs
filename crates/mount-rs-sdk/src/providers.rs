@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use mount_rs_aws_s3::{AwsS3BlockStore, AwsS3Config};
-use mount_rs_chunked::CachedBlockStore;
+use mount_rs_block_cache::{CacheControls, CacheLayers};
 use mount_rs_core::storage::{BlockStore, MetadataStore};
 use mount_rs_core::{Result, backend_error};
 #[cfg(all(
@@ -29,7 +29,7 @@ use mount_rs_foundationdb::{
     FoundationDbLimits, FoundationDbSharedLeaseOracle, FoundationDbStorage,
     FoundationDbStorageOptions,
 };
-use mount_rs_host::{DiskCacheBudget, DiskCachedBlockStore, LocalBlockStore};
+use mount_rs_host::LocalBlockStore;
 use mount_rs_memory::{MemoryBlockStore, MemoryMetadataStore};
 use mount_rs_pglite::{PgliteBlockStore, PgliteMetadataStore, PgliteStorageOptions};
 use mount_rs_r2::{R2BlockStore, R2Config};
@@ -48,7 +48,7 @@ use mount_rs_tidb::{TidbBlockStore, TidbMetadataStore, TidbStorageOptions};
     )
 ))]
 use crate::options::FoundationDbLeaseAuthority;
-use crate::options::{BlockCacheOptions, DiskCacheOptions, StoreConfig};
+use crate::options::StoreConfig;
 use crate::stores::{ErasedBlockStore, ErasedMetadataStore};
 
 #[derive(Clone)]
@@ -101,8 +101,7 @@ impl ProviderResource {
 // Split filesystem clones share this entire set, including the provider list.
 #[derive(Default)]
 pub(crate) struct StorageResources {
-    pub(crate) disk_cache: Option<DiskCachedBlockStore<dyn BlockStore>>,
-    pub(crate) cache: Option<CachedBlockStore<dyn BlockStore>>,
+    pub(crate) caches: CacheControls,
     resources: Vec<ProviderResource>,
 }
 
@@ -143,14 +142,6 @@ pub(crate) async fn open_storage(
     blocks: &StoreConfig,
 ) -> Result<OpenStorage> {
     open_storage_decorated(metadata, blocks, None).await
-}
-
-/// Optional owner-local cache tiers layered above the authoritative blocks.
-#[derive(Clone, Default)]
-pub(crate) struct CacheLayers {
-    pub(crate) block_cache: Option<BlockCacheOptions>,
-    pub(crate) disk_cache: Option<DiskCacheOptions>,
-    pub(crate) budget: DiskCacheBudget,
 }
 
 pub(crate) async fn open_storage_decorated(
@@ -272,54 +263,26 @@ pub(crate) async fn open_storage_layered(
         #[cfg(unix)]
         recycling,
     } = open_pair(metadata, blocks).await?;
-    let blocks = match decorator {
+    let resources = StorageResources {
+        resources: metadata_resources,
+        ..Default::default()
+    };
+    let authoritative = match decorator {
         Some(decorator) => match decorator.decorate(block_config, blocks) {
             Ok(blocks) => blocks,
             Err(error) => {
-                let resources = StorageResources {
-                    resources: metadata_resources,
-                    ..Default::default()
-                };
                 let _ = resources.close().await;
                 return Err(error);
             }
         },
         None => blocks,
     };
-    let authoritative = blocks.clone();
-    let disk_cache = match layers.disk_cache {
-        Some(options) => match DiskCachedBlockStore::open_with_budget(
-            blocks.clone(),
-            options.root,
-            &options.scope,
-            options.max_bytes,
-            options.max_entries,
-            layers.budget,
-        )
-        .await
-        {
-            Ok(cache) => Some(cache),
-            Err(error) => {
-                let resources = StorageResources {
-                    resources: metadata_resources,
-                    ..Default::default()
-                };
-                let _ = resources.close().await;
-                return Err(error);
-            }
-        },
-        None => None,
-    };
-    let blocks: Arc<dyn BlockStore> = match &disk_cache {
-        Some(cache) => Arc::new(cache.clone()),
-        None => blocks,
-    };
-    let cache = layers.block_cache.map(|options| {
-        CachedBlockStore::from_shared(blocks.clone(), options.max_bytes, options.max_entries)
-    });
-    let blocks: Arc<dyn BlockStore> = match &cache {
-        Some(cache) => Arc::new(cache.clone()),
-        None => blocks,
+    let (blocks, caches) = match layers.open(authoritative.clone()).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            let _ = resources.close().await;
+            return Err(error);
+        }
     };
     #[cfg(feature = "observability")]
     let (metadata, blocks) = {
@@ -341,9 +304,8 @@ pub(crate) async fn open_storage_layered(
         metadata,
         blocks,
         resources: StorageResources {
-            cache,
-            disk_cache,
-            resources: metadata_resources,
+            caches,
+            ..resources
         },
     })
 }

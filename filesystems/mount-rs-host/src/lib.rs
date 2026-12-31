@@ -13,9 +13,8 @@
 //! namespace changes.
 
 mod blocks;
-mod disk_cache;
 pub use blocks::{LOCAL_MAX_BLOCK_BYTES, LocalBlockStore, LocalWriteBudget};
-pub use disk_cache::{DiskCacheBudget, DiskCacheStats, DiskCachedBlockStore};
+pub use mount_rs_block_cache::{DiskCacheBudget, DiskCacheStats, DiskCachedBlockStore};
 
 use arc_swap::ArcSwapOption;
 use mount_rs_core::drain_gate::{DrainGate, OwnedDrainExclusive, OwnedDrainShared};

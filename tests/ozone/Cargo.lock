@@ -1037,6 +1037,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-block-cache"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "mesh-cache",
+ "mount-rs-core",
+]
+
+[[package]]
 name = "mount-rs-chunked"
 version = "0.1.0"
 dependencies = [
@@ -1045,7 +1054,7 @@ dependencies = [
  "async-trait",
  "crossbeam-queue",
  "futures-util",
- "mesh-cache",
+ "mount-rs-block-cache",
  "mount-rs-core",
  "sha2",
  "tokio",

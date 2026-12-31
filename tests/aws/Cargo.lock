@@ -1398,6 +1398,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mount-rs-block-cache"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "hex",
+ "imbl",
+ "libc",
+ "mesh-cache",
+ "mount-rs-core",
+ "rusqlite",
+ "rustix",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "mount-rs-chunked"
 version = "0.1.0"
 dependencies = [
@@ -1406,7 +1424,7 @@ dependencies = [
  "async-trait",
  "crossbeam-queue",
  "futures-util",
- "mesh-cache",
+ "mount-rs-block-cache",
  "mount-rs-core",
  "sha2 0.11.3",
  "tokio",
@@ -1443,11 +1461,9 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "hex",
- "imbl",
  "libc",
+ "mount-rs-block-cache",
  "mount-rs-core",
- "rusqlite",
- "rustix",
  "sha2 0.11.3",
  "tempfile",
  "tokio",
@@ -1584,6 +1600,7 @@ dependencies = [
  "async-trait",
  "mount-rs-auto",
  "mount-rs-aws-s3",
+ "mount-rs-block-cache",
  "mount-rs-chunked",
  "mount-rs-core",
  "mount-rs-host",

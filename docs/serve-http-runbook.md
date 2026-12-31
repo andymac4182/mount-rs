@@ -170,7 +170,8 @@ The distributed blob cache has separate limits.
   rewritten on small drives. Use a fresh scope to switch
   layouts. Stop the old cache first and retire its scope permanently before
   deleting backing data. Reusing an inactive cache across deletions can
-  resurrect invalid blocks. Never copy the database without its WAL.
+  resurrect invalid blocks. Rollback also requires a fresh scope. Never
+  copy the database without its WAL.
 - Optional `hot_bytes` requires hybrid mode. This shared RAM allowance holds
   verified payloads up to 64 KiB after their first disk read, including
   both SQLite records and segment records. Larger blocks bypass the tier.
@@ -180,7 +181,12 @@ The distributed blob cache has separate limits.
   less likely to displace recently used blocks during a scan. Promotions
   reserve space before copying bytes and may skip a busy queue. Omit this
   tier when another RAM cache already covers the working set. `hot_hits` is
-  a subset of `hits`.
+  a subset of `hits`. To use hybrid RAM alone, omit each drive's
+  `block_cache`. Keep per-drive RAM for larger chunks, write-through hits
+  or idle expiry. A 16 MiB working set of 4 KiB blocks needs 16.3125 MiB
+  including headers. A shared 32 MiB setting is `"hot_bytes":33554432`.
+  Count hot bytes once across the server and each drive's separate
+  `block_cache.max_bytes` in full.
 - Hybrid mode batches queued writes. WAL NORMAL synchronization allows
   recent cache fills to be lost on power failure. Explicit delete and clear
   checkpoint the WAL before reporting success. Budget extra disk space for

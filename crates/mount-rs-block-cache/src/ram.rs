@@ -1,4 +1,5 @@
 //! Bounded process-local cache for immutable blocks.
+use crate::{READ_LANES, read_lane};
 use async_trait::async_trait;
 use mesh_cache::front::{Entry, HotFront, RecencyFloor, tail_hash};
 use mesh_cache::pending::Pending;
@@ -9,6 +10,26 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Limits for the process-local immutable-block write-through cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockCacheOptions {
+    pub max_bytes: usize,
+    pub max_entries: usize,
+}
+
+impl BlockCacheOptions {
+    /// Validate an explicitly enabled RAM cache before opening its backing.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_bytes == 0 || self.max_entries == 0 {
+            return Err(
+                mount_rs_core::FsError::new(mount_rs_core::ErrorCode::Einval)
+                    .with_message("enabled block cache requires positive byte and entry limits"),
+            );
+        }
+        Ok(())
+    }
+}
 
 /// Byte and entry bounds both apply. Zero for either bound disables caching.
 /// Writes are acknowledged by the backing store before entering the cache;
@@ -213,11 +234,6 @@ const DELETE_STRIPES: usize = 64;
 /// its block's id (and so its stripe) until the backing store has answered.
 type Generations = [u64; DELETE_STRIPES];
 
-// Space eight sets of counters 128 bytes apart to avoid false sharing (1 KiB total).
-// A thread chooses its lane once for all caches. Threads can share a
-// lane, and a task may switch lanes when it resumes on a different thread.
-const READ_LANES: usize = 8;
-
 #[derive(Default)]
 #[repr(align(128))]
 struct ReadLane {
@@ -227,14 +243,6 @@ struct ReadLane {
     backing_gets_failed: AtomicU64,
     backing_read_bytes: AtomicU64,
     backing_get_nanoseconds: AtomicU64,
-}
-
-fn read_lane() -> usize {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! {
-        static LANE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % READ_LANES;
-    }
-    LANE.try_with(|lane| *lane).unwrap_or(0)
 }
 
 /// Cached blocks, findable without the index lock: a fixed table of atomic
@@ -1041,25 +1049,12 @@ impl<B: BlockStore + ?Sized> BlockStore for CachedBlockStore<B> {
         &self,
         extents: &[mount_rs_core::storage::BlockExtent],
     ) -> Option<Vec<mount_rs_core::storage::SharedBlock>> {
-        // Account for successful reads only once. A partial hit falls
-        // back to the normal path, which counts each lookup itself.
-        if self.max_entries == 0 || self.max_bytes == 0 || extents.is_empty() {
+        if self.max_entries == 0 || self.max_bytes == 0 {
             return None;
         }
-        let mut pinned = Vec::new();
-        for extent in extents {
-            if extent.block_offset != 0 {
-                return None;
-            }
-            let bytes = self.front.with_bytes(&extent.block.0, false, Arc::clone)?;
-            if extent.length != bytes.len() as u64 {
-                return None;
-            }
-            if pinned.is_empty() {
-                pinned.reserve_exact(extents.len())
-            }
-            pinned.push(mount_rs_core::storage::SharedBlock(bytes));
-        }
+        let pinned = crate::pin_blocks(extents, |id| {
+            self.front.with_bytes(&id.0, false, Arc::clone)
+        })?;
         self.front.lanes[read_lane()]
             .hits
             .fetch_add(pinned.len() as u64, Ordering::Relaxed);
@@ -1410,118 +1405,6 @@ mod tests {
         let after = block_on(cache.stats());
         assert_eq!((after.hits, after.misses), (before.hits, before.misses));
         assert_eq!(after.resident_entries, 0);
-    }
-
-    #[tokio::test]
-    async fn dense_batches_keep_short_tails_and_never_publish_incomplete_replies() {
-        use crate::{ChunkedFs, ChunkedOptions};
-        use mount_rs_core::{
-            FsDriver,
-            storage::{BlockInput, SharedBlockWriter},
-        };
-        use mount_rs_memory::MemoryMetadataStore;
-
-        #[derive(Default)]
-        struct Recorder {
-            inner: MemoryBlockStore,
-            groups: AtomicUsize,
-            single: AtomicUsize,
-            mode: AtomicUsize,
-        }
-
-        #[async_trait]
-        impl BlockStore for Recorder {
-            fn shared_writer(&self) -> Option<&dyn SharedBlockWriter> {
-                Some(self)
-            }
-            fn durable(&self) -> bool {
-                self.inner.durable()
-            }
-            async fn put(&self, bytes: &[u8]) -> Result<BlockId> {
-                self.single.fetch_add(1, Ordering::Relaxed);
-                self.inner.put(bytes).await
-            }
-            async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
-                self.inner.get(id).await
-            }
-            async fn flush(&self) -> Result<()> {
-                self.inner.flush().await
-            }
-            async fn delete(&self, id: &BlockId) -> Result<()> {
-                self.inner.delete(id).await
-            }
-        }
-
-        #[async_trait]
-        impl SharedBlockWriter for Recorder {
-            fn accepts_batches(&self) -> bool {
-                true
-            }
-            async fn put_shared(&self, bytes: &Arc<Vec<u8>>) -> Result<BlockId> {
-                self.put(bytes).await
-            }
-            async fn try_put_batch(
-                &self,
-                parts: &[BlockInput<'_>],
-            ) -> Result<Option<Vec<BlockId>>> {
-                self.groups.fetch_add(1, Ordering::Relaxed);
-                let mode = self.mode.load(Ordering::Relaxed);
-                if mode == 1 {
-                    return Ok(None);
-                }
-                let mut ids = Vec::new();
-                for part in parts {
-                    ids.push(self.inner.put(part.as_ref()).await?);
-                }
-                if mode == 2 {
-                    ids.pop();
-                }
-                if mode == 3 {
-                    return Err(FsError::new(ErrorCode::Eio));
-                }
-                Ok(Some(ids))
-            }
-        }
-
-        let store = Arc::new(Recorder::default());
-        let cache = CachedBlockStore::from_shared(store.clone(), 256, 64);
-        let fs = ChunkedFs::open(
-            MemoryMetadataStore::new(),
-            cache.clone(),
-            ChunkedOptions::fixed("dense", 4).unwrap(),
-        )
-        .await
-        .unwrap();
-        fs.write_file_owned("/file", b"abcdefg".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(fs.read_file("/file").await.unwrap(), b"abcdefg");
-        fs.write_file("/file", &[8; 256]).await.unwrap();
-        assert_eq!(store.groups.load(Ordering::Relaxed), 2);
-        assert_eq!(store.single.load(Ordering::Relaxed), 0);
-        assert_eq!(fs.read_file("/file").await.unwrap(), vec![8; 256]);
-
-        // One hole or one part past the batch limit takes the old path.
-        fs.write_file("/file", b"abcd\0\0\0\0xy").await.unwrap();
-        assert_eq!(fs.read_file("/file").await.unwrap(), b"abcd\0\0\0\0xy");
-        assert_eq!(store.single.load(Ordering::Relaxed), 2);
-        fs.write_file("/file", &[9; 257]).await.unwrap();
-        assert_eq!(store.groups.load(Ordering::Relaxed), 2);
-        assert_eq!(store.single.load(Ordering::Relaxed), 67);
-
-        store.mode.store(1, Ordering::Relaxed);
-        fs.write_file("/file", b"last good").await.unwrap();
-        assert_eq!(store.single.load(Ordering::Relaxed), 70);
-        for mode in [2, 3] {
-            cache.clear().await;
-            store.mode.store(mode, Ordering::Relaxed);
-            let error = fs.write_file("/file", b"truncated").await.unwrap_err();
-            assert_eq!(error.code, ErrorCode::Eio);
-            assert_eq!(cache.stats().await.resident_entries, 0);
-            assert_eq!(fs.read_file("/file").await.unwrap(), b"last good");
-        }
-        assert_eq!(store.single.load(Ordering::Relaxed), 70);
-        assert_eq!(store.groups.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]
@@ -2025,161 +1908,6 @@ mod tests {
             self.wait().await;
             self.inner.delete(id).await
         }
-    }
-
-    #[tokio::test]
-    async fn an_owned_upload_can_become_a_single_cached_block_without_copying() {
-        use crate::{ChunkedFs, ChunkedOptions};
-        use mount_rs_core::FsDriver;
-        use mount_rs_memory::MemoryMetadataStore;
-
-        let cache = CachedBlockStore::new(MemoryBlockStore::new(), 16384, 16);
-        let fs = ChunkedFs::open(
-            MemoryMetadataStore::new(),
-            cache.clone(),
-            ChunkedOptions::fixed("shared", 4096).unwrap(),
-        )
-        .await
-        .unwrap();
-        for n in [1, 111, 4096] {
-            cache.clear().await;
-            let data = vec![7; n];
-            let ptr = data.as_ptr() as usize;
-            fs.write_file_owned("/one", data).await.unwrap();
-            cache.index.exclusive(|state| {
-                assert_eq!(state.entries.len(), 1);
-                let hot = state.recency.values().next().unwrap();
-                assert_eq!(hot.value.as_ptr() as usize, ptr);
-                assert_eq!(hot.value.capacity(), n);
-            });
-            assert_eq!(fs.read_file("/one").await.unwrap(), vec![7; n]);
-            // Clearing the cache must not change the authoritative bytes.
-            cache.clear().await;
-            assert_eq!(fs.read_file("/one").await.unwrap(), vec![7; n]);
-        }
-        cache.clear().await;
-        let mut extra = Vec::with_capacity(1 << 18);
-        extra.extend_from_slice(b"tail");
-        fs.write_file_owned("/one", extra).await.unwrap();
-        cache.index.exclusive(|state| {
-            assert_eq!(state.recency.values().next().unwrap().value.capacity(), 4);
-        });
-        assert_eq!(fs.read_file("/one").await.unwrap(), b"tail");
-
-        cache.clear().await;
-        for bytes in [vec![0; 4096], Vec::new()] {
-            fs.write_file_owned("/one", bytes.clone()).await.unwrap();
-            assert_eq!(fs.read_file("/one").await.unwrap(), bytes);
-            assert_eq!(cache.stats().await.resident_entries, 0);
-        }
-        let mut split = vec![4; 4097];
-        split[4096] = 8;
-        fs.write_file_owned("/one", split.clone()).await.unwrap();
-        assert_eq!(cache.stats().await.resident_entries, 2);
-        assert_eq!(fs.read_file("/one").await.unwrap(), split);
-        fs.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_canceled_owned_upload_does_not_enter_the_cache_or_replace_the_file() {
-        use crate::{ChunkedFs, ChunkedOptions};
-        use mount_rs_core::FsDriver;
-        use mount_rs_memory::MemoryMetadataStore;
-        let stall = Arc::new(AtomicBool::new(false));
-        let cache = CachedBlockStore::new(
-            StalledIo {
-                inner: MemoryBlockStore::new(),
-                stall: stall.clone(),
-                resume: Arc::new(tokio::sync::Notify::new()),
-                entered: Arc::new(tokio::sync::Notify::new()),
-            },
-            4096,
-            4,
-        );
-        let fs = ChunkedFs::open(
-            MemoryMetadataStore::new(),
-            cache.clone(),
-            ChunkedOptions::fixed("drop", 4096).unwrap(),
-        )
-        .await
-        .unwrap();
-        fs.write_file_owned("/file", b"before".to_vec())
-            .await
-            .unwrap();
-        stall.store(true, Ordering::SeqCst);
-        let mut canceled = fs.write_file_owned("/file", b"after".to_vec());
-        assert!(
-            futures_lite::future::poll_once(&mut canceled)
-                .await
-                .is_none()
-        );
-        drop(canceled);
-        stall.store(false, Ordering::SeqCst);
-        assert_eq!(cache.stats().await.resident_entries, 1);
-        assert_eq!(fs.read_file("/file").await.unwrap(), b"before");
-        fs.write_file_owned("/file", b"done".to_vec())
-            .await
-            .unwrap();
-        assert_eq!(fs.read_file("/file").await.unwrap(), b"done");
-        fs.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn noatime_volume_serves_cached_handle_reads_during_blocked_sibling_write() {
-        use crate::{AtimePolicy, ChunkedFs, ChunkedOptions};
-        use mount_rs_core::FsDriver;
-        use mount_rs_memory::MemoryMetadataStore;
-        use std::time::Duration;
-
-        let stall = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let resume = Arc::new(tokio::sync::Notify::new());
-        let cache = CachedBlockStore::new(
-            StalledIo {
-                inner: MemoryBlockStore::new(),
-                stall: stall.clone(),
-                entered: entered.clone(),
-                resume: resume.clone(),
-            },
-            8192,
-            2,
-        );
-        let fs = ChunkedFs::open(
-            MemoryMetadataStore::new(),
-            cache.clone(),
-            ChunkedOptions::fixed("blocked-put", 4096)
-                .unwrap()
-                .with_atime_policy(AtimePolicy::NoAtime),
-        )
-        .await
-        .unwrap();
-        let sample = fs.open("/sample", "w+", 0o600).await.unwrap();
-        let sibling = fs.open("/writing", "w", 0o600).await.unwrap();
-        let expected = [7; 4096];
-        sample.write(&expected, Some(0)).await.unwrap();
-        stall.store(true, Ordering::SeqCst);
-        let task = tokio::spawn(async move {
-            assert_eq!(sibling.write(&[9; 4096], Some(0)).await.unwrap(), 4096);
-            sibling.close().await.unwrap();
-        });
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
-            .await
-            .expect("write must reach the backing store");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            assert_eq!(fs.stat("/sample").await.unwrap().size, 4096);
-            let mut data = [0; 4096];
-            assert_eq!(sample.read(&mut data, Some(0)).await.unwrap(), 4096);
-            assert_eq!(data, expected);
-        })
-        .await
-        .expect("stat and cached handle read must complete while the write is stalled");
-        assert_eq!(cache.stats().await.backing_gets_completed, 0);
-        assert!(!task.is_finished());
-        stall.store(false, Ordering::SeqCst);
-        resume.notify_one();
-        task.await.unwrap();
-        sample.close().await.unwrap();
-        fs.shutdown().await.unwrap();
     }
 
     #[tokio::test]

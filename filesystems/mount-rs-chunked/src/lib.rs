@@ -14,7 +14,7 @@
 //! rechunks it. The `shifted_chunks` example measures logical block reuse
 //! after inserting a prefix into the same input under both policies.
 
-pub mod cache;
+pub use mount_rs_block_cache::ram as cache;
 mod migration;
 pub use cache::{BlockCacheStats, CachedBlockStore};
 pub use migration::{migrate_mrc1_backing, migrate_trusted_unstamped_mrc1_backing};
@@ -87,7 +87,7 @@ const MAX_CONCURRENT_CAS_RETRIES: usize = 128;
 /// Most block puts a single write keeps in flight. Blocks are
 /// immutable and independent, so small chunks need not wait on each other,
 /// and a store that batches puts (SQLite) can commit many in one step.
-const MAX_WRITE_PUTS: usize = 64;
+const MAX_WRITE_PUTS: usize = mount_rs_block_cache::MAX_WRITE_PUTS;
 /// Most chunk bytes those puts may hold, since a store may copy each one.
 const MAX_WRITE_PUT_BYTES: u64 = 8 * 1024 * 1024;
 const CAS_BACKOFF_INITIAL_MICROS: u64 = 250;

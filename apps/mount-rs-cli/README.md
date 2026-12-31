@@ -1171,8 +1171,7 @@ cache setting does not supply that lifecycle.
 Limits cover encoded cache bytes (including 80-byte entry headers) and entry
 count. `max_bytes` must be at least 80 and `max_entries` positive. Omission keeps
 disk caching disabled. This is currently Unix-only and preserves authoritative
-provider durability. Per-server aggregate limits and RustFS performance
-qualification remain outstanding. See the SDK documentation for separate RAM and
+provider durability. RustFS performance qualification remains outstanding. See the SDK documentation for separate RAM and
 disk cache counters and clearing controls.
 
 For a multi-drive HTTP server, an optional `http.disk_cache_budget` object shares
@@ -1182,14 +1181,28 @@ disk-cache admission across all disk-cached drives in that process:
 "disk_cache_budget": { "workers": 8, "fill_copies": 4 }
 ```
 
-Both fields are required integers from 1 through 512. This example is a resource
-limit, not a recommended performance setting. Omitting the object preserves
-private four-worker/four-copy admission per cached volume. Shared admission also
-covers cache opening; shutdown of one volume does not close the budget. It does
-not limit aggregate resident disk/RAM capacity, provider/request buffers or
-unrelated runtime blocking work. Each admitted fill copy is at most 16 MiB.
-Tune against the intended concurrency: measured four-slot budgets improved some
-workloads and worsened others. Non-disk-cached drives do not use this budget.
+Both fields are required integers from 1 through 512. Omitting the object keeps
+four workers and four fill slots per volume. Each admitted fill copy is at most
+16 MiB. For one shared 32 MiB RAM allowance on fresh hybrid scopes, use
+the following settings under `http` and omit each drive's `block_cache`.
+
+```json
+"disk_cache_budget": {
+  "workers": 4,
+  "fill_copies": 4,
+  "hybrid": true,
+  "open_files": 128,
+  "hot_bytes": 33554432
+}
+```
+
+`hot_bytes` is optional and requires `hybrid`. It covers verified disk hits up
+to 64 KiB per block. Use `block_cache` for per-drive RAM, larger blocks or
+idle expiry. Configuring both enables two independent RAM caches. The
+[HTTP runbook](../../docs/serve-http-runbook.md#disk-cache-scheduling)
+covers sizing and the storage format. Stop the previous owner and use a
+fresh disk scope for each layout change, including rollback. A retired
+cache can contain blocks deleted while it was offline.
 
 Optionally set `http.cache_capacity` to reject cache overcommit before providers
 open. Both non-negative integer fields are required:
@@ -1198,13 +1211,12 @@ open. Both non-negative integer fields are required:
 "cache_capacity": { "ram_bytes": 536870912, "disk_bytes": 17179869184 }
 ```
 
-The parser sums every drive's configured `block_cache.max_bytes` and
-`disk_cache.max_bytes` independently, rejecting overflow or totals above these
-limits. Disabled caches reserve zero. This is static admission of configured
-maxima, not a shared LRU or physical disk quota. It does not account for metadata,
-allocator overhead, transient encoded files, returned read buffers or provider
-buffers; allow headroom for those separately. Omission preserves existing
-configuration behavior. SDK callers managing volumes dynamically must enforce
+The RAM check sums each drive's `block_cache.max_bytes`, 12 MiB per hybrid
+disk cache for SQLite pagers and one shared `hot_bytes` allowance. The disk
+check sums `disk_cache.max_bytes` across drives. The parser rejects overflow
+or totals above the configured limits. Allow separate headroom for metadata,
+allocator overhead, SQLite files and journals, temporary copies, live reads
+and provider buffers. SDK callers managing volumes dynamically must enforce
 their own capacity reservations.
 
 ## Remote volume client (experimental)

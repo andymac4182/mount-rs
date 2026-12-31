@@ -1,7 +1,7 @@
 # Small-read scheduling experiments
 
-At `681e85e0` both [file reads](../../../filesystems/mount-rs-host/src/disk_cache/dispatch.rs)
-and [SQLite requests](../../../filesystems/mount-rs-host/src/disk_cache/hybrid.rs)
+At `681e85e0` both [file reads](../../../crates/mount-rs-block-cache/src/disk_cache/dispatch.rs)
+and [SQLite requests](../../../crates/mount-rs-block-cache/src/disk_cache/hybrid.rs)
 try to share an existing worker once. Contention sends the caller to the
 async semaphore. A [follow-up experiment](fairness.md) changed the file
 path so waiting readers can use newly available slots. The largest repeatable gain was on Linux under continuous

@@ -4,23 +4,23 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
+use mount_rs_block_cache::{BlockCacheStats, CacheLayers, DiskCacheBudget, DiskCacheStats};
 use mount_rs_chunked::{
-    BlockCacheStats, ChunkedFs, ChunkedOptions, migrate_mrc1_backing,
-    migrate_trusted_unstamped_mrc1_backing,
+    ChunkedFs, ChunkedOptions, migrate_mrc1_backing, migrate_trusted_unstamped_mrc1_backing,
 };
 use mount_rs_core::storage::{
     BlockStore, ConcurrentBackingId, DelegatedRecovery, DelegationState, MetadataStore,
 };
 use mount_rs_core::versioning::VolumeId;
 use mount_rs_core::{ErrorCode, FsDriver, FsError, Result};
-use mount_rs_host::{DiskCacheBudget, DiskCacheStats, HostFs, HostFsOptions};
+use mount_rs_host::{HostFs, HostFsOptions};
 use mount_rs_memfs::{MemoryFs, MemoryOptions};
 use mount_rs_sqlite_fs::{SqliteFs, open_sqlite};
 
 use crate::options::{
     DiskCacheOptions, FoundationDbLeaseAuthority, SplitOptions, SplitRuntimeOptions, StoreConfig,
 };
-use crate::providers::{CacheLayers, StorageResources, open_storage, open_storage_layered};
+use crate::providers::{StorageResources, open_storage, open_storage_layered};
 use crate::stores::{ErasedBlockStore, ErasedMetadataStore};
 #[cfg(feature = "observability")]
 use crate::{Telemetry, global_telemetry};
@@ -141,8 +141,9 @@ impl Filesystem {
             .await
     }
 
-    /// Share disk-worker and fill-copy admission across volumes by passing clones
-    /// of one budget. Resident cache byte/entry limits remain per volume.
+    /// Clone a configured budget across volumes to share worker and fill
+    /// admission, retained descriptors and any hybrid RAM allowance. Disk
+    /// and optional per-volume RAM limits remain independent.
     pub async fn split_with_disk_cache_budget(
         options: SplitOptions,
         runtime: SplitRuntimeOptions,
@@ -308,10 +309,7 @@ impl Filesystem {
     /// Cache counters for split stores with the optional local RAM cache enabled.
     pub async fn block_cache_stats(&self) -> Option<BlockCacheStats> {
         match &self.inner {
-            FilesystemInner::Split(_, resources) => match &resources.cache {
-                Some(cache) => Some(cache.stats().await),
-                None => None,
-            },
+            FilesystemInner::Split(_, resources) => resources.caches.block_cache_stats().await,
             _ => None,
         }
     }
@@ -319,10 +317,8 @@ impl Filesystem {
     /// Evict only RAM block-cache copies. Disk cache, backing data and metadata remain
     /// untouched. Useful for cache administration and explicit cold-read audits.
     pub async fn clear_block_cache(&self) {
-        if let FilesystemInner::Split(_, resources) = &self.inner
-            && let Some(cache) = &resources.cache
-        {
-            cache.clear().await;
+        if let FilesystemInner::Split(_, resources) = &self.inner {
+            resources.caches.clear_block_cache().await;
         }
     }
 
@@ -331,31 +327,25 @@ impl Filesystem {
     /// periodically. Returns false for a busy, empty or absent cache.
     pub fn clear_idle_block_cache(&self, period: std::time::Duration) -> bool {
         match &self.inner {
-            FilesystemInner::Split(_, resources) => resources
-                .cache
-                .as_ref()
-                .is_some_and(|cache| cache.clear_if_idle(period)),
+            FilesystemInner::Split(_, resources) => resources.caches.clear_idle_block_cache(period),
             _ => false,
         }
     }
 
-    /// Counters for the optional persistent disk cache (independent of RAM).
+    /// Disk cache counters, including any shared hybrid RAM hits for this store.
     pub async fn disk_cache_stats(&self) -> Result<Option<DiskCacheStats>> {
-        if let FilesystemInner::Split(_, resources) = &self.inner
-            && let Some(cache) = &resources.disk_cache
-        {
-            return cache.stats().await.map(Some);
+        if let FilesystemInner::Split(_, resources) = &self.inner {
+            return resources.caches.disk_cache_stats().await;
         }
         Ok(None)
     }
 
-    /// Clear disk copies only, retaining RAM entries and authoritative data.
+    /// Clear disk copies and their hybrid hot entries, retaining any separate
+    /// per-drive RAM cache and authoritative data.
     /// Clear both tiers while requests are quiescent for a fully cold audit.
     pub async fn clear_disk_cache(&self) -> Result<()> {
-        if let FilesystemInner::Split(_, resources) = &self.inner
-            && let Some(cache) = &resources.disk_cache
-        {
-            cache.clear().await?;
+        if let FilesystemInner::Split(_, resources) = &self.inner {
+            resources.caches.clear_disk_cache().await?;
         }
         Ok(())
     }
@@ -711,20 +701,11 @@ impl RuntimeSetup {
                 "read_parallelism must be 1; parallel block reads are not supported",
             ));
         }
-        if self.disk_cache.as_ref().is_some_and(|cache| {
-            cache.scope.is_empty() || cache.max_bytes < 80 || cache.max_entries == 0
-        }) {
-            return Err(
-                FsError::new(ErrorCode::Einval).with_message("invalid disk cache scope or bounds")
-            );
+        if let Some(cache) = &self.disk_cache {
+            cache.validate()?;
         }
-        if self
-            .runtime
-            .block_cache
-            .is_some_and(|cache| cache.max_bytes == 0 || cache.max_entries == 0)
-        {
-            return Err(FsError::new(ErrorCode::Einval)
-                .with_message("enabled block cache requires positive byte and entry limits"));
+        if let Some(cache) = &self.runtime.block_cache {
+            cache.validate()?;
         }
         Ok(())
     }

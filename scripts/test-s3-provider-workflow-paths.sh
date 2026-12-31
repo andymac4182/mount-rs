@@ -22,6 +22,7 @@ for pattern in \
   'providers/mount-rs-object-store-blocks/**' \
   'providers/mount-rs-r2/**' \
   'filesystems/mount-rs-chunked/**' \
+  'crates/mount-rs-block-cache/**' \
   'filesystems/mount-rs-r2-fs/**' \
   'filesystems/mount-rs-pglite-fs/**' \
   'filesystems/mount-rs-sqlite-fs/**'; do

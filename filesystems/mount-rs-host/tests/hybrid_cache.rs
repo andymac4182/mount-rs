@@ -81,3 +81,48 @@ async fn hybrid_cache_recovers_mixed_size_reads_and_deletion() {
     assert_eq!((stats.hits, stats.misses), (3, 0));
     assert!(cache.get(deleted).await.is_err());
 }
+
+#[tokio::test]
+async fn layout_changes_use_fresh_scopes_and_refill_from_the_authority() {
+    let source = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let backing = Arc::new(LocalBlockStore::open(source.path()).unwrap());
+    let open = |scope: &'static str, hybrid| {
+        DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            scope,
+            4 << 20,
+            256,
+            DiskCacheBudget::default().with_hybrid(hybrid),
+        )
+    };
+    let small = vec![11; 4096];
+    let large = vec![23; 65536];
+    let files = open("files", false).await.unwrap();
+    let a = files.put(&small).await.unwrap();
+    let b = files.put(&large).await.unwrap();
+    drop(files);
+
+    // A failed switch must leave the previous owner's files intact.
+    assert!(open("files", true).await.is_err());
+    let files = open("files", false).await.unwrap();
+    assert_eq!(files.get(&a).await.unwrap(), small);
+    assert_eq!(files.get(&b).await.unwrap(), large);
+    assert_eq!(files.stats().await.unwrap().hits, 2);
+    drop(files);
+
+    let hybrid = open("hybrid", true).await.unwrap();
+    assert_eq!(hybrid.get(&a).await.unwrap(), small);
+    assert_eq!(hybrid.get(&b).await.unwrap(), large);
+    assert_eq!(hybrid.stats().await.unwrap().misses, 2);
+    hybrid.delete(&a).await.unwrap();
+    drop(hybrid);
+    assert!(backing.get(&a).await.is_err());
+
+    // Even a rollback must start cold. The original scope missed the delete.
+    let rollback = open("rollback", false).await.unwrap();
+    assert!(rollback.get(&a).await.is_err());
+    assert_eq!(rollback.get(&b).await.unwrap(), large);
+    assert_eq!(rollback.stats().await.unwrap().hits, 0);
+}

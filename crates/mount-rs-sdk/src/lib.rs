@@ -15,13 +15,14 @@ pub use mount_rs_auto::{
     AutoMount, AutoMountError, AutoMountOptions, AutoProbe, AutoTransport, Transport,
     TransportProbe, probe_transports,
 };
-pub use mount_rs_chunked::{AtimePolicy, BlockCacheStats, OwnershipMode};
+pub use mount_rs_block_cache::{BlockCacheStats, DiskCacheBudget, DiskCacheStats};
+pub use mount_rs_chunked::{AtimePolicy, OwnershipMode};
 pub use mount_rs_core::{
     Capabilities, DirEntry, ErrorCode, FileHandle, FsDriver, Loopback, MkdirOptions, OpenFlags,
     Result, Stats, StatsFs,
 };
 pub use mount_rs_host::HostFsOptions as HostOptions;
-pub use mount_rs_host::{DiskCacheBudget, DiskCacheStats, LocalWriteBudget};
+pub use mount_rs_host::LocalWriteBudget;
 pub use mount_rs_memfs::MemoryOptions;
 #[cfg(feature = "observability")]
 pub use mount_rs_observability::{
@@ -41,7 +42,8 @@ mod tests {
 
     #[tokio::test]
     async fn write_through_caches_preserve_the_backing_put_barrier() {
-        use crate::providers::{CacheLayers, open_storage_layered};
+        use crate::providers::open_storage_layered;
+        use mount_rs_block_cache::CacheLayers;
         use mount_rs_core::storage::BlockStore;
 
         let pool = SqliteWorkerPool::new(2).unwrap();
@@ -82,6 +84,74 @@ mod tests {
                 opened.close().await.unwrap();
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hybrid_only_exposes_hot_hits_through_disk_controls() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Filesystem::split_with_disk_cache_budget(
+            SplitOptions::memory("hybrid", 65536),
+            SplitRuntimeOptions::default(),
+            DiskCacheOptions {
+                root: root.path().to_owned(),
+                scope: "disposable-generation".into(),
+                max_bytes: 4 << 20,
+                max_entries: 128,
+            },
+            DiskCacheBudget::default()
+                .with_hybrid(true)
+                .with_hot_bytes(1 << 20),
+        )
+        .await
+        .unwrap();
+        let view = Loopback::from_arc(filesystem.driver());
+        let bytes = vec![37; 65536 + 4096];
+        view.write_file("/data", &bytes).await.unwrap();
+        for _ in 0..2 {
+            filesystem.clear_block_cache().await;
+            assert_eq!(view.read_file("/data").await.unwrap(), bytes);
+        }
+        assert!(filesystem.block_cache_stats().await.is_none());
+        let stats = filesystem.disk_cache_stats().await.unwrap().unwrap();
+        assert_eq!(stats.resident_entries, 2);
+        assert!(stats.hot_hits >= 2);
+        let driver = filesystem.driver();
+        let pinned = driver
+            .try_cached_file_snapshot("/data", bytes.len())
+            .unwrap();
+        if mount_rs_core::diagnostics::profile::enabled() {
+            // Profiling requires the regular, instrumented read path.
+            assert!(pinned.is_none());
+        } else {
+            let snapshot = pinned.as_ref().unwrap();
+            assert_eq!(snapshot.bytes.len(), 2);
+            assert_eq!(snapshot.bytes[0].as_ref(), &bytes[..65536]);
+            assert_eq!(snapshot.bytes[1].as_ref(), &bytes[65536..]);
+            let after = filesystem.disk_cache_stats().await.unwrap().unwrap();
+            assert_eq!(after.hot_hits, stats.hot_hits + 2);
+        }
+        filesystem.clear_disk_cache().await.unwrap();
+        assert!(
+            driver
+                .try_cached_file_snapshot("/data", bytes.len())
+                .unwrap()
+                .is_none()
+        );
+        if let Some(snapshot) = pinned {
+            assert_eq!(snapshot.bytes[0].as_ref(), &bytes[..65536]);
+        }
+        assert_eq!(
+            filesystem
+                .disk_cache_stats()
+                .await
+                .unwrap()
+                .unwrap()
+                .resident_entries,
+            0
+        );
+        assert_eq!(view.read_file("/data").await.unwrap(), bytes);
+        filesystem.shutdown().await.unwrap();
     }
 
     #[tokio::test]

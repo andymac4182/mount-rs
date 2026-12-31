@@ -337,7 +337,7 @@ by in-house types:
 - `DrainGate`: many shared holders or one exclusive holder, which waits
   for the shared ones to leave.
 - Three one-off guards: `Turn` in the vendored `quinn-proto`, and the
-  try-turn on the chunked block cache index and on the host disk cache.
+  try-turns on the RAM and disk indexes in `mount-rs-block-cache`.
 
 Every field of every one of these was audited, and each one that guarded
 nothing a cheaper primitive could not guard was removed.
@@ -461,8 +461,8 @@ caller wait or excludes one. Outside it, and not in the table below:
   the Node binding, the chunked mutation queue's runner flag), the 9P and
   Node "already serving" flags, the NFS reply writer's idle slot, and the
   SQLite VFS lifecycle word.
-- Two hand-written turns over a cache index (chunked block cache, host disk
-  cache) and quinn's `Turn`, which are listed below under their own names.
+- The two index turns in `mount-rs-block-cache` and quinn's `Turn`, listed
+  below under their own names.
 
 **Kind** says what the lock is for:
 
@@ -484,6 +484,17 @@ caller wait or excludes one. Outside it, and not in the table below:
 | crates/mount-rs-blob-cache | `RepositoryFile.stream` | S | Concurrent reads can associate one stream position with another read's prefetch task. A seek could then cancel the wrong task or start duplicate work. |
 | crates/mount-rs-blob-cache | flight `Entry.turn`, `PeerLink.dial` | D | Two misses on one block both go to peers and the backing store; two requests to one peer both dial |
 | crates/mount-rs-blob-cache | `LocalCache.files` | A | Inserts hold it shared and an invalidation exclusively, so only invalidation waits. Without it an insert renames its file into place; an invalidation of that block finds nothing to remove and returns; the process dies before the insert indexes or removes the file: the next start adopts a cached copy of an invalidated block. A first version of this change had no gate and a review found exactly that; with the gate taken out of both invalidations, `an_invalidation_waits_for_an_insert_whose_file_is_not_yet_indexed` fails. Having the insert re-check an invalidation count after indexing closes the race in a running process but not the crash between rename and re-check, and a durable invalidation record would cost a synced write per invalidation |
+| crates/mount-rs-block-cache | block cache `Index` turn | S | With a retried compare-and-swap, a losing insert has already published its block to the lock-free front: a block served from cache after its delete |
+| crates/mount-rs-block-cache | cache `Fill.turn` | D | 21 concurrent misses on one block make 21 backing reads; a test asserts 1 |
+| crates/mount-rs-block-cache | `Database.fills` | A | Compaction republishes locators from a snapshot. A concurrent inline reservation could evict a row while its locator is being copied back. |
+| crates/mount-rs-block-cache | `HotCache.queue` | S | The queue reserves bytes before a promotion copies its payload. It skips pending copies during eviction and prevents double charging a record. A busy queue skips promotion. Copies and RAM hits run outside the lock. |
+| crates/mount-rs-block-cache | `Reads.admission` | A | When no worker has a spare read slot, independent permit waits can strand earlier readers behind several batches while later callers use newly advertised slots. One small reader waits on the semaphore at a time. The next one checks the queue again. The turn ends before the read completes. |
+| crates/mount-rs-block-cache | `Reads.pending` | S | Async readers skip a busy queue. Blocking workers drain and retire follower slots atomically. No file access or callbacks under the lock. |
+| crates/mount-rs-block-cache | `Database.batch` | S | Readers and fills skip a busy group when sharing or publishing a weak permit. Worker admission, SQLite and channel operations run outside the lock. |
+| crates/mount-rs-block-cache | `Descriptors.lru` | S | Two concurrent hits could reorder or evict the same retained descriptor and exceed the shared capacity. Open and read happen outside this section. |
+| crates/mount-rs-block-cache | `Segments.writer` | S | An append and relocation must agree on record offsets and which segment owns a live record before removing the old file. Only blocking workers take this lock. |
+| crates/mount-rs-block-cache | disk cache `io` | A | A fill reserves space; a delete removes the entry and syncs the directory; the fill's rename lands; the backing delete completes; a crash before the stale file is unlinked: restart re-indexes a cached copy of a deleted block |
+| crates/mount-rs-block-cache | disk cache `Shared` turn | S | With a retried compare-and-swap, a losing reservation has already removed a key from the read index; the index and the entry table disagree and `make_room` panics |
 | crates/mount-rs-cluster | coalesce `Entry.turn` | D | N requests on a cold route make N registry lookups |
 | crates/mount-rs-cluster | `Slot.gate` | A | Two closes both pass the open check and both call `close()`. With a flag, close runs while a read is still inside the handle, and two cursor reads interleave on one cursor |
 | crates/mount-rs-cluster | `path_operations` | A | A path call passes the closing check and is inside the driver; close finds no handles and returns; the server releases the volume lease while that call is still writing |
@@ -504,7 +515,6 @@ caller wait or excludes one. Outside it, and not in the table below:
 | filesystems/mount-rs-branches | `ViewHandle.view` | S | A reader clones the retained view while close takes it once. Releasing the last reference can touch the catalog and happens outside the cell. |
 | filesystems/mount-rs-branches | `ViewHandle.cursor` | A | Two unpositioned reads could fetch the same bytes and both advance the cursor. The read and the actual byte count must agree. |
 | filesystems/mount-rs-chunked | `StateCell.mutex` | S | The handle-transition counter is read then added to. Two deciders both see it even and both add, leaving it even while both still decide; a lock-free open then takes a reference to an inode that unlink has just dropped (`ESTALE` on an open handle) |
-| filesystems/mount-rs-chunked | block cache `Index` turn | S | With a retried compare-and-swap, a losing insert has already published its block to the lock-free front: a block served from cache after its delete |
 | filesystems/mount-rs-chunked | `ChunkedInner.reuse_writes` | A | A scan waiting on the lifecycle gate would stall new reads for the entire upload and sync. First drain block writers alone so GETs can still read the published revision. The lifecycle gate then drains readers before any page changes hands. |
 | filesystems/mount-rs-chunked | `ChunkedInner.reuse_worker` | A | A concurrent start can install a replacement while shutdown is joining the old worker. A cancelled join must leave its handle for the next closer. Close the slot before draining the lease. |
 | filesystems/mount-rs-chunked | `gate` | A | A write and a mutation batch both snapshot revision r. The batch publishes r+1; the write publishes expecting r, is rejected, and fails the volume closed: a healthy single owner poisons itself. The test shows the mirror image, where the write publishes first and the mutation is the one rejected |
@@ -513,19 +523,9 @@ caller wait or excludes one. Outside it, and not in the table below:
 | filesystems/mount-rs-chunked | `lease_gate` | A | A publisher takes the cached lease token; the heartbeat renews it; the publish goes out with the old token, is rejected, and fails the volume closed |
 | filesystems/mount-rs-chunked | `lifecycle` | A | A write holds it shared while uploading blocks. Without the drain, shutdown releases the lease and returns; the write then fails after its blocks are stored (orphan blocks), and reads still call the block store after shutdown returned |
 | filesystems/mount-rs-chunked | `ChunkedHandle.gate` | A | Two cursor reads both load position p and both store p+n (the same bytes twice). Two closes both pass the closed check and both release the reference: the inode is reaped under an open handle |
-| filesystems/mount-rs-chunked | cache `Fill.turn` | D | 21 concurrent misses on one block make 21 backing reads; a test asserts 1 |
 | filesystems/mount-rs-chunked | `StreamedWrites.active` | C | Uploads add extents to the map while reconciliation reads it. A read that interleaves with an insert misses blocks an unpublished upload has stored; reconciliation reclaims them and the upload's single publication then names missing blocks |
 | filesystems/mount-rs-chunked | `StateCell.downloads` | C | A replacement removes the old layout from the live namespace. Reconciliation between two frames must still see the blocks of every open download. The map owns the layouts until close or drop and readers hold their own reference during I/O. |
-| filesystems/mount-rs-host | `Database.fills` | A | Compaction republishes locators from a snapshot. A concurrent inline reservation could evict a row while its locator is being copied back. |
-| filesystems/mount-rs-host | `HotCache.queue` | S | The queue reserves bytes before a promotion copies its payload. It skips pending copies during eviction and prevents double charging a record. A busy queue skips promotion. Copies and RAM hits run outside the lock. |
-| filesystems/mount-rs-host | `Reads.admission` | A | When no worker has a spare read slot, independent permit waits can strand earlier readers behind several batches while later callers use newly advertised slots. One small reader waits on the semaphore at a time. The next one checks the queue again. The turn ends before the read completes. |
-| filesystems/mount-rs-host | `Reads.pending` | S | Async readers skip a busy queue. Blocking workers drain and retire follower slots atomically. No file access or callbacks under the lock. |
-| filesystems/mount-rs-host | `Database.batch` | S | Readers and fills skip a busy group when sharing or publishing a weak permit. Worker admission, SQLite and channel operations run outside the lock. |
-| filesystems/mount-rs-host | `Descriptors.lru` | S | Two concurrent hits could reorder or evict the same retained descriptor and exceed the shared capacity. Open and read happen outside this section. |
-| filesystems/mount-rs-host | `Segments.writer` | S | An append and relocation must agree on record offsets and which segment owns a live record before removing the old file. Only blocking workers take this lock. |
-| filesystems/mount-rs-host | disk cache `io` | A | A fill reserves space; a delete removes the entry and syncs the directory; the fill's rename lands; the backing delete completes; a crash before the stale file is unlinked: restart re-indexes a cached copy of a deleted block |
 | filesystems/mount-rs-host | `HostHandle.state` | A | Two cursor reads both read the position, read the same range and both store. The kernel cursor cannot stand in on Windows. A close by swap returns while a worker still holds the descriptor |
-| filesystems/mount-rs-host | disk cache `Shared` turn | S | With a retried compare-and-swap, a losing reservation has already removed a key from the read index; the index and the entry table disagree and `make_room` panics |
 | filesystems/mount-rs-kv | `Interrupted.writes` | S | A cancelled rename must register both affected names together. Otherwise a later operation can miss a pending provider callback for one of them. |
 | filesystems/mount-rs-kv | `Deferred.write` | A | Multiple waiters can try to finish the same interrupted provider operation. Only one may poll its future at a time. |
 | filesystems/mount-rs-kv | `Deferred.draining` | A | A waiter could proceed while the recovery worker is still completing the interrupted write. Waiters share the completion barrier. |
@@ -587,15 +587,15 @@ step has nowhere to park a caller.
 
 | Lock | Test | Seen without the lock |
 |------|------|-----------------------|
-| chunked `Fill.turn` | `concurrent_misses_share_fill_and_cancelled_leader_releases_waiters` | Every waiter went to the backing store |
-| chunked block cache index turn | `fills_and_puts_racing_deletes_never_leave_a_deleted_block_cached` (stress) | A block cached after its delete returned |
+| RAM cache `Fill.turn` | `concurrent_misses_share_fill_and_cancelled_leader_releases_waiters` | Every waiter went to the backing store |
+| RAM block cache index turn | `fills_and_puts_racing_deletes_never_leave_a_deleted_block_cached` (stress) | A block cached after its delete returned |
 | chunked `StateCell.mutex` | `lock_free_opens_and_closes_stay_consistent_with_unlinks` (stress) | `ESTALE` reading an open handle |
 | chunked `gate` | new `a_handle_write_cannot_publish_between_a_mutations_snapshot_and_its_publication` | Metadata revision conflict |
 | chunked `lease_gate` | `heartbeat_renewal_cannot_replace_the_lease_during_publication` | The heartbeat ran during a publication |
 | chunked `lifecycle` | new `shutdown_waits_for_a_write_that_is_uploading_blocks` | Shutdown returned during the upload |
 | chunked `ChunkedHandle.gate` | new `cursor_reads_on_one_handle_take_turns`, new `two_closes_of_one_handle_release_one_reference` (stress) | Two reads returned one range; two closes released another handle's reference |
-| host `DiskCachedBlockStore.io` | new `delete_waits_for_a_read_in_flight_so_its_fill_cannot_outlive_the_delete` | A cached copy of a deleted block left on disk |
-| host disk cache index turn | `concurrent_read_fill_clear_and_delete_preserve_bytes_and_bounds` (stress) | Size bound exceeded; aborts |
+| `DiskCachedBlockStore.io` | `delete_waits_for_a_read_in_flight_so_its_fill_cannot_outlive_the_delete` | A cached copy of a deleted block left on disk |
+| disk cache index turn | `concurrent_read_fill_clear_and_delete_preserve_bytes_and_bounds` (stress) | Size bound exceeded; aborts |
 | host `HostHandle.state` | new `concurrent_cursor_reads_on_one_handle_each_get_their_own_range` (stress), new `close_waits_for_a_read_that_holds_the_descriptor` | Two reads returned one range; with close not waiting for the handle, close returned while a read held the descriptor |
 | blob cache flight `Entry.turn` | `hundred_simultaneous_cold_reads_coalesce_to_one_backing_get` | 64 fetches instead of 1 |
 | blob cache `PeerLink.dial` | `concurrent_requests_dial_a_peer_once_and_replace_a_closed_connection_once` | 64 dials instead of 1 |

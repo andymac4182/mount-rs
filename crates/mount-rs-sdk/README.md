@@ -197,11 +197,28 @@ is recreated or a provider can reuse old block IDs. In particular, a newly
 created memory backing store needs a new scope. Do not share one scope between
 different volumes or independent cache instances.
 
-`disk_cache_stats().await?` returns the optional disk-tier counters;
-`clear_disk_cache().await?` clears disk copies only. The existing
-`clear_block_cache().await` continues to clear RAM only. To audit fully cold
-application caches, quiesce requests and clear both tiers. Clearing RAM alone
-allows measurement of disk hits. These methods do not clear OS caches.
+The [block cache crate](../mount-rs-block-cache/README.md) implements all
+local layers. To share only the hybrid RAM tier, set `runtime.block_cache`
+to `None` and pass the following budget to
+`Filesystem::split_with_disk_cache_budget`. Configure the hot allowance once
+before cloning the budget across volumes.
+
+```rust,ignore
+let budget = DiskCacheBudget::new(4, 4)?
+    .with_hybrid(true)
+    .with_open_files(128)
+    .with_hot_bytes(32 << 20);
+```
+
+Start a fresh scope on every layout change, including rollback. The hybrid
+RAM tier admits verified disk hits up to 64 KiB. Use `runtime.block_cache`
+for larger blocks, per-volume bounds, write-through caching or idle expiry.
+
+`disk_cache_stats().await?` includes hybrid RAM hits in `hot_hits`.
+`clear_disk_cache().await?` clears persistent entries and their hot copies.
+`clear_block_cache().await` clears the separate per-volume RAM tier. To audit
+fully cold application caches, quiesce requests and clear both tiers. These
+methods do not clear OS caches.
 
 Shutdown releases provider resources and the writer lease. Drop all filesystem
 and driver/handle clones afterward to release the disk scope's exclusive file
@@ -212,7 +229,8 @@ for failure semantics, supported platforms and per-cache resource limits.
 
 For multiple cached volumes in one server, create a `DiskCacheBudget` once and
 pass clones to `Filesystem::split_with_disk_cache_budget`. It shares disk worker
-and temporary fill-copy admission across volumes. Existing
+and temporary fill-copy admission across volumes, plus any configured hot
+allowance and retained file descriptors. Existing
 `split_with_disk_cache` keeps private admission per volume. Cache capacity and
 identity remain per volume; shutting down one volume does not close the shared
 budget or other volumes. This does not bound resident bytes across all volumes.

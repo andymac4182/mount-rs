@@ -1,0 +1,47 @@
+[package]
+name = "mount-rs-block-cache"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Owner-local RAM, disk and hybrid caches for mount-rs immutable block stores"
+license = "Apache-2.0"
+repository = "https://github.com/andymac4182/mount-rs"
+
+[features]
+default = ["ram", "disk"]
+ram = ["dep:mesh-cache"]
+disk = [
+    "dep:arc-swap", "dep:hex", "dep:imbl", "dep:libc", "dep:rusqlite",
+    "dep:rustix", "dep:sha2", "dep:tempfile", "dep:tokio",
+]
+io-uring = ["disk", "dep:tokio-uring"]
+
+[dependencies]
+arc-swap = { version = "1.9", optional = true }
+async-trait = "0.1"
+hex = { version = "0.4", optional = true }
+imbl = { version = "7.1", optional = true }
+mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables", "pending"], optional = true }
+mount-rs-core = { path = "../.." }
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint", "blob"], optional = true }
+sha2 = { version = "0.11", optional = true }
+tempfile = { version = "3", optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "sync"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tokio-uring = { version = "0.5", optional = true }
+
+[dev-dependencies]
+futures-lite = "2"
+mount-rs-memory = { path = "../../providers/mount-rs-memory" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[[example]]
+name = "cache_layers"
+required-features = ["ram", "disk"]

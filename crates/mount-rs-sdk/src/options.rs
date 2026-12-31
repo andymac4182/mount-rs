@@ -1,5 +1,6 @@
 //! Provider selection and split-store construction options.
 
+pub use mount_rs_block_cache::{BlockCacheOptions, DiskCacheOptions};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -337,24 +338,6 @@ pub enum FoundationDbLeaseAuthority {
     /// Concurrent-volume manifest revision CAS needs no lease-time oracle.
     /// Only choose this with `SplitOptions::concurrent_writes`.
     RevisionCas,
-}
-
-/// Limits for the process-local immutable-block write-through cache.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BlockCacheOptions {
-    pub max_bytes: usize,
-    pub max_entries: usize,
-}
-
-/// Persistent owner-local content cache, below the optional RAM cache.
-/// The scope must identify the backing volume/generation, not just its owner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiskCacheOptions {
-    pub root: PathBuf,
-    pub scope: String,
-    /// Encoded bytes, including entry headers; must be at least 80.
-    pub max_bytes: u64,
-    pub max_entries: usize,
 }
 
 /// Owner-serving runtime policies for exclusive split stores: a 240-second

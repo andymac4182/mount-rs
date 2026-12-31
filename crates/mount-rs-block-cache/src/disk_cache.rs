@@ -1,9 +1,10 @@
 //! Best-effort persistent cache for one immutable backing-store generation.
 use async_trait::async_trait;
 use mount_rs_core::drain_gate::{DrainGate, OwnedDrainShared};
-use mount_rs_core::storage::{BlockId, BlockStore};
+use mount_rs_core::storage::{BlockExtent, BlockId, BlockStore, SharedBlock, copy_block_range};
 use mount_rs_core::{ErrorCode, FsError, Result};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -30,9 +31,41 @@ struct Reader {
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
+// Every hit shares this gate with invalidation. Spread concurrent readers
+// over separate cache lines, while deletes still wait for every reader.
+const IO_STRIPES: usize = crate::READ_LANES;
+type CacheRead = OwnedDrainShared<IO_STRIPES>;
+
 const MAGIC: &[u8; 8] = b"MNTCACH1";
 const HEADER: usize = 80;
 const MAX_PAYLOAD: usize = super::LOCAL_MAX_BLOCK_BYTES;
+
+/// Persistent owner-local content cache, below the optional RAM cache.
+/// The scope must identify the backing volume/generation, not just its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskCacheOptions {
+    pub root: PathBuf,
+    pub scope: String,
+    /// Encoded bytes, including entry headers; must be at least 80.
+    pub max_bytes: u64,
+    pub max_entries: usize,
+}
+
+impl DiskCacheOptions {
+    /// Check the scope and limits without touching the cache directory.
+    pub fn validate(&self) -> Result<()> {
+        Self::validate_bounds(&self.scope, self.max_bytes, self.max_entries)
+    }
+
+    fn validate_bounds(scope: &str, max_bytes: u64, max_entries: usize) -> Result<()> {
+        if scope.is_empty() || max_bytes < HEADER as u64 || max_entries == 0 {
+            return Err(
+                FsError::new(ErrorCode::Einval).with_message("invalid disk cache scope or bounds")
+            );
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DiskCacheStats {
@@ -184,7 +217,7 @@ struct ReadIndex {
     entries: arc_swap::ArcSwap<imbl::HashMap<Arc<str>, Arc<Entry>>>,
     segments: Option<Segments>,
     db: Option<Arc<hybrid::Database>>,
-    hot_hits: AtomicU64,
+    hot: Option<Box<hot::Counters>>,
     reused: AtomicU64,
     compactions: AtomicU64,
     compaction_bytes_written: AtomicU64,
@@ -253,6 +286,15 @@ fn error(message: impl ToString) -> FsError {
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+// These keys identify locators, never payloads. A hit still needs the
+// live index entry under the drive's invalidation guard.
+fn encode_key(id: &BlockId) -> [u8; 64] {
+    let mut encoded = [0; 64];
+    hex::encode_to_slice(Sha256::digest(id.0.as_bytes()), &mut encoded)
+        .expect("SHA-256 has 64 hexadecimal digits");
+    encoded
+}
+
 fn valid_key(name: &str) -> bool {
     name.len() == 64
         && name
@@ -494,6 +536,15 @@ fn elapsed_ns(start: std::time::Instant) -> u64 {
 }
 
 impl Reader {
+    fn lookup_key(&self, id: &BlockId) -> [u8; 64] {
+        if self.hot.is_some()
+            && let Some(key) = hot::recent_key(id)
+        {
+            return key;
+        }
+        encode_key(id)
+    }
+
     fn record_hit(&self, index: &ReadIndex, entry: &Arc<Entry>, bytes: &[u8]) {
         let sequence = index.tick();
         let previous = entry.touched.fetch_max(sequence, Ordering::Relaxed);
@@ -588,11 +639,7 @@ impl Disk {
         if !cfg!(unix) {
             return Err(FsError::enotsup("disk cache directory synchronization"));
         }
-        if scope.is_empty() || max_bytes < HEADER as u64 || max_entries == 0 {
-            return Err(
-                FsError::new(ErrorCode::Einval).with_message("invalid disk cache scope or bounds")
-            );
-        }
+        DiskCacheOptions::validate_bounds(scope, max_bytes, max_entries)?;
         let root = fs::canonicalize(root)
             .map_err(error)?
             .join(digest(scope.as_bytes()));
@@ -992,7 +1039,7 @@ type Flights = Arc<arc_swap::ArcSwap<imbl::OrdMap<String, Weak<Flight>>>>;
 struct Flight {
     key: String,
     flights: Flights,
-    _guard: mount_rs_core::drain_gate::OwnedDrainShared,
+    _guard: CacheRead,
     value: tokio::sync::OnceCell<Result<Arc<Vec<u8>>>>,
 }
 impl Drop for Flight {
@@ -1030,7 +1077,7 @@ pub struct DiskCachedBlockStore<B: ?Sized> {
     disk: Arc<Shared>,
     index: Arc<ReadIndex>,
     root: Arc<PathBuf>,
-    io: Arc<DrainGate>,
+    io: Arc<DrainGate<IO_STRIPES>>,
     flights: Flights,
     workers: Arc<tokio::sync::Semaphore>,
     fills: Arc<tokio::sync::Semaphore>,
@@ -1095,18 +1142,22 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
             .map_err(error)?;
         let hybrid = budget.reader.hybrid;
         let segment_bytes = budget.reader.segment_bytes;
-        let disk = tokio::task::spawn_blocking(move || {
+        let mut disk = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             Disk::open_layout(&root, &scope, max_bytes, max_entries, segment_bytes, hybrid)
         })
         .await
         .map_err(error)??;
+        if hybrid && budget.reader.hot.is_some() {
+            // Counters belong to this drive even if it shares the RAM budget.
+            Arc::get_mut(&mut disk.index).unwrap().hot = Some(Box::default());
+        }
         Ok(Self {
             backing,
             root: Arc::new(disk.root.clone()),
             index: disk.index.clone(),
             disk: Arc::new(Shared::new(disk)),
-            io: Arc::new(DrainGate::new()),
+            io: Arc::new(DrainGate::striped()),
             workers: budget.workers,
             fills: budget.fills,
             fill_workers: budget.fill_workers,
@@ -1181,9 +1232,96 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
         .await
         .map_err(error)?
     }
+
+    async fn read_block<T>(
+        &self,
+        id: &BlockId,
+        consume: impl FnOnce(Cow<'_, [u8]>) -> Result<T> + Send,
+    ) -> Result<T> {
+        let encoded = self.reader.lookup_key(id);
+        let key = std::str::from_utf8(&encoded).expect("hex is ASCII");
+        let index = &self.index;
+        // Borrow the gate on a hot hit to avoid updating one shared Arc
+        // counter. On a miss, take a worker-owned guard and reload the
+        // index in case a deletion intervened.
+        if let Some(hot) = &index.hot
+            && let Some(_guard) = self.io.try_read()
+        {
+            let queued = std::time::Instant::now();
+            if !index.disabled.load(Ordering::Acquire)
+                && let Some(entry) = index.entries.load().get(key)
+                && let Some(slot) = entry.source.hot_slot()
+                && let Some(bytes) = slot.load().as_ref()
+            {
+                entry.touched.fetch_max(index.tick(), Ordering::Relaxed);
+                let result = consume(Cow::Borrowed(bytes));
+                hot.record(1, queued);
+                return result;
+            }
+        }
+        let guard = self.io.clone().read_owned().await;
+        // A cache fault is a miss. The backing store remains authoritative.
+        let guard = match self.read_cached(guard, key, Reader::read).await {
+            Ok((_, Some(bytes))) => return consume(Cow::Owned(bytes)),
+            Ok((guard, None)) => guard,
+            Err(_) => self.io.clone().read_owned().await,
+        };
+        let bytes = self.read_miss(guard, key, id).await?;
+        match Arc::try_unwrap(bytes) {
+            Ok(bytes) => consume(Cow::Owned(bytes)),
+            Err(bytes) => consume(Cow::Borrowed(&bytes)),
+        }
+    }
+
+    async fn read_miss(&self, guard: CacheRead, key: &str, id: &BlockId) -> Result<Arc<Vec<u8>>> {
+        let key = key.to_owned();
+        let mut candidate = None;
+        let mut guard = Some(guard);
+        let flight = loop {
+            let map = self.flights.load();
+            if let Some(flight) = map.get(&key).and_then(Weak::upgrade) {
+                self.index.coalesced.fetch_add(1, Ordering::Relaxed);
+                break flight;
+            }
+            let new = candidate.get_or_insert_with(|| {
+                Arc::new(Flight {
+                    key: key.clone(),
+                    flights: self.flights.clone(),
+                    _guard: guard.take().unwrap(),
+                    value: tokio::sync::OnceCell::new(),
+                })
+            });
+            let next = map.update(key.clone(), Arc::downgrade(new));
+            if Arc::ptr_eq(&map, &self.flights.compare_and_swap(&map, Arc::new(next))) {
+                break new.clone();
+            }
+        };
+        drop(candidate);
+        drop(guard);
+        // OnceCell lets a waiter take over if the initializer is cancelled.
+        let bytes = flight
+            .value
+            .get_or_init(|| async {
+                let started = std::time::Instant::now();
+                let bytes = Arc::new(self.backing.get(id).await?);
+                let _ = self
+                    .cache_bytes(
+                        flight.clone(),
+                        key,
+                        Fill::Read(bytes.clone(), started.elapsed()),
+                    )
+                    .await;
+                Ok(bytes)
+            })
+            .await
+            .clone()?;
+        drop(flight);
+        Ok(bytes)
+    }
+
     async fn read_cached(
         &self,
-        guard: OwnedDrainShared,
+        guard: CacheRead,
         key: &str,
         read: impl FnOnce(
             &Reader,
@@ -1194,7 +1332,7 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
         ) -> std::io::Result<Vec<u8>>
         + Send
         + 'static,
-    ) -> Result<(OwnedDrainShared, Option<Vec<u8>>)> {
+    ) -> Result<(CacheRead, Option<Vec<u8>>)> {
         let queued = std::time::Instant::now();
         // A concurrent fill can turn this into a redundant authoritative read.
         // The caller retains the invalidation guard through the read and refill.
@@ -1208,18 +1346,6 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
             return Ok((guard, None));
         };
         let index = &self.index;
-        if self.reader.hot.is_some()
-            && !index.disabled.load(Ordering::Acquire)
-            && let Some(bytes) = initial.source.hot_slot().and_then(hot::Slot::get)
-        {
-            initial.touched.fetch_max(index.tick(), Ordering::Relaxed);
-            index.hot_hits.fetch_add(1, Ordering::Relaxed);
-            index.hits.fetch_add(1, Ordering::Relaxed);
-            index
-                .service_ns
-                .fetch_add(elapsed_ns(queued), Ordering::Relaxed);
-            return Ok((guard, Some(bytes)));
-        }
         if let Some(db) = &index.db
             && let Source::Inline { row, .. } = &initial.source
             && !index.disabled.load(Ordering::Acquire)
@@ -1484,13 +1610,11 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 let mut stats = disk.stats;
                 stats.hits = disk.index.hits.load(Ordering::Relaxed);
                 stats.misses = disk.index.misses.load(Ordering::Relaxed);
-                stats.read_probes = stats.hits.saturating_add(stats.misses);
                 stats.read_queue_nanoseconds = disk.index.queue_ns.load(Ordering::Relaxed);
                 stats.read_admission_nanoseconds = disk.index.admission_ns.load(Ordering::Relaxed);
                 stats.read_dispatch_nanoseconds = disk.index.dispatch_ns.load(Ordering::Relaxed);
                 stats.read_file_nanoseconds = disk.index.file_ns.load(Ordering::Relaxed);
                 stats.read_checksum_nanoseconds = disk.index.checksum_ns.load(Ordering::Relaxed);
-                stats.hot_hits = disk.index.hot_hits.load(Ordering::Relaxed);
                 stats.descriptor_hits = disk.index.reused.load(Ordering::Relaxed);
                 stats.compactions = disk.index.compactions.load(Ordering::Relaxed);
                 stats.compaction_bytes_written =
@@ -1499,6 +1623,10 @@ impl<B: BlockStore + ?Sized + 'static> DiskCachedBlockStore<B> {
                 stats.skipped_read_fills = disk.index.skipped.load(Ordering::Relaxed);
                 stats.duplicate_puts = disk.index.duplicate_puts.load(Ordering::Relaxed);
                 stats.read_service_nanoseconds = disk.index.service_ns.load(Ordering::Relaxed);
+                if let Some(hot) = &disk.index.hot {
+                    hot.add_to(&mut stats);
+                }
+                stats.read_probes = stats.hits.saturating_add(stats.misses);
                 stats
             })
             .await?
@@ -1560,62 +1688,36 @@ impl<B: BlockStore + ?Sized + 'static> BlockStore for DiskCachedBlockStore<B> {
         Ok(id)
     }
     async fn get(&self, id: &BlockId) -> Result<Vec<u8>> {
-        let guard = self.io.clone().read_owned().await;
-        // A hot hit or an inline SQL read needs no owned filename.
-        let mut encoded = [0; 64];
-        hex::encode_to_slice(Sha256::digest(id.0.as_bytes()), &mut encoded)
-            .expect("SHA-256 has 64 hexadecimal digits");
-        let key = std::str::from_utf8(&encoded).expect("hex is ASCII");
-        // A cache fault is a miss. The backing store remains authoritative.
-        let guard = match self.read_cached(guard, key, Reader::read).await {
-            Ok((_, Some(bytes))) => return Ok(bytes),
-            Ok((guard, None)) => guard,
-            Err(_) => self.io.clone().read_owned().await,
-        };
-        let key = key.to_owned();
-        let mut candidate = None;
-        let mut guard = Some(guard);
-        let flight = loop {
-            let map = self.flights.load();
-            if let Some(flight) = map.get(&key).and_then(Weak::upgrade) {
-                self.index.coalesced.fetch_add(1, Ordering::Relaxed);
-                break flight;
-            }
-            let new = candidate.get_or_insert_with(|| {
-                Arc::new(Flight {
-                    key: key.clone(),
-                    flights: self.flights.clone(),
-                    _guard: guard.take().unwrap(),
-                    value: tokio::sync::OnceCell::new(),
-                })
-            });
-            let next = map.update(key.clone(), Arc::downgrade(new));
-            if Arc::ptr_eq(&map, &self.flights.compare_and_swap(&map, Arc::new(next))) {
-                break new.clone();
-            }
-        };
-        drop(candidate);
-        drop(guard);
-        // OnceCell lets a waiter take over if the initializer is cancelled.
-        let bytes = flight
-            .value
-            .get_or_init(|| async {
-                let started = std::time::Instant::now();
-                let bytes = Arc::new(self.backing.get(id).await?);
-                let _ = self
-                    .cache_bytes(
-                        flight.clone(),
-                        key,
-                        Fill::Read(bytes.clone(), started.elapsed()),
-                    )
-                    .await;
-                Ok(bytes)
-            })
-            .await
-            .clone()?;
-        drop(flight);
-        Ok(Arc::unwrap_or_clone(bytes))
+        self.read_block(id, |bytes| Ok(bytes.into_owned())).await
     }
+
+    async fn read_into(&self, id: &BlockId, offset: usize, buffer: &mut [u8]) -> Result<()> {
+        self.read_block(id, |bytes| copy_block_range(&bytes, offset, buffer))
+            .await
+    }
+
+    fn try_share_blocks(&self, extents: &[BlockExtent]) -> Option<Vec<SharedBlock>> {
+        let hot = self.index.hot.as_ref()?;
+        // Never wait behind deletion or serve a stale snapshot through a
+        // pending invalidation. Successful pins outlive later eviction.
+        let _guard = self.io.try_read()?;
+        let index = &self.index;
+        if index.disabled.load(Ordering::Acquire) {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let entries = index.entries.load();
+        let pinned = crate::pin_blocks(extents, |id| {
+            let key = self.reader.lookup_key(id);
+            let entry = entries.get(std::str::from_utf8(&key).expect("hex is ASCII"))?;
+            let bytes = entry.source.hot_slot()?.load().as_ref()?.clone();
+            entry.touched.fetch_max(index.tick(), Ordering::Relaxed);
+            Some(bytes)
+        })?;
+        hot.record(pinned.len() as u64, started);
+        Some(pinned)
+    }
+
     async fn flush(&self) -> Result<()> {
         self.backing.flush().await
     }
@@ -2016,6 +2118,133 @@ mod tests {
                 .with_hot_bytes(8192),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn hot_ranges_and_whole_pins_require_live_verified_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let backing = Arc::new(Backing::default());
+        let cache = DiskCachedBlockStore::open_with_budget(
+            backing.clone(),
+            root.path(),
+            "pin",
+            1 << 20,
+            16,
+            DiskCacheBudget::default()
+                .with_hybrid(true)
+                .with_hot_bytes(256 << 10),
+        )
+        .await
+        .unwrap();
+        let small = vec![11; 4096];
+        let chunk: Vec<u8> = (0..65536).map(|i| (i % 177) as u8).collect();
+        let mut extents = Vec::new();
+        for bytes in [&small, &chunk] {
+            let id = cache.put(bytes).await.unwrap();
+            extents.push(BlockExtent {
+                file_offset: extents.len() as u64 * small.len() as u64,
+                block: id.clone(),
+                block_offset: 0,
+                length: bytes.len() as u64,
+            });
+            // A put has not verified the on-disk record. A mixed hit must
+            // neither allocate missing bytes nor count any successful reads.
+            assert!(cache.try_share_blocks(&extents).is_none());
+            assert_eq!(cache.stats().await.unwrap().hot_hits, 0);
+            let mut tail = [0; 17];
+            cache
+                .read_into(&id, bytes.len() - tail.len(), &mut tail)
+                .await
+                .unwrap();
+            assert_eq!(&tail, &bytes[bytes.len() - tail.len()..]);
+        }
+        let id = &extents[1].block;
+        assert!(cache.try_share_blocks(&[]).is_none());
+        let mut partial = extents.clone();
+        partial[1].length -= 1;
+        assert!(cache.try_share_blocks(&partial).is_none());
+        partial[1].block_offset = 1;
+        assert!(cache.try_share_blocks(&partial).is_none());
+        let exclusive = cache.io.write().await;
+        assert!(cache.try_share_blocks(&extents).is_none());
+        drop(exclusive);
+        assert_eq!(cache.stats().await.unwrap().hits, 2);
+        let pinned = cache.try_share_blocks(&extents).unwrap();
+        let again = cache.try_share_blocks(&extents).unwrap();
+        for (left, right) in pinned.iter().zip(&again) {
+            assert!(Arc::ptr_eq(&left.0, &right.0));
+        }
+        let mut range = [0; 4096];
+        cache.read_into(id, 12345, &mut range).await.unwrap();
+        assert_eq!(range, chunk[12345..12345 + 4096]);
+        let stats = cache.stats().await.unwrap();
+        assert_eq!((stats.hits, stats.hot_hits, stats.misses), (7, 5, 0));
+        assert_eq!(backing.gets.load(Ordering::Relaxed), 0);
+        for offset in [chunk.len() - 1, usize::MAX] {
+            assert_eq!(
+                cache
+                    .read_into(id, offset, &mut range)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Eio
+            );
+        }
+        cache.delete(id).await.unwrap();
+        assert!(cache.try_share_blocks(&extents).is_none());
+        assert!(cache.read_into(id, 0, &mut range).await.is_err());
+        assert!(cache.try_share_blocks(&extents[..1]).is_some());
+        cache.clear().await.unwrap();
+        assert!(cache.try_share_blocks(&extents[..1]).is_none());
+        assert_eq!(pinned[0].as_ref(), small);
+        assert_eq!(pinned[1].as_ref(), chunk);
+    }
+
+    #[tokio::test]
+    async fn the_same_opaque_id_uses_each_stores_live_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = DiskCacheBudget::default()
+            .with_hybrid(true)
+            .with_hot_bytes(4096);
+        let id = BlockId("tenant-relative/id".into());
+        let extent = [BlockExtent {
+            block: id.clone(),
+            file_offset: 0,
+            block_offset: 0,
+            length: 1,
+        }];
+        let mut stores = Vec::new();
+        for (scope, value) in [("a", 1), ("b", 2)] {
+            let backing = Arc::new(Backing::default());
+            backing
+                .data
+                .lock()
+                .unwrap()
+                .insert(id.0.clone(), vec![value]);
+            let store = DiskCachedBlockStore::open_with_budget(
+                backing,
+                root.path(),
+                scope,
+                1 << 20,
+                16,
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+            // Fill from the authority, then promote the verified disk copy.
+            for _ in 0..2 {
+                assert_eq!(store.get(&id).await.unwrap(), [value]);
+            }
+            stores.push(store);
+        }
+        for i in [0, 1, 0, 1] {
+            let pinned = stores[i].try_share_blocks(&extent).unwrap();
+            assert_eq!(pinned[0].as_ref(), [i as u8 + 1]);
+        }
+        stores[0].delete(&id).await.unwrap();
+        assert!(stores[0].try_share_blocks(&extent).is_none());
+        assert!(stores[0].get(&id).await.is_err());
+        assert_eq!(stores[1].get(&id).await.unwrap(), [2]);
     }
 
     #[tokio::test]

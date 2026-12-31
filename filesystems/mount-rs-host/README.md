@@ -3,6 +3,9 @@
 `LocalBlockStore` is durable, SHA-256-addressed backing storage. It syncs successful
 puts before acknowledgment. `DiskCachedBlockStore` is a separate, optional cache
 for any immutable `BlockStore`, including providers with opaque block IDs.
+This crate re-exports its disk types from
+[`mount-rs-block-cache`](../../crates/mount-rs-block-cache/README.md),
+where the RAM, disk and hybrid implementations share one setup API.
 
 ## Persistent content cache (library layer)
 
@@ -109,7 +112,10 @@ all-reads-under-10ms target or qualify AWS performance.
 `stats()` reports hits, misses, corruptions, I/O failures, evictions,
 admission rejections, residency and the disabled state. `descriptor_hits`
 counts descriptor reuse. `hot_hits` counts reads served by the optional
-RAM tier and is included in `hits`. `compactions` counts segment cleanups.
+hybrid RAM tier and is included in `hits`. A range hit copies just the
+requested bytes. A successful shared snapshot counts one hit per complete
+block pinned. A partial snapshot falls back to the regular reader and
+adds no hits of its own. `compactions` counts segment cleanups.
 `compaction_bytes_written` counts the record bytes copied during cleanup,
 including headers. It excludes the original append and SQLite traffic.
 

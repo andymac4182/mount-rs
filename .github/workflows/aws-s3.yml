@@ -12,6 +12,7 @@ on:
       - 'crates/mount-rs-sdk/**'
       - 'src/**'
       - 'filesystems/mount-rs-chunked/**'
+      - 'crates/mount-rs-block-cache/**'
       - 'filesystems/mount-rs-memfs/**'
       - 'filesystems/mount-rs-persist/**'
       - 'filesystems/mount-rs-pglite-fs/**'

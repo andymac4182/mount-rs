@@ -1801,8 +1801,8 @@ The repository includes a 32-reader version of the random
 workload. Run the diagnostic on its own when measuring memory.
 
 ```sh
-./scripts/cargo-shared test --locked --release -p mount-rs-chunked --lib \
-  cache::miss_profile::profile_small_cache_with_32_readers -- --exact --ignored --nocapture
+./scripts/cargo-shared test --locked --release -p mount-rs-block-cache --no-default-features --features ram --lib \
+  ram::miss_profile::profile_small_cache_with_32_readers -- --exact --ignored --nocapture
 ```
 
 Exclude the compiler and Cargo when reporting the test process's
@@ -2052,8 +2052,8 @@ two-thread Tokio runtime. A test binary has a different memory
 footprint, and the longer cases retain more latency samples.
 
 ```sh
-./scripts/cargo-shared test --release --locked -p mount-rs-chunked --lib \
-  cache::miss_profile -- --ignored --nocapture --test-threads=1
+./scripts/cargo-shared test --release --locked -p mount-rs-block-cache --no-default-features --features ram --lib \
+  ram::miss_profile -- --ignored --nocapture --test-threads=1
 ```
 
 The rates in these tests are in-memory block reads on a single

@@ -28,14 +28,14 @@ pub(super) fn database_file(name: &str, path: &Path) -> io::Result<bool> {
 }
 
 type Record = ([u8; HEADER], Vec<u8>);
-type ReadReply = (OwnedDrainShared, io::Result<Record>);
+type ReadReply = (CacheRead, io::Result<Record>);
 type Complete = Box<dyn FnOnce(io::Result<i64>) + Send>;
 enum Job {
     Fill(QueuedFill),
     Get {
         row: i64,
         reply: oneshot::Sender<ReadReply>,
-        guard: OwnedDrainShared,
+        guard: CacheRead,
         scope: Arc<Shared>,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
@@ -336,7 +336,7 @@ impl Database {
         &self,
         row: i64,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
-        guard: OwnedDrainShared,
+        guard: CacheRead,
         scope: Arc<Shared>,
     ) -> Result<ReadReply> {
         // Transfer the scope lock and I/O lease to the queued read. Even

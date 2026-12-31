@@ -3,7 +3,8 @@
 //! CACHE_STREAM to synchronize just the start. CACHE_SIZE filters cases,
 //! CACHE_KEYS sets the wide or fill capacity and CACHE_BLOCK_BYTES overrides
 //! the 4 KiB case size for threshold and compaction experiments.
-//! CACHE_SEGMENT_BYTES overrides the hybrid segment target. On Linux,
+//! CACHE_SEGMENT_BYTES overrides the hybrid segment target. CACHE_HOT_MIB
+//! sets the tiered RAM budget (default 8, zero disables it). On Linux,
 //! CACHE_COLD_BYTES sets the single-pass read size after page eviction advice.
 //! Select `fill` explicitly to request distinct misses including insertion
 //! and eviction, or `duplicate` for mixed reads and repeated successful
@@ -38,7 +39,9 @@ async fn main() {
             .with_open_files(128)
             .with_hybrid(true)
             .with_segment_bytes(segment_bytes)
-            .with_hot_bytes(8 << 20),
+            .with_hot_bytes(std::env::var("CACHE_HOT_MIB").map_or(8 << 20, |s| {
+                s.parse::<usize>().unwrap().checked_mul(1 << 20).unwrap()
+            })),
         "held" => budget.with_open_files(128),
         "held-ring" => budget.with_open_files(128).with_io_uring().unwrap(),
         "packed" => budget.with_open_files(128).with_segment_bytes(8 << 20),

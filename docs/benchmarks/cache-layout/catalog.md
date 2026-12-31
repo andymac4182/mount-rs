@@ -25,7 +25,7 @@ The row ID is already available in the index. The expression includes
 the 32-byte pointer for a segment record and omits inline payloads.
 `EXPLAIN QUERY PLAN` confirmed a covering index scan on both opens of
 each indexed prototype. Without the extra index SQLite scanned the
-table. We left the [recovery query](../../../filesystems/mount-rs-host/src/disk_cache/hybrid.rs)
+table. We left the [recovery query](../../../crates/mount-rs-block-cache/src/disk_cache/hybrid.rs)
 unchanged. It has no ordering clause, so switching plans can also change
 which entries survive a reduced budget at restart.
 

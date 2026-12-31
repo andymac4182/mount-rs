@@ -1,6 +1,7 @@
 # Host disk cache performance
 
-See the [latest macOS and Linux results](benchmarks/cache-layout/results.md) and the
+See the [RAM policy and capacity results](benchmarks/cache-layout/ram.md),
+[macOS and Linux measurements](benchmarks/cache-layout/results.md) and
 [comparison of grouped and individual writes](benchmarks/cache-layout/write-batching.md).
 
 Keep portable reads as the default. They use a vectored read into the header
@@ -111,7 +112,7 @@ the feature on macOS and omits the page-advice case.
 ./scripts/cargo-shared run --release --locked -p mount-rs-host --example disk_cache_workloads -- portable
 ./scripts/cargo-shared run --release --locked -p mount-rs-host --example disk_cache_workloads -- background
 ./scripts/cargo-shared run --release --locked -p mount-rs-host --features io-uring --example disk_cache_workloads -- ring
-./scripts/cargo-shared test --locked -p mount-rs-host --features io-uring --lib ring_verifies -- --ignored
+./scripts/cargo-shared test --locked -p mount-rs-block-cache --features io-uring --lib ring_verifies -- --ignored
 DISK_AUDIT_SIZE=4096 DISK_AUDIT_MIXED=1 ./scripts/cargo-shared run --release --locked -p mount-rs-host --example disk_cache_contention
 ```
 

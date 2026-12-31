@@ -7,7 +7,7 @@ A worker could start, advertise fresh slots and serve **newer** callers
 while those earlier readers still waited for independent permits. This
 especially hurt p99 when clients issued the next request immediately.
 
-In the [updated queue](../../../filesystems/mount-rs-host/src/disk_cache/dispatch.rs)
+In the [updated queue](../../../crates/mount-rs-block-cache/src/disk_cache/dispatch.rs)
 only the first of those overflow readers waits directly on a permit.
 The next one rechecks the queue as soon as the previous reader dispatches.
 The turn ends before waiting for the I/O result. A reader that can get a
@@ -15,7 +15,7 @@ permit or join an active batch still goes straight through. This bounds
 the work per permit and keeps the async runtime free while a permit is
 unavailable. It does not guarantee global FIFO order between drives.
 
-A [regression test](../../../filesystems/mount-rs-host/src/disk_cache/dispatch.rs)
+A [regression test](../../../crates/mount-rs-block-cache/src/disk_cache/dispatch.rs)
 holds the only permit, polls three readers, cancels the first and then lets
 the second start. The third must join that active worker before it finishes.
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub const LOCAL_MAX_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+pub use mount_rs_block_cache::LOCAL_MAX_BLOCK_BYTES;
 
 /// Shared bound on active local block mutations across stores and volumes.
 /// Reads bypass this budget. Clone one budget into every store on a server.

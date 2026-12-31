@@ -1,6 +1,6 @@
 # Keeping reusable blocks in RAM
 
-At `b5c9009e` the optional [verified payload cache](../../../filesystems/mount-rs-host/src/disk_cache/hot.rs)
+At `b5c9009e` the optional [verified payload cache](../../../crates/mount-rs-block-cache/src/disk_cache/hot.rs)
 reserves bytes before it copies a block. A read still skips promotion
 when the queue is busy. Reducing the time spent holding that queue
 lets more reads populate it without waiting. An in-flight copy counts
