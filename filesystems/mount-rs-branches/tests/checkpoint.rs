@@ -146,6 +146,51 @@ async fn fresh_host_recovers_graph_pages_lineages_and_deleted_high_water_marks()
 }
 
 #[tokio::test]
+async fn live_checkpoint_keeps_published_head_and_excludes_pending_and_later_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let blocks = packed(root.path());
+    let repo = Repository::init_with(root.path().join("source"), blocks.clone(), options())
+        .await
+        .unwrap();
+    let writer = repo.checkout("main", options()).await.unwrap();
+    writer.write_file("/ledger", b"committed").await.unwrap();
+    writer.syncfs().await.unwrap();
+    writer.write_file("/ledger", b"pending").await.unwrap();
+    assert_eq!(writer.read_file("/ledger").await.unwrap(), b"pending");
+
+    // An independent publication may hold SQLite's writer lock while the
+    // backup reads its committed catalog snapshot.
+    let catalog = database(&root.path().join("source"));
+    catalog.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let receipt = repo.checkpoint_published().await.unwrap();
+    catalog.execute_batch("ROLLBACK").unwrap();
+    writer.syncfs().await.unwrap();
+    writer.write_file("/later", b"later").await.unwrap();
+    writer.shutdown().await.unwrap();
+
+    let recovered =
+        Repository::recover_checkpoint(root.path().join("replacement"), blocks, &receipt)
+            .await
+            .unwrap();
+    assert_ne!(repo.repository_id(), recovered.repository_id());
+    let view = recovered.view("main").await.unwrap();
+    assert_eq!(view.read_file("/ledger").await.unwrap(), b"committed");
+    assert_eq!(
+        view.stat("/later").await.unwrap_err().code,
+        ErrorCode::Enoent
+    );
+    assert_eq!(
+        repo.view("main")
+            .await
+            .unwrap()
+            .read_file("/ledger")
+            .await
+            .unwrap(),
+        b"pending"
+    );
+}
+
+#[tokio::test]
 async fn refuses_local_repository_live_writer_and_idle_journal_reservation() {
     let root = tempfile::tempdir().unwrap();
     let local = Repository::init(root.path().join("local"), options())

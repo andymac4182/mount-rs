@@ -77,7 +77,9 @@ enum Action {
     Integrate(String, String, Resolution),
     Gc,
     Sync(Option<String>),
-    Checkpoint,
+    Checkpoint {
+        live: bool,
+    },
     RecoverCheckpoint(PathBuf),
     Compact,
     Cat(String, String),
@@ -250,8 +252,13 @@ pub(crate) async fn run(command: BranchCommand) -> Result<(), CliError> {
         Some(options) => Repository::init_with(&repo, blocks, options).await?,
         None => Repository::open_with(&repo, blocks).await?,
     };
-    if action == Action::Checkpoint {
-        return output(&repository.checkpoint().await?);
+    if let Action::Checkpoint { live } = action {
+        let receipt = if live {
+            repository.checkpoint_published().await?
+        } else {
+            repository.checkpoint().await?
+        };
+        return output(&receipt);
     }
     if action == Action::Compact {
         // Repack only indexed data. This repository may not own every
@@ -274,7 +281,7 @@ async fn execute<B: BlockStore + Clone + 'static>(
     match action {
         Action::Help
         | Action::Compact
-        | Action::Checkpoint
+        | Action::Checkpoint { .. }
         | Action::RecoverCheckpoint(_)
         | Action::Prefetch { .. } => {
             unreachable!("handled before dispatch")

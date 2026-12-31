@@ -27,7 +27,7 @@ Repository and revision operations
   land TARGET SOURCE [OPTIONS]       Replay changes onto TARGET
   sync                               Flush this repository's backing storage
   sync BRANCH                        Drain a journal using the same writeback options
-  sync --remote                      Save a packed catalog checkpoint and emit a JSON receipt
+  sync --remote [--live]             Save a packed checkpoint (live saves published state)
   recover-checkpoint RECEIPT_FILE    Restore from packed storage to a new --repo directory
   compact                            Repack indexed data on packed storage
   gc                                 Reclaim unreachable repository data
@@ -177,7 +177,10 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
         ("gc", []) => Action::Gc,
         ("compact", []) => Action::Compact,
         ("sync", []) => Action::Sync(None),
-        ("sync", [flag]) if flag == "--remote" => Action::Checkpoint,
+        ("sync", [flag]) if flag == "--remote" => Action::Checkpoint { live: false },
+        ("sync", [remote, live]) if remote == "--remote" && live == "--live" => {
+            Action::Checkpoint { live: true }
+        }
         ("sync", [name]) => Action::Sync(Some(selector(name)?)),
         ("recover-checkpoint", [file]) if !file.is_empty() && !file.starts_with('-') => {
             Action::RecoverCheckpoint(PathBuf::from(file))
@@ -270,7 +273,7 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
     if backing == Backing::Sqlite
         && matches!(
             action,
-            Action::Compact | Action::Checkpoint | Action::RecoverCheckpoint(_)
+            Action::Compact | Action::Checkpoint { .. } | Action::RecoverCheckpoint(_)
         )
     {
         return Err(usage(format!("{cmd} requires packed storage")));
@@ -673,6 +676,33 @@ mod tests {
             &["status", "@00"],
         ] {
             assert!(options(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn live_checkpoint_requires_explicit_packed_remote_sync() {
+        for (flags, expected) in [
+            (vec!["--remote"], false),
+            (vec!["--remote", "--live"], true),
+        ] {
+            let mut args = vec!["sync", "--packed-dir", "packs"];
+            args.extend(flags);
+            let cmd = options(&args).unwrap();
+            assert!(matches!(cmd.action, Action::Checkpoint { live } if live == expected));
+        }
+        for flags in [
+            &["sync", "--remote", "--live"][..],
+            &["sync", "--packed-dir", "packs", "--live"][..],
+            &[
+                "sync",
+                "--packed-dir",
+                "packs",
+                "--remote",
+                "--live",
+                "--live",
+            ][..],
+        ] {
+            assert!(options(flags).is_err());
         }
     }
 

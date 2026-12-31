@@ -50,7 +50,11 @@ exclusive ownership and query that ID on the recovered database. Return
 the recorded result if present. Retry only a confirmed missing operation
 using the same ID. Coordinate any effects outside the database separately.
 
-The default lease is 30 seconds. The hosting profile renews in the background
+The default lease is 30 seconds. In a gateway's `branch_workers` entry,
+`lease_seconds` accepts 10 to 120 seconds. A shorter lease reduces the
+wait after a failure and the timeout for a delayed renewal. Configure all
+gateways before the outage. An existing lease retains its expiration.
+The hosting profile renews in the background
 with a two-second local trust window. Local wall time and elapsed time
 bound cached decisions. A remote worker can wait up to half the lease
 for a heartbeat reply. A slow response never restarts the trust window
@@ -324,6 +328,15 @@ alert on I/O errors and journal growth.
 Allow space for immutable history, temporary receipt indexes, database
 migration, checkpoints, WAL, queued payloads and backups.
 
+## Automatic coordinator replacement
+
+The [single-coordinator Kubernetes deployment](../deploy/branch-coordinator/README.md)
+reopens the same catalog on an exclusively attached, storage-fenced
+volume after the coordinator pod fails. It retains the repository ID,
+published revisions and writer fences. Enable `exclusive_coordinator`
+on each repository and `exit_on_branch_worker_failure` on supervised
+gateways. For loss of the catalog volume, keep off-host checkpoints.
+
 ## Fork and handoff
 
 For a clean handoff, stop new work, checkpoint and close the engine, then
@@ -378,8 +391,10 @@ out of that flow.
    traffic. Test a new transaction and confirm it on a cold reopen.
 5. For loss of the catalog host, isolate every old authority before restoring
    [a consistent catalog checkpoint and matching backing](branch-checkpoints.md).
-   A checkpoint excludes later commits. Do a restore drill and state the
-   accepted recovery point before adopting this design.
+   Schedule off-host receipts with `branch sync --remote --live` to
+   capture published packed state while applications stay mounted. Each
+   receipt excludes later publications and unsynced writes. Run a restore
+   drill and record the accepted recovery point before rollout.
 
 ## Limits and engine qualification
 
@@ -401,6 +416,12 @@ densely fragmented one have similar metadata cost.
   Size SQLite's own page cache for the active working set separately
   from the gateway cache. A tiny page cache can force dirty pages through
   the mount even when the application rolls back a savepoint.
+  For bounded transactions that repeatedly roll back large savepoints,
+  compare the default with `PRAGMA cache_spill=OFF` on each application
+  connection. Keep FULL or EXTRA sync as appropriate for the journal mode.
+  Disabling spill can hold more dirty pages in memory until commit.
+  Measure peak memory and commit tails with the largest real transaction.
+  See [the matched spill trials](../tests/branch_hosting/README.md#test-sqlite-dirty-page-spilling).
   Prefer a single write queue for a busy database. Use a bounded lock wait
   and measure time spent in `BEGIN IMMEDIATE` as well as COMMIT.
   A rollback-journal writer can also block a reader. On `SQLITE_BUSY`

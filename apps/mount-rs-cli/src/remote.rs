@@ -44,6 +44,8 @@ struct ServiceConfig {
     branch_workers: Vec<hosting::WorkerConfig>,
     #[serde(default)]
     branch_worker_report_seconds: Option<std::num::NonZeroU16>,
+    #[serde(default)]
+    exit_on_branch_worker_failure: bool,
 }
 fn default_connection_limit() -> usize {
     mount_rs_service::server::RemoteServerOptions::default().max_connections
@@ -333,6 +335,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), CliError> {
             .wait_for_stop(
                 &mut signal,
                 config.branch_worker_report_seconds,
+                config.exit_on_branch_worker_failure,
                 cache.as_ref(),
             )
             .await;

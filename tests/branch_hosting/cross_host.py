@@ -8,6 +8,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import secrets
@@ -15,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 from cluster import Cluster, Process, address, run
 from faults import rejected, replacement, transaction
@@ -146,8 +148,10 @@ def run_as_user_missing(container, uid):
     return result.returncode == 2
 
 
-def send_guest(c, container, docker, digest, crash):
+def send_guest(c, container, docker, digest, crash, lease_seconds=None):
     gateway = c.gateway("west")
+    if lease_seconds is not None:
+        gateway["branch_workers"][0]["lease_seconds"] = lease_seconds
     catalog = c.identity.catalog({"data": c.definition("main")},
                                  {"client": {"data": "write"}, "reader": {"data": "read"}})
     endpoint = c.endpoint(gateway["listen"], "data", "client")
@@ -179,7 +183,7 @@ def send_guest(c, container, docker, digest, crash):
     print(docker("python3", "-B", "-u", "cross_host.py", "--guest", timeout=600), end="")
 
 
-def exercise(c, image, linux_binary, crash):
+def exercise(c, image, linux_binary, crash, lease_seconds=None, max_handoff_seconds=None):
     with linux_container(image, linux_binary) as (container, docker, peer):
         c.peers["west"] = peer
         payload = os.urandom(512 * 1024)
@@ -195,13 +199,15 @@ def exercise(c, image, linux_binary, crash):
             with c.serve("east", c.gateway("east", "clone")), c.mount("east") as path:
                 check_payload(path, digest)
                 transaction(path / "ledger", [1], 2)
-                send_guest(c, container, docker, digest, crash)
+                handoff_started = time.monotonic()
+                send_guest(c, container, docker, digest, crash, lease_seconds)
                 transaction(path / "ledger", [1, 2])
             home = c.gateway("east")
             if crash:
                 rejected(c, home, "EBUSY")
                 with replacement(c, home, node="east") as path:
                     transaction(path / "ledger", [1, 3], 4)
+                    handoff_upper_bound = time.monotonic() - handoff_started
             else:
                 with c.serve("east", home), c.mount("east") as path:
                     transaction(path / "ledger", [1, 3], 4)
@@ -209,6 +215,11 @@ def exercise(c, image, linux_binary, crash):
             with c.serve("east", c.gateway("east", cached=False)), c.mount("east") as path:
                 transaction(path / "ledger", [1, 3, 4])
                 check_payload(path, digest)
+        if crash:
+            if max_handoff_seconds is not None:
+                require(handoff_upper_bound < max_handoff_seconds,
+                        f"handoff upper bound {handoff_upper_bound:.3f}s exceeded target")
+            report(handoff_upper_bound_seconds=handoff_upper_bound)
         report(result="pass", main=[1, 3, 4], clone=[1, 2], cold_reopen=True, crash=crash)
 
 
@@ -219,14 +230,22 @@ def main():
     parser.add_argument("--linux-image", required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--crash", action="store_true")
+    parser.add_argument("--lease-seconds", type=int)
+    parser.add_argument("--max-handoff-seconds", type=float)
     args = parser.parse_args()
+    if args.lease_seconds is not None and not 10 <= args.lease_seconds <= 120:
+        parser.error("--lease-seconds requires 10..120")
+    if args.max_handoff_seconds is not None and not (
+            args.crash and math.isfinite(args.max_handoff_seconds) and args.max_handoff_seconds > 0):
+        parser.error("--max-handoff-seconds requires --crash and a finite positive deadline")
     if os.geteuid() == 0 or sys.platform != "darwin":
         parser.error("run as an unprivileged macOS user")
     root = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="cross-host-")).resolve()
     report_run(args.binary, root, topology="macOS NFS -> Linux FUSE -> macOS NFS",
                linux_binary_sha256=binary_hash(args.linux_binary), crash=args.crash)
     c = Cluster(args.binary, root, "nfs", deferred=True)
-    exercise(c, args.linux_image, args.linux_binary.resolve(strict=True), args.crash)
+    exercise(c, args.linux_image, args.linux_binary.resolve(strict=True), args.crash,
+             args.lease_seconds, args.max_handoff_seconds)
 
 
 if __name__ == "__main__":

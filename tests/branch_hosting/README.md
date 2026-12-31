@@ -123,6 +123,7 @@ python3 -B "$tests/credentials.py" "${mount_args[@]}"
 python3 -B "$tests/cache_recovery.py" "${mount_args[@]}"
 python3 -B "$tests/peer_outage.py" "${common[@]}"
 python3 -B "$tests/restore.py" "${mount_args[@]}"
+python3 -B "$tests/restore.py" "${mount_args[@]}" --live --wal
 python3 -B "$tests/journal.py" "${common[@]}"
 python3 -B "$tests/journal.py" "${common[@]}" --packed
 python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered --transactions 2048
@@ -250,7 +251,13 @@ python3 -B "$tests/busy.py" "${common[@]}" --buffered
   reads. At most three may take 450 ms or longer on the test host. Each
   must retrieve correct bytes, and the peer must serve the next new block
   after recovery. Use a host where backing reads are faster than this limit.
-- `restore.py` refuses to checkpoint an active writer, saves a packed
+- With `--live`, `restore.py` captures a packed checkpoint while two
+  branches have active writer leases. It verifies that subsequent
+  acknowledged commits are excluded, that a worker scoped to the lost
+  repository is rejected and that both recovered branches can commit
+  and reopen with caches disabled. The Linux `--wal` variant verifies
+  the published WAL bytes before letting SQLite recover the database.
+- `restore.py` without `--live` requires an idle writer, saves a packed
   checkpoint with two database histories, makes later edits and retires
   the original catalog. It requires a new repository identity, rejects a
   stale worker and verifies the recovery point and new writes on both
@@ -321,6 +328,12 @@ python3 -B "$tests/cross_host.py" "${common[@]}" \
   --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE"
 python3 -B "$tests/cross_host.py" "${common[@]}" --crash \
   --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE"
+python3 -B "$tests/cross_host.py" "${common[@]}" --crash \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE" \
+  --lease-seconds 12 --max-handoff-seconds 30
+python3 -B "$tests/coordinator_cross_kernel.py" "${common[@]}" \
+  --linux-binary "$LINUX_BIN" --linux-image "$LINUX_IMAGE" \
+  --lease-seconds 12 --max-recovery-seconds 30
 ```
 
 The guest gets a separate cache, TLS identity and credentials. It must
@@ -330,6 +343,62 @@ before the SQLite handle closes. It requires rejection on the Mac while
 the guest lease is live and recovery after expiry. This exercises two
 kernels on one physical machine. Qualify
 independent machines and actual storage failure domains separately.
+
+The short-lease gateway variant measures a conservative upper bound from
+before guest setup through the first acknowledged commit after takeover.
+The coordinator variant kills the Mac coordinator, copies its fenced
+packed backing and catalog to the Linux guest, and switches a stable UDP
+route. It times through a new SQLite commit via the Linux coordinator
+and checks a cold reopen without caches. The copy models a volume move
+after fencing. It does not measure CSI detach, reattachment or storage
+failure across physical nodes.
+
+Measured time from coordinator kill to the first acknowledged commit
+on a fresh mount, using packed backing on one Apple host with a Linux
+Docker Desktop guest.
+
+| Coordinator placement | 30-second lease | 12-second lease |
+| --- | --- | --- |
+| macOS process replacement | 30.11 s, 30.21 s | 11.96 s, 12.21 s |
+| macOS to Linux after fenced file transfer | 30.84 s | 11.98 s, 11.99 s |
+
+Each measured run advanced the writer fence from 1 to 2 and recovered
+both acknowledged rows on a cache-free mount. The macOS process runs
+also checked that another coordinator was rejected and takeover was
+denied while the previous lease was outstanding. The separate Linux FUSE
+gateway crash drill reached the first acknowledged commit on the Mac
+within 13.54 seconds, including guest setup.
+
+## Automatic coordinator replacement
+
+Run this gate separately from the release matrix. It supervises the
+coordinator and gateway on fixed UDP endpoints, starts a second
+coordinator on another port and requires the volume lock to reject it.
+It kills the coordinator process, requires an automatic replacement and
+checks that the gateway exits on terminal failure and starts with a
+higher writer fence. Two mounts check acknowledged SQLite rows. The last
+one reads through a separate gateway with the cache disabled.
+
+```bash
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}"
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed
+python3 -B "$tests/coordinator_failover.py" "${mount_args[@]}" --packed --lease-seconds 12 --max-recovery-seconds 30
+```
+
+The four local drills passed on Linux FUSE 7.0.14 and macOS NFS 27.0.0,
+using both SQLite and packed backing. The replacement started listening
+within 0.62 seconds, and the gateway became writable after 30.09 to
+30.32 seconds from the coordinator kill. All four replacement gateways
+advanced the writer fence from 1 to 2 after refusing takeover during
+the outstanding lease. Every cold reopen found both commits.
+The optional deadline measures from coordinator failure through an
+acknowledged SQLite commit on a fresh mount. It fails the trial if that
+time reaches the deadline, even when the gateway became ready earlier.
+
+Use `--transport nfs` on macOS. This drill uses one physical host and
+the same persistent directory after restart. See the
+[CSI deployment guide](../../deploy/branch-coordinator/README.md) for
+the node-loss and storage fencing check.
 
 ## Compare performance
 
@@ -386,6 +455,42 @@ at 64 rows of 4 KiB each. Compare rows per second, report the new commit
 latency and retain the check of every row after the uncached reopen. A
 group is one atomic unit. Only use grouping when the application can wait
 for that whole transaction to commit before acknowledging any of its rows.
+
+### Test SQLite dirty-page spilling
+
+Keep the same mount profile, block size, journal mode, SQLite cache size
+and transaction count. Run the two spill settings in alternating order.
+The test classifies COMMIT latency and verifies every row, including
+after two cold reopens. With spill disabled, a dirty transaction can
+use more memory than the configured page-cache target. Keep the largest
+transaction bounded and measure peak process memory in the deployment.
+
+```bash
+for spill in on off off on on off; do
+  spill_args=()
+  if [[ "$spill" == off ]]; then spill_args=(--no-cache-spill); fi
+  python3 -B "$tests/soak.py" "${common[@]}" --journal WAL --buffered \
+    --transactions 128 --cache-pages 24 --profile-commits "${spill_args[@]}"
+done > "$work/cache-spill.jsonl"
+```
+
+On the Linux 7.0.14 FUSE guest with SQLite 3.40.1, 16 KiB repository
+blocks and an ARM64 debug build, the command above produced these
+medians across three runs per setting. Each run completed 128 WAL FULL
+commits, five rollbacks, eleven savepoint rollbacks and eight checkpoints.
+The rate includes those operations. The COMMIT percentiles are calculated
+per run before taking the median across repeats.
+
+| SQLite cache spill | Transactions/s | COMMIT p50 / p95 / p99 (ms) | Gateway file writes | Logical upload bytes | Peak process RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| On | 1.81 | 161 / 2,488 / 5,404 | 9,609 | 139,195,684 | 20.6 |
+| Off | 3.85 | 129 / 1,306 / 1,881 | 6,381 | 87,636,244 | 20.6 |
+
+All runs recovered the exact ledger twice and verified a new commit.
+The per-run p99 ranged from 2.94 to 5.77 seconds with spill enabled and
+1.46 to 3.29 seconds with it disabled. These numbers isolate the SQLite setting on one binary. They do not
+measure the benefit of skipping identical fixed-block writes. The guest
+and both services shared one physical machine.
 
 ### Test the block policy, page cache and lock waits
 

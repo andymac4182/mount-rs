@@ -1,0 +1,85 @@
+# Apply in the namespace that holds the preconfigured coordinator Secret and PVC.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mount-rs-coordinator
+spec:
+  ipFamilyPolicy: SingleStack
+  ipFamilies: [IPv4]
+  selector:
+    app.kubernetes.io/name: mount-rs-branch-coordinator
+  ports:
+    - name: quic
+      port: 4433
+      targetPort: quic
+      protocol: UDP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mount-rs-coordinator-pods
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: mount-rs-branch-coordinator
+  ports:
+    - name: quic
+      port: 4433
+      protocol: UDP
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mount-rs-coordinator
+spec:
+  serviceName: mount-rs-coordinator-pods
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mount-rs-branch-coordinator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mount-rs-branch-coordinator
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 90
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coordinator
+          image: mount-rs-coordinator:local
+          imagePullPolicy: IfNotPresent
+          args: ["serve-remote", "--config", "/etc/mount-rs/coordinator.json"]
+          ports:
+            - name: quic
+              containerPort: 4433
+              protocol: UDP
+          readinessProbe:
+            exec:
+              # The instance owns the volume and has registered its branch
+              # drives before binding UDP. 1151 is 4433 in hexadecimal.
+              command: ["/bin/sh", "-ec", "awk '$2 == \"00000000:1151\" {found=1} END {exit !found}' /proc/net/udp"]
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: catalog
+              mountPath: /var/lib/mount-rs
+            - name: config
+              mountPath: /etc/mount-rs
+              readOnly: true
+      volumes:
+        - name: catalog
+          persistentVolumeClaim:
+            claimName: mount-rs-coordinator-data
+        - name: config
+          secret:
+            secretName: mount-rs-coordinator-config
