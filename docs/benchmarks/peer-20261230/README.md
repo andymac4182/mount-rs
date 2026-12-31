@@ -397,5 +397,9 @@ parser with a Prettyplease formatter using Syn 3. Revision `59f585a7`
 resolves Prettyplease to the Syn 2 release. The locked FoundationDB
 feature check passed locally for the SDK, CLI and N-API. The locked
 dependency trees for the 9P and HTTP/3 fixtures contain neither Bindgen
-nor Prettyplease. The [hosted Ozone/FoundationDB rerun](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178021940)
-covers the live services.
+nor Prettyplease. The [hosted Ozone/FoundationDB rerun at `59f585a7`](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/job/164178021940)
+passed durable metadata, Ozone restart and reopen, and concurrent N-API
+visibility. Its [storage artifact](https://github.com/andymac4182/mount-rs/actions/runs/53022146116/artifacts/18354303185)
+records 3,306 write, read, and delete operations per second at 64 concurrent
+callers. All 400 4 KiB lifecycles completed and all reads verified their
+payloads.
