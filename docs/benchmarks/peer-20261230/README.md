@@ -300,3 +300,8 @@ records reachable from the 9P and HTTP/3 capacity fixtures match
 `d9c6fb55`. The newer revision adds Linux block-workspace code, so its
 [Linux qualification](https://github.com/andymac4182/mount-rs/actions/runs/52991138984)
 is tracked separately.
+
+The [Linux mixed-release job at `be98397b`](https://github.com/andymac4182/mount-rs/actions/runs/52991138984/job/164073748339)
+passed with the candidate as node A and with the candidate as nodes B and C.
+Each placement preserved all 76 writes acknowledged across failover and
+verified one writer acquisition per takeover with increasing fencing tokens.
