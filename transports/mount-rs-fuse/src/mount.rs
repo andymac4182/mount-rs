@@ -1171,29 +1171,39 @@ impl WriteGroup {
         device: &FuseDevice,
         state: &MountState,
         i: usize,
-    ) -> Result<(), FuseTransportError> {
+    ) -> Result<Option<mount_rs_core::Stats>, FuseTransportError> {
         if state.stop.is_set() {
-            return Ok(());
+            return Ok(None);
         }
         let mut buf = [0; crate::OUT_HEADER_SIZE + 8];
-        let reply = self.jobs[i].reply(&self.payloads[i], &mut buf).await;
-        write_reply_until_stop(device, state, reply).await
+        let (reply, stat) = self.jobs[i].reply(&self.payloads[i], &mut buf).await;
+        write_reply_until_stop(device, state, reply).await?;
+        Ok(stat)
     }
 
     async fn run(
         &mut self,
         device: &FuseDevice,
         state: &MountState,
+        session: &mut FuseSession,
     ) -> Result<(), FuseTransportError> {
         if self.jobs.len() == 1 {
-            self.reply(device, state, 0).await?;
+            if let Some(stat) = self.reply(device, state, 0).await? {
+                session.remember_write_stat(self.jobs[0].node, &stat);
+            }
         } else {
             // One backend failure becomes one errno reply. Finish every
             // job even if writing a different reply to the device fails.
             let tasks = (0..self.jobs.len()).map(|i| self.reply(device, state, i));
             let writes = futures_util::future::join_all(tasks);
-            for result in mount_rs_core::storage::write_group::run(writes).await {
-                result?;
+            for (job, result) in self
+                .jobs
+                .iter()
+                .zip(mount_rs_core::storage::write_group::run(writes).await)
+            {
+                if let Some(stat) = result? {
+                    session.remember_write_stat(job.node, &stat);
+                }
             }
         }
         self.jobs.clear();
@@ -1532,7 +1542,7 @@ async fn run_session_loop(
                 stats.peak_write_group = stats.peak_write_group.max(count);
             }
             let finish_on_stop = writes.jobs.iter().any(|job| job.requires_completion());
-            let run = writes.run(&device, &state);
+            let run = writes.run(&device, &state, session);
             tokio::pin!(run);
             let result = tokio::select! {
                 biased;

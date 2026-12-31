@@ -37,6 +37,7 @@ pub struct RemoteFsDriver {
     workspace: bool,
     create_entry: bool,
     workspace_io: Option<WorkspaceIo>,
+    workspace_write_stat: bool,
     clean_read_close: bool,
 }
 
@@ -97,6 +98,8 @@ impl RemoteFsDriver {
         let drive_id: Arc<str> = drive_id.into();
         let workspace_io = (workspace && value["workspace_io"].as_bool() == Some(true))
             .then(|| WorkspaceIo::new(connection.clone(), drive_id.clone()));
+        let workspace_write_stat =
+            workspace_io.is_some() && value["workspace_write_stat"].as_bool() == Some(true);
         let capabilities = serde_json::from_value(value).map_err(|_| ClientError::Protocol)?;
         Ok(Self {
             connection,
@@ -112,6 +115,7 @@ impl RemoteFsDriver {
             workspace,
             create_entry,
             workspace_io,
+            workspace_write_stat,
             clean_read_close,
         })
     }
@@ -146,6 +150,7 @@ impl RemoteFsDriver {
             drive_id: Arc::clone(&self.drive_id),
             id,
             workspace_io: self.workspace_io.clone(),
+            workspace_write_stat: self.workspace_write_stat,
             closed: AtomicBool::new(false),
         })
     }
@@ -240,6 +245,7 @@ struct RemoteHandle {
     drive_id: Arc<str>,
     id: u64,
     workspace_io: Option<WorkspaceIo>,
+    workspace_write_stat: bool,
     /// Set by close before it sends. A call that reaches the server after
     /// the close finds the handle gone and gets `EBADF` there; one that is
     /// ahead of it is ordered against the close by the provider's own
@@ -296,8 +302,9 @@ impl FileHandle for RemoteHandle {
             && buffer.len() <= inline::MAX_BYTES
         {
             return io
-                .write(&self.connection, self.id, position, buffer)
+                .write(&self.connection, self.id, position, buffer, false)
                 .await
+                .map(|(count, _)| count)
                 .map_err(fs_error);
         }
         self.connection
@@ -309,6 +316,28 @@ impl FileHandle for RemoteHandle {
             )
             .await
             .map_err(fs_error)
+    }
+
+    async fn write_with_stat(
+        &self,
+        buffer: &[u8],
+        position: u64,
+    ) -> mount_rs_core::Result<(usize, Option<Stats>)> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(FsError::new(ErrorCode::Ebadf));
+        }
+        if self.workspace_write_stat
+            && let Some(io) = &self.workspace_io
+            && buffer.len() <= inline::MAX_BYTES
+        {
+            return io
+                .write(&self.connection, self.id, position, buffer, true)
+                .await
+                .map_err(fs_error);
+        }
+        self.write(buffer, Some(position))
+            .await
+            .map(|count| (count, None))
     }
 
     fn write_requires_completion(&self) -> bool {
@@ -728,7 +757,11 @@ mod tests {
                             mount_rs_remote_protocol::workspace_io::Item::Write {
                                 data_base64,
                                 ..
-                            } => Ok(Some(inline::decode(&data_base64).unwrap().len())),
+                            } => Ok(Some(
+                                mount_rs_remote_protocol::workspace_io::Written::Count(
+                                    inline::decode(&data_base64).unwrap().len(),
+                                ),
+                            )),
                         })
                         .collect();
                     json!(replies)
@@ -783,11 +816,11 @@ mod tests {
         let io = WorkspaceIo::new(connection.clone(), "drive".into());
         io.close(1).await.unwrap();
         let (first, second) = tokio::join!(
-            io.write(&connection, 2, 0, b"one"),
-            io.write(&connection, 3, 5, b"four"),
+            io.write(&connection, 2, 0, b"one", false),
+            io.write(&connection, 3, 5, b"four", false),
         );
-        assert_eq!(first.unwrap(), 3);
-        assert_eq!(second.unwrap(), 4);
+        assert_eq!(first.unwrap(), (3, None));
+        assert_eq!(second.unwrap(), (4, None));
         io.drain().await.unwrap();
         let requests = transport.seen.lock().unwrap();
         assert_eq!(requests.len(), 1);

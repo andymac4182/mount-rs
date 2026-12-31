@@ -319,6 +319,17 @@ pub trait FileHandle: Send + Sync {
 
     async fn read(&self, buffer: &mut [u8], position: Option<u64>) -> Result<usize>;
     async fn write(&self, buffer: &[u8], position: Option<u64>) -> Result<usize>;
+    /// Write and optionally return attributes of the same open inode after
+    /// the write. The default performs only the write.
+    async fn write_with_stat(
+        &self,
+        buffer: &[u8],
+        position: u64,
+    ) -> Result<(usize, Option<Stats>)> {
+        self.write(buffer, Some(position))
+            .await
+            .map(|count| (count, None))
+    }
     /// Should a transport keep polling an in-flight [write](Self::write)
     /// after losing a client, within the original request deadline?
     /// Opt in when a write can publish metadata and cancellation would

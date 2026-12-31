@@ -1039,6 +1039,7 @@ impl DriveDispatcher {
                             value["workspace"] = Value::Bool(true);
                             value["create_entry"] = Value::Bool(true);
                             value["workspace_io"] = Value::Bool(true);
+                            value["workspace_write_stat"] = Value::Bool(true);
                         }
                         value["clean_read_close"] = Value::Bool(driver.supports_clean_read_close());
                     }
@@ -1486,7 +1487,7 @@ async fn workspace_io(
     revision: u64,
     body: &Value,
 ) -> Result<Value, WireError> {
-    use mount_rs_remote_protocol::workspace_io::{Item, MAX_ITEMS, Reply};
+    use mount_rs_remote_protocol::workspace_io::{Item, MAX_ITEMS, Reply, Written};
     let values = body.as_array().ok_or_else(|| error("EINVAL"))?;
     if values.is_empty() || values.len() > MAX_ITEMS {
         return Err(error("EINVAL"));
@@ -1500,9 +1501,10 @@ async fn workspace_io(
                 handle,
                 position,
                 data_base64,
+                return_stat,
             } => {
                 let data = inline::decode(&data_base64).map_err(|_| error("EINVAL"))?;
-                Ok((handle.get(), Some((position, data))))
+                Ok((handle.get(), Some((position, data, return_stat))))
             }
             Item::Close { handle } => Ok((handle.get(), None)),
         })
@@ -1510,17 +1512,24 @@ async fn workspace_io(
     let mut results: Vec<Reply> = Vec::with_capacity(prepared.len());
     for (id, write) in prepared {
         let result = match (handles.lookup(id, drive, revision, write.is_none()), write) {
-            (Some(handle), Some((position, data))) => handle
-                .write(&data, Some(position))
-                .await
-                .map_err(fs_error)
-                .and_then(|count| {
-                    if count <= data.len() {
-                        Ok(Some(count))
-                    } else {
-                        Err(error("EIO"))
+            (Some(handle), Some((position, data, return_stat))) => {
+                match handle.write(&data, Some(position)).await {
+                    Ok(count) if count <= data.len() => {
+                        // A failed attribute observation does not undo the write.
+                        let written = if return_stat
+                            && let Ok(stats) = handle.stat().await
+                            && let Ok(stat) = encode(stats)
+                        {
+                            Written::WithStat { count, stat }
+                        } else {
+                            Written::Count(count)
+                        };
+                        Ok(Some(written))
                     }
-                }),
+                    Ok(_) => Err(error("EIO")),
+                    Err(error) => Err(fs_error(error)),
+                }
+            }
             (Some(handle), None) => handles
                 .close_handle(handle)
                 .await

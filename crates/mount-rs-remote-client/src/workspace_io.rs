@@ -3,7 +3,7 @@ use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use mount_rs_remote_protocol::{
     Operation, OperationName, inline,
-    workspace_io::{Item, MAX_ITEMS, Reply},
+    workspace_io::{Item, MAX_ITEMS, Reply, Written},
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -13,7 +13,7 @@ use crate::connection::{ClientError, RemoteConnection};
 pub(crate) struct WorkspaceIo(mpsc::Sender<Job>);
 
 enum Job {
-    Io(Item, Option<oneshot::Sender<Result<usize, ClientError>>>),
+    Io(Item, Option<oneshot::Sender<Result<Written, ClientError>>>),
     Drain(oneshot::Sender<()>),
 }
 
@@ -44,11 +44,13 @@ impl WorkspaceIo {
         id: u64,
         position: u64,
         data: &[u8],
-    ) -> Result<usize, ClientError> {
+        return_stat: bool,
+    ) -> Result<(usize, Option<mount_rs_core::Stats>), ClientError> {
         let item = Item::Write {
             handle: NonZeroU64::new(id).ok_or(ClientError::Protocol)?,
             position,
             data_base64: inline::encode(data).map_err(|_| ClientError::Protocol)?,
+            return_stat,
         };
         let (tx, rx) = oneshot::channel();
         self.0
@@ -58,12 +60,21 @@ impl WorkspaceIo {
         let mut cancel = CancelWrite(connection, true);
         let result = rx.await.map_err(|_| ClientError::Transport)?;
         cancel.1 = false;
-        let count = result?;
+        let (count, stat) = match result? {
+            Written::Count(count) => (count, None),
+            Written::WithStat { count, stat } => {
+                let stat = serde_json::from_value(stat).map_err(|_| {
+                    connection.close();
+                    ClientError::Protocol
+                })?;
+                (count, Some(stat))
+            }
+        };
         if count > data.len() {
             connection.close();
             return Err(ClientError::Protocol);
         }
-        Ok(count)
+        Ok((count, stat))
     }
 
     pub(crate) async fn close(&self, id: u64) -> Result<(), ClientError> {

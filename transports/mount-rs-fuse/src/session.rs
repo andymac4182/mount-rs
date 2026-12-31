@@ -248,14 +248,23 @@ impl PreparedRead {
 }
 
 /// Both dispatch paths validate the size field before borrowing the payload.
-async fn write_body(handle: &dyn FileHandle, data: &[u8], offset: u64) -> Result<[u8; 8]> {
-    let count = handle.write(data, Some(offset)).await?;
+async fn write_body(
+    handle: &dyn FileHandle,
+    data: &[u8],
+    offset: u64,
+    cache_stat: bool,
+) -> Result<([u8; 8], Option<Stats>)> {
+    let (count, stat) = if cache_stat {
+        handle.write_with_stat(data, offset).await?
+    } else {
+        (handle.write(data, Some(offset)).await?, None)
+    };
     if count > data.len() {
         return Err(FsError::new(ErrorCode::Eio));
     }
     let mut body = [0; 8];
     body[..4].copy_from_slice(&(count as u32).to_le_bytes());
-    Ok(body)
+    Ok((body, stat))
 }
 
 /// Only the native pump runs independent writes concurrently. It holds
@@ -263,6 +272,8 @@ async fn write_body(handle: &dyn FileHandle, data: &[u8], offset: u64) -> Result
 #[cfg(target_os = "linux")]
 pub(crate) struct PreparedWrite {
     pub(crate) identity: (u64, u64),
+    pub(crate) node: u64,
+    cache_stat: bool,
     unique: u64,
     handle: Arc<dyn FileHandle>,
     offset: u64,
@@ -278,26 +289,27 @@ impl PreparedWrite {
         &self,
         data: &[u8],
         buf: &'a mut [u8; crate::OUT_HEADER_SIZE + 8],
-    ) -> &'a [u8] {
+    ) -> (&'a [u8], Option<Stats>) {
         let (header, body) = buf.split_at_mut(crate::OUT_HEADER_SIZE);
-        let len = match write_body(self.handle.as_ref(), data, self.offset).await {
-            Ok(bytes) => {
-                header.copy_from_slice(&crate::protocol::encode_out_header(
-                    crate::protocol::FuseOutHeader {
-                        len: (crate::OUT_HEADER_SIZE + 8) as u32,
-                        error: 0,
-                        unique: self.unique,
-                    },
-                ));
-                body.copy_from_slice(&bytes);
-                crate::OUT_HEADER_SIZE + 8
-            }
-            Err(error) => {
-                header.copy_from_slice(&error_reply(self.unique, error.code));
-                crate::OUT_HEADER_SIZE
-            }
-        };
-        &buf[..len]
+        let (len, stat) =
+            match write_body(self.handle.as_ref(), data, self.offset, self.cache_stat).await {
+                Ok((bytes, stat)) => {
+                    header.copy_from_slice(&crate::protocol::encode_out_header(
+                        crate::protocol::FuseOutHeader {
+                            len: (crate::OUT_HEADER_SIZE + 8) as u32,
+                            error: 0,
+                            unique: self.unique,
+                        },
+                    ));
+                    body.copy_from_slice(&bytes);
+                    (crate::OUT_HEADER_SIZE + 8, stat)
+                }
+                Err(error) => {
+                    header.copy_from_slice(&error_reply(self.unique, error.code));
+                    (crate::OUT_HEADER_SIZE, None)
+                }
+            };
+        (&buf[..len], stat)
     }
 }
 
@@ -462,6 +474,53 @@ mod directory_tests {
         linked.nlink = 2;
         cache.insert("/alias", &linked);
         assert!(cache.get("/alias").is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_write_attributes_require_the_current_inode_identity() {
+        let fs = Arc::new(MemoryFs::empty());
+        fs.write_file("/file", b"data").await.unwrap();
+        let stats = fs.lstat("/file").await.unwrap();
+        let mut session = FuseSession::with_options(
+            fs,
+            FuseSessionOptions {
+                workspace_cache: true,
+                ..FuseSessionOptions::default()
+            },
+        );
+        let node = session.inodes.bind("/file", &stats);
+        let mut foreign = stats.clone();
+        foreign.ino += 1;
+        session.remember_write_stat(node, &foreign);
+        assert!(
+            session
+                .workspace_metadata
+                .as_ref()
+                .unwrap()
+                .get("/file")
+                .is_none()
+        );
+        session.remember_write_stat(node, &stats);
+        assert_eq!(
+            session
+                .workspace_metadata
+                .as_ref()
+                .unwrap()
+                .get("/file")
+                .unwrap()
+                .0
+                .size,
+            4
+        );
+        session.invalidate_attrs(node);
+        assert!(
+            session
+                .workspace_metadata
+                .as_ref()
+                .unwrap()
+                .get("/file")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -893,6 +952,19 @@ impl FuseSession {
         {
             for path in &node.paths {
                 cache.attrs.remove(path);
+            }
+        }
+    }
+
+    pub(crate) fn remember_write_stat(&mut self, node: u64, stats: &Stats) {
+        if let Some(cache) = &mut self.workspace_metadata
+            && let Some(inode) = self.inodes.get(node)
+            && inode.key == Some((stats.dev, stats.ino))
+            && stats.ino != 0
+            && stats.is_file()
+        {
+            for path in &inode.paths {
+                cache.insert(path, stats);
             }
         }
     }
@@ -1424,6 +1496,8 @@ impl FuseSession {
         Some((
             PreparedWrite {
                 identity,
+                node,
+                cache_stat: self.workspace_metadata.is_some() && !self.kernel_writeback(),
                 unique: request.header.unique,
                 handle,
                 offset: u64_at(request.body, 8).ok()?,
@@ -2191,9 +2265,13 @@ impl FuseSession {
                         .body
                         .get(40..40 + size)
                         .ok_or_else(|| FsError::new(ErrorCode::Einval))?;
-                    write_body(handle.as_ref(), data, offset)
-                        .await
-                        .map(Vec::from)
+                    let cache_stat = self.workspace_metadata.is_some() && !self.kernel_writeback();
+                    let (body, stat) =
+                        write_body(handle.as_ref(), data, offset, cache_stat).await?;
+                    if let Some(stat) = stat {
+                        self.remember_write_stat(r.header.nodeid, &stat);
+                    }
+                    Ok(Vec::from(body))
                 }
             }
             18 => {
