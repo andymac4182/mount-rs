@@ -36,6 +36,8 @@ pub struct SessionIdentity {
     pub expires_at: i64,
 }
 
+type ProvisionedViews = tokio::sync::Mutex<BTreeMap<String, (u64, Arc<RegisteredDrive>)>>;
+
 /// One session's open handles, with lock-free slot operations. A handle lives in
 /// the slot its id selects, so a lookup is one atomic load and an id check.
 /// Ids only grow and are never reused; an id whose slot is still held by an
@@ -48,6 +50,8 @@ pub struct SessionIdentity {
 #[derive(Default)]
 pub struct SessionHandles {
     worker: OnceLock<coordinator::WorkerSession>,
+    // Native provisioned views hold repository pins only for the active session.
+    provisioned_views: OnceLock<ProvisionedViews>,
     /// The last id handed out.
     next: AtomicU64,
     /// Handles admitted: published entries plus inserts still publishing.
@@ -395,6 +399,9 @@ impl SessionHandles {
             return;
         }
         let stale = self.sweep(Some(revision));
+        if let Some(views) = self.provisioned_views.get() {
+            views.lock().await.retain(|_, (seen, _)| *seen >= revision);
+        }
         if !stale.is_empty() {
             let _ = self.finish(Self::close_removed(stale)).await;
         }
@@ -422,6 +429,9 @@ impl SessionHandles {
     /// handoff only after in-flight operations, closes and final sync finish.
     pub async fn close_all(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        if let Some(views) = self.provisioned_views.get() {
+            views.lock().await.clear();
+        }
         if let Some(session) = self.exclusive.get() {
             let _drain = session.drain.write().await;
             self.close_entries().await;
@@ -609,6 +619,7 @@ pub struct DriveDispatcher {
     drives: BTreeMap<String, BTreeMap<String, RegisteredDrive>>,
     has_exclusive: bool,
     definitions: BTreeMap<String, BTreeMap<String, Value>>,
+    provisioned_repositories: coordinator::Routes,
 }
 
 impl DriveDispatcher {
@@ -621,7 +632,65 @@ impl DriveDispatcher {
             coordinators: BTreeMap::new(),
             has_exclusive: false,
             definitions: BTreeMap::new(),
+            provisioned_repositories: BTreeMap::new(),
         }
+    }
+
+    async fn provisioned_view(
+        &self,
+        catalog: &CatalogSnapshot,
+        partition: &str,
+        drive: &str,
+        handles: &SessionHandles,
+    ) -> Result<Arc<RegisteredDrive>, WireError> {
+        const MAX_PROVISIONED_VIEWS: usize = 16;
+        let definition = &catalog
+            .partitions
+            .get(partition)
+            .and_then(|p| p.drives.get(drive))
+            .ok_or_else(|| error("EACCES"))?
+            .driver;
+        let service = definition["repository"]
+            .as_str()
+            .and_then(|repository| {
+                self.provisioned_repositories
+                    .get(partition)?
+                    .get(repository)
+            })
+            .ok_or_else(|| error("EACCES"))?;
+        if definition["mount_revision"].as_u64().is_none() {
+            return Err(error("EACCES"));
+        }
+        let mut views = handles
+            .provisioned_views
+            .get_or_init(Default::default)
+            .lock()
+            .await;
+        if handles.closed.load(Ordering::SeqCst)
+            || handles.revision.load(Ordering::SeqCst) != stored_revision(catalog.revision)
+        {
+            return Err(error("ESTALE"));
+        }
+        if let Some((revision, registered)) = views.get(drive)
+            && *revision == catalog.revision
+        {
+            return Ok(registered.clone());
+        }
+        views.retain(|_, (seen, _)| *seen >= catalog.revision);
+        if views.len() >= MAX_PROVISIONED_VIEWS {
+            return Err(error("EAGAIN"));
+        }
+        // Do not keep a newly opened pin if a parallel request retired this session
+        // or observed a newer authorization policy while the view was opening.
+        let driver = service.provisioned_view(catalog, drive).await?;
+        if handles.closed.load(Ordering::SeqCst)
+            || handles.revision.load(Ordering::SeqCst) != stored_revision(catalog.revision)
+        {
+            return Err(error("ESTALE"));
+        }
+        let registered = Arc::new(RegisteredDrive::new(driver));
+        views.insert(drive.into(), (catalog.revision, registered.clone()));
+        Ok(registered)
     }
 
     pub(crate) fn uses_catalog(&self, catalog: &Arc<dyn CatalogStore>) -> bool {
@@ -897,11 +966,22 @@ impl DriveDispatcher {
             audit(&result);
             return result;
         }
-        let registered = self
+        let provisioned;
+        let registered = if let Some(registered) = self
             .drives
             .get(identity.partition_id.as_str())
             .and_then(|partition| partition.get(drive_id))
-            .ok_or_else(|| error("EACCES"))?;
+        {
+            registered
+        } else {
+            if operation.required_permission() == mount_rs_remote_protocol::Permission::Write {
+                return Err(error("EACCES"));
+            }
+            provisioned = self
+                .provisioned_view(&catalog, &identity.partition_id, drive_id, handles)
+                .await?;
+            &provisioned
+        };
         if operation.name == OperationName::ReleaseSession && !operation.body.is_null() {
             return Err(error("EINVAL"));
         }

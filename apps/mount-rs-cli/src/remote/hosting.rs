@@ -314,7 +314,11 @@ pub(super) fn is_branch(value: &Value) -> Result<bool, CliError> {
         }
     } else {
         let name = value.get("name").and_then(Value::as_str).ok_or_else(bad)?;
-        if fields != 4
+        let native_view = kind == "branch"
+            && value["mount_revision"]
+                .as_u64()
+                .is_some_and(|i| i > 0 && i <= i64::MAX as u64);
+        if fields != 4 + usize::from(native_view)
             || name.len() > 128
             || !name
                 .as_bytes()
@@ -609,7 +613,7 @@ impl Hosted {
         let mut pending = BTreeSet::new();
         for (partition, definition) in &start.snapshot.partitions {
             for (drive, d) in &definition.drives {
-                if is_branch(&d.driver)? {
+                if is_branch(&d.driver)? && d.driver.get("mount_revision").is_none() {
                     pending.insert((partition.clone(), drive.clone()));
                 }
             }
@@ -722,6 +726,10 @@ impl Hosted {
         for (drive, definition) in drives {
             let d = &definition.driver;
             if !is_branch(d)? || d["repository"] != cfg.repository {
+                continue;
+            }
+            if d.get("mount_revision").is_some() {
+                matched = true;
                 continue;
             }
             if !pending.remove(&(cfg.partition.clone(), drive.clone())) {

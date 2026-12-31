@@ -74,6 +74,21 @@ the file's layout still needs its metadata pages. Compaction changes block
 references and can look like an overlapping edit when merging older forks.
 Prefer compacting a shared base before making new forks.
 
+For supervised maintenance of a single file, run the periodic command in
+the foreground under your process supervisor.
+
+```sh
+mount-rs branch --repo ./example-repo compact-file-watch 'worker#2' /data.db \
+  --interval-seconds 60
+```
+
+The command pins the branch incarnation on startup and runs one bounded pass
+at a time. It waits the configured interval between attempts. A completed
+scan stays idle until the branch advances. A different revision restarts
+the scan at byte zero. It reports completed passes and deferrals as JSON
+lines, and retries a busy writer at the next interval. Interrupt it with
+Ctrl-C or, on Unix, SIGTERM. An in-flight pass finishes before shutdown.
+
 ## Reproduce the prefix insertion comparison
 
 From the repository root, run these commands sequentially.

@@ -717,6 +717,17 @@ mod tests {
                 assert!(hosting::is_branch(&bad).is_err());
             }
         }
+        let branch = json!({"kind":"branch","repository":"repo","name":"main","id":1,
+            "mount_revision":23});
+        assert!(hosting::is_branch(&branch).unwrap());
+        for revision in [json!(0), json!(null), json!(u64::MAX)] {
+            let mut invalid = branch.clone();
+            invalid["mount_revision"] = revision;
+            assert!(hosting::is_branch(&invalid).is_err());
+        }
+        let mut worker = branch;
+        worker["kind"] = json!("branch_worker");
+        assert!(hosting::is_branch(&worker).is_err());
     }
     #[test]
     fn drive_cannot_override_partition() {

@@ -28,6 +28,14 @@ pub(super) type Routes = BTreeMap<String, BTreeMap<String, Arc<dyn Coordinator>>
 
 #[async_trait]
 pub(super) trait Coordinator: Send + Sync {
+    async fn provisioned_view(
+        &self,
+        _catalog: &CatalogSnapshot,
+        _drive: &str,
+    ) -> Wire<Arc<dyn FsDriver>> {
+        Err(error("EACCES"))
+    }
+
     async fn branch_http(
         &self,
         _catalog: &CatalogSnapshot,
@@ -130,12 +138,19 @@ impl DriveDispatcher {
         service: Arc<BranchService<B>>,
     ) -> Result<(), &'static str> {
         let partition = service.control_partition(&self.catalog)?;
+        let repository = service.repository_id().to_owned();
         self.add_coordinator(
             &partition,
             drive,
             service.control_definition().driver,
-            service,
-        )
+            service.clone(),
+        )?;
+        self.provisioned_repositories
+            .entry(partition)
+            .or_default()
+            .entry(repository)
+            .or_insert(service);
+        Ok(())
     }
 
     /// Trusted storage worker only. Never grant this endpoint to a mounted
@@ -170,6 +185,14 @@ impl DriveDispatcher {
 
 #[async_trait]
 impl<B: BlockStore + Clone + 'static> Coordinator for BranchService<B> {
+    async fn provisioned_view(
+        &self,
+        catalog: &CatalogSnapshot,
+        drive: &str,
+    ) -> Wire<Arc<dyn FsDriver>> {
+        BranchService::provisioned_view(self, catalog, drive).await
+    }
+
     async fn branch_http(
         &self,
         catalog: &CatalogSnapshot,

@@ -665,6 +665,139 @@ async fn journal_status_is_private_and_sync_requires_the_owner() {
 mod review;
 
 #[tokio::test]
+async fn provisioned_read_only_drive_mounts_without_restarting_quic_service() {
+    use mount_rs_core::{FsDriver, MkdirOptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, catalog) = fixture(root.path()).await;
+    let repo = Repository::open(root.path().join("repository"))
+        .await
+        .unwrap();
+    let original = repo.checkout("main", options("seed")).await.unwrap();
+    original
+        .mkdir("/initial", MkdirOptions::default())
+        .await
+        .unwrap();
+    original.shutdown().await.unwrap();
+
+    let service = Arc::new(service);
+    let mut dispatcher = DriveDispatcher::new(catalog.clone());
+    dispatcher
+        .register_branch_control("admin", service.clone())
+        .unwrap();
+    let (server, config, _, _root) = wire::bind_dispatcher(dispatcher, root, Arc::new(TestAuth))
+        .await
+        .unwrap();
+    let endpoint = wire::client_endpoint(&config).unwrap();
+    let provision = |permission| {
+        serde_json::from_value(json!({"action":"fork_provision","control":"admin",
+            "source":"primary","name":"live-view","drive":"live-view","subject":"sandbox",
+            "permission":permission,"mount_read_only":true}))
+        .unwrap()
+    };
+    assert_eq!(
+        service
+            .execute("operator", provision("write"))
+            .await
+            .unwrap_err()
+            .code,
+        "EINVAL"
+    );
+    let result = service
+        .execute("operator", provision("read"))
+        .await
+        .unwrap();
+    assert_eq!(result["native_read_only"], true);
+    let connection = wire::connect_token(&endpoint, server.local_addr(), "red", "sandbox")
+        .await
+        .unwrap();
+    let capabilities = wire::request(
+        &connection,
+        1,
+        "live-view",
+        OperationName::Capabilities,
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(capabilities["read_only"], true);
+    let stat = |id, path| {
+        wire::request(
+            &connection,
+            id,
+            "live-view",
+            OperationName::Stat,
+            json!({"path":path}),
+        )
+    };
+    stat(2, "/initial").await.unwrap().unwrap();
+    let writer = repo.checkout("live-view", options("edit")).await.unwrap();
+    writer
+        .mkdir("/later", MkdirOptions::default())
+        .await
+        .unwrap();
+    writer.shutdown().await.unwrap();
+    assert_eq!(stat(3, "/later").await.unwrap().unwrap_err(), "ENOENT");
+    let remount = wire::connect_token(&endpoint, server.local_addr(), "red", "sandbox")
+        .await
+        .unwrap();
+    assert_eq!(
+        wire::request(
+            &remount,
+            1,
+            "live-view",
+            OperationName::Stat,
+            json!({"path":"/later"}),
+        )
+        .await
+        .unwrap()
+        .unwrap_err(),
+        "ENOENT"
+    );
+    remount.close(0u32.into(), b"done");
+    assert_eq!(
+        wire::request(
+            &connection,
+            4,
+            "live-view",
+            OperationName::Mkdir,
+            json!({"path":"/denied","mode":493})
+        )
+        .await
+        .unwrap()
+        .unwrap_err(),
+        "EACCES"
+    );
+    assert_eq!(
+        wire::request(
+            &connection,
+            5,
+            "primary",
+            OperationName::Stat,
+            json!({"path":"/initial"})
+        )
+        .await
+        .unwrap()
+        .unwrap_err(),
+        "EACCES"
+    );
+    service
+        .execute(
+            "operator",
+            Command::RevokeProvision {
+                control: "admin".into(),
+                drive: "live-view".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stat(6, "/initial").await.unwrap().unwrap_err(), "EACCES");
+    connection.close(0u32.into(), b"done");
+    server.close().await;
+}
+
+#[tokio::test]
 async fn https_provision_batch_edits_and_revocation_use_live_branch_grants() {
     use mount_rs_service::https::BranchHttpsServer;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};

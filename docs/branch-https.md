@@ -42,8 +42,16 @@ ID, exact head, grant ID and catalog revision. The sandbox takes an expiring
 bearer from the OIDC issuer and can use the HTTPS endpoint immediately.
 The listener verifies tokens from the configured issuer. It has no signing
 authority and the provisioning response contains no bearer token.
-A native QUIC mount also requires the gateway to load a view or checkout
-registration for that drive at startup.
+
+Add `"mount_read_only": true` with `"permission": "read"` to make the
+published fork revision available immediately over native QUIC on the server
+that hosts the branch control route. The response includes
+`"native_read_only": true`. Give that drive ID to `mount-rs mount-remote`
+with the sandbox's issuer credential and the server's QUIC endpoint. The
+mount pins the fork revision even if the branch later changes through the
+control plane. The native session supports up to 16 such mounts and each
+request checks the live grant. A writable native mount still uses the
+gateway's configured checkout and writer lifecycle.
 
 Use `{"action":"revoke_provision","control":"admin","drive":"job-42"}` with
 the operator token to remove the provisioned grant. Subsequent requests

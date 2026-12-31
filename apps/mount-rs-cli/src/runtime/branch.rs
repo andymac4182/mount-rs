@@ -4,6 +4,7 @@
 mod args;
 mod cache;
 mod direct_read;
+mod maintenance;
 
 pub(crate) use args::parse;
 
@@ -127,6 +128,11 @@ enum Action {
         offset: u64,
         passes: u8,
         expected_revision: Option<u64>,
+    },
+    CompactFileWatch {
+        target: String,
+        path: String,
+        seconds: u64,
     },
     Mount {
         name: String,
@@ -498,6 +504,11 @@ async fn execute<B: BlockStore + Clone + 'static>(
             }
             output(&result)
         }
+        Action::CompactFileWatch {
+            target,
+            path,
+            seconds,
+        } => maintenance::watch(repository, &target, &path, Duration::from_secs(seconds)).await,
         Action::Mount {
             name,
             path,

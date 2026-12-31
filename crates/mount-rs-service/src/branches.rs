@@ -102,6 +102,9 @@ pub enum BranchCommand {
         drive: String,
         subject: String,
         permission: Permission,
+        /// Expose the published fork revision immediately as a native read-only Drive.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mount_read_only: bool,
     },
     /// Remove the grant created by ForkProvision. Other grants are unaffected.
     RevokeProvision {
@@ -352,7 +355,10 @@ impl<'a> Scope<'a> {
     fn selector(&self, drive: &str) -> Result<String> {
         let config = &self.definition(drive)?.driver;
         if config.get("kind").and_then(Value::as_str) != Some("branch")
-            || config.as_object().is_none_or(|obj| obj.len() != 4)
+            || config.as_object().is_none_or(|obj| {
+                obj.len() != 4
+                    && !(obj.len() == 5 && config["mount_revision"].as_u64().is_some_and(|n| n > 0))
+            })
         {
             return Err(denied());
         }
@@ -520,6 +526,34 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
         Ok(self.partition_id.clone())
     }
 
+    pub(crate) fn repository_id(&self) -> &str {
+        self.repository.repository_id()
+    }
+
+    pub(crate) async fn provisioned_view(
+        &self,
+        catalog: &CatalogSnapshot,
+        drive: &str,
+    ) -> Result<Arc<dyn mount_rs_core::FsDriver>> {
+        let scope = self.scope(catalog);
+        let definition = &scope.definition(drive)?.driver;
+        let revision = definition["mount_revision"]
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(denied)?;
+        let selector = scope.selector(drive)?;
+        self.repository
+            .named_head(&selector)
+            .await
+            .map_err(fs_error)?;
+        let view = self
+            .repository
+            .view(&format!("@{revision}"))
+            .await
+            .map_err(fs_error)?;
+        Ok(Arc::new(view))
+    }
+
     pub(crate) async fn execute_as(
         &self,
         catalog: &CatalogSnapshot,
@@ -630,6 +664,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 drive,
                 subject,
                 permission,
+                mount_read_only,
             } => {
                 scope.control(session, &control, Permission::Write)?;
                 let source = read(&source)?;
@@ -639,6 +674,7 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                     || subject.is_empty()
                     || subject.len() > 512
                     || subject.chars().any(char::is_control)
+                    || (mount_read_only && permission != Permission::Read)
                 {
                     return Err(error("EINVAL"));
                 }
@@ -678,14 +714,24 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                 // times out while the repository transaction is in progress.
                 tokio::spawn(async move {
                     let head = repo.fork(&source, &name).await.map_err(fs_error)?;
-                    next.partitions
+                    let driver = &mut next.partitions
                         .get_mut(&partition_id)
                         .and_then(|partition| partition.drives.get_mut(&drive))
                         .ok_or_else(|| error("EIO"))?
-                        .driver["id"] = json!(head.id);
+                        .driver;
+                    driver["id"] = json!(head.id);
+                    if mount_read_only {
+                        driver["mount_revision"] = json!(head.revision);
+                    }
                     let selector = format!("{}#{}", head.name, head.id);
                     match store.compare_and_swap(expected, next).await {
-                        Ok(revision) => Ok(json!({"drive": drive, "head": head, "grant": grant_id, "catalog_revision": revision})),
+                        Ok(revision) => {
+                            let mut receipt = json!({"drive": drive, "head": head, "grant": grant_id, "catalog_revision": revision});
+                            if mount_read_only {
+                                receipt["native_read_only"] = json!(true);
+                            }
+                            Ok(receipt)
+                        }
                         Err(CatalogError::Conflict) => {
                             repo.delete(&selector).await.map_err(fs_error)?;
                             Err(error("EAGAIN"))
@@ -953,6 +999,9 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
         let scope = self.scope(&catalog);
         let selector = scope.selector(drive)?;
         let definition = &scope.definition(drive)?.driver;
+        if definition.get("mount_revision").is_some() {
+            return Err(error("EROFS"));
+        }
         if writers.contains_key(&selector) {
             return Err(error("EBUSY"));
         }
@@ -999,14 +1048,13 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
         let scope = self.scope(&catalog);
         let name = scope.selector(drive)?;
         let definition = &scope.definition(drive)?.driver;
-        let view = self.repository.view(&name).await.map_err(fs_error)?;
+        let view = if definition.get("mount_revision").is_some() {
+            self.provisioned_view(&catalog, drive).await?
+        } else {
+            Arc::new(self.repository.view(&name).await.map_err(fs_error)?)
+        };
         dispatcher
-            .register_definition(
-                &self.partition_id,
-                drive,
-                definition.clone(),
-                Arc::new(view),
-            )
+            .register_definition(&self.partition_id, drive, definition.clone(), view)
             .map_err(|_| error("EEXIST"))
     }
 

@@ -39,6 +39,8 @@ Repository and revision operations
   compact                            Repack indexed data on packed storage
   compact-file BRANCH PATH [--offset BYTE] [--passes COUNT] [--expected-revision ID]
                                      Compact one bounded batch of file extents
+  compact-file-watch BRANCH PATH --interval-seconds SECONDS
+                                     Compact idle branches one pass at a time
   gc                                 Reclaim unreachable repository data
 
 Storage options
@@ -240,6 +242,18 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
                 offset,
                 passes,
                 expected_revision: expected_revision(tail)?,
+            }
+        }
+        ("compact-file-watch", [target, path, flag, seconds]) if flag == "--interval-seconds" => {
+            let seconds = seconds
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| (1..=86_400).contains(seconds))
+                .ok_or_else(|| usage("file compaction interval must be 1 to 86400 seconds"))?;
+            Action::CompactFileWatch {
+                target: selector(target)?,
+                path: virtual_path(path)?,
+                seconds,
             }
         }
         ("sync", []) => Action::Sync(None),
@@ -725,6 +739,27 @@ mod tests {
                 .chain(args.iter().copied())
                 .map(Into::into),
         )
+    }
+
+    #[test]
+    fn file_compaction_watch_requires_a_bounded_interval_and_branch() {
+        let parse_watch = |branch, seconds| {
+            options(&[
+                "compact-file-watch",
+                branch,
+                "/file",
+                "--interval-seconds",
+                seconds,
+            ])
+        };
+        assert!(matches!(
+            parse_watch("main#1", "60").unwrap().action,
+            Action::CompactFileWatch { seconds: 60, .. }
+        ));
+        assert!(parse_watch("main", "0").is_err());
+        assert!(parse_watch("main", "86401").is_err());
+        assert!(parse_watch("@1", "60").is_err());
+        assert!(options(&["compact-file-watch", "main", "/file"]).is_err());
     }
 
     #[test]
