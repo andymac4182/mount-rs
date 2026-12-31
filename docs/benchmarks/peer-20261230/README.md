@@ -212,3 +212,30 @@ these deltas with Agent Uplink at `e670c7561`.
 ```sh
 python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" < mac-uncapped.jsonl
 ```
+
+## Capacity after the collections update
+
+[Native 9P run 52892632988](https://github.com/andymac4182/mount-rs/actions/runs/52892632988/job/163763297842)
+tested `da274511` on a four-vCPU AMD EPYC 7763 runner. The connection-cost
+archive matched SHA-256
+`8c78b3d712d0b7920f4c00ad694edac75c5d91c0edb87bdc8cec3df581fcdd3c`.
+The [verified results](capacity-events-collections.jsonl) include both
+endpoints on loopback. Each operation held 20,000 connections for its own
+60-second window.
+
+| Operation | Verified | Minimum/s | p50 / p99 ms | Idle / active KiB per pair | CPU µs per reply |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 9P root GETATTR | 767,990 | 12,777 | 1.186 / 2.212 | 9.706 / 9.866 | 52.13 |
+| HTTP/3 1 KiB echo | 719,988 | 11,781 | 1.575 / 15.694 | 96.910 / 108.961 | 139.39 |
+
+All 20,000 HTTP/3 links replied, with zero errors, two offers unsent and
+ten replies outside the window. Both idle CPU measurements were below
+the sampler's resolution. The higher HTTP/3 p99 and CPU costs compared
+with the previous run are measurements across runners. Isolating the
+collections change requires testing both revisions on the same runner.
+
+In the [four paired fixed-rate windows per layout](cost-events-collections.jsonl),
+compact events reduced idle RSS by 6.14% and active RSS by 9.70% at the
+median paired change. CPU per echo increased by 1.73% and p99 fell by
+41.59%. The [uncapped comparison](cost-uncapped-collections.jsonl) measured
+a median paired throughput change of −0.14%. Compact events remain opt-in.

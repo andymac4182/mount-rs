@@ -612,3 +612,10 @@ controls to the matching executable in each 20,000-link window.
 ```sh
 python3 -IB "$AGENTUPLINK/scripts/peer_cost_summary.py" --events cost-uncapped.jsonl < cost-events.jsonl
 ```
+
+### Capacity after the dependency changes
+
+The [Linux repeat](benchmarks/peer-20261230/README.md#capacity-after-the-collections-update)
+verified the 20,000-connection floor again for 9P and HTTP/3. The
+[dependency audit](benchmarks/collections-20261230/README.md) records the
+PEM and persistent collections changes across all twelve Cargo lockfiles.

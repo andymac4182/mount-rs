@@ -1,0 +1,307 @@
+{
+  "audit_version": "0.23.0",
+  "base": "2a35a74ef71256228be94c4b110cf45d8054f4ef",
+  "candidate": "fa22e1a130e044c10b362d5819b08a28f8f5e040",
+  "command": "./scripts/cargo-shared audit --deny warnings --no-fetch --file <lockfile>",
+  "database_entries": 1712,
+  "locks": [
+    {
+      "added": [
+        "archery:1.2.3",
+        "imbl-sized-chunks:0.2.0",
+        "imbl:7.1.0",
+        "rand_xoshiro:0.7.0",
+        "safe_arch:0.7.4",
+        "wide:0.7.33"
+      ],
+      "after_notices": {
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "after_sha256": "d5f4d17e6e459794c3ee07eb08e0b99a19dcd83fa06062b1ff740406b7450e2b",
+      "before_notices": {
+        "RUSTSEC-2023-0126": "im",
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2025-0134": "rustls-pemfile",
+        "RUSTSEC-2026-0247": "bitmaps",
+        "RUSTSEC-2026-0248": "im",
+        "RUSTSEC-2026-0251": "sized-chunks",
+        "RUSTSEC-2026-0255": "sized-chunks",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "before_sha256": "b4ca2227c796bf43c62a48c814a671de43ec59b9d348373821371477d2536eff",
+      "imbl_users": [
+        "mount-rs-9p",
+        "mount-rs-blob-cache",
+        "mount-rs-host",
+        "mount-rs-http",
+        "mount-rs-kv",
+        "mount-rs-nfs",
+        "tunnel-transport"
+      ],
+      "path": "Cargo.lock",
+      "previous_im_users": [
+        "mount-rs-9p",
+        "mount-rs-blob-cache",
+        "mount-rs-host",
+        "mount-rs-http",
+        "mount-rs-kv",
+        "mount-rs-nfs",
+        "tunnel-transport"
+      ],
+      "removed": [
+        "bitmaps:2.1.0",
+        "im:15.1.0",
+        "rand_core:0.6.4",
+        "rand_xoshiro:0.6.0",
+        "rustls-pemfile:2.2.0",
+        "sized-chunks:0.6.5"
+      ]
+    },
+    {
+      "added": [],
+      "after_notices": {},
+      "after_sha256": "435afb21be116fbd31dcbaf89a50f7dad7eeb5571a04698cd3dc473e0aa0cd17",
+      "before_notices": {},
+      "before_sha256": "435afb21be116fbd31dcbaf89a50f7dad7eeb5571a04698cd3dc473e0aa0cd17",
+      "imbl_users": [],
+      "path": "providers/mount-rs-foundationdb/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [
+        "archery:1.2.3",
+        "imbl-sized-chunks:0.2.0",
+        "imbl:7.1.0",
+        "rand_xoshiro:0.7.0",
+        "safe_arch:0.7.4",
+        "wide:0.7.33"
+      ],
+      "after_notices": {
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "after_sha256": "d27f7a9352b8e1cd197e21052ff502015b22fe94c311052330d7aac2fd2a866f",
+      "before_notices": {
+        "RUSTSEC-2023-0126": "im",
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0247": "bitmaps",
+        "RUSTSEC-2026-0248": "im",
+        "RUSTSEC-2026-0251": "sized-chunks",
+        "RUSTSEC-2026-0255": "sized-chunks",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "before_sha256": "8a560450fcf436337231c3f3963f787ef9bd4f98650103c2340fdc315418bf0f",
+      "imbl_users": [
+        "mount-rs-9p",
+        "mount-rs-host",
+        "mount-rs-kv",
+        "mount-rs-nfs"
+      ],
+      "path": "tests/aws/Cargo.lock",
+      "previous_im_users": [
+        "mount-rs-9p",
+        "mount-rs-host",
+        "mount-rs-kv",
+        "mount-rs-nfs"
+      ],
+      "removed": [
+        "bitmaps:2.1.0",
+        "im:15.1.0",
+        "rand_core:0.6.4",
+        "rand_xoshiro:0.6.0",
+        "sized-chunks:0.6.5"
+      ]
+    },
+    {
+      "added": [],
+      "after_notices": {},
+      "after_sha256": "e40f12f6e6489416061f0e8217dfe923a0878787f77eac1fbb1095a70bb11e0a",
+      "before_notices": {},
+      "before_sha256": "e40f12f6e6489416061f0e8217dfe923a0878787f77eac1fbb1095a70bb11e0a",
+      "imbl_users": [],
+      "path": "tests/core_concurrency/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [],
+      "after_notices": {},
+      "after_sha256": "39d1369189aa9a34358e752c7757d5ce47ee9b139a5a6f18b33f3513622dc361",
+      "before_notices": {},
+      "before_sha256": "39d1369189aa9a34358e752c7757d5ce47ee9b139a5a6f18b33f3513622dc361",
+      "imbl_users": [],
+      "path": "tests/core_lifecycle/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [],
+      "after_notices": {},
+      "after_sha256": "82abf740de290f4df4788b601f344f1f00b0d19fbdde944428044eacda1ee646",
+      "before_notices": {},
+      "before_sha256": "82abf740de290f4df4788b601f344f1f00b0d19fbdde944428044eacda1ee646",
+      "imbl_users": [],
+      "path": "tests/core_parity/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [],
+      "after_notices": {
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "after_sha256": "2fb3a451d15dbb2c6e87d1db2a265aa5005c9ed48f1a839b8438210de8b4c7e7",
+      "before_notices": {
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "before_sha256": "2fb3a451d15dbb2c6e87d1db2a265aa5005c9ed48f1a839b8438210de8b4c7e7",
+      "imbl_users": [],
+      "path": "tests/foundationdb/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [],
+      "after_notices": {
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "after_sha256": "e9a06d98b3d44b6899efcd80d8717996fce028d04d933d0c2373dd947bb9e917",
+      "before_notices": {
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "before_sha256": "e9a06d98b3d44b6899efcd80d8717996fce028d04d933d0c2373dd947bb9e917",
+      "imbl_users": [],
+      "path": "tests/ozone/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [
+        "archery:1.2.3",
+        "imbl-sized-chunks:0.2.0",
+        "imbl:7.1.0",
+        "rand_xoshiro:0.7.0",
+        "safe_arch:0.7.4",
+        "wide:0.7.33"
+      ],
+      "after_notices": {
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "after_sha256": "d21b4a4fd53ae7a0ab766c9c6db9cfd33edf8c181d605f404b3990512bdd98d4",
+      "before_notices": {
+        "RUSTSEC-2023-0126": "im",
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0247": "bitmaps",
+        "RUSTSEC-2026-0248": "im",
+        "RUSTSEC-2026-0251": "sized-chunks",
+        "RUSTSEC-2026-0255": "sized-chunks",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "before_sha256": "df31805fa7424e97566c1a0ed0fb6e3261848c0ede0a56a1850452d90107ed33",
+      "imbl_users": [
+        "mount-rs-9p",
+        "mount-rs-host",
+        "mount-rs-kv",
+        "mount-rs-nfs"
+      ],
+      "path": "tests/provider_matrix/Cargo.lock",
+      "previous_im_users": [
+        "mount-rs-9p",
+        "mount-rs-host",
+        "mount-rs-kv",
+        "mount-rs-nfs"
+      ],
+      "removed": [
+        "bitmaps:2.1.0",
+        "im:15.1.0",
+        "rand_core:0.6.4",
+        "rand_xoshiro:0.6.0",
+        "sized-chunks:0.6.5"
+      ]
+    },
+    {
+      "added": [
+        "archery:1.2.3",
+        "imbl-sized-chunks:0.2.0",
+        "imbl:7.1.0",
+        "rand_xoshiro:0.7.0",
+        "safe_arch:0.7.4",
+        "wide:0.7.33"
+      ],
+      "after_notices": {
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "after_sha256": "30b11d2ac1c584a322f9e71bf9a8974cec07acd9383453738783e1f07a2728ac",
+      "before_notices": {
+        "RUSTSEC-2023-0126": "im",
+        "RUSTSEC-2024-0449": "unsafe-libyaml",
+        "RUSTSEC-2026-0247": "bitmaps",
+        "RUSTSEC-2026-0248": "im",
+        "RUSTSEC-2026-0251": "sized-chunks",
+        "RUSTSEC-2026-0255": "sized-chunks",
+        "RUSTSEC-2026-0543": "chrono"
+      },
+      "before_sha256": "5c43eb9d624fbe7bd392581810ec39dec41948f38137fb0b2a18a30511ba39fc",
+      "imbl_users": [
+        "mount-rs-9p",
+        "mount-rs-host",
+        "mount-rs-kv",
+        "mount-rs-nfs"
+      ],
+      "path": "tests/rustfs/Cargo.lock",
+      "previous_im_users": [
+        "mount-rs-9p",
+        "mount-rs-host",
+        "mount-rs-kv",
+        "mount-rs-nfs"
+      ],
+      "removed": [
+        "bitmaps:2.1.0",
+        "im:15.1.0",
+        "rand_core:0.6.4",
+        "rand_xoshiro:0.6.0",
+        "sized-chunks:0.6.5"
+      ]
+    },
+    {
+      "added": [],
+      "after_notices": {},
+      "after_sha256": "53730820525a4a0d103adc66af0a3bdb29c4788cd59ef4f648c3439ce876ccbc",
+      "before_notices": {},
+      "before_sha256": "53730820525a4a0d103adc66af0a3bdb29c4788cd59ef4f648c3439ce876ccbc",
+      "imbl_users": [],
+      "path": "tests/sqlite_matrix/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    },
+    {
+      "added": [],
+      "after_notices": {},
+      "after_sha256": "cc6531e20bffd65bdfc1cdb139f6e48e29f7319fdd81b4b725eb9c2721256dc1",
+      "before_notices": {},
+      "before_sha256": "cc6531e20bffd65bdfc1cdb139f6e48e29f7319fdd81b4b725eb9c2721256dc1",
+      "imbl_users": [],
+      "path": "vendor/quinn-proto/Cargo.lock",
+      "previous_im_users": [],
+      "removed": []
+    }
+  ],
+  "obsolete_exceptions": [
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0542"
+  ],
+  "removed_notices": [
+    "RUSTSEC-2023-0126",
+    "RUSTSEC-2025-0134",
+    "RUSTSEC-2026-0247",
+    "RUSTSEC-2026-0248",
+    "RUSTSEC-2026-0251",
+    "RUSTSEC-2026-0255"
+  ]
+}
