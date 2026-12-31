@@ -39,6 +39,9 @@ type DirectorySnapshot = Option<Vec<DirectoryEntry>>;
 const WORKSPACE_CACHE_ENTRIES: usize = 32_768;
 const WORKSPACE_DIRECTORY_LIMIT: usize = 256;
 const WORKSPACE_NAMES_LIMIT: usize = 512;
+// Avoid filling the attribute cache for a large directory when the caller
+// may only consume its first page.
+const WORKSPACE_EAGER_LISTING_LIMIT: usize = 128;
 const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -95,6 +98,19 @@ impl WorkspaceMetadata {
         }
         self.directories
             .insert(path.to_owned(), (complete, now + WORKSPACE_CACHE_TTL));
+    }
+
+    fn remember_listing(&mut self, directory: &str, entries: &[DirectoryEntry]) {
+        let children = entries.iter().skip(2);
+        self.remember_directory(directory, children.clone().map(|entry| entry.name.as_str()));
+        if children.len() <= WORKSPACE_EAGER_LISTING_LIMIT {
+            let prefix = directory.trim_end_matches('/');
+            for entry in children {
+                if let Some(stats) = &entry.stats {
+                    self.insert(&format!("{prefix}/{}", entry.name), stats);
+                }
+            }
+        }
     }
 
     fn knows_missing(&self, path: &str) -> bool {
@@ -446,6 +462,24 @@ mod directory_tests {
         linked.nlink = 2;
         cache.insert("/alias", &linked);
         assert!(cache.get("/alias").is_none());
+    }
+
+    #[tokio::test]
+    async fn workspace_listing_caches_attributes_from_later_pages_until_mutated() {
+        let fs = MemoryFs::empty();
+        fs.mkdir("/tree", MkdirOptions::default()).await.unwrap();
+        fs.write_file("/tree/first", b"one").await.unwrap();
+        fs.write_file("/tree/later", b"later").await.unwrap();
+        let parent = fs.lstat("/tree").await.unwrap();
+        let entries = directory_entries(&fs, "/tree", true, Some((parent.dev, parent.ino)))
+            .await
+            .unwrap();
+        let mut cache = WorkspaceMetadata::default();
+        cache.remember_listing("/tree", &entries);
+        assert_eq!(cache.get("/tree/later").unwrap().0.size, 5);
+        cache.invalidate_name("/tree/later", false);
+        assert!(cache.get("/tree/later").is_none());
+        assert_eq!(cache.get("/tree/first").unwrap().0.size, 3);
     }
 
     #[tokio::test]
@@ -1616,20 +1650,14 @@ impl FuseSession {
                     )
                     .await?;
                     if let Some(cache) = &mut self.workspace_metadata {
-                        cache.remember_directory(
-                            path,
-                            entries.iter().skip(2).map(|e| e.name.as_str()),
-                        );
+                        cache.remember_listing(path, &entries);
                     }
                     *snapshot = Some(entries);
                 }
                 // Measure just the page that fits. A small directory can
                 // receive a large budget, and the final page is often empty.
-                let pending = snapshot
-                    .as_deref()
-                    .unwrap()
-                    .get(start..)
-                    .unwrap_or_default();
+                let entries = snapshot.as_deref().unwrap();
+                let pending = entries.get(start..).unwrap_or_default();
                 let prefix = if plus { 128 } else { 0 };
                 let mut bytes = 0;
                 let mut longest = 0;
@@ -1663,7 +1691,10 @@ impl FuseSession {
                         child.push_str(name);
                         let attributes = match stats {
                             Some(stats) if fresh => {
-                                if let Some(cache) = &mut self.workspace_metadata {
+                                if let Some(cache) = &mut self.workspace_metadata
+                                    && entries.len().saturating_sub(2)
+                                        > WORKSPACE_EAGER_LISTING_LIMIT
+                                {
                                     cache.insert(&child, stats);
                                 }
                                 Ok((stats.clone(), Duration::MAX))
