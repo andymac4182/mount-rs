@@ -24,9 +24,9 @@ use mount_rs_core::chunking::{Chunker, FastCdcChunker, FixedSizeChunker, from_co
 use mount_rs_core::diagnostics::RequestTrace;
 use mount_rs_core::diagnostics::profile::{self, Event, Span};
 use mount_rs_core::driver::{
-    DirectoryPage, FileHandle, FsDriver, GuardedDirectoryEntry, GuardedMutation,
-    GuardedMutationResult, GuardedRead, GuardedReadResult, GuardedSetattr, ObservedEntry,
-    PathGuard, PathIdentity, StreamedFileWrite,
+    CreateEntryRequest, CreatedEntries, DirectoryPage, FileHandle, FsDriver, GuardedDirectoryEntry,
+    GuardedMutation, GuardedMutationResult, GuardedRead, GuardedReadResult, GuardedSetattr,
+    ObservedEntry, PathGuard, PathIdentity, StreamedFileWrite,
 };
 use mount_rs_core::error::{ErrorCode, FsError, Result};
 use mount_rs_core::handle::OpenFlags;
@@ -6882,51 +6882,13 @@ where
                 if !flags.create {
                     return Err(error_with_path(ErrorCode::Enoent, "open", &entry.path));
                 }
-                let parent = namespace
-                    .nodes
-                    .get(&entry.parent)
-                    .ok_or_else(|| error_with_path(ErrorCode::Estale, "open", &entry.path))?;
-                if !matches!(parent.data, NodeData::Directory { .. }) {
-                    return Err(error_with_path(ErrorCode::Enotdir, "open", &entry.path));
-                }
-                let inode = namespace.next_inode;
-                namespace.next_inode = namespace
-                    .next_inode
-                    .checked_add(1)
-                    .ok_or_else(|| error_with_path(ErrorCode::Eoverflow, "open", &entry.path))?;
-                let mode = S_IFREG | (mode & !namespace.umask & 0o7777);
-                let (uid, gid) = create_owner.unwrap_or((u32::MAX, u32::MAX));
-                namespace.nodes.insert(
-                    inode,
-                    new_file_node(
-                        inode,
-                        mode,
-                        if uid == u32::MAX {
-                            namespace.default_uid
-                        } else {
-                            uid
-                        },
-                        if gid == u32::MAX {
-                            namespace.default_gid
-                        } else {
-                            gid
-                        },
-                        FileLayout {
-                            chunker: namespace.default_chunker.clone(),
-                            extents: Vec::new(),
-                        },
-                    ),
-                );
-                add_entry(
+                create_regular_entry(
                     &mut namespace,
-                    entry.parent,
-                    entry.name().to_owned(),
-                    inode,
-                    "open",
-                    &entry.path,
+                    &entry,
+                    mode,
+                    create_owner,
                     self.inner.options.concurrent_writes,
-                )?;
-                inode
+                )?
             };
 
             // Publication can truncate or create a file. Detect descriptor
@@ -6998,22 +6960,32 @@ where
             Self::register_open(&mut self.lock_state()?, inode)?;
             trace.finish(format_args!("attempt={attempt} inode={inode} fd={fd}"));
             return Ok((
-                Arc::new(ChunkedHandle {
-                    filesystem: self.clone(),
-                    inode,
-                    path: normalized,
-                    fd,
-                    flags,
-                    generation: self.inner.delegation_generation.load(Ordering::SeqCst),
-                    state: HandleState::new(),
-                    gate: mount_rs_core::drain_gate::DrainGate::new(),
-                }),
+                self.new_open_handle(inode, normalized, fd, flags),
                 PathIdentity { dev: 0, ino: inode },
             ));
         }
         Err(FsError::new(ErrorCode::Eagain)
             .with_syscall("open")
             .with_message("another writer repeatedly changed the namespace"))
+    }
+
+    fn new_open_handle(
+        &self,
+        inode: InodeId,
+        path: String,
+        fd: u64,
+        flags: OpenFlags,
+    ) -> Arc<dyn FileHandle> {
+        Arc::new(ChunkedHandle {
+            filesystem: self.clone(),
+            inode,
+            path,
+            fd,
+            flags,
+            generation: self.inner.delegation_generation.load(Ordering::SeqCst),
+            state: HandleState::new(),
+            gate: mount_rs_core::drain_gate::DrainGate::new(),
+        })
     }
 }
 
@@ -8736,6 +8708,87 @@ where
         self.open_flags(path, parsed, mode).await
     }
 
+    fn supports_parallel_create_entries(&self) -> bool {
+        self.lock_free_reads()
+            && self.inner.options.writeback
+            && !self.inner.options.inode_updates
+            && self.inner.options.atime_policy == AtimePolicy::NoAtime
+    }
+
+    async fn try_create_entries(
+        &self,
+        requests: &[CreateEntryRequest],
+    ) -> Result<Option<CreatedEntries>> {
+        if !self.supports_parallel_create_entries()
+            || requests.is_empty()
+            || requests.iter().any(|request| {
+                let flags = request.flags;
+                !flags.create
+                    || !flags.exclusive
+                    || (!flags.read && !flags.write)
+                    || !flags.has_valid_truncate_access()
+            })
+        {
+            return Ok(None);
+        }
+        let _gate = self.inner.gate.lock().await;
+        self.ensure_operation_lease().await?;
+        let (mut namespace, revision) = self.snapshot()?;
+        let mut parents = BTreeMap::new();
+        let mut prepared = Vec::with_capacity(requests.len());
+        for request in requests {
+            let result = (|| {
+                let entry = walk(&namespace, &request.path, false, "open", 0)?;
+                if entry.node.is_some() {
+                    return Err(error_with_path(ErrorCode::Eexist, "open", &entry.path));
+                }
+                let fd = self.inner.state.allocate_fd()?;
+                let inode = create_regular_entry(
+                    &mut namespace,
+                    &entry,
+                    request.mode,
+                    Some((request.uid, request.gid)),
+                    false,
+                )?;
+                if entry.path == request.path
+                    && let Some(parent) = request.parent()
+                {
+                    parents.insert(parent, entry.parent);
+                }
+                let stats = namespace
+                    .nodes
+                    .get(&inode)
+                    .expect("newly created file")
+                    .stats
+                    .clone();
+                Ok((inode, fd, stats))
+            })();
+            prepared.push(result);
+        }
+        let parents = parents
+            .into_iter()
+            .filter_map(|(path, inode)| {
+                let node = namespace.nodes.get(&inode)?;
+                Some((path.to_owned(), node.stats.clone()))
+            })
+            .collect();
+        if prepared.iter().any(Result::is_ok) {
+            self.publish_namespace(revision, namespace, false).await?;
+        }
+        let mut state = self.lock_state()?;
+        let entries = requests
+            .iter()
+            .zip(prepared)
+            .map(|(request, result)| {
+                let (inode, fd, stats) = result?;
+                Self::register_open(&mut state, inode)?;
+                let handle = self.new_open_handle(inode, request.path.clone(), fd, request.flags);
+                Ok(Some((handle, stats)))
+            })
+            .collect();
+        Ok(Some(CreatedEntries { entries, parents }))
+    }
+
     async fn try_open_with_create_owner(
         &self,
         path: &str,
@@ -9997,6 +10050,53 @@ fn resolve(
     entry
         .node
         .ok_or_else(|| error_with_path(ErrorCode::Enoent, syscall, &entry.path))
+}
+
+/// Install a fresh regular file. The parent edit validates its changes
+/// before insertion, so a failed create leaves the batch candidate intact.
+fn create_regular_entry(
+    namespace: &mut Namespace,
+    entry: &Entry<'_>,
+    mode: u32,
+    owner: Option<(u32, u32)>,
+    concurrent: bool,
+) -> Result<InodeId> {
+    let inode = namespace.next_inode;
+    let next_inode = inode
+        .checked_add(1)
+        .ok_or_else(|| error_with_path(ErrorCode::Eoverflow, "open", &entry.path))?;
+    let mode = S_IFREG | (mode & !namespace.umask & 0o7777);
+    let (uid, gid) = owner.unwrap_or((u32::MAX, u32::MAX));
+    let node = new_file_node(
+        inode,
+        mode,
+        if uid == u32::MAX {
+            namespace.default_uid
+        } else {
+            uid
+        },
+        if gid == u32::MAX {
+            namespace.default_gid
+        } else {
+            gid
+        },
+        FileLayout {
+            chunker: namespace.default_chunker.clone(),
+            extents: Vec::new(),
+        },
+    );
+    add_entry(
+        namespace,
+        entry.parent,
+        entry.name().to_owned(),
+        inode,
+        "open",
+        &entry.path,
+        concurrent,
+    )?;
+    namespace.nodes.insert_snapshot(inode, node);
+    namespace.next_inode = next_inode;
+    Ok(inode)
 }
 
 fn add_entry(
@@ -16543,6 +16643,83 @@ mod tests {
             let persisted = &namespace.nodes.get(&stat.ino).unwrap().stats;
             assert_eq!((persisted.uid, persisted.gid), (31, 42));
             handle.close().await.unwrap();
+            fs.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn exclusive_create_batch_publishes_once_and_keeps_individual_errors() {
+        block_on(async {
+            let metadata = MemoryMetadataStore::new();
+            let fs = ChunkedFs::open(
+                metadata.clone(),
+                MemoryBlockStore::new(),
+                options("buffered-create-batch")
+                    .with_writeback(true)
+                    .with_atime_policy(AtimePolicy::NoAtime),
+            )
+            .await
+            .unwrap();
+            fs.mkdir("/dir", MkdirOptions::default()).await.unwrap();
+            fs.write_file("/dir/existing", b"keep").await.unwrap();
+            let original = fs.lstat("/dir/existing").await.unwrap();
+            let (_, generation) = fs.snapshot().unwrap();
+            let persisted = metadata.load().await.unwrap().revision;
+            let request = |path: &str| CreateEntryRequest {
+                path: path.to_owned(),
+                flags: OpenFlags::parse("wx+", path).unwrap(),
+                mode: 0o640,
+                uid: 23,
+                gid: 42,
+            };
+            let batch = fs
+                .try_create_entries(&[
+                    request("/dir/first"),
+                    request("/dir/existing"),
+                    request("/missing/leaf"),
+                    request("/dir/last"),
+                ])
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fs.snapshot().unwrap().1, generation + 1);
+            assert_eq!(metadata.load().await.unwrap().revision, persisted);
+            assert_eq!(
+                batch.parents,
+                BTreeMap::from([("/dir".into(), fs.lstat("/dir").await.unwrap())])
+            );
+            for (index, path) in [(0, "/dir/first"), (3, "/dir/last")] {
+                let (handle, stats) = batch.entries[index]
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .unwrap();
+                assert_eq!(*stats, fs.lstat(path).await.unwrap());
+                assert_eq!(*stats, handle.stat().await.unwrap());
+                assert_eq!((stats.uid, stats.gid, stats.mode & 0o777), (23, 42, 0o640));
+                assert_eq!(
+                    handle.write(path.as_bytes(), Some(0)).await.unwrap(),
+                    path.len()
+                );
+            }
+            assert_eq!(
+                batch.entries[1].as_ref().err().unwrap().code,
+                ErrorCode::Eexist
+            );
+            assert_eq!(
+                batch.entries[2].as_ref().err().unwrap().code,
+                ErrorCode::Enoent
+            );
+            assert_eq!(fs.lstat("/dir/existing").await.unwrap(), original);
+            fs.syncfs().await.unwrap();
+            assert_eq!(metadata.load().await.unwrap().revision, persisted + 1);
+            for entry in batch
+                .entries
+                .into_iter()
+                .filter_map(|result| result.ok().flatten())
+            {
+                entry.0.close().await.unwrap();
+            }
             fs.shutdown().await.unwrap();
         });
     }
