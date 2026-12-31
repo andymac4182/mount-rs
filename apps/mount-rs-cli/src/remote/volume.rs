@@ -1,7 +1,7 @@
 //! Whole-volume journal stored within one exclusively leased branch.
+use aws_lc_rs::digest::{SHA256, digest};
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 use mount_rs_core::{ErrorCode, FsDriver, FsError, Result, backend_error};
-use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::sync::Arc;
 
@@ -11,6 +11,13 @@ const BASE: &str = "/.mount-rs-volume-base";
 const JOURNAL: &str = "/.mount-rs-volume-log";
 const HEADER: usize = 52;
 type JournalId = [u8; 32];
+
+fn journal_id(bytes: &[u8]) -> JournalId {
+    digest(&SHA256, bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 produces a 32-byte digest")
+}
 
 fn invalid(message: &'static str) -> FsError {
     FsError::new(ErrorCode::Einval).with_message(message)
@@ -63,7 +70,7 @@ impl Volume {
         let mut entries = fs.readdir(JOURNAL).await?;
         entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         let mut sequence = 0;
-        let mut previous = Sha256::digest(&data).into();
+        let mut previous = journal_id(&data);
         let limit = record_limit(data.len()) + 128 * 1024;
         for entry in entries {
             sequence += 1;
@@ -72,7 +79,7 @@ impl Volume {
             }
             let bytes = read_file(fs.as_ref(), &record_path(sequence), limit).await?;
             replay(&mut data, sequence, previous, &bytes)?;
-            previous = Sha256::digest(&bytes).into();
+            previous = journal_id(&bytes);
         }
         Ok(Self {
             dirty: vec![false; data.len() / SECTOR],
@@ -93,8 +100,18 @@ impl Volume {
 
     pub(super) fn write(&mut self, offset: usize, bytes: &[u8]) {
         let end = offset + bytes.len();
-        self.data[offset..end].copy_from_slice(bytes);
-        self.dirty[offset / SECTOR..end / SECTOR].fill(true);
+        let dirty = &mut self.dirty[offset / SECTOR..end / SECTOR];
+        for ((sector, input), changed) in self.data[offset..end]
+            .chunks_exact_mut(SECTOR)
+            .zip(bytes.chunks_exact(SECTOR))
+            .zip(dirty)
+        {
+            // Preserve earlier pending writes even when ext4 repeats them.
+            if sector != input {
+                sector.copy_from_slice(input);
+                *changed = true;
+            }
+        }
     }
 
     pub(super) fn is_dirty(&self) -> bool {
@@ -119,7 +136,7 @@ impl Volume {
         writer.commit().await?;
         self.fs.syncfs().await?;
         self.sequence = sequence;
-        self.previous = Sha256::digest(&record).into();
+        self.previous = journal_id(&record);
         self.dirty.fill(false);
         Ok(())
     }
@@ -211,6 +228,40 @@ fn replay(data: &mut [u8], sequence: u64, previous: JournalId, record: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_sector_writes_preserve_the_pending_dirty_set() {
+        let mut volume = Volume {
+            fs: Arc::new(mount_rs_memfs::MemoryFs::empty()),
+            data: vec![0; 3 * SECTOR],
+            dirty: vec![false; 3],
+            sequence: 0,
+            previous: [0; 32],
+        };
+        let mut request = vec![0; 3 * SECTOR];
+        request[SECTOR..2 * SECTOR].fill(9);
+        volume.write(0, &request);
+        volume.write(0, &request);
+        assert_eq!(volume.dirty, [false, true, false]);
+        assert_eq!(volume.data, request);
+
+        volume.dirty.fill(false);
+        volume.write(0, &request);
+        assert!(!volume.is_dirty());
+        volume.write(SECTOR, &[0; SECTOR]);
+        assert_eq!(volume.dirty, [false, true, false]);
+        assert_eq!(volume.data, vec![0; 3 * SECTOR]);
+    }
+
+    #[test]
+    fn journal_digest_is_compatible_with_existing_images() {
+        let expected = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(journal_id(b"abc"), expected);
+    }
 
     #[test]
     fn replay_updates_only_recorded_sectors_and_rejects_wrong_sequence() {
