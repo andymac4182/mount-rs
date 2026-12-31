@@ -14,8 +14,8 @@ peer-stream-timing = ["http3", "tunnel-transport/peer-stream-timing"]
 http3 = ["dep:mesh-cache", "dep:mesh-http", "dep:tunnel-transport", "dep:quinn-proto", "dep:mount-rs-http", "dep:http", "dep:http-body-util", "dep:hyper", "dep:futures-util"]
 
 [dependencies]
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables"], optional = true }
-mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", optional = true }
+mesh-cache = { package = "meshmallow-cache", git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables"], optional = true }
+mesh-http = { package = "meshmallow-http", git = "https://github.com/andymac4182/agentuplink.git", branch = "main", optional = true }
 arc-swap = "1.9"
 subtle = "2.6"
 getrandom = "0.4"
@@ -37,7 +37,7 @@ tokio = { version = "1", features = ["time", "sync", "macros", "rt"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 [dev-dependencies]
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables"] }
+mesh-cache = { package = "meshmallow-cache", git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables"] }
 mesh-test-support = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
 mount-rs-remote = { path = "../mount-rs-remote", features = ["body-timing"] }
 tracing = "0.1"

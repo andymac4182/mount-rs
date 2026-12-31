@@ -21,7 +21,7 @@ arc-swap = { version = "1.9", optional = true }
 async-trait = "0.1"
 hex = { version = "0.4", optional = true }
 imbl = { version = "7.1", optional = true }
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables", "pending"], optional = true }
+mesh-cache = { package = "meshmallow-cache", git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables", "pending"], optional = true }
 mount-rs-core = { path = "../.." }
 rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint", "blob"], optional = true }
 sha2 = { version = "0.11", optional = true }

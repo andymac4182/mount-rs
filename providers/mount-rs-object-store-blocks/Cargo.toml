@@ -10,7 +10,7 @@ license = "Apache-2.0"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [dependencies]
-mesh-cache = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables", "pending"] }
+mesh-cache = { package = "meshmallow-cache", git = "https://github.com/andymac4182/agentuplink.git", branch = "main", default-features = false, features = ["tables", "pending"] }
 arc-swap = "1.9"
 async-trait = "0.1"
 bytes = "1"

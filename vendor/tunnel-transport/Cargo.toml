@@ -13,7 +13,7 @@ peer-stream-timing = []
 
 [dependencies]
 mesh-transport = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
-mesh-http = { git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
+mesh-http = { package = "meshmallow-http", git = "https://github.com/andymac4182/agentuplink.git", branch = "main" }
 arc-swap = "1.9"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 bytes = "1.10.1"

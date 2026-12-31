@@ -1324,9 +1324,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "mesh-cache"
-version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+name = "meshmallow-cache"
+version = "0.1.1"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 dependencies = [
  "arc-swap",
  "crossbeam-queue",
@@ -1395,7 +1395,7 @@ dependencies = [
  "hex",
  "imbl",
  "libc",
- "mesh-cache",
+ "meshmallow-cache",
  "mount-rs-core",
  "rusqlite",
  "rustix",
@@ -1527,7 +1527,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "mesh-cache",
+ "meshmallow-cache",
  "mount-rs-core",
  "object_store",
  "sha2 0.11.3",
@@ -1735,7 +1735,7 @@ dependencies = [
 [[package]]
 name = "ninep-wire"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 
 [[package]]
 name = "nix"

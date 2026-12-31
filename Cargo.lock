@@ -305,7 +305,7 @@ dependencies = [
  "regex",
  "rustc-hash",
  "shlex",
- "syn 3.0.12",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1111,7 +1111,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.9"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 dependencies = [
  "bytes",
  "fastrand",
@@ -1124,7 +1124,7 @@ dependencies = [
 [[package]]
 name = "h3-quinn"
 version = "0.0.12"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1715,40 +1715,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "mesh-cache"
-version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
-dependencies = [
- "arc-swap",
- "bytes",
- "crossbeam-queue",
- "tokio",
-]
-
-[[package]]
-name = "mesh-cache-distributed"
-version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
-dependencies = [
- "bytes",
- "mesh-cache",
- "tokio",
-]
-
-[[package]]
-name = "mesh-http"
-version = "0.2.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
-dependencies = [
- "bytes",
- "http",
- "mesh-cache",
-]
-
-[[package]]
 name = "mesh-redis"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 dependencies = [
  "tokio",
 ]
@@ -1756,7 +1725,7 @@ dependencies = [
 [[package]]
 name = "mesh-test-support"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 dependencies = [
  "quinn",
  "socket2 0.6.7",
@@ -1766,20 +1735,51 @@ dependencies = [
 [[package]]
 name = "mesh-transport"
 version = "0.2.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 dependencies = [
  "arc-swap",
  "bytes",
  "h3",
  "h3-quinn",
  "http",
- "mesh-http",
+ "meshmallow-http",
  "quinn",
  "rustix",
  "rustls",
  "thiserror 2.0.27",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "meshmallow-cache"
+version = "0.1.1"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "tokio",
+]
+
+[[package]]
+name = "meshmallow-cache-distributed"
+version = "0.1.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
+dependencies = [
+ "bytes",
+ "meshmallow-cache",
+ "tokio",
+]
+
+[[package]]
+name = "meshmallow-http"
+version = "0.2.0"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
+dependencies = [
+ "bytes",
+ "http",
+ "meshmallow-cache",
 ]
 
 [[package]]
@@ -1864,9 +1864,9 @@ dependencies = [
  "imbl",
  "libc",
  "md-5",
- "mesh-cache",
- "mesh-cache-distributed",
  "mesh-redis",
+ "meshmallow-cache",
+ "meshmallow-cache-distributed",
  "mount-rs-core",
  "quinn",
  "rcgen",
@@ -1887,7 +1887,7 @@ dependencies = [
  "hex",
  "imbl",
  "libc",
- "mesh-cache",
+ "meshmallow-cache",
  "mount-rs-core",
  "mount-rs-memory",
  "rusqlite",
@@ -2003,9 +2003,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libc",
- "mesh-cache",
- "mesh-http",
  "mesh-test-support",
+ "meshmallow-cache",
+ "meshmallow-http",
  "mount-rs-core",
  "mount-rs-http",
  "mount-rs-r2",
@@ -2278,7 +2278,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
- "mesh-cache",
+ "meshmallow-cache",
  "mount-rs-core",
  "object_store",
  "sha2 0.11.3",
@@ -2392,7 +2392,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "http",
- "mesh-http",
+ "meshmallow-http",
  "mount-rs-cluster",
  "mount-rs-core",
  "mount-rs-http",
@@ -2516,7 +2516,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "mesh-cache",
+ "meshmallow-cache",
  "mount-rs-branches",
  "mount-rs-chunked",
  "mount-rs-core",
@@ -2798,7 +2798,7 @@ dependencies = [
 [[package]]
 name = "ninep-wire"
 version = "0.1.0"
-source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#6e9e2f6dc2e8be1d861a784066055afe18264a4b"
+source = "git+https://github.com/andymac4182/agentuplink.git?branch=main#2f4ff5f502df1655bb4b8fb816b92e2b91d784cb"
 
 [[package]]
 name = "nix"
@@ -4282,7 +4282,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -4712,9 +4712,9 @@ dependencies = [
  "hyper",
  "hyper-util",
  "imbl",
- "mesh-http",
  "mesh-test-support",
  "mesh-transport",
+ "meshmallow-http",
  "mount-rs-core",
  "quinn",
  "quinn-proto",
