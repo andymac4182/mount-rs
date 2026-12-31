@@ -81,7 +81,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: andymac4182/agentuplink
-          ref: cbe03c42ef04b75453d5980882946f9dc0d609bf
+          ref: c9f9243b4a0ba6d5910382ba54040e2834a3be7a
           path: capacity-sampler
           persist-credentials: false
           sparse-checkout: |
@@ -134,8 +134,19 @@ jobs:
           peer=$(build_test . tunnel-transport peer_stalls peer)
           if [[ "$CAPACITY" == true ]]; then
             p9=$(build_test . mount-rs-9p protocol_integration 9p)
-            python3 -IB "$sampler" --capacity 9p "$p9" | tee "$RUNNER_TEMP/cost-9p.jsonl"
-            python3 -IB "$sampler" --capacity peer "$peer" | tee "$RUNNER_TEMP/cost-peer.jsonl"
+            record_capacity() {
+              local mode=$1 binary=$2
+              local sample="$RUNNER_TEMP/cost-$mode.jsonl" log="$RUNNER_TEMP/capacity-$mode.log"
+              python3 -IB "$sampler" --capacity "$mode" "$binary" \
+                > "$sample" 2> "$log" || { cat "$log" >&2; return 1; }
+              cat "$log" >&2
+              python3 -IB capacity-sampler/scripts/peer_event_cost.py \
+                --record-capacity "$sample" "$log" > "$sample.tmp"
+              mv "$sample.tmp" "$sample"
+              cat "$sample"
+            }
+            record_capacity 9p "$p9"
+            record_capacity peer "$peer"
           fi
           if [[ "$PEER_COST" == true ]]; then
             if [[ "$PEER_BASELINE" == events ]]; then
