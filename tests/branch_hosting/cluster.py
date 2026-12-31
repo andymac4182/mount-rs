@@ -101,13 +101,16 @@ class Cluster:
     partition = "hosting"
 
     def __init__(self, binary, root, transport="nfs", block_bytes=16384,
-                 packed=False, deferred=False, buffered=False, storage_dir=None, workspace=False):
+                 packed=False, deferred=False, buffered=False, storage_dir=None, workspace=False,
+                 client_cache=None, client_writeback=False):
         self.binary = Path(binary).resolve(strict=True)
         self.root = Path(root).resolve(strict=True)
         self.transport = transport
         self.deferred = deferred
         self.buffered = buffered
         self.workspace = workspace
+        self.client_cache = client_cache
+        self.client_writeback = client_writeback
         self.repo = (storage_dir or self.root) / "repository"
         self.repo_args = ["--repo", self.repo]
         self.backing = {"kind": "sqlite"}
@@ -246,6 +249,10 @@ class Cluster:
                       driver=dict(kind="remote", **endpoint, mounts=[target]))
         if self.workspace:
             config["workspace"] = True
+            if self.client_cache is not None:
+                config["client_cache"] = self.client_cache
+            if self.client_writeback:
+                config["client_writeback"] = True
         return path, config
 
     @contextmanager

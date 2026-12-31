@@ -454,7 +454,11 @@ fail the run. Record host load and cache state when comparing runs.
 
 Use `--workspace` to benchmark the buffered Linux FUSE profile. The runner
 also checks that ordinary closes skip sync requests and that explicit file and
-directory syncs publish changes. Use `--native-worktree` for a separate comparison that
+directory syncs publish changes. It checks positional write batching, cross-
+descriptor reads, append, truncate, hard links, rename, and cold reopen.
+Use `--workspace --no-client-cache` for a control with metadata caching disabled and
+`--workspace --client-writeback` to exercise kernel write batching.
+Use `--native-worktree` for a separate comparison that
 puts both worktrees on the local filesystem and one bare Git origin on
 mount-rs. This measures clone and durable push separately from native worktree
 commands and verifies pushed refs after a cache-free reopen. The report

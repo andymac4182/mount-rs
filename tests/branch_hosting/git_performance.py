@@ -142,6 +142,52 @@ def check_workspace_barriers(cluster, gateway, mount):
     report(workspace_barriers=True)
 
 
+def check_workspace_io(mount, gateway, client_writeback):
+    root = mount / "workspace-cache-probe"
+    root.mkdir()
+    data = b"original page" * 640
+    source = root / "data"
+    calls = gateway.operations()["handle_write"]
+    descriptor = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        for offset in range(0, len(data), 32):
+            chunk = data[offset:offset + 32]
+            require(os.pwrite(descriptor, chunk, offset) == len(chunk), "short positional write")
+        require(source.read_bytes() == data, "another descriptor lost dirty data")
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    requests = gateway.operations()["handle_write"] - calls
+    if client_writeback:
+        require(0 < requests < len(data) // 64, "kernel did not batch the short writes")
+
+    alias = root / "alias"
+    source.stat()
+    os.link(source, alias)
+    require(source.stat().st_nlink == 2, "cached link count did not change")
+    with alias.open("ab", buffering=0) as append:
+        append.write(b"tail")
+    require(source.read_bytes() == data + b"tail", "append used the wrong offset")
+    os.unlink(alias)
+    require(source.stat().st_nlink == 1, "unlink left a stale link count")
+
+    # Exercise both smaller and larger replacement metadata at a cached path.
+    with source.open("r+b", buffering=0) as handle:
+        handle.truncate(17)
+        require(source.stat().st_size == 17, "truncate left a stale file size")
+    moved = mount / "workspace-cache-moved"
+    root.rename(moved)
+    require(not source.exists(), "directory rename left a stale descendant")
+    target = moved / source.name
+    require(target.read_bytes() == data[:17], "rename did not preserve the source")
+    target.unlink()
+    target.write_bytes(b"")
+    require(target.stat().st_size == 0, "replacement reused stale attributes")
+    target.write_bytes(data)
+    report(workspace_io=True, write_syscalls=(len(data) + 31) // 32, write_requests=requests)
+    return target.relative_to(mount), data
+
+
 def make_origin(source, origin, timeout):
     origin.parent.mkdir()
     git(origin.parent, "init", "--bare", "--initial-branch=main", str(origin), timeout=timeout)
@@ -191,6 +237,10 @@ def main():
                          help="use the buffered Linux workspace profile")
     profile.add_argument("--native-worktree", action="store_true",
                          help="run Git in native worktrees and store the bare origin on mount-rs")
+    parser.add_argument("--no-client-cache", action="store_true",
+                        help="disable client caching for the workspace control run")
+    parser.add_argument("--client-writeback", action="store_true",
+                        help="enable Linux page writeback for the workspace run")
     args = parser.parse_args()
     if os.geteuid() == 0 or not (1 <= args.files <= 100_000 and 1 <= args.trials <= 20):
         parser.error("run unprivileged with 1..100000 files and 1..20 trials")
@@ -200,6 +250,8 @@ def main():
         parser.error("--checkout-workers requires 1..32")
     if args.workspace and args.transport != "fuse":
         parser.error("--workspace requires --transport fuse")
+    if (args.no_client_cache or args.client_writeback) and not args.workspace:
+        parser.error("client cache and writeback options require --workspace")
     if args.native_worktree and (args.transport != "fuse" or args.ref_format != "files"):
         parser.error("--native-worktree requires Linux FUSE and the files ref backend")
 
@@ -207,13 +259,16 @@ def main():
     root = Path(tempfile.mkdtemp(dir=args.work_dir, prefix="git-performance-")).resolve()
     source = root / "source"
     source_head = seed(source, args.files, args.ref_format, args.command_timeout)
+    client_cache = args.workspace and not args.no_client_cache
     report_run(args.binary, root, transport=args.transport, backing="packed", buffered=True,
                files=args.files, trials=args.trials, git=git(root, "--version", timeout=args.command_timeout),
                source_head=source_head, ref_format=args.ref_format, command_timeout=args.command_timeout,
                checkout_workers=args.checkout_workers, workspace=args.workspace,
-               native_worktree=args.native_worktree)
+               native_worktree=args.native_worktree, client_cache=client_cache,
+               client_writeback=args.client_writeback)
     c = Cluster(args.binary, root, args.transport, packed=True, buffered=True,
-                workspace=args.workspace)
+                workspace=args.workspace, client_cache=client_cache if args.workspace else None,
+                client_writeback=args.client_writeback)
     samples = {"local": [], "mount": []}
     verified_heads = []
     mac_nfs = sys.platform == "darwin" and args.transport == "nfs"
@@ -250,10 +305,14 @@ def main():
                 verified_heads.append(heads[0])
             if args.workspace:
                 check_workspace_barriers(c, gateway, mount)
+                probe_path, probe_data = check_workspace_io(mount, gateway, args.client_writeback)
         activity = gateway.activity()
         require(len(activity) == 1 and activity[0]["drained"], "mounted Git data did not drain")
         report(cache=gateway.stats(), workers=activity, requests=gateway.operations())
         with c.serve("west", c.gateway("west", cached=False)), c.mount("west") as mount:
+            if args.workspace:
+                require((mount / probe_path).read_bytes() == probe_data,
+                        "clean unmount lost the last workspace write")
             if args.native_worktree:
                 for origin in (origins["local"], mount / "origin" / ".git"):
                     git(origin, "fsck", "--no-dangling", timeout=args.command_timeout)

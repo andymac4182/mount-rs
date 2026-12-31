@@ -82,6 +82,9 @@ struct MountConfig {
     database: bool,
     #[serde(default)]
     workspace: bool,
+    client_cache: Option<bool>,
+    #[serde(default)]
+    client_writeback: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +171,11 @@ fn validate_mount(config: &MountConfig) -> Result<(), CliError> {
     {
         return Err(CliError::usage(
             "a workspace mount requires private writable FUSE",
+        ));
+    }
+    if (config.client_cache == Some(true) || config.client_writeback) && !config.workspace {
+        return Err(CliError::usage(
+            "client caching requires the workspace profile",
         ));
     }
     let mut drives = BTreeSet::new();
@@ -552,6 +560,8 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
             fuse: Some(mount_rs_auto::MountOptions {
                 allow_other: config.allow_other,
                 defer_close_flush: config.workspace,
+                workspace_cache: config.client_cache.unwrap_or(config.workspace),
+                workspace_writeback: config.client_writeback,
                 ..Default::default()
             }),
             ..Default::default()

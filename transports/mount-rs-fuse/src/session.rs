@@ -23,7 +23,11 @@ use mount_rs_core::{
     ErrorCode, FileHandle, FsDriver, FsError, GuardedRead, GuardedReadResult, MkdirOptions,
     OpenFlags, PathGuard, PathIdentity, Result, Stats,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 struct DirectoryEntry {
     name: String,
@@ -32,6 +36,59 @@ struct DirectoryEntry {
 }
 
 type DirectorySnapshot = Option<Vec<DirectoryEntry>>;
+const WORKSPACE_CACHE_ENTRIES: usize = 32_768;
+const WORKSPACE_CACHE_TTL: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct WorkspaceMetadata {
+    attrs: BTreeMap<String, (Stats, Instant)>,
+}
+
+impl WorkspaceMetadata {
+    fn get(&self, path: &str) -> Option<(Stats, Duration)> {
+        let (stats, expires) = self.attrs.get(path)?;
+        let ttl = expires.checked_duration_since(Instant::now())?;
+        Some((stats.clone(), ttl))
+    }
+
+    fn insert(&mut self, path: &str, stats: &Stats) {
+        // A linked inode can also change through names the session has never
+        // seen. LINK invalidates the old entry before creating the alias.
+        if path.len() > 4096 || (!stats.is_directory() && stats.nlink != 1) {
+            self.attrs.remove(path);
+            return;
+        }
+        if self.attrs.len() >= WORKSPACE_CACHE_ENTRIES && !self.attrs.contains_key(path) {
+            self.attrs
+                .retain(|_, (_, expires)| *expires > Instant::now());
+            if self.attrs.len() >= WORKSPACE_CACHE_ENTRIES {
+                self.attrs.clear();
+            }
+        }
+        self.attrs.insert(
+            path.to_owned(),
+            (stats.clone(), Instant::now() + WORKSPACE_CACHE_TTL),
+        );
+    }
+
+    fn invalidate_name(&mut self, path: &str, tree: bool) {
+        self.attrs.remove(path);
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            self.attrs
+                .remove(if parent.is_empty() { "/" } else { parent });
+        }
+        if tree {
+            let prefix = format!("{path}/");
+            while let Some((child, _)) = self.attrs.range(prefix.clone()..).next() {
+                if !child.starts_with(&prefix) {
+                    break;
+                }
+                let child = child.clone();
+                self.attrs.remove(&child);
+            }
+        }
+    }
+}
 const FUSE_IOCTL_IN_SIZE: usize = 32;
 // Keep path-component validation aligned with the `namelen` in STATFS.
 const NAME_MAX: usize = 255;
@@ -296,6 +353,29 @@ mod directory_tests {
     use mount_rs_memfs::MemoryFs;
 
     #[tokio::test]
+    async fn workspace_cache_expires_attributes_and_invalidates_renamed_subtrees() {
+        let fs = MemoryFs::empty();
+        fs.write_file("/file", b"data").await.unwrap();
+        let stats = fs.lstat("/file").await.unwrap();
+        let mut cache = WorkspaceMetadata::default();
+        for name in ["/dir", "/dir/file", "/dir-other/file", "/"] {
+            cache.insert(name, &stats);
+        }
+        cache.invalidate_name("/dir", true);
+        assert!(cache.get("/dir").is_none());
+        assert!(cache.get("/dir/file").is_none());
+        assert!(cache.get("/").is_none());
+        assert_eq!(cache.get("/dir-other/file").unwrap().0, stats);
+        cache.attrs.get_mut("/dir-other/file").unwrap().1 = Instant::now();
+        assert!(cache.get("/dir-other/file").is_none());
+
+        let mut linked = stats.clone();
+        linked.nlink = 2;
+        cache.insert("/alias", &linked);
+        assert!(cache.get("/alias").is_none());
+    }
+
+    #[tokio::test]
     async fn workspace_listing_reads_attributes_from_the_guarded_directory() {
         let fs = MemoryFs::empty();
         fs.write_file("/file", b"data").await.unwrap();
@@ -338,6 +418,7 @@ pub struct FuseSession {
     inode_handles: HashMap<u64, Vec<u64>>,
     locks: HashMap<u64, Vec<HeldLock>>,
     directories: HashMap<u64, (u64, DirectorySnapshot)>,
+    workspace_metadata: Option<WorkspaceMetadata>,
     next_handle: u64,
     pub max_request: usize,
     pub negotiated: Option<crate::init::InitReply>,
@@ -364,6 +445,8 @@ pub struct FuseSessionOptions {
     /// Bypass the kernel file page cache on OPEN and CREATE.
     pub direct_io: bool,
     pub flush_mechanism: FuseFlushMechanism,
+    /// Cache nofollow attributes in an exclusively owned, no-atime workspace.
+    pub workspace_cache: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,6 +480,7 @@ impl Default for FuseSessionOptions {
             keep_cache: true,
             direct_io: false,
             flush_mechanism: FuseFlushMechanism::Sync,
+            workspace_cache: false,
         }
     }
 }
@@ -409,6 +493,7 @@ impl FuseSessionOptions {
         self.negative_timeout = std::time::Duration::ZERO;
         self.keep_cache = false;
         self.direct_io = true;
+        self.workspace_cache = false;
         self.init.flags &=
             !(crate::constants::FUSE_WRITEBACK_CACHE | crate::constants::FUSE_DIRECT_IO_ALLOW_MMAP);
         self
@@ -600,8 +685,8 @@ impl FuseSession {
         }
     }
 
-    fn attr_reply(&self, id: u64, stats: &Stats) -> Vec<u8> {
-        let timeout = self.session_options.attr_timeout;
+    fn attr_reply(&self, id: u64, stats: &Stats, ttl: Duration) -> Vec<u8> {
+        let timeout = self.session_options.attr_timeout.min(ttl);
         let mut body = Vec::with_capacity(104);
         body.extend(timeout.as_secs().to_le_bytes());
         body.extend(timeout.subsec_nanos().to_le_bytes());
@@ -656,14 +741,62 @@ impl FuseSession {
         };
         if no_flush
             && self.driver.capabilities().durable_writes
-            && self
-                .negotiated
-                .as_ref()
-                .is_some_and(|reply| reply.minor >= 35)
+            && self.negotiated.as_ref().is_some_and(|reply| {
+                reply.minor >= 35 && reply.flags & crate::constants::FUSE_WRITEBACK_CACHE == 0
+            })
         {
             flags |= FOPEN_NOFLUSH;
         }
         flags
+    }
+
+    fn backend_open_flags(&self, wire: u32) -> OpenFlags {
+        let mut flags = open_flags(wire);
+        if flags.write && self.kernel_writeback() {
+            // The kernel supplies final append offsets and may read an
+            // uncached partial page even for an application O_WRONLY fd.
+            flags.append = false;
+            flags.read = true;
+        }
+        flags
+    }
+
+    fn kernel_writeback(&self) -> bool {
+        self.negotiated
+            .as_ref()
+            .is_some_and(|reply| reply.flags & crate::constants::FUSE_WRITEBACK_CACHE != 0)
+    }
+
+    fn invalidate_name(&mut self, path: &str, tree: bool) {
+        if let Some(cache) = &mut self.workspace_metadata {
+            cache.invalidate_name(path, tree);
+        }
+    }
+
+    fn invalidate_attrs(&mut self, inode: u64) {
+        if let Some(cache) = &mut self.workspace_metadata
+            && let Some(node) = self.inodes.get(inode)
+        {
+            for path in &node.paths {
+                cache.attrs.remove(path);
+            }
+        }
+    }
+
+    async fn workspace_stat(&mut self, path: &str) -> Result<(Stats, Duration)> {
+        if let Some(hit) = self
+            .workspace_metadata
+            .as_ref()
+            .and_then(|cache| cache.get(path))
+        {
+            return Ok(hit);
+        }
+        let stats = stat_of(self.driver.as_ref(), path).await?;
+        if let Some(cache) = &mut self.workspace_metadata {
+            cache.insert(path, &stats);
+            return Ok((stats, WORKSPACE_CACHE_TTL));
+        }
+        Ok((stats, Duration::MAX))
     }
 
     async fn created_entry(
@@ -910,7 +1043,7 @@ impl FuseSession {
         ))
     }
     async fn entry(&mut self, path: &str) -> Result<Vec<u8>> {
-        let stats = stat_of(self.driver.as_ref(), path).await?;
+        let (stats, ttl) = self.workspace_stat(path).await?;
         let id = self.inodes.bind(path, &stats);
         self.inodes.acquire(id)?;
         let mut body = Vec::with_capacity(128);
@@ -918,8 +1051,8 @@ impl FuseSession {
             &mut body,
             id,
             &stats,
-            self.session_options.entry_timeout,
-            self.session_options.attr_timeout,
+            self.session_options.entry_timeout.min(ttl),
+            self.session_options.attr_timeout.min(ttl),
         );
         Ok(body)
     }
@@ -936,6 +1069,7 @@ impl FuseSession {
             inode_handles: HashMap::new(),
             locks: HashMap::new(),
             directories: HashMap::new(),
+            workspace_metadata: options.workspace_cache.then(WorkspaceMetadata::default),
             next_handle: 1,
             max_request: options.max_request,
             negotiated: None,
@@ -1000,7 +1134,7 @@ impl FuseSession {
     /// identity, or a driver that can recycle inode numbers.
     #[cfg(target_os = "linux")]
     pub(crate) fn prepare_write<'a>(
-        &self,
+        &mut self,
         request: &Request<'a>,
     ) -> Option<(PreparedWrite, &'a [u8])> {
         if request.header.opcode != crate::FUSE_WRITE
@@ -1023,12 +1157,16 @@ impl FuseSession {
         }
         let node = request.header.nodeid;
         let identity = self.inodes.get(node)?.key?;
-        let handle = self.file_handle(u64_at(request.body, 0).ok()?, node).ok()?;
+        let handle = self
+            .file_handle(u64_at(request.body, 0).ok()?, node)
+            .ok()?
+            .clone();
+        self.invalidate_attrs(node);
         Some((
             PreparedWrite {
                 identity,
                 unique: request.header.unique,
-                handle: Arc::clone(handle),
+                handle,
                 offset: u64_at(request.body, 8).ok()?,
             },
             data,
@@ -1162,6 +1300,13 @@ impl FuseSession {
                 crate::init::Negotiation::Ready(reply) if reply.max_write > write_capacity => {
                     Err(FsError::new(ErrorCode::Einval))
                 }
+                crate::init::Negotiation::Ready(reply)
+                    if preferences.flags & crate::constants::FUSE_WRITEBACK_CACHE != 0
+                        && (reply.minor < 23
+                            || reply.flags & crate::constants::FUSE_WRITEBACK_CACHE == 0) =>
+                {
+                    Err(FsError::enotsup("workspace requires FUSE writeback"))
+                }
                 crate::init::Negotiation::Ready(reply) => {
                     let bytes = reply.encode();
                     self.negotiated = Some(reply);
@@ -1181,6 +1326,7 @@ impl FuseSession {
                 let dev = u64::from(u32_at(r.body, 4)?);
                 let (name, _) = string(&r.body[16..])?;
                 let path = self.child(r.header.nodeid, name)?;
+                self.invalidate_name(&path, false);
                 match self.driver.mknod(&path, mode, dev).await {
                     Err(error)
                         if error.code == ErrorCode::Enosys
@@ -1222,6 +1368,7 @@ impl FuseSession {
                     return Err(FsError::new(ErrorCode::Einval));
                 }
                 let valid = u32_at(r.body, 0)?;
+                self.invalidate_attrs(r.header.nodeid);
                 let handle = self.metadata_handle(
                     r.header.nodeid,
                     if valid & 64 != 0 {
@@ -1230,6 +1377,28 @@ impl FuseSession {
                         None
                     },
                 )?;
+                use crate::constants::{FATTR_CTIME, FATTR_FH, FATTR_MTIME};
+                // Linux flushes mtime/ctime after dirty pages, including on
+                // names already removed or replaced. Never apply that update
+                // to a replacement at the same path. A file with a live
+                // handle already has its data-write timestamps on the server.
+                if self.kernel_writeback()
+                    && valid & !FATTR_FH == (FATTR_MTIME | FATTR_CTIME)
+                    && self
+                        .inodes
+                        .get(r.header.nodeid)
+                        .is_some_and(|inode| inode.paths.is_empty())
+                {
+                    return match handle {
+                        Some(handle) => Ok(self.attr_reply(
+                            r.header.nodeid,
+                            &handle.stat().await?,
+                            Duration::ZERO,
+                        )),
+                        // fuse_flush_times ignores the attribute body.
+                        None => Ok(vec![0; 104]),
+                    };
+                }
                 if valid & 1 != 0 {
                     self.driver
                         .chmod(
@@ -1322,7 +1491,7 @@ impl FuseSession {
                     )
                     .await?
                 };
-                Ok(self.attr_reply(r.header.nodeid, &stats))
+                Ok(self.attr_reply(r.header.nodeid, &stats, Duration::MAX))
             }
             38 => {
                 self.destroy().await;
@@ -1411,11 +1580,26 @@ impl FuseSession {
                         child.truncate(base);
                         child.push_str(name);
                         let attributes = match stats {
-                            Some(stats) if fresh || !plus => Ok(stats.clone()),
-                            _ => stat_of(self.driver.as_ref(), &child).await,
+                            Some(stats) if fresh => {
+                                if let Some(cache) = &mut self.workspace_metadata {
+                                    cache.insert(&child, stats);
+                                }
+                                Ok((stats.clone(), Duration::MAX))
+                            }
+                            Some(stats) if !plus => Ok((stats.clone(), Duration::MAX)),
+                            _ => match self
+                                .workspace_metadata
+                                .as_ref()
+                                .and_then(|cache| cache.get(&child))
+                            {
+                                Some(hit) => Ok(hit),
+                                None => stat_of(self.driver.as_ref(), &child)
+                                    .await
+                                    .map(|stats| (stats, Duration::MAX)),
+                            },
                         };
                         match attributes {
-                            Ok(stats) => {
+                            Ok((stats, ttl)) => {
                                 if plus {
                                     let id = self.inodes.bind(&child, &stats);
                                     self.inodes.acquire(id)?;
@@ -1423,8 +1607,8 @@ impl FuseSession {
                                         &mut body,
                                         id,
                                         &stats,
-                                        entry_timeout,
-                                        attr_timeout,
+                                        entry_timeout.min(ttl),
+                                        attr_timeout.min(ttl),
                                     );
                                 }
                                 (
@@ -1547,7 +1731,7 @@ impl FuseSession {
                 Ok(vec![])
             }
             35 => {
-                let flags = open_flags(u32_at(r.body, 0)?);
+                let flags = self.backend_open_flags(u32_at(r.body, 0)?);
                 let mode = u32_at(r.body, 4)? & 0o7777;
                 let (name, _) = string(
                     r.body
@@ -1555,6 +1739,7 @@ impl FuseSession {
                         .ok_or_else(|| FsError::new(ErrorCode::Einval))?,
                 )?;
                 let path = self.child(r.header.nodeid, name)?;
+                self.invalidate_name(&path, false);
                 // Publish the caller's ownership with a new inode when
                 // supported. A separate lchown needs another commit and
                 // can target a different inode if the name was replaced.
@@ -1605,6 +1790,7 @@ impl FuseSession {
                 let (name, rest) = string(r.body)?;
                 let (target, _) = string(rest)?;
                 let path = self.child(r.header.nodeid, name)?;
+                self.invalidate_name(&path, false);
                 self.driver.symlink(target, &path).await?;
                 self.created_entry(&path, &r.header).await
             }
@@ -1616,6 +1802,7 @@ impl FuseSession {
                         .ok_or_else(|| FsError::new(ErrorCode::Einval))?,
                 )?;
                 let path = self.child(r.header.nodeid, name)?;
+                self.invalidate_name(&path, false);
                 self.driver
                     .mkdir(
                         &path,
@@ -1630,6 +1817,7 @@ impl FuseSession {
             10 | 11 => {
                 let (name, _) = string(r.body)?;
                 let path = self.child(r.header.nodeid, name)?;
+                self.invalidate_name(&path, r.header.opcode == 11);
                 if r.header.opcode == 10 {
                     self.driver.unlink(&path).await?;
                 } else {
@@ -1654,6 +1842,8 @@ impl FuseSession {
                 let (new, _) = string(rest)?;
                 let from = self.child(r.header.nodeid, old)?;
                 let to = self.child(parent, new)?;
+                self.invalidate_name(&from, true);
+                self.invalidate_name(&to, true);
                 let pin = if from == to {
                     None
                 } else {
@@ -1675,6 +1865,8 @@ impl FuseSession {
                 let old = self.inodes.require_path(u64_at(r.body, 0)?)?.to_owned();
                 let (name, _) = string(&r.body[8..])?;
                 let path = self.child(r.header.nodeid, name)?;
+                self.invalidate_name(&old, false);
+                self.invalidate_name(&path, false);
                 self.driver.link(&old, &path).await?;
                 self.entry(&path).await
             }
@@ -1706,15 +1898,19 @@ impl FuseSession {
                         None
                     },
                 )?;
-                let stats = if let Some(handle) = handle {
-                    handle.stat().await?
+                let (stats, ttl) = if let Some(handle) = handle {
+                    (handle.stat().await?, Duration::MAX)
                 } else {
-                    stat_of(self.driver.as_ref(), self.read_path(r.header.nodeid)?).await?
+                    let path = self.read_path(r.header.nodeid)?.to_owned();
+                    self.workspace_stat(&path).await?
                 };
-                Ok(self.attr_reply(r.header.nodeid, &stats))
+                Ok(self.attr_reply(r.header.nodeid, &stats, ttl))
             }
             14 => {
-                let flags = open_flags(u32_at(r.body, 0)?);
+                let flags = self.backend_open_flags(u32_at(r.body, 0)?);
+                if flags.truncate {
+                    self.invalidate_attrs(r.header.nodeid);
+                }
                 let handle = if flags == OpenFlags::READ_ONLY
                     && self.replaced.contains_key(&r.header.nodeid)
                     && self
@@ -1741,6 +1937,9 @@ impl FuseSession {
                 Ok(body)
             }
             15 | 16 => {
+                if r.header.opcode == 16 {
+                    self.invalidate_attrs(r.header.nodeid);
+                }
                 let handle = self.file_handle(u64_at(r.body, 0)?, r.header.nodeid)?;
                 let offset = u64_at(r.body, 8)?;
                 let size = u32_at(r.body, 16)? as usize;
@@ -1828,6 +2027,40 @@ mod handle_tests {
         .to_vec();
         bytes.extend_from_slice(body);
         bytes
+    }
+
+    #[tokio::test]
+    async fn workspace_timestamp_writeback_does_not_touch_a_replacement() {
+        use crate::constants::{FATTR_CTIME, FATTR_MTIME, FUSE_SETATTR};
+
+        let fs = Arc::new(MemoryFs::empty());
+        let mut options = FuseSessionOptions::default();
+        options.init.flags |= crate::constants::FUSE_WRITEBACK_CACHE;
+        let mut session = FuseSession::with_options(fs.clone(), options);
+        let init: Vec<u8> = [7u32, 41, 65536, u32::MAX, u32::MAX]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        session.handle(&frame(26, 0, &init)).await.unwrap().unwrap();
+        fs.write_file("/file", b"old").await.unwrap();
+        let node = session
+            .inodes
+            .bind("/file", &fs.lstat("/file").await.unwrap());
+        session.inodes.unbind("/file");
+        fs.unlink("/file").await.unwrap();
+        fs.write_file("/file", b"replacement").await.unwrap();
+        let replacement = fs.lstat("/file").await.unwrap();
+        let mut body = [0u8; 88];
+        body[..4].copy_from_slice(&(FATTR_MTIME | FATTR_CTIME).to_le_bytes());
+        body[40..48].copy_from_slice(&123u64.to_le_bytes());
+        let reply = session
+            .handle(&frame(FUSE_SETATTR, node, &body))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply.len(), 16 + 104);
+        assert_eq!(&reply[4..8], &[0; 4]);
+        assert_eq!(fs.lstat("/file").await.unwrap(), replacement);
     }
 
     #[test]

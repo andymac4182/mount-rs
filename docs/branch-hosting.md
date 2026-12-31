@@ -120,6 +120,13 @@ durability barriers, and a clean unmount drains the workspace. A crash can
 lose ordinary changes since the last publication. Use the database profile
 for engines that depend on a successful namespace operation as a commit point.
 
+The workspace client caches nofollow attributes for up to ten seconds. Use
+`"client_cache":false` in the mount configuration to disable this cache.
+Set `"client_writeback":true` to let Linux combine small writes to the same
+file into fewer requests. The client flushes dirty pages before a clean
+unmount. For workloads that create many small files, benchmark that option
+against the default write-through client.
+
 For Git, keeping the working tree on the host and storing a packed bare
 origin on mount-rs moves the per-file checkout and status work onto the
 native filesystem. Clone and push still cross the mount. The

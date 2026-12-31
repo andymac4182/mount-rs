@@ -117,6 +117,10 @@ pub struct MountOptions {
     pub uncached: bool,
     /// Treat implicit close-time flushes as buffered. Explicit syncs still run.
     pub defer_close_flush: bool,
+    /// Cache attributes for a private fenced workspace with server atime disabled.
+    pub workspace_cache: bool,
+    /// Coalesce dirty pages in the kernel for a private fenced workspace.
+    pub workspace_writeback: bool,
     pub max_read: Option<u32>,
     /// Additional kernel/libfuse mount options. Each item is one option, not
     /// another argv element or a shell fragment.
@@ -141,6 +145,8 @@ impl Default for MountOptions {
             read_only: false,
             uncached: false,
             defer_close_flush: false,
+            workspace_cache: false,
+            workspace_writeback: false,
             max_read: None,
             mount_options: Vec::new(),
             device: PathBuf::from("/dev/fuse"),
@@ -449,8 +455,9 @@ async fn mount_linux(
     // Keep the transport buffer and protocol decoder on the same boundary.
     // The default is one MiB, but callers may deliberately choose a smaller
     // frame ceiling for a constrained device.
-    let session_options = FuseSessionOptions {
+    let mut session_options = FuseSessionOptions {
         max_request: options.max_frame,
+        workspace_cache: options.workspace_cache,
         flush_mechanism: if options.defer_close_flush {
             crate::session::FuseFlushMechanism::Noflush
         } else {
@@ -458,6 +465,9 @@ async fn mount_linux(
         },
         ..FuseSessionOptions::default()
     };
+    if options.workspace_writeback {
+        session_options.init.flags |= crate::constants::FUSE_WRITEBACK_CACHE;
+    }
     let session_options = if options.uncached {
         session_options.without_kernel_cache()
     } else {
@@ -796,6 +806,15 @@ impl MountState {
     /// result.
     async fn perform_unmount(self: Arc<Self>) {
         let timeout = self.options.unmount_timeout;
+        if self.options.workspace_writeback && mounted_at(&self.mountpoint) {
+            let result = self.sync_workspace(timeout).await;
+            if let Err(error) = result {
+                self.lifecycle.send_modify(|lifecycle| {
+                    lifecycle.finish_unmount(Err(error.to_string()), None);
+                });
+                return;
+            }
+        }
         let mut forced_deadline = None;
         let mut forced_mount_present = None;
         // A helper waiting for an in-flight kernel request cannot make
@@ -807,16 +826,38 @@ impl MountState {
         tokio::pin!(graceful);
         let stop_grace = tokio::time::sleep(FORCED_STOP_GRACE);
         tokio::pin!(stop_grace);
-        let graceful_attempt = tokio::select! {
-            attempt = &mut graceful => attempt,
-            _ = &mut stop_grace => {
-                // Let the session loop observe the stop signal and drain its
-                // positional-read workers before the helper deadline. An
-                // immediate owner-task abort drops the JoinSet without
-                // waiting for those workers to release an in-flight kernel
-                // request, which can leave fusermount blocked indefinitely.
-                self.request_stop();
-                graceful.await
+        let graceful_attempt = if self.options.workspace_writeback {
+            // A lazy detach could discard new dirty pages or hide a failed
+            // writeback. Leave a busy workspace serving so it can be retried.
+            let outcome = match graceful.await {
+                UnmountAttempt::Busy(error) => Err(error),
+                UnmountAttempt::TimedOut => Err(MountError::Timeout {
+                    operation: "unmount",
+                    after: timeout,
+                }),
+                attempt => Ok(attempt),
+            };
+            match outcome {
+                Ok(attempt) => attempt,
+                Err(error) => {
+                    self.lifecycle.send_modify(|lifecycle| {
+                        lifecycle.finish_unmount(Err(error.to_string()), None);
+                    });
+                    return;
+                }
+            }
+        } else {
+            tokio::select! {
+                attempt = &mut graceful => attempt,
+                _ = &mut stop_grace => {
+                    // Let the session loop observe the stop signal and drain its
+                    // positional-read workers before the helper deadline. An
+                    // immediate owner-task abort drops the JoinSet without
+                    // waiting for those workers to release an in-flight kernel
+                    // request, which can leave fusermount blocked indefinitely.
+                    self.request_stop();
+                    graceful.await
+                }
             }
         };
         let result: Result<(), MountError> = match graceful_attempt {
@@ -946,6 +987,26 @@ impl MountState {
             lifecycle.finish_unmount(result, Some(mounted));
         });
     }
+
+    async fn sync_workspace(&self, timeout: Duration) -> Result<(), MountError> {
+        let arguments = [
+            PathBuf::from("-f"),
+            PathBuf::from("--"),
+            self.mountpoint.clone(),
+        ];
+        match run_child(OsStr::new("sync"), &arguments, timeout).await? {
+            Some(outcome) if outcome.status.success() => Ok(()),
+            Some(outcome) => Err(MountError::Native(format!(
+                "workspace sync failed for '{}': {}",
+                self.mountpoint.display(),
+                outcome.stderr
+            ))),
+            None => Err(MountError::Timeout {
+                operation: "workspace sync",
+                after: timeout,
+            }),
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1059,7 +1120,7 @@ struct WriteGroup {
 
 #[cfg(target_os = "linux")]
 impl WriteGroup {
-    fn push(&mut self, session: &FuseSession, request: &crate::Request<'_>) -> bool {
+    fn push(&mut self, session: &mut FuseSession, request: &crate::Request<'_>) -> bool {
         let Some((job, data)) = session.prepare_write(request) else {
             return false;
         };
@@ -1083,7 +1144,7 @@ impl WriteGroup {
     fn collect_ready(
         &mut self,
         device: &FuseDevice,
-        session: &FuseSession,
+        session: &mut FuseSession,
         receive: &mut [u8],
     ) -> Option<io::Result<Option<usize>>> {
         while self.jobs.len() < WRITE_GROUP_LIMIT {
@@ -1596,6 +1657,18 @@ fn validate_options(options: &MountOptions) -> Result<(), MountError> {
     if options.max_read == Some(0) {
         return Err(MountError::InvalidOption(
             "max_read must be greater than zero".to_owned(),
+        ));
+    }
+    if (options.workspace_cache || options.workspace_writeback)
+        && (!options.defer_close_flush
+            || options.uncached
+            || options.allow_other
+            || options.read_only
+            || !options.default_permissions)
+    {
+        return Err(MountError::InvalidOption(
+            "workspace caching requires a private buffered mount with kernel permission checks"
+                .to_owned(),
         ));
     }
     if options.init_timeout.is_zero() || options.unmount_timeout.is_zero() {

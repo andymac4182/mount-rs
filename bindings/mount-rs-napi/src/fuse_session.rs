@@ -374,6 +374,7 @@ fn session_options(options: Option<NativeFuseSessionOptions>) -> napi::Result<Fu
         keep_cache: options.keep_cache.unwrap_or(true),
         direct_io: false,
         flush_mechanism,
+        workspace_cache: false,
         init,
     })
 }
