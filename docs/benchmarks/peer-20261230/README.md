@@ -286,3 +286,9 @@ On macOS arm64, the locked workspace all-targets suite passed 3,518 tests
 with 236 ignored across 269 suites. Both guarded timestamp regressions
 passed. The separate workspace doctest run passed two tests across 45 suites.
 The locked workspace build also completed successfully.
+
+The earlier [mixed-release Linux run at `f8fbb3b2`](https://github.com/andymac4182/mount-rs/actions/runs/52978246814/job/164030943063)
+passed with the peer port reservation fix. Its Redis-backed failover checks
+verified crash takeover, clean handover, and all 76 writes acknowledged
+across the outage. The [mixed-release run for `d9c6fb55`](https://github.com/andymac4182/mount-rs/actions/runs/52979746539/job/164035730673)
+is tracked separately.
