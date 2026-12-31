@@ -211,6 +211,21 @@ SQLite version, journal mode, synchronous setting, and storage configuration.
 
 Until these gates have evidence, SQLite hosting is **not verified safe**.
 
+### Git performance acceptance
+
+- Qualify real Git against a native mount-rs checkout. Compare the mounted
+  run with a local-filesystem control on the same host, using the same Git
+  version, ref backend, source commit, file count and edits.
+- Measure clone, checkout, initial and repeated clean status, staging and
+  commit separately. Require identical resulting commit IDs and run `git fsck`
+  on the local worktree and the mounted repository after a cache-free reopen.
+  Publish per-trial timings, medians, mount-to-local ratios, the mount-rs
+  revision, and the transport, backing and cache configuration.
+- Run representative small and dense source trees on the target deployment
+  before making Git performance claims. Record whether caches were primed and
+  label the first status after checkout separately from a genuinely cold run.
+  Start with the [paired Git runner](tests/branch_hosting/README.md#git-performance).
+
 ## Config-file CLI deliverable and integration acceptance
 
 Provide a usable CLI output that mounts from a documented, versioned config

@@ -426,6 +426,31 @@ trials enforce fencing and verify that both commits survive a cache-free reopen.
 
 ## Compare performance
 
+### Git performance
+
+Run Git against a real branch mount and a local control on the same host.
+The runner creates a deterministic repository, alternates control and mount
+order, verifies identical commits, and reports per-operation timings and
+medians in milliseconds alongside mount-to-local ratios. After timing, it
+verifies every mounted commit again through a fresh gateway with caching disabled.
+
+```bash
+python3 -B "$tests/git_performance.py" --binary "$bin" --work-dir "$work" \
+  --transport nfs --files 256 --trials 3
+```
+
+Use `--transport fuse` for a Linux FUSE deployment. Increase `--files` for
+a dense tree. The first status follows checkout and can use cached data.
+The runner excludes mount startup and leaves cache state available between
+trials. On macOS NFS, it counts untracked AppleDouble sidecars in timed
+status output and reports them separately. Sidecars inside `.git/refs`
+can make Git reject a loose-ref repository during the integrity check.
+Use `--ref-format reftable` to measure that backend as a separate case.
+Tracked changes, other unexpected untracked files and Git integrity errors
+fail the run. Record host load and cache state when comparing runs.
+
+### SQLite and read workloads
+
 ```bash
 python3 -B "$tests/benchmark.py" "${mount_args[@]}" --journal DELETE \
   --repeat 3 --transactions 64 --blocks 256 --readers 1 4 > "$work/delete.jsonl"
