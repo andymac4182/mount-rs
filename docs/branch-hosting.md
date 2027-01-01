@@ -441,6 +441,31 @@ Stop `serve-remote` with SIGINT and wait for a successful drain before
 starting another worker on the branch. The service unmounts the workspace
 before releasing the writer lease.
 
+### Use a native macOS Git workspace
+
+Use `scripts/mount-rs-native-workspace` with Python 3.12 or newer on a Mac
+with access to the branch catalog and its storage. Initialize a dedicated
+empty branch first and choose a workspace path on native APFS. Git runs in
+the workspace's `tree/` directory, and local writes have APFS durability.
+
+```sh
+scripts/mount-rs-native-workspace --repo "$HOME/branch-repo" checkout main "$HOME/workspace"
+git -C "$HOME/workspace/tree" status
+scripts/mount-rs-native-workspace --repo "$HOME/branch-repo" publish "$HOME/workspace"
+```
+
+Supply `--packed-dir` for a packed repository. Stop writes to the tree during
+publication. A successful publish advances the branch by one revision using
+the checked-out branch ID and revision. A live branch worker or a newer head
+prevents publication and keeps the local copy intact. Retry a failed publish
+with the same directory to resume its staged checkpoint. Forks and handoffs
+read the most recent published checkpoint.
+
+The branch stores one workspace archive with regular files, directories,
+executable permissions, and links within the tree. Use Git to merge code
+inside it. The helper is for self-contained Git worktrees and does not capture active
+database state or extended attributes.
+
 ### Mount an ext4 block workspace
 
 Set `local_block_device` alongside `local_mountpoint` to opt in to a Linux

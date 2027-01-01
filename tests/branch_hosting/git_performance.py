@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import signal
@@ -107,6 +108,17 @@ def measure(source, target, source_head, files, allow_appledouble, ref_format, t
     clean_status(git(target, "status", "--porcelain=v1", "--untracked-files=all", timeout=timeout),
                  allow_appledouble)
     return timings, sidecars, head
+
+
+def worktree_digest(path, files):
+    paths = sorted(path.glob("src-*/*.txt"))
+    require(len(paths) == files, "the checked-out tree has the wrong number of fixture files")
+    digest = hashlib.sha256()
+    for entry in paths:
+        digest.update(entry.relative_to(path).as_posix().encode("ascii"))
+        with entry.open("rb") as data:
+            digest.update(hashlib.file_digest(data, "sha256").digest())
+    return digest.hexdigest()
 
 
 def check_workspace_barriers(cluster, gateway, mount, local_worker):

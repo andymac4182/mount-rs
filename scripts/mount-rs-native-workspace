@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Materialize a mount-rs branch on native APFS and publish explicit checkpoints."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import posixpath
+import subprocess
+import sys
+import tarfile
+import tempfile
+import uuid
+
+ARCHIVE_PATH = "/.mount-rs-native-workspace.tar"
+LOCAL_ARCHIVE = "pending.tar"
+STATE = "workspace.json"
+
+
+class WorkspaceError(Exception):
+    pass
+
+
+def branch(args, *words, stdin=None, stdout=subprocess.PIPE):
+    cmd = [args.mount_rs, "branch", "--repo", args.repo]
+    if args.packed_dir:
+        cmd.extend(["--packed-dir", args.packed_dir])
+    result = subprocess.run(
+        [*cmd, *words], stdin=stdin, stdout=stdout, stderr=subprocess.PIPE, check=False,
+    )
+    if result.returncode:
+        raise WorkspaceError(result.stderr.decode(errors="replace").strip() or "branch command failed")
+    return json.loads(result.stdout) if stdout == subprocess.PIPE else None
+
+
+def selector(head):
+    return f'{head["name"]}#{head["id"]}'
+
+
+def sync_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def save_state(root, state):
+    with tempfile.NamedTemporaryFile(dir=root, mode="w", encoding="utf-8", delete=False) as output:
+        staged = Path(output.name)
+        try:
+            json.dump(state, output, sort_keys=True)
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(staged, root / STATE)
+            sync_directory(root)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def archive_entry(member, destination):
+    # Accept ordinary Git worktree entries, including safe relative links.
+    path = PurePosixPath(member.name)
+    if not path.parts or path.parts[0] != "tree" or ".." in path.parts:
+        raise WorkspaceError(f"invalid workspace archive path: {member.name!r}")
+    if member.issym() or member.islnk():
+        parent = str(path.parent) if member.issym() else ""
+        resolved = PurePosixPath(posixpath.normpath(posixpath.join(parent, member.linkname)))
+        if not resolved.parts or resolved.parts[0] != "tree":
+            raise WorkspaceError(f"workspace archive link leaves the working tree: {member.name!r}")
+    return tarfile.data_filter(member, destination)
+
+
+def archive_output_entry(member, root):
+    archive_entry(member, root)
+    return member.replace(deep=False, uid=0, gid=0, uname="", gname="")
+
+
+@contextmanager
+def locked(root):
+    with (root / ".lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise WorkspaceError("another process is operating on this workspace") from exc
+        yield
+
+
+def checkout(args, root):
+    selected = branch(args, "status", args.branch)
+    head = selected["head"]
+    if head is None or head["snapshot"]:
+        raise WorkspaceError("checkout requires a writable branch; fork the snapshot first")
+    previous = f'@{head["revision"]}'
+    entries = branch(args, "ls", previous, "/")
+    if entries and [entry["name"] for entry in entries] != [ARCHIVE_PATH[1:]]:
+        raise WorkspaceError("use an empty branch or one containing only a native workspace archive")
+
+    root.mkdir(mode=0o700)
+    with locked(root):
+        if entries:
+            with tempfile.TemporaryFile(dir=root) as payload:
+                branch(args, "cat", previous, ARCHIVE_PATH, stdout=payload)
+                payload.seek(0)
+                with tempfile.TemporaryDirectory(dir=root) as storage:
+                    with tarfile.open(fileobj=payload, mode="r:") as archive:
+                        archive.extractall(storage, filter=archive_entry)
+                    tree = Path(storage) / "tree"
+                    if not tree.is_dir() or tree.is_symlink():
+                        raise WorkspaceError("workspace archive lacks its working directory")
+                    tree.rename(root / "tree")
+        else:
+            (root / "tree").mkdir()
+        save_state(root, {
+            "format": 1, "repository": selected["repository_id"], "authority": selected["authority"],
+            "branch": selector(head), "revision": head["revision"], "pending": None,
+        })
+    return {"tree": str(root / "tree"), "branch": selector(head), "revision": head["revision"]}
+
+
+def archive_tree(root):
+    tree = root / "tree"
+    if tree.is_symlink() or not tree.is_dir():
+        raise WorkspaceError("workspace working directory is missing")
+    with tempfile.NamedTemporaryFile(dir=root, delete=False) as output:
+        staged = Path(output.name)
+        try:
+            with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                archive.add(tree, arcname="tree", filter=lambda entry: archive_output_entry(entry, root))
+            output.flush()
+            os.fsync(output.fileno())
+            os.replace(staged, root / LOCAL_ARCHIVE)
+            sync_directory(root)
+        finally:
+            staged.unlink(missing_ok=True)
+
+
+def publish(args, root):
+    with locked(root):
+        state = json.loads((root / STATE).read_text(encoding="utf-8"))
+        if state["format"] != 1:
+            raise WorkspaceError("unsupported native workspace state")
+        target = state["branch"]
+        current = branch(args, "status", target)
+        if (current["repository_id"], current["authority"]) != (state["repository"], state["authority"]):
+            raise WorkspaceError("workspace belongs to a different repository or backing store")
+        base = state["revision"]
+        pending = state["pending"]
+        if pending is None:
+            if current["head"]["revision"] != base:
+                raise WorkspaceError("branch advanced since checkout; keep your local tree and reconcile first")
+            archive_tree(root)
+            pending = {"name": f"workspace-stage-{uuid.uuid4().hex}", "id": None, "source": None}
+            state["pending"] = pending
+            save_state(root, state)
+
+        if current["head"]["revision"] != base:
+            # Retrying a lost publication reply is safe only when the exact
+            # staged revision is the current head's recorded restore source.
+            if pending["source"] is None or current["revision"]["origin"] != pending["source"] or (
+                    current["revision"]["parents"] != [base]):
+                raise WorkspaceError("branch advanced; local files and staged checkpoint were retained")
+            published = current["revision"]["id"]
+        else:
+            if pending["id"] is None:
+                stage = next((head for head in branch(args, "list")
+                              if head["name"] == pending["name"]), None)
+                if stage is None:
+                    stage = branch(args, "fork", f"@{base}", pending["name"])
+                pending["id"] = stage["id"]
+                save_state(root, state)
+
+            stage = f'{pending["name"]}#{pending["id"]}'
+            if pending["source"] is None:
+                with (root / LOCAL_ARCHIVE).open("rb") as payload:
+                    branch(args, "put", stage, ARCHIVE_PATH, stdin=payload)
+                pending["source"] = branch(args, "status", stage)["head"]["revision"]
+                save_state(root, state)
+
+            published = branch(args, "restore", target, f'@{pending["source"]}',
+                               "--path", ARCHIVE_PATH, "--expected-revision", str(base))["id"]
+
+        # Save acknowledgement before housekeeping. The target's revision is
+        # already durable, and leftover stage names cannot overwrite it.
+        state["revision"] = published
+        state["pending"] = None
+        save_state(root, state)
+        (root / LOCAL_ARCHIVE).unlink(missing_ok=True)
+        if pending["id"] is not None:
+            try:
+                branch(args, "delete", f'{pending["name"]}#{pending["id"]}')
+            except WorkspaceError as exc:
+                print(f"published revision {published}; staging cleanup failed: {exc}", file=sys.stderr)
+        return {"branch": target, "revision": published}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mount-rs", default="mount-rs", help="mount-rs binary")
+    parser.add_argument("--repo", required=True, type=Path, help="branch repository directory")
+    parser.add_argument("--packed-dir", type=Path, help="packed backing, if used by the repository")
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("checkout", help="materialize a branch into a new workspace directory")
+    create.add_argument("branch")
+    create.add_argument("directory", type=Path)
+    checkpoint = commands.add_parser("publish", help="publish a checkpoint after stopping local writes")
+    checkpoint.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    try:
+        if sys.platform != "darwin" or not hasattr(tarfile, "data_filter"):
+            raise WorkspaceError("native workspaces require macOS and Python 3.12 or newer")
+        args.repo = args.repo.resolve(strict=True)
+        directory = args.directory.absolute()
+        result = checkout(args, directory) if args.command == "checkout" else publish(args, directory)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (OSError, ValueError, tarfile.TarError, WorkspaceError) as exc:
+        print(f"mount-rs-native-workspace: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

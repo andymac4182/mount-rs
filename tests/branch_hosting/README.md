@@ -479,6 +479,19 @@ measure that backend as a separate case.
 Tracked changes, other unexpected untracked files and Git integrity errors
 fail the run. Record host load and cache state when comparing runs.
 
+For the native APFS worktree with explicit publication, run:
+
+```bash
+python3 -B "$tests/git_native_workspace.py" --binary "$bin" --work-dir "$work" \
+  --files 2048 --trials 12
+```
+
+Repeat with `--files 16384`. The test alternates the order within each
+command pair and checks the 5% median paired bound for each Git command.
+It verifies all paired worktree contents, publishes the final worktree
+with its publication time reported separately, and checks active-writer
+fencing, stale publication, lost replies, and cold remote fork recovery.
+
 Use `--workspace` to benchmark the buffered Linux FUSE profile. The runner
 also checks that ordinary closes skip sync requests and that explicit file and
 directory syncs publish changes. It checks positional write batching, cross-
