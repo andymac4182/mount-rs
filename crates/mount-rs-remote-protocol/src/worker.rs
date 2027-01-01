@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const WORKER_VERSION: u32 = 1;
 pub const BARRIER_BATCH_VERSION: u32 = 2;
 pub const PUBLISH_FLUSH_VERSION: u32 = 3;
+pub const JSON_DELTA_VERSION: u32 = 5;
 pub const MAX_METADATA_BYTES: usize = 64 * 1024 * 1024;
 pub const PART_BYTES: usize = 1024 * 1024;
 /// Total encoded namespace budget for incremental snapshot transfers. Deltas
@@ -44,7 +45,7 @@ impl From<Lease> for WriterLease {
     }
 }
 
-/// All byte strings are standard padded base64. Offsets and totals refer to
+/// Legacy byte strings use standard padded base64. Offsets and totals refer to
 /// decoded bytes. Every part of a publication carries the exact writer token.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -84,6 +85,15 @@ pub enum WorkerRequest {
         total: usize,
         data: String,
         /// Run the payload and backing barrier before publishing the final part.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flush_blocks: bool,
+    },
+    /// A complete JSON delta without a second base64 encoding. Available
+    /// from worker version 5. Same byte and lease checks as a single part.
+    PublishJson {
+        expected: u64,
+        lease: Lease,
+        data: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flush_blocks: bool,
     },

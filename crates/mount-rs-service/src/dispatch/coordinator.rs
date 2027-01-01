@@ -16,9 +16,9 @@ use mount_rs_core::turn_gate::TurnLock;
 use mount_rs_remote_protocol::{
     branch_delta,
     worker::{
-        BARRIER_BATCH_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES,
-        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, PUBLISH_FLUSH_VERSION, WORKER_VERSION,
-        WorkerReply as Reply, WorkerRequest as Request,
+        BARRIER_BATCH_VERSION, JSON_DELTA_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES,
+        MAX_METADATA_BYTES, MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES,
+        PUBLISH_FLUSH_VERSION, WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
     },
 };
 use receipts::Receipts;
@@ -327,7 +327,7 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
         if let Request::Describe { version } = req {
             if !matches!(
                 version,
-                WORKER_VERSION | BARRIER_BATCH_VERSION | PUBLISH_FLUSH_VERSION
+                WORKER_VERSION | BARRIER_BATCH_VERSION | PUBLISH_FLUSH_VERSION | JSON_DELTA_VERSION
             ) {
                 return Err(error("ENOTSUP"));
             }
@@ -451,6 +451,18 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
             Request::Continue { revision, offset } => active.segment(revision, offset),
             Request::LoadPaged { known } => active.load(known, true).await,
             Request::ContinuePaged { revision, offset } => active.next_page(revision, offset).await,
+            Request::PublishJson {
+                expected,
+                lease,
+                data,
+                flush_blocks,
+            } => {
+                active.check(&lease)?;
+                let authority = flush_blocks.then(|| self.repo.authority());
+                active
+                    .publish(expected, 0, data.len(), data, true, authority)
+                    .await
+            }
             Request::Publish {
                 expected,
                 lease,
@@ -462,7 +474,7 @@ impl<B: BlockStore + Clone + 'static> WorkerDrive<B> {
                 active.check(&lease)?;
                 let authority = flush_blocks.then(|| self.repo.authority());
                 active
-                    .publish(expected, offset, total, data, authority)
+                    .publish(expected, offset, total, data, false, authority)
                     .await
             }
             Request::Get { id } => {
@@ -778,47 +790,59 @@ impl Owner {
         offset: usize,
         total: usize,
         data: String,
+        plain_json: bool,
         flush_authority: Option<ConcurrentBackingId>,
     ) -> Wire<Reply> {
         let (revision, base) = self.base.as_ref().ok_or_else(stale)?;
         if expected != *revision || self.outgoing.is_some() || self.outgoing_pages.is_some() {
             return Err(stale());
         }
-        if total == 0
-            || total > MAX_METADATA_BYTES
-            || offset >= total
-            || data.len() > PART_BYTES.div_ceil(3) * 4
-        {
+        let limit = if plain_json {
+            PART_BYTES
+        } else {
+            PART_BYTES.div_ceil(3) * 4
+        };
+        if total == 0 || total > MAX_METADATA_BYTES || offset >= total || data.len() > limit {
             return Err(invalid());
         }
-        let bytes = STANDARD.decode(data).map_err(|_| invalid())?;
+        let bytes = if plain_json {
+            data.into_bytes()
+        } else {
+            STANDARD.decode(data).map_err(|_| invalid())?
+        };
         if bytes.len() != PART_BYTES.min(total - offset) {
             return Err(invalid());
         }
-        if offset == 0 {
-            self.incoming = Some(Transfer {
-                revision: expected,
-                bytes: Vec::new(),
-                total,
-                offset: 0,
-            });
-        }
-        let transfer = self.incoming.as_mut().ok_or_else(stale)?;
-        if transfer.revision != expected || transfer.total != total || transfer.offset != offset {
-            return Err(stale());
-        }
-        transfer.bytes.extend_from_slice(&bytes);
-        transfer.offset += bytes.len();
-        if transfer.offset < total {
-            if flush_authority.is_some() {
-                self.incoming = None;
-                return Err(invalid());
+        let delta = if offset == 0 && bytes.len() == total {
+            self.incoming = None;
+            bytes
+        } else {
+            if offset == 0 {
+                self.incoming = Some(Transfer {
+                    revision: expected,
+                    bytes: Vec::new(),
+                    total,
+                    offset: 0,
+                });
             }
-            return Ok(Reply::Accepted {
-                offset: transfer.offset,
-            });
-        }
-        let delta = self.incoming.take().ok_or_else(stale)?.bytes;
+            let transfer = self.incoming.as_mut().ok_or_else(stale)?;
+            if transfer.revision != expected || transfer.total != total || transfer.offset != offset
+            {
+                return Err(stale());
+            }
+            transfer.bytes.extend_from_slice(&bytes);
+            transfer.offset += bytes.len();
+            if transfer.offset < total {
+                if flush_authority.is_some() {
+                    self.incoming = None;
+                    return Err(invalid());
+                }
+                return Ok(Reply::Accepted {
+                    offset: transfer.offset,
+                });
+            }
+            self.incoming.take().ok_or_else(stale)?.bytes
+        };
         let next = branch_delta::apply_to_validated_base(base, &delta).map_err(fs_error)?;
         // No transfer can reassign the root, reuse an inode from before this
         // branch's allocation range or publish a dangling immutable block.

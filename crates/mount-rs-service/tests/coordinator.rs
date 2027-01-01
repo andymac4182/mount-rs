@@ -12,7 +12,10 @@ use mount_rs_core::{
     ErrorCode, FsDriver, FsError, Result as FsResult,
     storage::{BlockId, BlockStore, ConcurrentBackingId, Namespace, NodeData},
 };
-use mount_rs_remote_protocol::{OperationName as Op, branch_delta, worker::PART_BYTES};
+use mount_rs_remote_protocol::{
+    OperationName as Op, branch_delta,
+    worker::{JSON_DELTA_VERSION, PART_BYTES, PUBLISH_FLUSH_VERSION},
+};
 use mount_rs_service::{
     catalog::{
         CatalogSnapshot, DriveDefinition, GrantDefinition, PartitionDefinition, Permission,
@@ -110,6 +113,17 @@ fn publish(ns: &Namespace, revision: u64, lease: &Value, id: &str) -> Value {
     json!({"op":"publish","lease":lease,"expected":revision,"offset":0,"total":delta.len(),"data":STANDARD.encode(delta)})
 }
 
+fn publish_json(legacy: &Value) -> Value {
+    let body = STANDARD.decode(legacy["data"].as_str().unwrap()).unwrap();
+    json!({
+        "op": "publish_json",
+        "lease": legacy["lease"],
+        "expected": legacy["expected"],
+        "data": String::from_utf8(body).unwrap(),
+        "flush_blocks": legacy["flush_blocks"].as_bool().unwrap_or(false),
+    })
+}
+
 #[tokio::test]
 async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
     let directory = tempfile::tempdir().unwrap();
@@ -191,6 +205,11 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
         owner.ok(describe.clone()).await["authority"],
         repo.authority().to_hex()
     );
+    for version in [JSON_DELTA_VERSION, PUBLISH_FLUSH_VERSION] {
+        let reply = owner.ok(json!({"op":"describe","version":version})).await;
+        assert_eq!(reply["version"], version);
+        assert_eq!(reply["authority"], repo.authority().to_hex());
+    }
     assert_eq!(
         owner.call("other", describe.clone()).await.unwrap_err(),
         "ESTALE"
@@ -290,8 +309,10 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
     owner
         .rejects(json!({"op":"get","id":foreign}), "EACCES")
         .await;
+    let foreign_publish = publish(&ns, revision, &renewal, foreign);
+    owner.rejects(foreign_publish.clone(), "EACCES").await;
     owner
-        .rejects(publish(&ns, revision, &renewal, foreign), "EACCES")
+        .rejects(publish_json(&foreign_publish), "EACCES")
         .await;
     let short = owner.upload(b"x").await;
     owner
@@ -306,15 +327,28 @@ async fn worker_fences_uploads_revisions_and_the_catalog_session_over_quic() {
         "flush_blocks": true,
     });
     owner.rejects(premature, "EINVAL").await;
+    let compact = publish_json(&request);
+    reader.rejects(compact.clone(), "EACCES").await;
+    let mut stale = compact.clone();
+    stale["lease"] = initial.clone();
+    owner.rejects(stale, "ESTALE").await;
+    let mut malformed = compact.clone();
+    malformed["data"] = json!("[] trailing bytes");
+    owner.rejects(malformed, "EINVAL").await;
+    let mut oversized = compact.clone();
+    oversized["data"] = json!("x".repeat(PART_BYTES + 1));
+    owner.rejects(oversized, "EINVAL").await;
     fail_flush.store(true, Ordering::Relaxed);
     owner.rejects(request.clone(), "EIO").await;
+    owner.rejects(compact.clone(), "EIO").await;
     assert_eq!(repo.named_head("main").await.unwrap().revision, revision);
     fail_flush.store(false, Ordering::Relaxed);
     let mut out_of_order = request.clone();
     out_of_order["offset"] = json!(1);
     out_of_order["total"] = json!(request["total"].as_u64().unwrap() + 1);
     owner.rejects(out_of_order, "ESTALE").await;
-    assert_eq!(owner.ok(request.clone()).await["result"], "published");
+    assert_eq!(owner.ok(compact.clone()).await["result"], "published");
+    owner.rejects(compact, "ESTALE").await;
     owner.rejects(request.clone(), "ESTALE").await;
     owner.ok(json!({"op":"release","lease":renewal})).await;
     let later = next.ok(acquire.clone()).await["lease"].clone();

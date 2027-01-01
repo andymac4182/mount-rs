@@ -28,9 +28,9 @@ use mount_rs_core::{
 use mount_rs_remote_protocol::{
     Operation, OperationName, branch_delta,
     worker::{
-        BARRIER_BATCH_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES, MAX_METADATA_BYTES,
-        MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES, PUBLISH_FLUSH_VERSION, WORKER_VERSION,
-        WorkerReply as Reply, WorkerRequest as Request,
+        BARRIER_BATCH_VERSION, JSON_DELTA_VERSION, Lease, MAX_BATCH, MAX_BLOCK_BYTES,
+        MAX_METADATA_BYTES, MAX_PAGED_SNAPSHOT_BYTES, MAX_TTL_MS, PART_BYTES,
+        PUBLISH_FLUSH_VERSION, WORKER_VERSION, WorkerReply as Reply, WorkerRequest as Request,
     },
 };
 use sha2::{Digest, Sha256};
@@ -181,7 +181,12 @@ impl RemoteWorker {
             acknowledged_revision: AtomicU64::new(0),
             metadata: TurnLock::default(),
         }));
-        for version in [PUBLISH_FLUSH_VERSION, BARRIER_BATCH_VERSION, WORKER_VERSION] {
+        for version in [
+            JSON_DELTA_VERSION,
+            PUBLISH_FLUSH_VERSION,
+            BARRIER_BATCH_VERSION,
+            WORKER_VERSION,
+        ] {
             match worker.describe_backing(version).await {
                 Ok(()) => {
                     Arc::get_mut(&mut worker.0)
@@ -490,16 +495,30 @@ impl RemoteWorker {
         let mut offset = 0;
         for part in delta.chunks(PART_BYTES) {
             let next = offset + part.len();
-            let reply = self
-                .request(Request::Publish {
+            let request = if self.0.protocol_version >= JSON_DELTA_VERSION
+                && part.len() == total
+                && total >= 16 * 1024
+            {
+                // JSON is already the delta codec. Keep the streaming
+                // format for multipart transfers and legacy workers.
+                let data = std::str::from_utf8(part).map_err(mount_rs_core::backend_error)?;
+                Request::PublishJson {
+                    expected,
+                    lease: lease.into(),
+                    data: data.to_owned(),
+                    flush_blocks,
+                }
+            } else {
+                Request::Publish {
                     expected,
                     lease: lease.into(),
                     offset,
                     total,
                     data: STANDARD.encode(part),
                     flush_blocks: flush_blocks && next == total,
-                })
-                .await?;
+                }
+            };
+            let reply = self.request(request).await?;
             match reply {
                 Reply::Accepted { offset: ack } if next < total && ack == next => offset = next,
                 Reply::Published { revision } if next == total && revision > expected => {
@@ -630,7 +649,7 @@ impl MetadataStore for RemoteWorker {
     }
 
     fn flushes_blocks_during_publish(&self, target: &BlockFlushTarget) -> bool {
-        self.0.protocol_version == PUBLISH_FLUSH_VERSION && target.matches(self.0.as_ref())
+        self.0.protocol_version >= PUBLISH_FLUSH_VERSION && target.matches(self.0.as_ref())
     }
 
     async fn publish(
@@ -649,7 +668,7 @@ impl MetadataStore for RemoteWorker {
         lease: &WriterLease,
         namespace: Namespace,
     ) -> Result<u64> {
-        if self.0.protocol_version != PUBLISH_FLUSH_VERSION {
+        if self.0.protocol_version < PUBLISH_FLUSH_VERSION {
             return Err(FsError::enotsup("combined block flush and publication"));
         }
         self.publish_namespace(expected, lease, namespace, true)
@@ -664,7 +683,7 @@ impl MetadataStore for RemoteWorker {
 #[async_trait]
 impl BlockStore for RemoteWorker {
     fn publish_flush_target(&self) -> Option<BlockFlushTarget> {
-        (self.0.protocol_version == PUBLISH_FLUSH_VERSION)
+        (self.0.protocol_version >= PUBLISH_FLUSH_VERSION)
             .then(|| BlockFlushTarget::new(self.0.clone()))
     }
 
@@ -921,7 +940,7 @@ mod tests {
             let unsupported_version = matches!(
                 request,
                 Request::Describe {
-                    version: PUBLISH_FLUSH_VERSION
+                    version: PUBLISH_FLUSH_VERSION | JSON_DELTA_VERSION
                 }
             );
             let result = match (self.handler)(request) {
@@ -948,7 +967,7 @@ mod tests {
 
     fn description() -> Reply {
         Reply::Description {
-            version: PUBLISH_FLUSH_VERSION,
+            version: JSON_DELTA_VERSION,
             name: "scratch".into(),
             repository: "repo".into(),
             authority: authority().to_hex(),
@@ -987,7 +1006,7 @@ mod tests {
     ) -> (RemoteWorker, Arc<Fake>) {
         let (worker, fake) = connect(move |r| match r {
             Request::Describe {
-                version: PUBLISH_FLUSH_VERSION,
+                version: JSON_DELTA_VERSION,
             } => Some(description()),
             Request::Acquire { owner, ttl_ms } => {
                 assert_eq!(owner, "owner");
@@ -1488,6 +1507,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_part_json_delta_uses_negotiation_and_preserves_the_barrier() {
+        for version in [JSON_DELTA_VERSION, PUBLISH_FLUSH_VERSION] {
+            let data = serde_json::json!({"record": "a".repeat(20 * 1024)}).to_string();
+            let wanted = data.clone();
+            let (worker, fake) = connect(move |request| match request {
+                Request::Describe {
+                    version: advertised,
+                } if advertised == version => {
+                    let mut reply = description();
+                    let Reply::Description {
+                        version: supported, ..
+                    } = &mut reply
+                    else {
+                        unreachable!()
+                    };
+                    *supported = version;
+                    Some(reply)
+                }
+                Request::Acquire { .. } => Some(granted(3, 40000)),
+                Request::PublishJson {
+                    expected: 10,
+                    lease,
+                    data,
+                    flush_blocks: true,
+                } if version == JSON_DELTA_VERSION => {
+                    assert_eq!(lease.fence, 3);
+                    assert_eq!(data, wanted);
+                    Some(Reply::Published { revision: 11 })
+                }
+                Request::Publish {
+                    expected: 10,
+                    lease,
+                    offset: 0,
+                    total,
+                    data,
+                    flush_blocks: true,
+                } if version == PUBLISH_FLUSH_VERSION => {
+                    assert_eq!(lease.fence, 3);
+                    assert_eq!(total, wanted.len());
+                    assert_eq!(STANDARD.decode(data).unwrap(), wanted.as_bytes());
+                    Some(Reply::Published { revision: 11 })
+                }
+                _ => None,
+            })
+            .await;
+            let worker = worker.unwrap();
+            let lease = worker.acquire_writer("owner", TTL).await.unwrap();
+            assert_eq!(
+                worker
+                    .send_delta(10, &lease, data.as_bytes(), true)
+                    .await
+                    .unwrap(),
+                11
+            );
+            let describes = if version == JSON_DELTA_VERSION { 1 } else { 2 };
+            assert_eq!(fake.calls.load(Ordering::SeqCst), describes + 2);
+        }
+    }
+
+    #[tokio::test]
     async fn version_two_workers_keep_the_separate_block_barrier() {
         let (result, fake) = connect(|request| match request {
             Request::Describe {
@@ -1506,7 +1585,7 @@ mod tests {
         let worker = result.unwrap();
         assert!(worker.publish_flush_target().is_none());
         assert_eq!(worker.0.protocol_version, BARRIER_BATCH_VERSION);
-        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 3);
     }
 
     #[tokio::test]
