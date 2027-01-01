@@ -4,6 +4,7 @@ use crate::CliError;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::net::Shutdown;
+use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as StdSocket;
@@ -27,6 +28,9 @@ const HAS_FLAGS_AND_FLUSH: usize = (1 << 0) | (1 << 2);
 const REQUEST_MAGIC: u32 = 0x2560_9513;
 const REPLY_MAGIC: u32 = 0x6744_6698;
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
+const BASE_WARM_BYTES: usize = 1024 * 1024;
+const MAX_WARM_BYTES: usize = 16 * 1024 * 1024;
+const WARM_READ_BYTES: usize = 256 * 1024;
 
 fn ioctl(fd: RawFd, command: libc::c_ulong, arg: usize) -> io::Result<()> {
     // All commands above take an integer argument; the caller owns the fd.
@@ -246,9 +250,72 @@ async fn reply(socket: &mut UnixStream, request: &[u8; 28], error: u32) -> io::R
     socket.write_all(&reply).await
 }
 
+// The ext4 primary group descriptors locate inode tables even when flex_bg
+// stores several groups' tables together. meta_bg uses a different layout.
+// https://www.kernel.org/doc/html/latest/filesystems/ext4/group_descr.html
+fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
+    const META_BG: u32 = 0x0010;
+    const BIT_64: u32 = 0x0080;
+    let superblock = image.get(1024..2048)?;
+    let u16_at = |offset| u16::from_le_bytes(superblock[offset..offset + 2].try_into().unwrap());
+    let u32_at = |offset| u32::from_le_bytes(superblock[offset..offset + 4].try_into().unwrap());
+    let incompatible = u32_at(0x60);
+    let log_block_size = u32_at(0x18);
+    if u16_at(0x38) != 0xef53 || incompatible & META_BG != 0 || log_block_size > 6 {
+        return None;
+    }
+
+    let block_size = 1024 << log_block_size;
+    let first_block = u32_at(0x14) as usize;
+    let block_count = u32_at(0x04) as usize;
+    let blocks_per_group = u32_at(0x20) as usize;
+    let inode_count = u32_at(0x28) as usize;
+    let inode_size = usize::from(u16_at(0x58));
+    if first_block != usize::from(block_size == 1024)
+        || blocks_per_group == 0
+        || inode_count == 0
+        || !(128..=block_size).contains(&inode_size)
+        || block_count > image.len() / block_size
+    {
+        return None;
+    }
+    let is_64_bit = incompatible & BIT_64 != 0;
+    let descriptor_size = if is_64_bit {
+        let size = usize::from(u16_at(0xfe));
+        if size < 64 || size > block_size || !size.is_power_of_two() || u32_at(0x150) != 0 {
+            return None;
+        }
+        size
+    } else {
+        32
+    };
+
+    let groups = block_count
+        .checked_sub(first_block)?
+        .div_ceil(blocks_per_group);
+    let table_blocks = inode_count.checked_mul(inode_size)?.div_ceil(block_size);
+    let descriptors_start = (first_block + 1) * block_size;
+    let descriptors_end = descriptors_start.checked_add(groups.checked_mul(descriptor_size)?)?;
+    let descriptors = image.get(descriptors_start..descriptors_end)?;
+    let mut ranges = Vec::new();
+    for descriptor in descriptors.chunks_exact(descriptor_size) {
+        if is_64_bit && descriptor[0x28..0x2c] != [0; 4] {
+            return None;
+        }
+        let start = u32::from_le_bytes(descriptor[0x08..0x0c].try_into().unwrap()) as usize;
+        let end = start.checked_add(table_blocks)?;
+        if start <= first_block || end > block_count {
+            return None;
+        }
+        ranges.push(start * block_size..end * block_size);
+    }
+    Some(ranges)
+}
+
 pub(super) struct Mount {
     device: Device,
     path: PathBuf,
+    warm_ranges: Vec<Range<usize>>,
 }
 
 impl Mount {
@@ -257,6 +324,10 @@ impl Mount {
         device_path: &Path,
         path: &Path,
     ) -> Result<Self, CliError> {
+        let size = volume.len();
+        let mut warm_ranges = ext4_inode_tables(volume.read(0, size)).unwrap_or_default();
+        warm_ranges.push(0..size.min(BASE_WARM_BYTES));
+        warm_ranges.sort_unstable_by_key(|range| range.start);
         let mut device = Device::start(device_path, volume)
             .await
             .map_err(nbd_error)?;
@@ -273,16 +344,36 @@ impl Mount {
         Ok(Self {
             device,
             path: path.to_owned(),
+            warm_ranges,
         })
     }
 
-    pub(super) async fn warm(&self) -> Result<(), CliError> {
+    pub(super) async fn warm(&mut self) -> Result<(), CliError> {
         let file = self.device.file.clone();
+        let ranges = std::mem::take(&mut self.warm_ranges);
         // Warm the block inode after ext4 has established its block size.
-        tokio::task::spawn_blocking(move || file.read_exact_at(&mut vec![0; 1024 * 1024], 0))
-            .await
-            .map_err(nbd_error)?
-            .map_err(nbd_error)
+        tokio::task::spawn_blocking(move || {
+            let mut buffer = vec![0; WARM_READ_BYTES];
+            let mut previous_end = 0;
+            let mut remaining = MAX_WARM_BYTES;
+            for range in ranges {
+                let mut offset = range.start.max(previous_end);
+                while offset < range.end && remaining != 0 {
+                    let len = (range.end - offset).min(remaining).min(buffer.len());
+                    file.read_exact_at(&mut buffer[..len], offset as u64)?;
+                    offset += len;
+                    remaining -= len;
+                }
+                previous_end = previous_end.max(range.end);
+                if remaining == 0 {
+                    break;
+                }
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(nbd_error)?
+        .map_err(nbd_error)
     }
 
     pub(super) fn active(&self) -> bool {
@@ -313,4 +404,33 @@ fn mount_output(result: io::Result<std::process::Output>) -> Result<(), CliError
         return Err(nbd_error(String::from_utf8_lossy(&output.stderr).trim()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ext4_inode_tables;
+
+    #[test]
+    fn reads_inode_table_locations_from_64_bit_group_descriptors() {
+        let mut image = vec![0; 32 * 4096];
+        let sb = &mut image[1024..2048];
+        sb[0x04..0x08].copy_from_slice(&32u32.to_le_bytes());
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&16u32.to_le_bytes());
+        sb[0x28..0x2c].copy_from_slice(&32u32.to_le_bytes());
+        sb[0x38..0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
+        sb[0x58..0x5a].copy_from_slice(&256u16.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&0x80u32.to_le_bytes());
+        sb[0xfe..0x100].copy_from_slice(&64u16.to_le_bytes());
+        image[4096 + 8..4096 + 12].copy_from_slice(&5u32.to_le_bytes());
+        image[4096 + 64 + 8..4096 + 64 + 12].copy_from_slice(&8u32.to_le_bytes());
+
+        assert_eq!(
+            ext4_inode_tables(&image),
+            Some(vec![20480..28672, 32768..40960])
+        );
+
+        image[4096 + 64 + 8..4096 + 64 + 12].copy_from_slice(&31u32.to_le_bytes());
+        assert_eq!(ext4_inode_tables(&image), None);
+    }
 }

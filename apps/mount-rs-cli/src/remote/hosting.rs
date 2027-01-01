@@ -539,7 +539,7 @@ impl Hosted {
                 let volume = super::volume::Volume::open(workspace.driver).await?;
                 let mount = super::nbd::Mount::mount(volume, device, &workspace.mountpoint).await?;
                 self.block_workspace_mounts.push(mount);
-                self.block_workspace_mounts.last().unwrap().warm().await?;
+                self.block_workspace_mounts.last_mut().unwrap().warm().await?;
                 println!("mounted local workspace {}", workspace.mountpoint.display());
                 continue;
             }
