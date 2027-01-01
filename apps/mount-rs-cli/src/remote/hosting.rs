@@ -18,7 +18,7 @@ use mount_rs_service::{
 use mount_rs_writeback::{Durability, WritebackOptions, WritebackStatus, WritebackStore};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,12 +234,66 @@ impl Endpoint {
 struct Control {
     version: u32,
     source: Endpoint,
+    #[serde(default)]
+    json_lines: bool,
+}
+
+fn control_body(bytes: &[u8]) -> Result<Value, CliError> {
+    let command: mount_rs_service::branches::BranchCommand = serde_json::from_slice(bytes)
+        .map_err(|_| CliError::usage("invalid branch command on stdin"))?;
+    serde_json::to_value(command).map_err(|_| CliError::usage("invalid command"))
 }
 
 pub(crate) async fn control(path: &Path) -> Result<(), CliError> {
     const LIMIT: u64 = 4 * 1024 * 1024;
+    use mount_rs_remote_client::connection::ClientError;
+
     let config: Control = read(path)?;
     version(config.version)?;
+    if config.json_lines {
+        let channel = config.source.dial(path, false).await?;
+        let mut stdin = BufReader::new(tokio::io::stdin());
+        let mut stdout = tokio::io::stdout();
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            let count = (&mut stdin)
+                .take(LIMIT + 1)
+                .read_until(b'\n', &mut bytes)
+                .await
+                .map_err(|_| CliError::runtime("cannot read control command"))?;
+            if count == 0 {
+                channel.close();
+                return Ok(());
+            }
+            if count as u64 > LIMIT {
+                return Err(CliError::usage("control command too large"));
+            }
+            let (response, closed) = match channel
+                .branch_command(&config.source.drive, control_body(&bytes)?)
+                .await
+            {
+                Ok(value) => (serde_json::json!({"result": value}), false),
+                Err(ClientError::Remote(code)) => (serde_json::json!({"error": code}), false),
+                Err(_) => (serde_json::json!({"error": "UNKNOWN_OUTCOME"}), true),
+            };
+            stdout
+                .write_all(format!("{response}\n").as_bytes())
+                .await
+                .map_err(|_| CliError::runtime("cannot write control reply"))?;
+            stdout
+                .flush()
+                .await
+                .map_err(|_| CliError::runtime("cannot write control reply"))?;
+            if closed {
+                channel.close();
+                return Err(CliError::runtime(
+                    "unknown branch command outcome, inspect the head before retrying",
+                ));
+            }
+        }
+    }
+
     let mut bytes = Vec::new();
     tokio::io::stdin()
         .take(LIMIT + 1)
@@ -249,14 +303,12 @@ pub(crate) async fn control(path: &Path) -> Result<(), CliError> {
     if bytes.len() as u64 > LIMIT {
         return Err(CliError::usage("control command too large"));
     }
-    let command: mount_rs_service::branches::BranchCommand = serde_json::from_slice(&bytes)
-        .map_err(|_| CliError::usage("invalid branch command on stdin"))?;
-    let body = serde_json::to_value(command).map_err(|_| CliError::usage("invalid command"))?;
+    let body = control_body(&bytes)?;
     let channel = config.source.dial(path, false).await?;
     let result = channel.branch_command(&config.source.drive, body).await;
     channel.close();
     let value = result.map_err(|e| match e {
-        mount_rs_remote_client::connection::ClientError::Remote(code)
+        ClientError::Remote(code)
             if code.len() <= 32
                 && code
                     .bytes()

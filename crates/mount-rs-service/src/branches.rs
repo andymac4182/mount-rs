@@ -23,7 +23,8 @@
 //! | Diff, preview, review | Read on both names |
 //! | Fork, fork_provision, snapshot | Read on source and write on the control drive |
 //! | Revoke_provision | Write on the control drive |
-//! | Read_file | Read on the named drive |
+//! | Read_file, workspace_status, workspace_read | Read on the named drive |
+//! | Workspace_reset, workspace_append, workspace_publish | Write on the target and staging drives |
 //! | Land, land_reviewed, restore | Read on source and write on target |
 //! | Sync, overwrite, overwrite_batch | Write on the named drive |
 //! | Delete | Write on the named drive and control drive |
@@ -45,7 +46,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use mount_rs_branches::{
     BranchFs, FileOverwrite, Head, LandMode, LandResult, MergeOptions, Repository,
     WritebackCheckout,
@@ -69,6 +73,42 @@ use crate::request_metadata::policy_matches;
 use crate::server::Authenticator;
 
 type Result<T> = std::result::Result<T, WireError>;
+
+const WORKSPACE_ARCHIVE: &str = "/.mount-rs-native-workspace.tar";
+const WORKSPACE_LIMIT: u64 = 512 * 1024 * 1024;
+
+async fn workspace_size(driver: &dyn FsDriver) -> Result<Option<u64>> {
+    let entries = driver.readdir_bounded("/", 1).await.map_err(fs_error)?;
+    match entries.as_slice() {
+        [] => Ok(None),
+        [entry] if entry.name == WORKSPACE_ARCHIVE.trim_start_matches('/') => {
+            let stat = driver.lstat(WORKSPACE_ARCHIVE).await.map_err(fs_error)?;
+            if !stat.is_file() || stat.size > WORKSPACE_LIMIT {
+                return Err(error("EINVAL"));
+            }
+            Ok(Some(stat.size))
+        }
+        _ => Err(error("EINVAL")),
+    }
+}
+
+async fn read_file_range(
+    view: &dyn FsDriver,
+    path: &str,
+    offset: u64,
+    length: usize,
+) -> Result<String> {
+    if length > MAX_WRITE_BYTES || offset.checked_add(length as u64).is_none() {
+        return Err(error("EINVAL"));
+    }
+    let file = view.open(path, "r", 0).await.map_err(fs_error)?;
+    let mut bytes = vec![0; length];
+    let count = file.read(&mut bytes, Some(offset)).await;
+    let closed = file.close().await;
+    let count = count.map_err(fs_error)?;
+    closed.map_err(fs_error)?;
+    Ok(STANDARD.encode(&bytes[..count]))
+}
 
 /// The token is always supplied separately to `execute`. It is never part of
 /// a serializable command. Source and target arguments are catalog drive IDs.
@@ -155,6 +195,46 @@ pub enum BranchCommand {
         bytes: Vec<u8>,
         expected_revision: u64,
     },
+    /// Describe one published native-workspace checkpoint.
+    WorkspaceStatus {
+        drive: String,
+    },
+    /// Read one bounded chunk from the expected published checkpoint.
+    WorkspaceRead {
+        drive: String,
+        branch_id: u64,
+        expected_revision: u64,
+        offset: u64,
+        length: usize,
+    },
+    /// Clear a dedicated staging branch before an upload.
+    WorkspaceReset {
+        drive: String,
+        branch_id: u64,
+        stage: String,
+        stage_id: u64,
+        expected_revision: u64,
+    },
+    /// Append one bounded chunk to an exact staging revision.
+    WorkspaceAppend {
+        drive: String,
+        branch_id: u64,
+        stage: String,
+        stage_id: u64,
+        expected_revision: u64,
+        offset: u64,
+        bytes: String,
+    },
+    /// Atomically install a complete staged archive at an exact target head.
+    WorkspacePublish {
+        drive: String,
+        branch_id: u64,
+        stage: String,
+        stage_id: u64,
+        expected_revision: u64,
+        stage_revision: u64,
+        length: u64,
+    },
     /// Read a bounded range from one published revision.
     ReadFile {
         drive: String,
@@ -221,6 +301,11 @@ impl std::fmt::Debug for BranchCommand {
             Self::Review { .. } => "review",
             Self::LandReviewed { .. } => "land_reviewed",
             Self::Overwrite { .. } => "overwrite",
+            Self::WorkspaceStatus { .. } => "workspace_status",
+            Self::WorkspaceRead { .. } => "workspace_read",
+            Self::WorkspaceReset { .. } => "workspace_reset",
+            Self::WorkspaceAppend { .. } => "workspace_append",
+            Self::WorkspacePublish { .. } => "workspace_publish",
             Self::ReadFile { .. } => "read_file",
             Self::OverwriteBatch { .. } => "overwrite_batch",
             Self::Land { .. } => "land",
@@ -451,7 +536,6 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
             drive
         );
         let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
-        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         format!("fork-{}", URL_SAFE_NO_PAD.encode(digest.as_ref()))
     }
 
@@ -580,6 +664,19 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
         let write = |drive: &str| {
             scope.require(session, drive, Permission::Write)?;
             scope.selector(drive)
+        };
+        let workspace_pair = |drive: &str, branch_id: u64, stage: &str, stage_id: u64| {
+            let target = write(drive)?;
+            let staging = write(stage)?;
+            if !target.ends_with(&format!("#{branch_id}"))
+                || !staging.ends_with(&format!("#{stage_id}"))
+            {
+                return Err(error("EAGAIN"));
+            }
+            if target == staging {
+                return Err(error("EINVAL"));
+            }
+            Ok((target, staging))
         };
         let repo = &self.repository;
         match command {
@@ -854,26 +951,165 @@ impl<B: BlockStore + Clone + 'static> BranchService<B> {
                     .map_err(fs_error)?;
                 Ok(json!({"revision": result.revision.id}))
             }
+            BranchCommand::WorkspaceStatus { drive } => {
+                let selector = read(&drive)?;
+                let head = repo.named_head(&selector).await.map_err(fs_error)?;
+                let view = repo.view(&selector).await.map_err(fs_error)?;
+                if view.revision().id != head.revision {
+                    return Err(error("EAGAIN"));
+                }
+                Ok(json!({
+                    "head": head,
+                    "repository_id": repo.repository_id(),
+                    "authority": repo.authority().to_hex(),
+                    "archive_size": workspace_size(&view).await?,
+                }))
+            }
+            BranchCommand::WorkspaceRead {
+                drive,
+                branch_id,
+                expected_revision,
+                offset,
+                length,
+            } => {
+                let selector = read(&drive)?;
+                if !selector.ends_with(&format!("#{branch_id}")) {
+                    return Err(error("EAGAIN"));
+                }
+                let view = repo.view(&selector).await.map_err(fs_error)?;
+                if view.revision().id != expected_revision || workspace_size(&view).await?.is_none()
+                {
+                    return Err(error("EAGAIN"));
+                }
+                Ok(
+                    json!({"bytes": read_file_range(&view, WORKSPACE_ARCHIVE, offset, length).await?}),
+                )
+            }
+            BranchCommand::WorkspaceReset {
+                drive,
+                branch_id,
+                stage,
+                stage_id,
+                expected_revision,
+            } => {
+                let (_, selector) = workspace_pair(&drive, branch_id, &stage, stage_id)?;
+                let mut nonce = [0; 16];
+                aws_lc_rs::rand::fill(&mut nonce).map_err(|_| error("EIO"))?;
+                let options = ChunkedOptions::fixed(
+                    format!("workspace-stage-{}", URL_SAFE_NO_PAD.encode(nonce)),
+                    16 * 1024,
+                )
+                .map_err(fs_error)?;
+                let fs = repo.checkout(&selector, options).await.map_err(fs_error)?;
+                let reset = async {
+                    let head = repo.named_head(&selector).await.map_err(fs_error)?;
+                    if head.revision != expected_revision {
+                        return Err(error("EAGAIN"));
+                    }
+                    workspace_size(&fs).await?;
+                    let file = fs
+                        .begin_file_write(WORKSPACE_ARCHIVE)
+                        .await
+                        .map_err(fs_error)?
+                        .ok_or_else(|| error("ENOTSUP"))?;
+                    file.commit().await.map_err(fs_error)?;
+                    fs.syncfs().await.map_err(fs_error)?;
+                    let revision = repo.named_head(&selector).await.map_err(fs_error)?.revision;
+                    Ok(json!({"revision": revision}))
+                }
+                .await;
+                let closed = fs.shutdown().await.map_err(fs_error);
+                let result = reset?;
+                closed?;
+                Ok(result)
+            }
+            BranchCommand::WorkspaceAppend {
+                drive,
+                branch_id,
+                stage,
+                stage_id,
+                expected_revision,
+                offset,
+                bytes,
+            } => {
+                let (_, selector) = workspace_pair(&drive, branch_id, &stage, stage_id)?;
+                if bytes.len() > MAX_WRITE_BYTES.div_ceil(3) * 4 {
+                    return Err(error("EINVAL"));
+                }
+                let bytes = STANDARD.decode(bytes).map_err(|_| error("EINVAL"))?;
+                let end = offset
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| error("EFBIG"))?;
+                if bytes.is_empty() || bytes.len() > MAX_WRITE_BYTES || end > WORKSPACE_LIMIT {
+                    return Err(error("EINVAL"));
+                }
+                let view = repo.view(&selector).await.map_err(fs_error)?;
+                if view.revision().id != expected_revision
+                    || workspace_size(&view).await? != Some(offset)
+                {
+                    return Err(error("EAGAIN"));
+                }
+                let result = repo
+                    .overwrite(
+                        &selector,
+                        WORKSPACE_ARCHIVE,
+                        offset,
+                        &bytes,
+                        Some(expected_revision),
+                    )
+                    .await
+                    .map_err(fs_error)?;
+                Ok(json!({"revision": result.revision.id}))
+            }
+            BranchCommand::WorkspacePublish {
+                drive,
+                branch_id,
+                stage,
+                stage_id,
+                expected_revision,
+                stage_revision,
+                length,
+            } => {
+                let (target, stage) = workspace_pair(&drive, branch_id, &stage, stage_id)?;
+                if length == 0 || length > WORKSPACE_LIMIT {
+                    return Err(error("EINVAL"));
+                }
+                let target_view = repo.view(&target).await.map_err(fs_error)?;
+                workspace_size(&target_view).await?;
+                if target_view.revision().id != expected_revision {
+                    if target_view.revision().origin == Some(stage_revision)
+                        && target_view.revision().parents == [expected_revision]
+                    {
+                        return Ok(json!({"revision": target_view.revision().id}));
+                    }
+                    return Err(error("EAGAIN"));
+                }
+                let staged = repo.view(&stage).await.map_err(fs_error)?;
+                if staged.revision().id != stage_revision
+                    || workspace_size(&staged).await? != Some(length)
+                {
+                    return Err(error("EAGAIN"));
+                }
+                let revision = repo
+                    .restore_path(
+                        &target,
+                        &format!("@{stage_revision}"),
+                        WORKSPACE_ARCHIVE,
+                        Some(expected_revision),
+                    )
+                    .await
+                    .map_err(fs_error)?;
+                Ok(json!({"revision": revision.id}))
+            }
             BranchCommand::ReadFile {
                 drive,
                 path,
                 offset,
                 length,
             } => {
-                if length > MAX_WRITE_BYTES || offset.checked_add(length as u64).is_none() {
-                    return Err(error("EINVAL"));
-                }
                 let view = repo.view(&read(&drive)?).await.map_err(fs_error)?;
-                let path = checked_path(&path)?;
-                let file = view.open(path, "r", 0).await.map_err(fs_error)?;
-                let mut bytes = vec![0; length];
-                let count = file.read(&mut bytes, Some(offset)).await;
-                let closed = file.close().await;
-                let count = count.map_err(fs_error)?;
-                closed.map_err(fs_error)?;
-                Ok(
-                    json!({"revision": view.revision().id, "bytes": STANDARD.encode(&bytes[..count])}),
-                )
+                let bytes = read_file_range(&view, checked_path(&path)?, offset, length).await?;
+                Ok(json!({"revision": view.revision().id, "bytes": bytes}))
             }
             BranchCommand::OverwriteBatch {
                 drive,

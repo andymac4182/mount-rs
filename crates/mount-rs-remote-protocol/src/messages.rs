@@ -95,6 +95,22 @@ impl Operation {
     #[must_use]
     pub fn required_permission(&self) -> Permission {
         match self.name {
+            // The control Drive only routes workspace commands. The
+            // coordinator checks each branch grant and incarnation itself.
+            OperationName::BranchControl
+                if matches!(
+                    self.body.get("action").and_then(Value::as_str),
+                    Some(
+                        "workspace_status"
+                            | "workspace_read"
+                            | "workspace_reset"
+                            | "workspace_append"
+                            | "workspace_publish"
+                    )
+                ) =>
+            {
+                Permission::Read
+            }
             OperationName::Open
                 if self
                     .body

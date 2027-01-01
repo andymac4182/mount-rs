@@ -84,6 +84,36 @@ fn version_and_mutation_classification_are_explicit() {
 }
 
 #[test]
+fn workspace_commands_can_route_through_a_read_granted_control_drive() {
+    for action in [
+        "workspace_status",
+        "workspace_read",
+        "workspace_reset",
+        "workspace_append",
+        "workspace_publish",
+    ] {
+        assert_eq!(
+            Operation {
+                name: OperationName::BranchControl,
+                body: serde_json::json!({"action": action}),
+            }
+            .required_permission(),
+            Permission::Read,
+        );
+    }
+    for action in ["fork", "fork_provision", "gc", "overwrite", "read_file"] {
+        assert_eq!(
+            Operation {
+                name: OperationName::BranchControl,
+                body: serde_json::json!({"action": action}),
+            }
+            .required_permission(),
+            Permission::Write,
+        );
+    }
+}
+
+#[test]
 fn read_only_open_variants_do_not_require_write_grants() {
     assert_eq!(
         Operation {

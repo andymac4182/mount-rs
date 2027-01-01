@@ -492,6 +492,12 @@ It verifies all paired worktree contents, publishes the final worktree
 with its publication time reported separately, and checks active-writer
 fencing, stale publication, lost replies, and cold remote fork recovery.
 
+Run `git_workspace_handoff.py --binary "$bin" --work-dir "$work"` on macOS
+to qualify coordinator-backed native workspaces. It runs two separately
+authenticated clients against a loopback coordinator and checks interrupted
+upload across a coordinator restart, writer fencing, lost publish replies,
+staging grants, stale checkout rejection, and a round-trip cold fork.
+
 Use `--workspace` to benchmark the buffered Linux FUSE profile. The runner
 also checks that ordinary closes skip sync requests and that explicit file and
 directory syncs publish changes. It checks positional write batching, cross-

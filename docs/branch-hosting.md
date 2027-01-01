@@ -454,7 +454,7 @@ git -C "$HOME/workspace/tree" status
 scripts/mount-rs-native-workspace --repo "$HOME/branch-repo" publish "$HOME/workspace"
 ```
 
-Supply `--packed-dir` for a packed repository. Stop writes to the tree during
+Supply `--packed-dir` for a packed repository. Stop writes and background Git maintenance during
 publication. A successful publish advances the branch by one revision using
 the checked-out branch ID and revision. A live branch worker or a newer head
 prevents publication and keeps the local copy intact. Retry a failed publish
@@ -465,6 +465,32 @@ The branch stores one workspace archive with regular files, directories,
 executable permissions, and links within the tree. Use Git to merge code
 inside it. The helper is for self-contained Git worktrees and does not capture active
 database state or extended attributes.
+
+#### Publish through a coordinator
+
+Configure the target and a separate staging branch as branch Drives. Fork
+the staging branch from the target or its lineage and reserve it for
+workspace archives. Give each publishing client its own staging Drive,
+write grants on its target and staging Drives, and a read grant on the
+coordinator's control Drive. Readers need a read grant on the target and
+the control Drive.
+
+Use a `branch-remote` connection config containing `"json_lines": true`
+alongside `version` and the authenticated `source` endpoint. In remote
+mode the checkout argument is the catalog Drive ID.
+
+```sh
+scripts/mount-rs-native-workspace --remote-config coordinator.json checkout project "$HOME/workspace"
+scripts/mount-rs-native-workspace --remote-config coordinator.json --stage-drive mac-stage publish "$HOME/workspace"
+```
+
+The helper uploads up to 512 MiB in bounded chunks. The coordinator checks
+the target and staging branch incarnations and installs the staged archive
+at the checked-out revision. A partial upload affects only the staging
+branch. Retry with the same workspace and stage after an interruption.
+Publication requires the target writer lease to be idle. After a
+successful publish, use the ordinary coordinator fork to hand the
+checkpoint to another client.
 
 ### Mount an ext4 block workspace
 

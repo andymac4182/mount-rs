@@ -2,8 +2,10 @@
 """Materialize a mount-rs branch on native APFS and publish explicit checkpoints."""
 
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -17,6 +19,8 @@ import uuid
 ARCHIVE_PATH = "/.mount-rs-native-workspace.tar"
 LOCAL_ARCHIVE = "pending.tar"
 STATE = "workspace.json"
+TRANSFER_BYTES = 256 * 1024
+WORKSPACE_LIMIT = 512 * 1024 * 1024
 
 
 class WorkspaceError(Exception):
@@ -33,6 +37,42 @@ def branch(args, *words, stdin=None, stdout=subprocess.PIPE):
     if result.returncode:
         raise WorkspaceError(result.stderr.decode(errors="replace").strip() or "branch command failed")
     return json.loads(result.stdout) if stdout == subprocess.PIPE else None
+
+
+@contextmanager
+def coordinator(args):
+    config = json.loads(args.remote_config.read_text(encoding="utf-8"))
+    if config.get("json_lines") is not True:
+        raise WorkspaceError("remote workspace config requires json_lines: true")
+    with subprocess.Popen(
+        [args.mount_rs, "branch-remote", "--config", args.remote_config],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
+    ) as process:
+        def command(action, **body):
+            try:
+                process.stdin.write(json.dumps({"action": action, **body}, separators=(",", ":")) + "\n")
+                process.stdin.flush()
+                reply = process.stdout.readline()
+            except BrokenPipeError as exc:
+                raise WorkspaceError("coordinator connection ended; retry from this workspace") from exc
+            if not reply:
+                raise WorkspaceError("coordinator reply missing; retry from this workspace")
+            response = json.loads(reply)
+            if "error" in response:
+                raise WorkspaceError(f"coordinator {action} failed ({response['error']})")
+            return response["result"]
+        try:
+            yield command
+        finally:
+            try:
+                process.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 def selector(head):
@@ -88,21 +128,39 @@ def locked(root):
         yield
 
 
-def checkout(args, root):
-    selected = branch(args, "status", args.branch)
+def checkout(args, root, remote):
+    if remote:
+        selected = remote("workspace_status", drive=args.branch)
+        size = selected["archive_size"]
+        has_archive = size is not None
+    else:
+        selected = branch(args, "status", args.branch)
+        head = selected["head"]
+        if head is None or head["snapshot"]:
+            raise WorkspaceError("checkout requires a writable branch; fork the snapshot first")
+        entries = branch(args, "ls", f'@{head["revision"]}', "/")
+        if entries and [entry["name"] for entry in entries] != [ARCHIVE_PATH[1:]]:
+            raise WorkspaceError("use an empty branch or one containing only a native workspace archive")
+        has_archive = bool(entries)
+
     head = selected["head"]
     if head is None or head["snapshot"]:
         raise WorkspaceError("checkout requires a writable branch; fork the snapshot first")
-    previous = f'@{head["revision"]}'
-    entries = branch(args, "ls", previous, "/")
-    if entries and [entry["name"] for entry in entries] != [ARCHIVE_PATH[1:]]:
-        raise WorkspaceError("use an empty branch or one containing only a native workspace archive")
-
     root.mkdir(mode=0o700)
     with locked(root):
-        if entries:
+        if has_archive:
             with tempfile.TemporaryFile(dir=root) as payload:
-                branch(args, "cat", previous, ARCHIVE_PATH, stdout=payload)
+                if remote:
+                    for offset in range(0, size, TRANSFER_BYTES):
+                        length = min(TRANSFER_BYTES, size - offset)
+                        reply = remote("workspace_read", drive=args.branch, branch_id=head["id"],
+                                       expected_revision=head["revision"], offset=offset, length=length)
+                        data = base64.b64decode(reply["bytes"], validate=True)
+                        if len(data) != length:
+                            raise WorkspaceError("branch changed during checkout; retry in a new directory")
+                        payload.write(data)
+                else:
+                    branch(args, "cat", f'@{head["revision"]}', ARCHIVE_PATH, stdout=payload)
                 payload.seek(0)
                 with tempfile.TemporaryDirectory(dir=root) as storage:
                     with tarfile.open(fileobj=payload, mode="r:") as archive:
@@ -113,10 +171,13 @@ def checkout(args, root):
                     tree.rename(root / "tree")
         else:
             (root / "tree").mkdir()
-        save_state(root, {
+        state = {
             "format": 1, "repository": selected["repository_id"], "authority": selected["authority"],
             "branch": selector(head), "revision": head["revision"], "pending": None,
-        })
+        }
+        if remote:
+            state["drive"] = args.branch
+        save_state(root, state)
     return {"tree": str(root / "tree"), "branch": selector(head), "revision": head["revision"]}
 
 
@@ -127,8 +188,11 @@ def archive_tree(root):
     with tempfile.NamedTemporaryFile(dir=root, delete=False) as output:
         staged = Path(output.name)
         try:
-            with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
-                archive.add(tree, arcname="tree", filter=lambda entry: archive_output_entry(entry, root))
+            try:
+                with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
+                    archive.add(tree, arcname="tree", filter=lambda entry: archive_output_entry(entry, root))
+            except FileNotFoundError as exc:
+                raise WorkspaceError("workspace changed while archiving; stop writes and retry publish") from exc
             output.flush()
             os.fsync(output.fileno())
             os.replace(staged, root / LOCAL_ARCHIVE)
@@ -137,11 +201,84 @@ def archive_tree(root):
             staged.unlink(missing_ok=True)
 
 
-def publish(args, root):
+def publish_remote(args, root, state, remote):
+    drive = state.get("drive")
+    if not drive or not args.stage_drive:
+        raise WorkspaceError("remote publication requires a remote checkout and --stage-drive")
+    stage = args.stage_drive
+    previous = state["revision"]
+    target = remote("workspace_status", drive=drive)
+    if (target["repository_id"], target["authority"], selector(target["head"])) != (
+            state["repository"], state["authority"], state["branch"]):
+        raise WorkspaceError("coordinator drive identifies a different branch or backing store")
+
+    pending = state["pending"]
+    if pending is None:
+        if target["head"]["revision"] != previous:
+            raise WorkspaceError("branch advanced since checkout; keep your local tree and reconcile first")
+        staging = remote("workspace_status", drive=stage)
+        if selector(staging["head"]) == state["branch"]:
+            raise WorkspaceError("the staging drive must identify a separate branch")
+        archive_tree(root)
+        with (root / LOCAL_ARCHIVE).open("rb") as archive:
+            size = os.fstat(archive.fileno()).st_size
+            if not 0 < size <= WORKSPACE_LIMIT:
+                raise WorkspaceError("remote workspace checkpoint exceeds 512 MiB")
+            pending = {"stage": stage, "stage_branch": selector(staging["head"]), "size": size,
+                       "digest": hashlib.file_digest(archive, "sha256").hexdigest(), "source": None}
+        state["pending"] = pending
+        save_state(root, state)
+    if pending.get("stage") != stage:
+        raise WorkspaceError("retry the publication with its original staging drive")
+    staging = remote("workspace_status", drive=stage)
+    if selector(staging["head"]) != pending["stage_branch"]:
+        raise WorkspaceError("staging branch changed; local checkpoint was retained")
+
+    operands = {"drive": drive, "branch_id": target["head"]["id"],
+                "stage": stage, "stage_id": staging["head"]["id"]}
+    if (pending["source"] is not None and target["head"]["revision"] == previous
+            and staging["head"]["revision"] != pending["source"]):
+        pending["source"] = None
+        save_state(root, state)
+    if pending["source"] is None:
+        if target["head"]["revision"] != previous:
+            raise WorkspaceError("branch advanced; local checkpoint was retained")
+        with (root / LOCAL_ARCHIVE).open("rb") as archive:
+            if os.fstat(archive.fileno()).st_size != pending["size"]:
+                raise WorkspaceError("local staged checkpoint changed")
+            response = remote("workspace_reset", **operands, expected_revision=staging["head"]["revision"])
+            revision = response["revision"]
+            offset = 0
+            digest = hashlib.sha256()
+            while (data := archive.read(TRANSFER_BYTES)):
+                digest.update(data)
+                response = remote("workspace_append", **operands, expected_revision=revision,
+                                  offset=offset, bytes=base64.b64encode(data).decode("ascii"))
+                revision = response["revision"]
+                offset += len(data)
+        if offset != pending["size"] or digest.hexdigest() != pending["digest"]:
+            raise WorkspaceError("local staged checkpoint changed")
+        pending["source"] = revision
+        save_state(root, state)
+
+    response = remote("workspace_publish", **operands, expected_revision=previous,
+                      stage_revision=pending["source"], length=pending["size"])
+    state["revision"] = response["revision"]
+    state["pending"] = None
+    save_state(root, state)
+    (root / LOCAL_ARCHIVE).unlink(missing_ok=True)
+    return {"branch": state["branch"], "revision": state["revision"]}
+
+
+def publish(args, root, remote):
     with locked(root):
         state = json.loads((root / STATE).read_text(encoding="utf-8"))
         if state["format"] != 1:
             raise WorkspaceError("unsupported native workspace state")
+        if remote:
+            return publish_remote(args, root, state, remote)
+        if "drive" in state:
+            raise WorkspaceError("publish this workspace through its coordinator")
         target = state["branch"]
         current = branch(args, "status", target)
         if (current["repository_id"], current["authority"]) != (state["repository"], state["authority"]):
@@ -199,7 +336,10 @@ def publish(args, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mount-rs", default="mount-rs", help="mount-rs binary")
-    parser.add_argument("--repo", required=True, type=Path, help="branch repository directory")
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--repo", type=Path, help="branch repository directory")
+    backend.add_argument("--remote-config", type=Path, help="authenticated branch-remote JSON Lines config")
+    parser.add_argument("--stage-drive", help="dedicated remote staging drive for publication")
     parser.add_argument("--packed-dir", type=Path, help="packed backing, if used by the repository")
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("checkout", help="materialize a branch into a new workspace directory")
@@ -211,9 +351,18 @@ def main():
     try:
         if sys.platform != "darwin" or not hasattr(tarfile, "data_filter"):
             raise WorkspaceError("native workspaces require macOS and Python 3.12 or newer")
-        args.repo = args.repo.resolve(strict=True)
         directory = args.directory.absolute()
-        result = checkout(args, directory) if args.command == "checkout" else publish(args, directory)
+        action = checkout if args.command == "checkout" else publish
+        if args.remote_config:
+            if args.packed_dir:
+                raise WorkspaceError("--packed-dir requires --repo")
+            with coordinator(args) as remote:
+                result = action(args, directory, remote)
+        else:
+            if args.stage_drive:
+                raise WorkspaceError("--stage-drive requires --remote-config")
+            args.repo = args.repo.resolve(strict=True)
+            result = action(args, directory, None)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (OSError, ValueError, tarfile.TarError, WorkspaceError) as exc:
