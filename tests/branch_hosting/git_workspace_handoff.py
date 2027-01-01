@@ -24,7 +24,7 @@ def coordinator(cluster, *, active_writer=False):
         grants["admin"][name] = "write"
     grants["mac-a"] = {"admin": "read", "main": "write", "stage-a": "write"}
     grants["mac-b"] = {"admin": "read", "main": "write", "stage-b": "write"}
-    for name in ("handoff", "returned"):
+    for name in ("handoff", "warm-handoff", "returned"):
         if name in drivers:
             for subject in ("mac-a", "mac-b"):
                 grants[subject][name] = "write"
@@ -139,9 +139,19 @@ def main():
                                    expected_revision=stage["revision"], ok=False)
         require("EAGAIN" in stale_id, "staging reset ignored a stale branch incarnation")
         cluster.fork("handoff")
+        cluster.fork("warm-handoff")
+        cluster.fork("restricted")
 
     with cluster.serve("catalog", coordinator(cluster)):
-        client(cluster, "mac-b", mac_b, "checkout", "handoff", b)
+        cache = mac_b / "cache"
+        cold = client(cluster, "mac-b", mac_b, "checkout", "handoff", b, "--cache-dir", cache)
+        warm = client(cluster, "mac-b", mac_b, "checkout", "warm-handoff", mac_b / "warm",
+                      "--cache-dir", cache, fault="workspace_read")
+        require(cold["cache"] == "miss" and warm["cache"] == "hit" and cold["revision"] == warm["revision"],
+                "cold and warm remote forks did not share the published APFS seed")
+        client(cluster, "mac-b", mac_b, "checkout", "restricted", mac_b / "denied",
+               "--cache-dir", cache, failure="EACCES")
+        require(not (mac_b / "denied").exists(), "warm cache checkout bypassed the coordinator grant")
         tree = b / "tree"
         require(git(tree / "repo", "rev-parse", "HEAD") == head, "handoff lost the published Git commit")
         require(worktree_digest(tree / "repo", args.files) == digest, "handoff changed the Git worktree")
@@ -162,7 +172,8 @@ def main():
         git(repo, "fsck", "--no-dangling")
     report(result="pass", clients=2, physical_hosts=1, interrupted_upload=True,
            coordinator_restart=True, active_writer_rejected=True, lost_reply=True,
-           stale_rejected=True, isolated_staging=True, round_trip=True)
+           stale_rejected=True, isolated_staging=True, round_trip=True,
+           remote_cache_hit=True, unauthorized_cache_rejected=True)
 
 
 if __name__ == "__main__":

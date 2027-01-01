@@ -4,12 +4,15 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
+import stat
 import subprocess
 import sys
 import tarfile
@@ -41,7 +44,16 @@ def branch(args, *words, stdin=None, stdout=subprocess.PIPE):
 
 @contextmanager
 def coordinator(args):
-    config = json.loads(args.remote_config.read_text(encoding="utf-8"))
+    config = json.loads(args.remote_config.read_bytes())
+    if args.command == "checkout" and args.cache_dir:
+        source = config.get("source")
+        if not isinstance(source, dict):
+            raise WorkspaceError("remote workspace config requires a source endpoint")
+        ca = source.get("ca_certificate")
+        if ca is not None:
+            ca = hashlib.sha256((args.remote_config.parent / ca).read_bytes()).hexdigest()
+        args.cache_scope = ("remote", source.get("endpoint"), source.get("server_name"),
+                            source.get("partition"), ca)
     if config.get("json_lines") is not True:
         raise WorkspaceError("remote workspace config requires json_lines: true")
     with subprocess.Popen(
@@ -128,6 +140,98 @@ def locked(root):
         yield
 
 
+def materialize_archive(args, root, remote, head, size):
+    cacheable = True
+
+    def filter_entry(member, destination):
+        nonlocal cacheable
+        # Darwin's recursive clonefile breaks hard links. A Git indirection
+        # file can also depend on metadata outside the archived tree.
+        path = PurePosixPath(member.name)
+        if (member.islnk() or (member.isfile() and path.name == ".git")
+                or path.parts[-4:] == (".git", "objects", "info", "alternates")):
+            cacheable = False
+        return archive_entry(member, destination)
+
+    with tempfile.TemporaryFile(dir=root) as payload:
+        if remote:
+            for offset in range(0, size, TRANSFER_BYTES):
+                length = min(TRANSFER_BYTES, size - offset)
+                reply = remote("workspace_read", drive=args.branch, branch_id=head["id"],
+                               expected_revision=head["revision"], offset=offset, length=length)
+                data = base64.b64decode(reply["bytes"], validate=True)
+                if len(data) != length:
+                    raise WorkspaceError("branch changed during checkout; retry in a new directory")
+                payload.write(data)
+        else:
+            branch(args, "cat", f'@{head["revision"]}', ARCHIVE_PATH, stdout=payload)
+        payload.seek(0)
+        with tempfile.TemporaryDirectory(dir=root) as storage:
+            with tarfile.open(fileobj=payload, mode="r:") as archive:
+                archive.extractall(storage, filter=filter_entry)
+            tree = Path(storage) / "tree"
+            if not tree.is_dir() or tree.is_symlink():
+                raise WorkspaceError("workspace archive lacks its working directory")
+            tree.rename(root / "tree")
+    return cacheable
+
+
+def open_cache(path, workspace):
+    path = path.absolute()
+    if path.resolve().is_relative_to(workspace.resolve()) or workspace.resolve().is_relative_to(path.resolve()):
+        raise WorkspaceError("the cache and workspace directories must be separate")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise WorkspaceError("the workspace cache must be a private directory owned by this user")
+    return path
+
+
+def clone_tree(source, workspace):
+    clonefile = ctypes.CDLL(None, use_errno=True).clonefile
+    clonefile.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
+    clonefile.restype = ctypes.c_int
+    with tempfile.TemporaryDirectory(dir=workspace) as scratch:
+        target = Path(scratch) / "tree"
+        if clonefile(os.fsencode(source), os.fsencode(target), 0):
+            error = ctypes.get_errno()
+            if error in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+                return False
+            raise OSError(error, os.strerror(error), source)
+        target.rename(workspace / "tree")
+    return True
+
+
+def cached_checkout(args, root, remote, selected, size, cache):
+    head = selected["head"]
+    if root.stat().st_dev != cache.stat().st_dev:
+        materialize_archive(args, root, remote, head, size)
+        return "bypass"
+
+    identity = (args.cache_scope, selected["repository_id"], selected["authority"], head["revision"])
+    key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+    entry = cache / f"v1-{key}"
+    with (cache / f"{key}.lock").open("a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        tree = entry / "tree"
+        if entry.exists() or entry.is_symlink():
+            if entry.is_symlink() or tree.is_symlink() or not tree.is_dir():
+                raise WorkspaceError(f"invalid workspace cache entry: {entry}")
+            if clone_tree(tree, root):
+                return "hit"
+            materialize_archive(args, root, remote, head, size)
+            return "bypass"
+
+        with tempfile.TemporaryDirectory(dir=cache) as scratch:
+            seed = Path(scratch)
+            cacheable = materialize_archive(args, seed, remote, head, size)
+            if not cacheable or not clone_tree(seed / "tree", root):
+                (seed / "tree").rename(root / "tree")
+                return "bypass"
+            seed.rename(entry)
+        return "miss"
+
+
 def checkout(args, root, remote):
     if remote:
         selected = remote("workspace_status", drive=args.branch)
@@ -146,29 +250,14 @@ def checkout(args, root, remote):
     head = selected["head"]
     if head is None or head["snapshot"]:
         raise WorkspaceError("checkout requires a writable branch; fork the snapshot first")
+    cache = open_cache(args.cache_dir, root) if args.cache_dir and has_archive else None
     root.mkdir(mode=0o700)
+    cache_result = "bypass"
     with locked(root):
-        if has_archive:
-            with tempfile.TemporaryFile(dir=root) as payload:
-                if remote:
-                    for offset in range(0, size, TRANSFER_BYTES):
-                        length = min(TRANSFER_BYTES, size - offset)
-                        reply = remote("workspace_read", drive=args.branch, branch_id=head["id"],
-                                       expected_revision=head["revision"], offset=offset, length=length)
-                        data = base64.b64decode(reply["bytes"], validate=True)
-                        if len(data) != length:
-                            raise WorkspaceError("branch changed during checkout; retry in a new directory")
-                        payload.write(data)
-                else:
-                    branch(args, "cat", f'@{head["revision"]}', ARCHIVE_PATH, stdout=payload)
-                payload.seek(0)
-                with tempfile.TemporaryDirectory(dir=root) as storage:
-                    with tarfile.open(fileobj=payload, mode="r:") as archive:
-                        archive.extractall(storage, filter=archive_entry)
-                    tree = Path(storage) / "tree"
-                    if not tree.is_dir() or tree.is_symlink():
-                        raise WorkspaceError("workspace archive lacks its working directory")
-                    tree.rename(root / "tree")
+        if cache:
+            cache_result = cached_checkout(args, root, remote, selected, size if remote else None, cache)
+        elif has_archive:
+            materialize_archive(args, root, remote, head, size if remote else None)
         else:
             (root / "tree").mkdir()
         state = {
@@ -178,7 +267,10 @@ def checkout(args, root, remote):
         if remote:
             state["drive"] = args.branch
         save_state(root, state)
-    return {"tree": str(root / "tree"), "branch": selector(head), "revision": head["revision"]}
+    result = {"tree": str(root / "tree"), "branch": selector(head), "revision": head["revision"]}
+    if args.cache_dir:
+        result["cache"] = cache_result
+    return result
 
 
 def archive_tree(root):
@@ -345,6 +437,7 @@ def main():
     create = commands.add_parser("checkout", help="materialize a branch into a new workspace directory")
     create.add_argument("branch")
     create.add_argument("directory", type=Path)
+    create.add_argument("--cache-dir", type=Path, help="private APFS cache for published checkpoints")
     checkpoint = commands.add_parser("publish", help="publish a checkpoint after stopping local writes")
     checkpoint.add_argument("directory", type=Path)
     args = parser.parse_args()
@@ -362,6 +455,8 @@ def main():
             if args.stage_drive:
                 raise WorkspaceError("--stage-drive requires --remote-config")
             args.repo = args.repo.resolve(strict=True)
+            args.cache_scope = ("local", str(args.repo),
+                                str(args.packed_dir.resolve()) if args.packed_dir else None)
             result = action(args, directory, None)
         print(json.dumps(result, sort_keys=True))
         return 0

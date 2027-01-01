@@ -466,6 +466,26 @@ executable permissions, and links within the tree. Use Git to merge code
 inside it. The helper is for self-contained Git worktrees and does not capture active
 database state or extended attributes.
 
+#### Fork from an APFS cache
+
+Pass `--cache-dir` to `checkout` to reuse published revisions. Use a
+private cache directory on the same APFS volume as the workspace.
+
+```sh
+scripts/mount-rs-native-workspace --repo "$HOME/branch-repo" checkout feature "$HOME/feature" \
+  --cache-dir "$HOME/Library/Caches/mount-rs-workspaces"
+```
+
+The first checkout materializes the checkpoint into the cache. Subsequent
+checkouts of forks at that revision use APFS copy-on-write clones. Each
+workspace gets independent files and Git metadata. The coordinator still
+authorizes the requested Drive before a remote checkout looks in the cache.
+
+Cross-volume checkouts, volumes without cloning, and checkpoints with
+hard links or external Git metadata indirection use the ordinary archive
+checkout path. The cache is disposable and stores published versions.
+Remove the cache directory when no checkouts are running to reclaim space.
+
 #### Publish through a coordinator
 
 Configure the target and a separate staging branch as branch Drives. Fork
