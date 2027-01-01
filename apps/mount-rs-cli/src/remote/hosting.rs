@@ -207,6 +207,7 @@ impl Endpoint {
     async fn dial(
         &self,
         path: &Path,
+        block_workspace: bool,
     ) -> Result<Arc<mount_rs_remote_client::connection::RemoteConnection>, CliError> {
         if self.server_name.is_empty()
             || !id(&self.partition)
@@ -222,6 +223,7 @@ impl Endpoint {
             &self.partition,
             &self.credentials,
             &self.ca_certificate,
+            block_workspace,
         )
         .await
     }
@@ -250,7 +252,7 @@ pub(crate) async fn control(path: &Path) -> Result<(), CliError> {
     let command: mount_rs_service::branches::BranchCommand = serde_json::from_slice(&bytes)
         .map_err(|_| CliError::usage("invalid branch command on stdin"))?;
     let body = serde_json::to_value(command).map_err(|_| CliError::usage("invalid command"))?;
-    let channel = config.source.dial(path).await?;
+    let channel = config.source.dial(path, false).await?;
     let result = channel.branch_command(&config.source.drive, body).await;
     channel.close();
     let value = result.map_err(|e| match e {
@@ -715,7 +717,7 @@ impl Hosted {
                 .ok_or_else(|| CliError::usage("standby cache binding requires a server cache"))?;
             let authority = ConcurrentBackingId::from_hex(&cfg.authority)?;
             let worker = RemoteWorker::connect(
-                cfg.source.dial(start.path).await?,
+                cfg.source.dial(start.path, false).await?,
                 cfg.source.drive.clone(),
                 &cfg.repository,
                 &cfg.name,
@@ -987,7 +989,9 @@ impl Hosted {
         let branch_id = definition["id"].as_u64().ok_or_else(bad)?;
         let authority = ConcurrentBackingId::from_hex(&cfg.authority)?;
         let worker = RemoteWorker::connect(
-            cfg.source.dial(start.path).await?,
+            cfg.source
+                .dial(start.path, cfg.local_block_device.is_some())
+                .await?,
             cfg.source.drive.clone(),
             repository,
             name,

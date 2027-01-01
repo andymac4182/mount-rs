@@ -102,8 +102,11 @@ impl Volume {
             sequence,
             previous,
             inline_bytes,
-            inline_writes: std::env::var_os("MOUNT_RS_EXPERIMENT_INLINE_JOURNAL")
-                .is_some_and(|value| value == "1"),
+            inline_writes: use_inline_journal(
+                std::env::var_os("MOUNT_RS_EXPERIMENT_INLINE_JOURNAL").as_deref(),
+                sequence,
+                inline_bytes,
+            ),
         })
     }
 
@@ -170,6 +173,15 @@ impl Volume {
         self.dirty.fill(false);
         Ok(())
     }
+}
+
+fn use_inline_journal(
+    override_value: Option<&std::ffi::OsStr>,
+    sequence: u64,
+    inline_bytes: usize,
+) -> bool {
+    // Keep an existing extent-only journal readable by its current workers.
+    override_value.map_or(sequence == 0 || inline_bytes != 0, |value| value == "1")
 }
 
 fn record_name(sequence: u64) -> String {
@@ -287,6 +299,18 @@ fn replay(data: &mut [u8], sequence: u64, previous: JournalId, record: &[u8]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_journal_defaults_preserve_legacy_and_allow_an_override() {
+        use std::ffi::OsStr;
+
+        assert!(use_inline_journal(None, 0, 0));
+        assert!(!use_inline_journal(None, 2, 0));
+        assert!(use_inline_journal(None, 2, 4096));
+        assert!(use_inline_journal(Some(OsStr::new("1")), 2, 0));
+        assert!(!use_inline_journal(Some(OsStr::new("0")), 0, 0));
+        assert!(!use_inline_journal(Some(OsStr::new("0")), 2, 4096));
+    }
 
     #[test]
     fn unchanged_sector_writes_preserve_the_pending_dirty_set() {

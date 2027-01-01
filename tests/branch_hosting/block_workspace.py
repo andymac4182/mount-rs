@@ -119,7 +119,7 @@ def main():
     parser.add_argument("--device", required=True, type=Path)
     parser.add_argument("--trials", type=int, default=12)
     parser.add_argument("--files", type=int, default=2048)
-    parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="default")
+    parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="distributed")
     parser.add_argument("--max-checkout-ratio", type=float,
                         help="fail if the median paired checkout ratio reaches this bound")
     parser.add_argument("--git-operations", action="store_true",

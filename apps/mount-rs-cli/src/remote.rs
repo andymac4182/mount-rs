@@ -461,6 +461,7 @@ async fn connect(
     partition: &str,
     credentials: &Credentials,
     ca_certificate: &Option<PathBuf>,
+    block_workspace: bool,
 ) -> Result<Arc<mount_rs_remote_client::connection::RemoteConnection>, CliError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -483,15 +484,17 @@ async fn connect(
             )
         }
     };
-    let connection = mount_rs_remote_client::connection::RemoteConnection::connect(
-        endpoint,
-        server_name,
-        roots,
-        partition.to_owned(),
-        credentials,
-    )
-    .await
-    .map_err(|_| CliError::runtime("remote connection failed"))?;
+    let connection =
+        mount_rs_remote_client::connection::RemoteConnection::connect_with_loopback_window(
+            endpoint,
+            server_name,
+            roots,
+            partition.to_owned(),
+            credentials,
+            block_workspace,
+        )
+        .await
+        .map_err(|_| CliError::runtime("remote connection failed"))?;
     Ok(connection)
 }
 
@@ -512,6 +515,7 @@ pub(crate) async fn mount(path: &Path) -> Result<(), CliError> {
         &config.driver.partition,
         &config.driver.credentials,
         &config.driver.ca_certificate,
+        false,
     )
     .await?;
     let mut drivers = Vec::new();

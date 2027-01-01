@@ -352,6 +352,26 @@ impl RemoteConnection {
         partition_id: String,
         credentials: CredentialSource,
     ) -> Result<Arc<Self>, ClientError> {
+        Self::connect_with_loopback_window(
+            address,
+            server_name,
+            roots,
+            partition_id,
+            credentials,
+            false,
+        )
+        .await
+    }
+
+    /// Use the block workspace send window on loopback when selected by the caller.
+    pub async fn connect_with_loopback_window(
+        address: SocketAddr,
+        server_name: &str,
+        roots: rustls::RootCertStore,
+        partition_id: String,
+        credentials: CredentialSource,
+        block_workspace: bool,
+    ) -> Result<Arc<Self>, ClientError> {
         let mut tls =
             rustls::ClientConfig::builder_with_provider(Arc::new(mount_rs_core::aws_lc_provider()))
                 .with_safe_default_protocol_versions()
@@ -367,10 +387,9 @@ impl RemoteConnection {
         let mut windows = quinn::TransportConfig::default();
         if address.ip().is_loopback()
             && std::env::var_os("MOUNT_RS_EXPERIMENT_LOOPBACK_SEND_WINDOW")
-                .is_some_and(|value| value == "1")
+                .map_or(block_workspace, |value| value == "1")
         {
-            // Test whether the initial window segments a complete compact
-            // publication into several loopback send bursts.
+            // Send a compact publication without waiting for window growth.
             let mut controller = quinn::congestion::CubicConfig::default();
             controller.initial_window(128 * 1024);
             windows.congestion_controller_factory(Arc::new(controller));

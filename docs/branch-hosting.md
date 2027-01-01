@@ -455,7 +455,7 @@ image with a 32 MiB ext4 journal.
 
 ```sh
 truncate -s 96M workspace.ext4
-mkfs.ext4 -F -b 4096 -J size=32 -E lazy_itable_init=0,lazy_journal_init=0 workspace.ext4
+mkfs.ext4 -F -b 4096 -g 4096 -O ^flex_bg -J size=32 -E lazy_itable_init=0,lazy_journal_init=0 workspace.ext4
 mount-rs branch --repo /srv/branches put workspace /.mount-rs-volume-base < workspace.ext4
 mount-rs branch --repo /srv/branches mkdir workspace /.mount-rs-volume-log
 ```
@@ -469,28 +469,28 @@ cannot resolve changes inside the ext4 filesystem. Preserve the base and
 journal files together when migrating the volume. Journal records accumulate
 until a fresh base image is prepared in a separate branch.
 
-For the Linux Git workspace profile, add `-g 4096 -O ^flex_bg` to the
-`mkfs.ext4` command when creating a new image. Enable compact journal
-writes on the worker with `MOUNT_RS_EXPERIMENT_INLINE_JOURNAL=1`. The
-worker stores records up to 96 KiB inline, with a 4 MiB total limit per
-volume. It uses ordinary extent files for records outside those limits.
-Upgrade every worker that opens these branches before enabling compact
-writes. Earlier workers reject
-an inline journal. Turning the option off restores ordinary writes, and
-previous inline records still require a compatible worker.
+New block workspaces use compact journal writes by default. Records up to
+96 KiB can be stored inline, with a 4 MiB total limit per volume. Records
+outside those limits use ordinary extent files. Reopening an extent-only
+journal continues writing ordinary extents.
 
-For a coordinator and branch worker on the same Linux host,
-`MOUNT_RS_EXPERIMENT_LOOPBACK_SEND_WINDOW=1` tunes the worker's initial
-send window on loopback connections.
+For a mixed-version rollout, set `MOUNT_RS_EXPERIMENT_INLINE_JOURNAL=0`
+on the worker before the first write to a new workspace that an earlier
+worker may also open. Earlier workers reject inline records. After every
+worker can replay inline journals, the setting can be removed for new
+workspaces. To enable compact writes on an existing extent-only workspace,
+set `MOUNT_RS_EXPERIMENT_INLINE_JOURNAL=1`. Turning it off controls future
+writes. Existing inline records still require a compatible reader.
+
+Block workspace workers also use the larger initial send window by default
+when the coordinator connection is on loopback.
 
 The [block workspace fixture](../tests/branch_hosting/block_workspace.py)
-checks cold forks and fsync on a disposable Linux host. It measures Git
-operations separately from setup and explicit sync. To reproduce the
-5% median paired Git gate for this workspace profile, set both worker
-environment variables above and run the fixture with
-`--ext4-layout distributed --git-operations --max-git-ratio 1.05`.
-Use `--files 2048` and `--files 16384` in separate runs. The fixture
-alternates which filesystem runs first.
+checks cold forks and fsync on a disposable Linux host. It uses the image
+layout above and measures Git operations separately from setup and explicit
+sync. Run it with `--git-operations --max-git-ratio 1.05` to enforce the
+5% median paired Git gate. Use `--files 2048` and `--files 16384` in
+separate runs. The fixture alternates which filesystem runs first.
 
 The fixture also reopens a fork taken with a live SQLite WAL in
 `synchronous=FULL` mode and a SQLite DELETE journal in `synchronous=EXTRA`

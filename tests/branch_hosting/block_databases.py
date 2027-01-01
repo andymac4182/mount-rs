@@ -83,7 +83,7 @@ def main():
     parser.add_argument("--synchronous", choices=["FULL", "EXTRA"], default="FULL")
     parser.add_argument("--transactions", type=int, default=32)
     parser.add_argument("--timeout", type=int, default=300)
-    parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="default")
+    parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="distributed")
     args = parser.parse_args()
 
     if os.geteuid() != 0:
