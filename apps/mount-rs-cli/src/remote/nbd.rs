@@ -251,7 +251,8 @@ async fn reply(socket: &mut UnixStream, request: &[u8; 28], error: u32) -> io::R
 }
 
 // The ext4 primary group descriptors locate inode tables even when flex_bg
-// stores several groups' tables together. meta_bg uses a different layout.
+// stores several groups' tables together. The first descriptor block is
+// contiguous with the superblock even on filesystems with meta_bg.
 // https://www.kernel.org/doc/html/latest/filesystems/ext4/group_descr.html
 fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
     const META_BG: u32 = 0x0010;
@@ -261,7 +262,7 @@ fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
     let u32_at = |offset| u32::from_le_bytes(superblock[offset..offset + 4].try_into().unwrap());
     let incompatible = u32_at(0x60);
     let log_block_size = u32_at(0x18);
-    if u16_at(0x38) != 0xef53 || incompatible & META_BG != 0 || log_block_size > 6 {
+    if u16_at(0x38) != 0xef53 || log_block_size > 6 {
         return None;
     }
 
@@ -293,6 +294,14 @@ fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
     let groups = block_count
         .checked_sub(first_block)?
         .div_ceil(blocks_per_group);
+    if incompatible & META_BG != 0 {
+        // Later meta groups put descriptors in their own block groups.
+        // s_first_meta_bg counts the legacy descriptor blocks.
+        let contiguous_blocks = (u32_at(0x104) as usize).max(1);
+        if groups.div_ceil(block_size / descriptor_size) > contiguous_blocks {
+            return None;
+        }
+    }
     let table_blocks = inode_count.checked_mul(inode_size)?.div_ceil(block_size);
     let descriptors_start = (first_block + 1) * block_size;
     let descriptors_end = descriptors_start.checked_add(groups.checked_mul(descriptor_size)?)?;
@@ -432,5 +441,39 @@ mod tests {
 
         image[4096 + 64 + 8..4096 + 64 + 12].copy_from_slice(&31u32.to_le_bytes());
         assert_eq!(ext4_inode_tables(&image), None);
+    }
+
+    #[test]
+    fn warms_meta_bg_when_all_descriptors_are_contiguous() {
+        let mut image = vec![0; 65 * 4 * 4096];
+        let sb = &mut image[1024..2048];
+        sb[0x04..0x08].copy_from_slice(&256u32.to_le_bytes());
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
+        sb[0x28..0x2c].copy_from_slice(&16u32.to_le_bytes());
+        sb[0x38..0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
+        sb[0x58..0x5a].copy_from_slice(&256u16.to_le_bytes());
+        sb[0x60..0x64].copy_from_slice(&0x90u32.to_le_bytes());
+        sb[0xfe..0x100].copy_from_slice(&64u16.to_le_bytes());
+        let table_blocks = (0..64).map(|group| group * 4 + 3);
+        for (descriptor, table) in image[4096..8192].chunks_exact_mut(64).zip(table_blocks) {
+            descriptor[8..12].copy_from_slice(&(table as u32).to_le_bytes());
+        }
+
+        let ranges = ext4_inode_tables(&image).unwrap();
+        assert_eq!(ranges.len(), 64);
+        assert_eq!(ranges[63], 255 * 4096..256 * 4096);
+
+        // The descriptor for group 64 is in the next meta group.
+        image[1028..1032].copy_from_slice(&260u32.to_le_bytes());
+        assert_eq!(ext4_inode_tables(&image), None);
+
+        // After conversion from the legacy layout, both blocks can precede
+        // the first meta group.
+        image[1024 + 0x104..1024 + 0x108].copy_from_slice(&2u32.to_le_bytes());
+        image[8192 + 8..8192 + 12].copy_from_slice(&259u32.to_le_bytes());
+        let ranges = ext4_inode_tables(&image).unwrap();
+        assert_eq!(ranges.len(), 65);
+        assert_eq!(ranges[64], 259 * 4096..260 * 4096);
     }
 }
