@@ -42,11 +42,12 @@ def checkout(source, workspace):
     return dict(checkout_ms=(finished - started) / 1e6, sync_ms=(synced - finished) / 1e6)
 
 
-def prepare_volume(cluster, size_bytes):
+def prepare_volume(cluster, size_bytes, *, ext4_layout="default"):
     image = cluster.root / "base.ext4"
     with image.open("xb") as output:
         output.truncate(size_bytes)
-    checked("mkfs.ext4", "-q", "-F", "-b", "4096", "-J", "size=32", "-E",
+    groups = ("-g", "4096", "-O", "^flex_bg") if ext4_layout == "distributed" else ()
+    checked("mkfs.ext4", "-q", "-F", "-b", "4096", *groups, "-J", "size=32", "-E",
             "lazy_itable_init=0,lazy_journal_init=0", image)
     with image.open("rb") as data:
         checked(cluster.binary, "branch", *cluster.repo_args, "put", "main",
@@ -118,6 +119,7 @@ def main():
     parser.add_argument("--device", required=True, type=Path)
     parser.add_argument("--trials", type=int, default=12)
     parser.add_argument("--files", type=int, default=2048)
+    parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="default")
     parser.add_argument("--max-checkout-ratio", type=float,
                         help="fail if the median paired checkout ratio reaches this bound")
     parser.add_argument("--git-operations", action="store_true",
@@ -169,7 +171,7 @@ def main():
                                       False, "files", 120, 4)
             contents = digest_tree(reference / "tree", expected, files)
             shutil.rmtree(reference)
-        prepare_volume(cluster, volume_bytes)
+        prepare_volume(cluster, volume_bytes, ext4_layout=args.ext4_layout)
         names = [f"trial-{i}" for i in range(trials)]
         for branch in names:
             cluster.branch("fork", "main", branch)

@@ -83,6 +83,7 @@ def main():
     parser.add_argument("--synchronous", choices=["FULL", "EXTRA"], default="FULL")
     parser.add_argument("--transactions", type=int, default=32)
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="default")
     args = parser.parse_args()
 
     if os.geteuid() != 0:
@@ -112,7 +113,7 @@ def main():
     report_run(args.binary, root, engine=args.engine, transport="nbd", device=str(args.device),
                transactions=args.transactions, journal=args.journal, synchronous=args.synchronous)
     cluster = Cluster(args.binary, root, "fuse", block_bytes=16384, buffered=True, workspace=True)
-    prepare_volume(cluster, 256 * 1024 * 1024)
+    prepare_volume(cluster, 256 * 1024 * 1024, ext4_layout=args.ext4_layout)
     exercise(cluster, args, owner)
     report(result="pass", engine=args.engine)
 
