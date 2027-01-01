@@ -365,6 +365,16 @@ impl RemoteConnection {
         // Modest per-connection queues still stream the full 8MiB generic
         // control cap; application admission independently bounds allocations.
         let mut windows = quinn::TransportConfig::default();
+        if address.ip().is_loopback()
+            && std::env::var_os("MOUNT_RS_EXPERIMENT_LOOPBACK_SEND_WINDOW")
+                .is_some_and(|value| value == "1")
+        {
+            // Test whether the initial window segments a complete compact
+            // publication into several loopback send bursts.
+            let mut controller = quinn::congestion::CubicConfig::default();
+            controller.initial_window(128 * 1024);
+            windows.congestion_controller_factory(Arc::new(controller));
+        }
         windows.stream_receive_window((512 * 1024_u32).into());
         windows.receive_window((4 * 1024 * 1024_u32).into());
         windows.send_window(1024 * 1024);
