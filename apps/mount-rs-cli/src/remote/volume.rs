@@ -99,10 +99,13 @@ impl Volume {
         }
     }
 
-    pub(super) fn write(&mut self, offset: usize, bytes: &[u8]) {
+    pub(super) async fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
         match self {
-            Self::Journal(volume) => volume.write(offset, bytes),
-            Self::Map(volume) => volume.write(offset, bytes),
+            Self::Journal(volume) => {
+                volume.write(offset, bytes);
+                Ok(())
+            }
+            Self::Map(volume) => volume.write(offset, bytes).await,
         }
     }
 

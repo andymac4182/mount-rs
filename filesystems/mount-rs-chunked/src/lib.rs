@@ -8063,6 +8063,34 @@ where
         Ok(())
     }
 
+    async fn write_hole(&mut self, length: u64) -> Result<()> {
+        self.check_usable()?;
+        if length == 0 {
+            return Ok(());
+        }
+        if !self.chunker.has_fixed_boundaries() {
+            return Err(FsError::enotsup(
+                "sparse streaming with content-defined chunks",
+            ));
+        }
+        let end = self
+            .length
+            .checked_add(length)
+            .ok_or_else(|| self.too_big())?;
+        if !self.carry.is_empty() {
+            // Finish just the chunk that overlaps the preceding data.
+            let head = length.min((self.chunk_size - self.carry.len()) as u64) as usize;
+            self.write(&vec![0; head]).await?;
+        }
+        if self.length < end {
+            // Whole zero chunks need no extents, regardless of the hole size.
+            let tail = (end % self.chunk_size as u64) as usize;
+            self.carry.resize(tail, 0);
+            self.length = end;
+        }
+        Ok(())
+    }
+
     async fn commit(mut self: Box<Self>) -> Result<u64> {
         self.check_usable()?;
         let fs = self.fs.clone();
@@ -16635,6 +16663,44 @@ mod tests {
         let write = block_on(fs.begin_file_write("/empty")).unwrap().unwrap();
         assert_eq!(block_on(write.commit()).unwrap(), 0);
         assert_eq!(read_whole(&fs, "/empty"), b"");
+        block_on(fs.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn sparse_streamed_write_preserves_unaligned_edges_of_a_large_hole() {
+        let blocks = ReclaimingBlockStore::default();
+        let fs = block_on(ChunkedFs::open(
+            MemoryMetadataStore::new(),
+            blocks.clone(),
+            options("stream-sparse"),
+        ))
+        .unwrap();
+        let tail = (10u64 << 40) - 3;
+        let mut write = block_on(fs.begin_file_write("/image")).unwrap().unwrap();
+        block_on(write.write(b"abc")).unwrap();
+        block_on(write.write_hole(2)).unwrap();
+        block_on(write.write(b"d")).unwrap();
+        block_on(write.write_hole(tail - 6)).unwrap();
+        block_on(write.write(b"xyz")).unwrap();
+        block_on(write.write_hole(5)).unwrap();
+        let size = block_on(write.commit()).unwrap();
+        assert_eq!(size, tail + 8);
+
+        let image = block_on(fs.open("/image", "r", 0)).unwrap();
+        let mut start = [0xff; 8];
+        assert_eq!(block_on(image.read(&mut start, Some(0))).unwrap(), 8);
+        assert_eq!(&start, b"abc\0\0d\0\0");
+        let mut middle = [0xff; 16];
+        assert_eq!(
+            block_on(image.read(&mut middle, Some(tail / 2))).unwrap(),
+            16
+        );
+        assert_eq!(middle, [0; 16]);
+        let mut end = [0xff; 12];
+        assert_eq!(block_on(image.read(&mut end, Some(tail - 4))).unwrap(), 12);
+        assert_eq!(&end, b"\0\0\0\0xyz\0\0\0\0\0");
+        block_on(image.close()).unwrap();
+        assert!(blocks.stored() <= 3);
         block_on(fs.shutdown()).unwrap();
     }
 

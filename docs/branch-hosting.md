@@ -536,8 +536,8 @@ Set `local_block_device` alongside `local_mountpoint` to opt in to a Linux
 NBD-backed ext4 workspace. Reserve an unused `/dev/nbdN` for this worker and
 load the kernel NBD module. The service needs permission to attach the block
 device and mount ext4. Use a dedicated branch and a trusted ext4 image with a
-4 KiB block size. The worker keeps the reconstructed volume in memory and
-limits the image to 1–256 MiB.
+4 KiB block size. In journal mode, the worker keeps the reconstructed volume
+in memory and limits the image to 256 MiB.
 
 Prepare the branch before starting the worker. This example uses a 96 MiB
 image with a 32 MiB ext4 journal.
@@ -593,13 +593,35 @@ Compressible sectors are stored independently so a read can fetch and
 decode only the sectors it needs. The existing fenced sync barrier
 publishes the new root. A staged segment stays
 invisible until a published root references it. A fork shares the root,
-base and segment references from its published revision. The image size limit
-remains 256 MiB.
+base and segment references from its published revision.
 
-The worker periodically removes fully superseded segments from the live
-branch. Retained revisions and forks keep their own references.
-Partially live segments remain intact. Files inside ext4 still use Git
-or an application-aware tool for merging.
+On 64-bit Linux, mapped volumes can have a logical size of up to 10 TiB.
+Volumes above 256 MiB use a sparse radix tree. Its root fits in 4 KiB,
+with up to four additional map pages per cold lookup. Both the base data
+window and the map-page cache have fixed limits. Under write pressure, the
+worker publishes pending data before accepting more than 32 MiB of dirty
+sectors. Regular kernel flushes still wait for the fenced publication.
+
+To seed a large volume, prepare a quiescent sparse ext4 image on a Linux
+filesystem that reports data and hole ranges. Use the branch repository's
+fixed-size chunker. The importer copies allocated ranges and represents holes
+as logical zeros. For example, run this in place of the stdin-based import:
+
+```sh
+mount-rs branch --repo /srv/branches put workspace /.mount-rs-volume-base --sparse-file workspace.ext4
+```
+
+The 10 TiB limit is the logical device size. The populated base and segments
+still count toward the repository's namespace metadata and storage budgets.
+For maps up to 256 MiB, the worker periodically removes fully superseded
+segments from the live branch. Large maps retain their segments to avoid a
+whole-index walk during flush. Retained revisions and forks preserve their
+own references. Use Git or an application-aware tool to merge files inside ext4.
+
+The [large block map fixture](../tests/branch_hosting/block_map_large.py)
+checks 10 TiB sparse import, reads and writes at the end of the device,
+cold fork reopen, and backing read budgets. It requires Linux root access
+and a dedicated, idle NBD device.
 
 The [block workspace fixture](../tests/branch_hosting/block_workspace.py)
 checks cold forks and fsync on a disposable Linux host. Add `--block-map`

@@ -163,6 +163,7 @@ enum IntegrationStep {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Mutation {
     Put,
+    PutSparse(PathBuf),
     Mkdir,
     Remove,
     Rmdir,
@@ -599,6 +600,7 @@ async fn mutate<B: BlockStore + Clone + 'static>(
     let fs = writer.driver();
     let result = match operation {
         Mutation::Put => put(fs.as_ref(), path).await,
+        Mutation::PutSparse(source) => put_sparse(fs.as_ref(), path, &source).await,
         Mutation::Mkdir => fs.mkdir(path, MkdirOptions::default()).await.map(|_| ()),
         Mutation::Remove => fs.unlink(path).await,
         Mutation::Rmdir => fs.rmdir(path).await,
@@ -654,6 +656,94 @@ async fn put(driver: &dyn FsDriver, path: &str) -> mount_rs_core::Result<()> {
         }
         replacement.write(&buffer[..n]).await?;
     }
+}
+
+#[cfg(target_os = "linux")]
+async fn put_sparse(driver: &dyn FsDriver, path: &str, source: &Path) -> mount_rs_core::Result<()> {
+    use mount_rs_core::{ErrorCode, backend_error};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+
+    fn seek(file: &std::fs::File, offset: u64, whence: libc::c_int) -> std::io::Result<u64> {
+        let offset = libc::off_t::try_from(offset)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+        // SAFETY: the open file owns this descriptor throughout the call.
+        let position = unsafe { libc::lseek(file.as_raw_fd(), offset, whence) };
+        if position < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(position as u64)
+        }
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(source)
+        .map_err(backend_error)?;
+    let initial = file.metadata().map_err(backend_error)?;
+    if !initial.is_file() {
+        return Err(
+            FsError::new(ErrorCode::Einval).with_message("sparse input must be a regular file")
+        );
+    }
+
+    let mut replacement = driver
+        .begin_file_write(path)
+        .await?
+        .ok_or_else(|| FsError::enotsup("branch file streaming"))?;
+    let size = initial.len();
+    let mut offset = 0;
+    let mut buffer = vec![0; TRANSFER_BYTES];
+    while offset < size {
+        let data = match seek(&file, offset, libc::SEEK_DATA) {
+            Ok(data) => data.min(size),
+            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => size,
+            Err(error) => return Err(backend_error(error)),
+        };
+        if data > offset {
+            replacement.write_hole(data - offset).await?;
+            offset = data;
+        }
+        if offset == size {
+            break;
+        }
+        let hole = seek(&file, offset, libc::SEEK_HOLE)
+            .map_err(backend_error)?
+            .min(size);
+        if hole <= offset
+            || (offset == 0 && hole == size && initial.blocks().saturating_mul(512) < size)
+        {
+            return Err(FsError::enotsup(
+                "input filesystem does not report sparse ranges",
+            ));
+        }
+        while offset < hole {
+            let count = (hole - offset).min(buffer.len() as u64) as usize;
+            file.read_exact_at(&mut buffer[..count], offset)
+                .map_err(backend_error)?;
+            replacement.write(&buffer[..count]).await?;
+            offset += count as u64;
+        }
+    }
+    let final_metadata = file.metadata().map_err(backend_error)?;
+    if initial.len() != final_metadata.len()
+        || initial.modified().map_err(backend_error)?
+            != final_metadata.modified().map_err(backend_error)?
+        || (initial.ctime(), initial.ctime_nsec())
+            != (final_metadata.ctime(), final_metadata.ctime_nsec())
+    {
+        return Err(
+            FsError::new(ErrorCode::Ebusy).with_message("sparse input changed during import")
+        );
+    }
+    replacement.commit().await?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn put_sparse(_: &dyn FsDriver, _: &str, _: &Path) -> mount_rs_core::Result<()> {
+    Err(FsError::enotsup("sparse file import requires Linux"))
 }
 
 async fn cat(driver: &dyn FsDriver, path: &str) -> Result<(), CliError> {

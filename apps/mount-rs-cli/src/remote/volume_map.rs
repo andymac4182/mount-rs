@@ -13,10 +13,18 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 const ROOT: &str = "/.mount-rs-volume-log/map.root";
-const MAGIC: &[u8; 4] = b"MBM1";
+const FLAT_MAGIC: &[u8; 4] = b"MBM1";
+const RADIX_MAGIC: &[u8; 4] = b"MBM2";
+const MAX_MAPPED_VOLUME: u64 = 10 * (1 << 40);
 const ROOT_HEADER: usize = 4 + 8 + 8 + 32;
 const REF_BYTES: usize = 20;
-const PAGE_ENTRIES: usize = 128;
+const PAGE_BITS: usize = 7;
+const PAGE_ENTRIES: usize = 1 << PAGE_BITS;
+// The root points to four levels of on-demand pages, including the leaf
+// whose locations identify individual sectors.
+const RADIX_LEVELS: usize = 4;
+const PAGE_CACHE_ENTRIES: usize = 512;
+const MAX_DIRTY_SECTORS: usize = 32 * 1024 * 1024 / SECTOR;
 const MAX_PAGES: usize = MAX_VOLUME / SECTOR / PAGE_ENTRIES;
 const MAX_ROOT: usize = ROOT_HEADER + MAX_PAGES * REF_BYTES + 4;
 const MAX_SEGMENT: usize = MAX_VOLUME + MAX_PAGES * SECTOR;
@@ -29,7 +37,7 @@ const SWEEP_INTERVAL: u64 = 64;
 type Sector = [u8; SECTOR];
 type MapPage = [Location; PAGE_ENTRIES];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Location {
     segment: u64,
     offset: u32,
@@ -105,9 +113,25 @@ struct MapRoot {
 }
 
 impl MapRoot {
+    fn is_radix(&self) -> bool {
+        self.size > MAX_VOLUME
+    }
+
+    fn page_count(size: usize) -> usize {
+        if size > MAX_VOLUME {
+            PAGE_ENTRIES
+        } else {
+            (size / SECTOR).div_ceil(PAGE_ENTRIES)
+        }
+    }
+
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(ROOT_HEADER + self.pages.len() * REF_BYTES + 4);
-        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(if self.is_radix() {
+            RADIX_MAGIC
+        } else {
+            FLAT_MAGIC
+        });
         bytes.extend_from_slice(&(self.size as u64).to_be_bytes());
         bytes.extend_from_slice(&self.generation.to_be_bytes());
         bytes.extend_from_slice(&self.base);
@@ -121,10 +145,15 @@ impl MapRoot {
     }
 
     fn decode(bytes: &[u8], size: usize, base: [u8; 32]) -> Result<Self> {
-        let count = (size / SECTOR).div_ceil(PAGE_ENTRIES);
+        let count = Self::page_count(size);
+        let magic = if size > MAX_VOLUME {
+            RADIX_MAGIC
+        } else {
+            FLAT_MAGIC
+        };
         let end = ROOT_HEADER + count * REF_BYTES;
         if bytes.len() != end + 4
-            || &bytes[..4] != MAGIC
+            || &bytes[..4] != magic
             || u64::from_be_bytes(bytes[4..12].try_into().unwrap()) != size as u64
             || bytes[20..ROOT_HEADER] != base
             || bytes[end..] != crc32fast::hash(&bytes[..end]).to_be_bytes()
@@ -148,7 +177,9 @@ impl MapRoot {
 pub(super) struct MappedVolume {
     fs: Arc<dyn FsDriver>,
     root: MapRoot,
-    pages: BTreeMap<usize, Box<MapPage>>,
+    pages: BTreeMap<(Location, bool), Arc<MapPage>>,
+    page_order: VecDeque<(Location, bool)>,
+    empty_page: Arc<MapPage>,
     base_cache: VecDeque<(usize, Vec<u8>)>,
     dirty: BTreeMap<usize, Box<Sector>>,
     recent: BTreeMap<usize, Box<Sector>>,
@@ -232,9 +263,13 @@ impl MappedVolume {
         let stat = fs.lstat(BASE).await?;
         let size = usize::try_from(stat.size)
             .ok()
-            .filter(|size| *size != 0 && *size <= MAX_VOLUME && size.is_multiple_of(SECTOR))
+            .filter(|size| {
+                *size != 0 && (*size as u64) <= MAX_MAPPED_VOLUME && size.is_multiple_of(SECTOR)
+            })
             .filter(|_| stat.is_file())
-            .ok_or_else(|| invalid("invalid block map base image"))?;
+            .ok_or_else(|| {
+                invalid("block map base must be a nonempty 4 KiB-aligned file of at most 10 TiB")
+            })?;
         // The immutable extent layout tag binds the base without reading it.
         let tag = fs
             .content_tag(BASE)
@@ -248,7 +283,7 @@ impl MappedVolume {
                 size,
                 generation: 0,
                 base,
-                pages: vec![Location::BASE; (size / SECTOR).div_ceil(PAGE_ENTRIES)],
+                pages: vec![Location::BASE; MapRoot::page_count(size)],
             };
             // Persist even the empty root before staging any data. A missing
             // root amongst segment files is corruption, not a fresh volume.
@@ -259,6 +294,8 @@ impl MappedVolume {
             fs,
             root,
             pages: BTreeMap::new(),
+            page_order: VecDeque::new(),
+            empty_page: Arc::new([Location::BASE; PAGE_ENTRIES]),
             base_cache: VecDeque::new(),
             dirty: BTreeMap::new(),
             recent: BTreeMap::new(),
@@ -269,34 +306,71 @@ impl MappedVolume {
         self.root.size
     }
 
-    async fn page(&mut self, index: usize) -> Result<&MapPage> {
-        use std::collections::btree_map::Entry;
-        let page = match self.pages.entry(index) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let location = self.root.pages[index];
-                let mut map = Box::new([Location::BASE; PAGE_ENTRIES]);
-                if location != Location::BASE {
-                    let mut bytes = [0; SECTOR];
-                    reader_range(
-                        self.fs.as_ref(),
-                        &segment_path(location.segment),
-                        location.offset as usize,
-                        &mut bytes,
-                    )
-                    .await?;
-                    location.check(&bytes)?;
-                    for (slot, encoded) in map.iter_mut().zip(bytes.chunks_exact(REF_BYTES)) {
-                        *slot = Location::decode(encoded, location.segment, true)?;
-                    }
-                    let usable = (self.root.size / SECTOR - index * PAGE_ENTRIES).min(PAGE_ENTRIES);
-                    if map[usable..].iter().any(|entry| *entry != Location::BASE) {
-                        return Err(invalid("block map page extends past the volume"));
-                    }
+    fn cache_page(&mut self, location: Location, leaf: bool, page: Arc<MapPage>) {
+        let key = (location, leaf);
+        if self.pages.len() == PAGE_CACHE_ENTRIES
+            && let Some(oldest) = self.page_order.pop_front()
+        {
+            self.pages.remove(&oldest);
+        }
+        self.page_order.push_back(key);
+        self.pages.insert(key, page);
+    }
+
+    async fn load_page(&mut self, location: Location, leaf: bool) -> Result<Arc<MapPage>> {
+        if location == Location::BASE {
+            return Ok(self.empty_page.clone());
+        }
+        if let Some(page) = self.pages.get(&(location, leaf)) {
+            return Ok(page.clone());
+        }
+        let mut bytes = [0; SECTOR];
+        reader_range(
+            self.fs.as_ref(),
+            &segment_path(location.segment),
+            location.offset as usize,
+            &mut bytes,
+        )
+        .await?;
+        location.check(&bytes)?;
+        let mut page = Arc::new([Location::BASE; PAGE_ENTRIES]);
+        for (slot, encoded) in Arc::get_mut(&mut page)
+            .unwrap()
+            .iter_mut()
+            .zip(bytes.chunks_exact(REF_BYTES))
+        {
+            *slot = Location::decode(encoded, location.segment, leaf)?;
+        }
+        self.cache_page(location, leaf, page.clone());
+        Ok(page)
+    }
+
+    // Index is the ordinal at the requested level, counting leaves as level 0.
+    async fn page(&mut self, level: usize, index: usize) -> Result<Arc<MapPage>> {
+        let location = if self.root.is_radix() {
+            let leaf_index = index << (level * PAGE_BITS);
+            let mut location = self.root.pages[leaf_index >> ((RADIX_LEVELS - 1) * PAGE_BITS)];
+            for depth in (level + 1..RADIX_LEVELS).rev() {
+                if location == Location::BASE {
+                    break;
                 }
-                entry.insert(map)
+                let slot = (leaf_index >> ((depth - 1) * PAGE_BITS)) & (PAGE_ENTRIES - 1);
+                location = self.load_page(location, false).await?[slot];
             }
+            location
+        } else {
+            self.root.pages[index]
         };
+        if location == Location::BASE {
+            return Ok(self.empty_page.clone());
+        }
+        let page = self.load_page(location, level == 0).await?;
+        if level == 0 {
+            let usable = (self.root.size / SECTOR - index * PAGE_ENTRIES).min(PAGE_ENTRIES);
+            if page[usable..].iter().any(|entry| *entry != Location::BASE) {
+                return Err(invalid("block map page extends past the volume"));
+            }
+        }
         Ok(page)
     }
 
@@ -322,19 +396,20 @@ impl MappedVolume {
         let first = offset / SECTOR;
         let count = out.len() / SECTOR;
         let mut locations = Vec::with_capacity(count);
+        let mut page_index = usize::MAX;
+        let mut page = self.empty_page.clone();
         for sector in first..first + count {
             if let Some(bytes) = self.dirty.get(&sector).or_else(|| self.recent.get(&sector)) {
                 let index = (sector - first) * SECTOR;
                 out[index..index + SECTOR].copy_from_slice(bytes.as_ref());
                 locations.push(None);
             } else {
-                let page = sector / PAGE_ENTRIES;
-                let location = if self.root.pages[page] == Location::BASE {
-                    Location::BASE
-                } else {
-                    self.page(page).await?[sector % PAGE_ENTRIES]
-                };
-                locations.push(Some(location));
+                let index = sector / PAGE_ENTRIES;
+                if index != page_index {
+                    page = self.page(0, index).await?;
+                    page_index = index;
+                }
+                locations.push(Some(page[sector % PAGE_ENTRIES]));
             }
         }
         let mut index = 0;
@@ -414,7 +489,15 @@ impl MappedVolume {
         Ok(())
     }
 
-    pub(super) fn write(&mut self, offset: usize, bytes: &[u8]) {
+    pub(super) async fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<()> {
+        if self.root.is_radix() && self.dirty.len() + bytes.len() / SECTOR > MAX_DIRTY_SECTORS {
+            self.flush().await?;
+        }
+        self.stage_write(offset, bytes);
+        Ok(())
+    }
+
+    fn stage_write(&mut self, offset: usize, bytes: &[u8]) {
         for (index, sector) in bytes.chunks_exact(SECTOR).enumerate() {
             let index = offset / SECTOR + index;
             if self
@@ -444,7 +527,7 @@ impl MappedVolume {
                 continue;
             }
             live.insert(location.segment);
-            live.extend(self.page(index).await?.iter().map(|entry| entry.segment));
+            live.extend(self.page(0, index).await?.iter().map(|entry| entry.segment));
         }
         for entry in self.fs.readdir(JOURNAL).await? {
             if let Some(segment) = parse_segment(&entry.name)
@@ -462,7 +545,10 @@ impl MappedVolume {
         if !self.is_dirty() {
             return Ok(());
         }
-        if self.root.generation != 0 && self.root.generation.is_multiple_of(SWEEP_INTERVAL) {
+        if !self.root.is_radix()
+            && self.root.generation != 0
+            && self.root.generation.is_multiple_of(SWEEP_INTERVAL)
+        {
             self.sweep().await?;
         }
         let generation = self
@@ -473,7 +559,7 @@ impl MappedVolume {
         let updated: BTreeSet<_> = self.dirty.keys().map(|n| n / PAGE_ENTRIES).collect();
         let mut pages = BTreeMap::new();
         for index in updated {
-            pages.insert(index, Box::new(*self.page(index).await?));
+            pages.insert(index, Box::new(*self.page(0, index).await?));
         }
 
         let mut output = writer(self.fs.as_ref(), &segment_path(generation)).await?;
@@ -499,14 +585,37 @@ impl MappedVolume {
             base: self.root.base,
             pages: self.root.pages.clone(),
         };
-        for (&index, page) in &pages {
-            let mut bytes = [0; SECTOR];
-            for (location, entry) in page.iter().zip(bytes.chunks_exact_mut(REF_BYTES)) {
-                location.encode(entry);
+        let levels = if root.is_radix() { RADIX_LEVELS } else { 1 };
+        let mut written_pages = VecDeque::new();
+        for level in 0..levels {
+            let mut parents = BTreeMap::new();
+            for (index, page) in pages {
+                let mut bytes = [0; SECTOR];
+                for (location, entry) in page.iter().zip(bytes.chunks_exact_mut(REF_BYTES)) {
+                    location.encode(entry);
+                }
+                let location = Location::new(generation, offset, &bytes, SECTOR);
+                append(output.as_mut(), &mut buffer, &bytes).await?;
+                offset += SECTOR;
+                if written_pages.len() == PAGE_CACHE_ENTRIES {
+                    written_pages.pop_front();
+                }
+                written_pages.push_back((location, level == 0, Arc::from(page)));
+                if level + 1 == levels {
+                    root.pages[index] = location;
+                } else {
+                    use std::collections::btree_map::Entry;
+                    let parent_index = index / PAGE_ENTRIES;
+                    let parent = match parents.entry(parent_index) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(Box::new(*self.page(level + 1, parent_index).await?))
+                        }
+                    };
+                    parent[index % PAGE_ENTRIES] = location;
+                }
             }
-            root.pages[index] = Location::new(generation, offset, &bytes, SECTOR);
-            append(output.as_mut(), &mut buffer, &bytes).await?;
-            offset += SECTOR;
+            pages = parents;
         }
         if !buffer.is_empty() {
             output.write(&buffer).await?;
@@ -516,7 +625,9 @@ impl MappedVolume {
         // staged. Retrying from the previous root may safely replace it.
         put_root(self.fs.as_ref(), &root).await?;
         self.root = root;
-        self.pages.extend(pages);
+        for (location, leaf, page) in written_pages {
+            self.cache_page(location, leaf, page);
+        }
         // Keep small commits hot without keeping a large flush in memory.
         if self.dirty.len() <= RECENT_SECTORS {
             self.recent = std::mem::take(&mut self.dirty);
@@ -611,13 +722,15 @@ mod tests {
                 pages: vec![Location::BASE],
             },
             pages: BTreeMap::new(),
+            page_order: VecDeque::new(),
+            empty_page: Arc::new([Location::BASE; PAGE_ENTRIES]),
             base_cache: VecDeque::new(),
             dirty: BTreeMap::new(),
             recent: BTreeMap::from([(0, Box::new([7; SECTOR]))]),
         };
-        volume.write(0, &[3; SECTOR]);
+        volume.stage_write(0, &[3; SECTOR]);
         assert!(volume.is_dirty());
-        volume.write(0, &[7; SECTOR]);
+        volume.stage_write(0, &[7; SECTOR]);
         assert!(!volume.is_dirty());
     }
 

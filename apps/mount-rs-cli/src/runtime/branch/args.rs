@@ -73,6 +73,7 @@ Merge and land options
 Files and mounts
   mount REF DIR [--read-only] [--transport auto|fuse|9p|nfs]
   put BRANCH PATH                    Replace one file with bytes from stdin
+  put BRANCH PATH --sparse-file FILE  Import a sparse Linux file by its data ranges
   overwrite BRANCH PATH OFFSET [--expected-revision ID]
                                      Patch an existing file from stdin (up to 64 MiB)
   cat REF PATH                       Copy bytes to stdout
@@ -323,6 +324,13 @@ pub(crate) fn parse(args: impl Iterator<Item = OsString>) -> Result<BranchComman
                 offset,
                 expected_revision: expected_revision(tail)?,
             }
+        }
+        ("put", [name, path, flag, source]) if flag == "--sparse-file" && !source.is_empty() => {
+            Action::Mutate(
+                selector(name)?,
+                virtual_path(path)?,
+                Mutation::PutSparse(source.into()),
+            )
         }
         ("put" | "mkdir" | "rm" | "rmdir", [name, path]) => {
             let operation = match cmd.as_str() {

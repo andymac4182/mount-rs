@@ -229,7 +229,10 @@ async fn serve(mut socket: UnixStream, mut volume: Volume) -> io::Result<()> {
             1 => {
                 io_buffer.resize(count, 0);
                 socket.read_exact(&mut io_buffer).await?;
-                volume.write(offset, &io_buffer);
+                if let Err(failure) = volume.write(offset, &io_buffer).await {
+                    reply(&mut socket, &request, failure.code.errno() as u32).await?;
+                    return Err(io::Error::other(failure));
+                }
             }
             2 if offset == 0 && count == 0 => return disconnected(&volume),
             3 if offset == 0 && count == 0 => {

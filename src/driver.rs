@@ -414,6 +414,11 @@ pub trait StreamedFileWrite: Send {
     /// Append the next bytes of the new content.
     async fn write(&mut self, data: &[u8]) -> Result<()>;
 
+    /// Append a logical zero range without writing its bytes.
+    async fn write_hole(&mut self, _length: u64) -> Result<()> {
+        Err(FsError::enotsup("sparse streamed write"))
+    }
+
     /// Replace the target with everything written, in one step, and return
     /// its length. Returns only once the new content is as durable as the
     /// driver makes anything. A commit that is dropped part-way has
