@@ -7211,6 +7211,33 @@ pub async fn overwrite_file<B: BlockStore + ?Sized>(
     Ok(())
 }
 
+/// Append a range from a pinned file layout in the same immutable block
+/// store. The caller must pin the source and fence the destination until
+/// publication. Extents use source-file offsets and gaps remain sparse.
+pub fn append_file_extents(
+    node: &mut NodeMetadata,
+    source_offset: u64,
+    length: u64,
+    mut extents: Vec<BlockExtent>,
+) -> Result<()> {
+    let start = node.stats.size;
+    let invalid = || FsError::new(ErrorCode::Einval).with_syscall("append extents");
+    let end = start.checked_add(length).ok_or_else(invalid)?;
+    for extent in &mut extents {
+        extent.file_offset = extent
+            .file_offset
+            .checked_sub(source_offset)
+            .and_then(|offset| start.checked_add(offset))
+            .ok_or_else(invalid)?;
+    }
+    let mut layout = file_layout(node, "append extents", "")?.clone();
+    layout.extents.extend(extents);
+    let updated = file_after_write(node.stats.clone(), layout, end, true)?;
+    mount_rs_core::storage::validate_node_kind(&updated)?;
+    *node = updated;
+    Ok(())
+}
+
 /// Progress of one pass over a file's extent map.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtentCompaction {

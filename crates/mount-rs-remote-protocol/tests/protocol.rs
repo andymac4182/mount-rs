@@ -90,6 +90,7 @@ fn workspace_commands_can_route_through_a_read_granted_control_drive() {
         "workspace_read",
         "workspace_reset",
         "workspace_append",
+        "workspace_reuse",
         "workspace_publish",
     ] {
         assert_eq!(

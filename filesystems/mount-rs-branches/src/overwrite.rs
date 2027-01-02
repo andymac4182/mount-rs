@@ -101,6 +101,49 @@ impl<B: BlockStore + Clone + 'static> Repository<B> {
             .await
     }
 
+    /// Append existing block references, without reading or uploading their
+    /// payloads. Both selectors are checked against exact revisions in this
+    /// repository. The source stays pinned until the destination commits.
+    pub async fn append_file_range(
+        &self,
+        target: (&str, u64),
+        source: (&str, u64),
+        path: &str,
+        offset: u64,
+        source_range: std::ops::Range<u64>,
+    ) -> Result<OverwriteResult> {
+        let length = source_range
+            .end
+            .checked_sub(source_range.start)
+            .filter(|length| *length != 0)
+            .ok_or_else(|| FsError::new(ErrorCode::Einval))?;
+        let base = self.prepare_file_edit(target.0, Some(target.1)).await?;
+        let source_view = self.view(source.0).await?;
+        require_revision(source_view.revision().id, Some(source.1))?;
+        let (count, extents) = source_view
+            .file_read_extents(path, source_range.start, length)
+            .await?;
+        if count != length {
+            return Err(FsError::new(ErrorCode::Einval));
+        }
+        let view = BranchView::new(self.clone(), base.revision.clone(), base.pin.clone());
+        let (mut node, reads) = view.editable_file(path).await?;
+        if node.stats.size != offset {
+            return Err(FsError::new(ErrorCode::Eagain).with_message("destination length changed"));
+        }
+        mount_rs_chunked::append_file_extents(&mut node, source_range.start, length, extents)?;
+        let result = self
+            .publish_file_edits(
+                base,
+                BTreeMap::from([(node.stats.ino, node)]),
+                reads.reads,
+                "append shared range",
+            )
+            .await;
+        drop(source_view);
+        result
+    }
+
     /// Rewrite one bounded dense extent run on an idle branch. Preserves
     /// bytes, holes, hard links and file attributes. Compaction may change
     /// the layout fingerprint, so schedule it at a common branch base

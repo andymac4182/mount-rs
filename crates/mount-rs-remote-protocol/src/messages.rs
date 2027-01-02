@@ -105,6 +105,7 @@ impl Operation {
                             | "workspace_read"
                             | "workspace_reset"
                             | "workspace_append"
+                            | "workspace_reuse"
                             | "workspace_publish"
                     )
                 ) =>

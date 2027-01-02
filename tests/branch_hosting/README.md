@@ -502,7 +502,12 @@ to qualify coordinator-backed native workspaces. It runs two separately
 authenticated clients against a loopback coordinator and checks interrupted
 upload across a coordinator restart, writer fencing, lost publish replies,
 staging grants, stale checkout rejection, a round-trip cold fork, and
-coordinator authorization for warm APFS cache hits.
+coordinator authorization for warm APFS cache hits. It also checks that a
+small edit to a repository with packed history publishes mostly existing
+ranges, a new revision downloads fewer
+bytes from a populated cache, a damaged cache chunk is repaired, and an
+interrupted reuse operation leaves the published head unchanged. The fixture
+checks out and publishes through the legacy protocol path as well.
 
 Use `--workspace` to benchmark the buffered Linux FUSE profile. The runner
 also checks that ordinary closes skip sync requests and that explicit file and

@@ -504,13 +504,31 @@ scripts/mount-rs-native-workspace --remote-config coordinator.json checkout proj
 scripts/mount-rs-native-workspace --remote-config coordinator.json --stage-drive mac-stage publish "$HOME/workspace"
 ```
 
-The helper uploads up to 512 MiB in bounded chunks. The coordinator checks
-the target and staging branch incarnations and installs the staged archive
-at the checked-out revision. A partial upload affects only the staging
-branch. Retry with the same workspace and stage after an interruption.
-Publication requires the target writer lease to be idle. After a
-successful publish, use the ordinary coordinator fork to hand the
-checkpoint to another client.
+The helper publishes checkpoints up to 512 MiB. A current coordinator
+advertises incremental transfer. The helper adds an index of hashed archive
+ranges, grouping small files and aligning large files separately so ranges can
+be reused when earlier entries shift. On a later publish, it uploads the new
+ranges and asks the coordinator to verify and append references to matching
+ranges from the exact checked-out revision. The JSON result reports
+`uploaded_bytes` and `reused_bytes` for the staged checkpoint. The first
+publish, an unindexed source, or an older coordinator uses a full upload.
+Git repacks and changes to loose-object timestamps can increase the upload
+size because the corresponding archive ranges change.
+
+Checkouts with `--cache-dir` also keep verified archive chunks across
+revisions. A different revision fetches its index and any missing or damaged
+chunks. A cold Mac downloads the checkpoint data. The same-revision APFS
+clone remains the fastest path. The cache directory is disposable. It can
+contain both extracted trees and cached archive chunks, so allow local
+space for both. Publication still assembles a full
+local tar archive and the branch still stores one checkpoint file.
+
+The coordinator checks the target and staging branch incarnations and
+installs the staged archive at the checked-out revision. A partial upload
+affects only the staging branch. Retry with the same workspace and stage
+after an interruption. Publication requires the target writer lease to be
+idle. After a successful publish, use the ordinary coordinator fork to hand
+the checkpoint to another client.
 
 ### Mount an ext4 block workspace
 

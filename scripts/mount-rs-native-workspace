@@ -13,17 +13,24 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import uuid
+import zlib
 
 ARCHIVE_PATH = "/.mount-rs-native-workspace.tar"
 LOCAL_ARCHIVE = "pending.tar"
 STATE = "workspace.json"
 TRANSFER_BYTES = 256 * 1024
 WORKSPACE_LIMIT = 512 * 1024 * 1024
+REUSE_LIMIT = 8 * 1024 * 1024
+CHUNK = struct.Struct(">I32s")
+FOOTER = struct.Struct(">I8s")
+INDEX_MAGIC = b"MRSWIDX1"
+MAX_CHUNKS = 32768
 
 
 class WorkspaceError(Exception):
@@ -125,9 +132,13 @@ def archive_entry(member, destination):
     return tarfile.data_filter(member, destination)
 
 
-def archive_output_entry(member, root):
-    archive_entry(member, root)
-    return member.replace(deep=False, uid=0, gid=0, uname="", gname="")
+def archive_output_entry(member, root, incremental):
+    safe = archive_entry(member, root)
+    # Match the permissions that the receiving tree actually gets from
+    # data_filter. Otherwise read-only loose objects acquire a new header
+    # even when the working files and Git object bytes have not changed.
+    mode = safe.mode if incremental and safe.mode is not None else member.mode
+    return member.replace(deep=False, uid=0, gid=0, uname="", gname="", mode=mode)
 
 
 @contextmanager
@@ -140,7 +151,137 @@ def locked(root):
         yield
 
 
-def materialize_archive(args, root, remote, head, size):
+def archive_boundaries(archive, size):
+    """Group small members by stable path boundaries and isolate large bodies."""
+    start = 0
+    for member in archive:
+        if member.size >= TRANSFER_BYTES:
+            yield member.offset_data
+            start = member.offset_data + member.size
+            yield start
+        elif (member.offset - start >= TRANSFER_BYTES // 4
+              and zlib.crc32(os.fsencode(member.name)) % 16 == 0):
+            start = member.offset
+            yield start
+    yield size
+
+
+def add_archive_index(payload, size):
+    if size >= WORKSPACE_LIMIT:
+        return
+    payload.seek(0)
+    ranges = []
+    start = 0
+    with tarfile.open(fileobj=payload, mode="r:") as archive:
+        for end in archive_boundaries(archive, size):
+            while start < end:
+                length = min(end - start, TRANSFER_BYTES)
+                ranges.append((start, length))
+                start += length
+    if len(ranges) > MAX_CHUNKS or size + len(ranges) * CHUNK.size + FOOTER.size > WORKSPACE_LIMIT:
+        return
+    index = bytearray()
+    for offset, length in ranges:
+        payload.seek(offset)
+        index.extend(CHUNK.pack(length, hashlib.sha256(payload.read(length)).digest()))
+    payload.seek(size)
+    payload.write(index)
+    payload.write(FOOTER.pack(len(ranges), INDEX_MAGIC))
+
+
+def archive_index(read, size):
+    if size is None or size < FOOTER.size:
+        return []
+    count, magic = FOOTER.unpack(read(size - FOOTER.size, FOOTER.size))
+    if magic != INDEX_MAGIC:
+        return []
+    start = size - FOOTER.size - count * CHUNK.size
+    if not 0 < count <= MAX_CHUNKS or start <= 0:
+        raise WorkspaceError("invalid workspace checkpoint index")
+    data = b"".join(read(offset, min(size - FOOTER.size - offset, TRANSFER_BYTES))
+                    for offset in range(start, size - FOOTER.size, TRANSFER_BYTES))
+    chunks = []
+    offset = 0
+    for length, digest in CHUNK.iter_unpack(data):
+        if not 0 < length <= TRANSFER_BYTES or offset + length > start:
+            raise WorkspaceError("invalid workspace checkpoint chunk")
+        chunks.append((offset, length, digest))
+        offset += length
+    if offset != start:
+        raise WorkspaceError("workspace checkpoint index does not cover its archive")
+    return chunks
+
+
+def checkpoint_reader(remote, drive, head):
+    def read(offset, length):
+        reply = remote("workspace_read", drive=drive, branch_id=head["id"],
+                       expected_revision=head["revision"], offset=offset, length=length)
+        data = base64.b64decode(reply["bytes"], validate=True)
+        if len(data) != length:
+            raise WorkspaceError("branch changed while reading the checkpoint; retry")
+        return data
+    return read
+
+
+def cached_chunk(path, length, digest):
+    try:
+        if path.is_symlink():
+            return None
+        with path.open("rb") as chunk:
+            data = chunk.read(length + 1)
+    except (FileNotFoundError, IsADirectoryError):
+        return None
+    return data if len(data) == length and hashlib.sha256(data).digest() == digest else None
+
+
+def download_archive(payload, read, size, chunks_dir):
+    chunks = archive_index(read, size) if chunks_dir else []
+    if not chunks:
+        for offset in range(0, size, TRANSFER_BYTES):
+            payload.write(read(offset, min(size - offset, TRANSFER_BYTES)))
+        return
+
+    pending = []
+    pending_bytes = 0
+
+    def download_missing():
+        nonlocal pending_bytes
+        if not pending:
+            return
+        data = read(pending[0][0], pending_bytes)
+        position = 0
+        for _, length, digest, path in pending:
+            chunk = data[position:position + length]
+            position += length
+            if hashlib.sha256(chunk).digest() != digest:
+                raise WorkspaceError("workspace checkpoint chunk failed verification")
+            with tempfile.NamedTemporaryFile(dir=chunks_dir, delete=False) as staged:
+                staged_path = Path(staged.name)
+                try:
+                    staged.write(chunk)
+                    staged.flush()
+                    os.replace(staged_path, path)
+                finally:
+                    staged_path.unlink(missing_ok=True)
+            payload.write(chunk)
+        pending.clear()
+        pending_bytes = 0
+
+    for offset, length, digest in chunks:
+        path = chunks_dir / digest.hex()
+        cached = cached_chunk(path, length, digest)
+        if cached is not None:
+            download_missing()
+            payload.write(cached)
+            continue
+        if pending_bytes + length > TRANSFER_BYTES:
+            download_missing()
+        pending.append((offset, length, digest, path))
+        pending_bytes += length
+    download_missing()
+
+
+def materialize_archive(args, root, remote, head, size, chunks_dir=None):
     cacheable = True
 
     def filter_entry(member, destination):
@@ -155,14 +296,7 @@ def materialize_archive(args, root, remote, head, size):
 
     with tempfile.TemporaryFile(dir=root) as payload:
         if remote:
-            for offset in range(0, size, TRANSFER_BYTES):
-                length = min(TRANSFER_BYTES, size - offset)
-                reply = remote("workspace_read", drive=args.branch, branch_id=head["id"],
-                               expected_revision=head["revision"], offset=offset, length=length)
-                data = base64.b64decode(reply["bytes"], validate=True)
-                if len(data) != length:
-                    raise WorkspaceError("branch changed during checkout; retry in a new directory")
-                payload.write(data)
+            download_archive(payload, checkpoint_reader(remote, args.branch, head), size, chunks_dir)
         else:
             branch(args, "cat", f'@{head["revision"]}', ARCHIVE_PATH, stdout=payload)
         payload.seek(0)
@@ -198,6 +332,14 @@ def clone_tree(source, workspace):
             if error in (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
                 return False
             raise OSError(error, os.strerror(error), source)
+        # Recursive clonefile preserves file timestamps but creates fresh
+        # directories. Retain their times so a fork does not falsely change
+        # archive metadata throughout an otherwise untouched workspace.
+        for directory, _, _ in os.walk(source):
+            original = Path(directory)
+            times = original.stat()
+            os.utime(target / original.relative_to(source),
+                     ns=(times.st_atime_ns, times.st_mtime_ns))
         target.rename(workspace / "tree")
     return True
 
@@ -211,6 +353,10 @@ def cached_checkout(args, root, remote, selected, size, cache):
     identity = (args.cache_scope, selected["repository_id"], selected["authority"], head["revision"])
     key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
     entry = cache / f"v1-{key}"
+    chunks_dir = None
+    if remote and selected.get("incremental"):
+        scope = hashlib.sha256(json.dumps(identity[:3]).encode("utf-8")).hexdigest()
+        chunks_dir = open_cache(cache / f"chunks-v1-{scope}", root)
     with (cache / f"{key}.lock").open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         tree = entry / "tree"
@@ -224,7 +370,7 @@ def cached_checkout(args, root, remote, selected, size, cache):
 
         with tempfile.TemporaryDirectory(dir=cache) as scratch:
             seed = Path(scratch)
-            cacheable = materialize_archive(args, seed, remote, head, size)
+            cacheable = materialize_archive(args, seed, remote, head, size, chunks_dir)
             if not cacheable or not clone_tree(seed / "tree", root):
                 (seed / "tree").rename(root / "tree")
                 return "bypass"
@@ -273,24 +419,102 @@ def checkout(args, root, remote):
     return result
 
 
-def archive_tree(root):
+def archive_tree(root, incremental=False):
     tree = root / "tree"
     if tree.is_symlink() or not tree.is_dir():
         raise WorkspaceError("workspace working directory is missing")
-    with tempfile.NamedTemporaryFile(dir=root, delete=False) as output:
+    with tempfile.NamedTemporaryFile(dir=root, mode="w+b", delete=False) as output:
         staged = Path(output.name)
         try:
             try:
                 with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
-                    archive.add(tree, arcname="tree", filter=lambda entry: archive_output_entry(entry, root))
+                    archive.add(tree, arcname="tree",
+                                filter=lambda entry: archive_output_entry(entry, root, incremental))
             except FileNotFoundError as exc:
                 raise WorkspaceError("workspace changed while archiving; stop writes and retry publish") from exc
+            if incremental:
+                add_archive_index(output, output.tell())
             output.flush()
             os.fsync(output.fileno())
             os.replace(staged, root / LOCAL_ARCHIVE)
             sync_directory(root)
         finally:
             staged.unlink(missing_ok=True)
+
+
+def upload_ranges(chunks, source_chunks, size):
+    """Coalesce adjacent reused chunks and send the gaps as ordinary uploads."""
+    starts = {}
+    for source_offset, length, digest in source_chunks:
+        starts.setdefault((length, digest), source_offset)
+    offset = 0
+    position = 0
+    while position < len(chunks):
+        start, length, digest = chunks[position]
+        position += 1
+        source = starts.get((length, digest))
+        if source is None:
+            continue
+        if start != offset:
+            yield offset, start - offset, None
+        while position < len(chunks):
+            _, following, digest = chunks[position]
+            if (length + following > REUSE_LIMIT
+                    or starts.get((following, digest)) != source + length):
+                break
+            length += following
+            position += 1
+        yield start, length, source
+        offset = start + length
+    if offset < size:
+        yield offset, size - offset, None
+
+
+def upload_checkpoint(archive, pending, target, staging, remote, operands):
+    size = pending["size"]
+    if os.fstat(archive.fileno()).st_size != size:
+        raise WorkspaceError("local staged checkpoint changed")
+
+    def read_local(offset, length):
+        archive.seek(offset)
+        data = archive.read(length)
+        if len(data) != length:
+            raise WorkspaceError("local staged checkpoint changed")
+        return data
+
+    head = target["head"]
+    chunks = archive_index(read_local, size) if pending.get("incremental") else []
+    source = []
+    if chunks and target.get("incremental"):
+        read_source = checkpoint_reader(remote, operands["drive"], head)
+        source = archive_index(read_source, target["archive_size"])
+
+    revision = remote("workspace_reset", **operands,
+                      expected_revision=staging["head"]["revision"])["revision"]
+    uploaded = reused = 0
+    checksum = hashlib.sha256()
+    for offset, length, source_offset in upload_ranges(chunks, source, size):
+        if source_offset is not None:
+            data = read_local(offset, length)
+            digest = hashlib.sha256(data).digest()
+            response = remote("workspace_reuse", **operands, expected_revision=revision,
+                              source_revision=head["revision"], source_offset=source_offset,
+                              offset=offset, length=length, digest=base64.b64encode(digest).decode("ascii"))
+            if response["matched"]:
+                revision = response["revision"]
+                reused += length
+                checksum.update(data)
+                continue
+        for position in range(offset, offset + length, TRANSFER_BYTES):
+            data = read_local(position, min(offset + length - position, TRANSFER_BYTES))
+            response = remote("workspace_append", **operands, expected_revision=revision,
+                              offset=position, bytes=base64.b64encode(data).decode("ascii"))
+            revision = response["revision"]
+            uploaded += len(data)
+            checksum.update(data)
+    if uploaded + reused != size or checksum.hexdigest() != pending["digest"]:
+        raise WorkspaceError("local staged checkpoint changed")
+    return revision, {"uploaded_bytes": uploaded, "reused_bytes": reused}
 
 
 def publish_remote(args, root, state, remote):
@@ -311,13 +535,15 @@ def publish_remote(args, root, state, remote):
         staging = remote("workspace_status", drive=stage)
         if selector(staging["head"]) == state["branch"]:
             raise WorkspaceError("the staging drive must identify a separate branch")
-        archive_tree(root)
+        incremental = target.get("incremental") is True
+        archive_tree(root, incremental=incremental)
         with (root / LOCAL_ARCHIVE).open("rb") as archive:
             size = os.fstat(archive.fileno()).st_size
             if not 0 < size <= WORKSPACE_LIMIT:
                 raise WorkspaceError("remote workspace checkpoint exceeds 512 MiB")
             pending = {"stage": stage, "stage_branch": selector(staging["head"]), "size": size,
-                       "digest": hashlib.file_digest(archive, "sha256").hexdigest(), "source": None}
+                       "digest": hashlib.file_digest(archive, "sha256").hexdigest(), "source": None,
+                       "incremental": incremental}
         state["pending"] = pending
         save_state(root, state)
     if pending.get("stage") != stage:
@@ -336,21 +562,8 @@ def publish_remote(args, root, state, remote):
         if target["head"]["revision"] != previous:
             raise WorkspaceError("branch advanced; local checkpoint was retained")
         with (root / LOCAL_ARCHIVE).open("rb") as archive:
-            if os.fstat(archive.fileno()).st_size != pending["size"]:
-                raise WorkspaceError("local staged checkpoint changed")
-            response = remote("workspace_reset", **operands, expected_revision=staging["head"]["revision"])
-            revision = response["revision"]
-            offset = 0
-            digest = hashlib.sha256()
-            while (data := archive.read(TRANSFER_BYTES)):
-                digest.update(data)
-                response = remote("workspace_append", **operands, expected_revision=revision,
-                                  offset=offset, bytes=base64.b64encode(data).decode("ascii"))
-                revision = response["revision"]
-                offset += len(data)
-        if offset != pending["size"] or digest.hexdigest() != pending["digest"]:
-            raise WorkspaceError("local staged checkpoint changed")
-        pending["source"] = revision
+            pending["source"], pending["transfer"] = upload_checkpoint(
+                archive, pending, target, staging, remote, operands)
         save_state(root, state)
 
     response = remote("workspace_publish", **operands, expected_revision=previous,
@@ -359,7 +572,7 @@ def publish_remote(args, root, state, remote):
     state["pending"] = None
     save_state(root, state)
     (root / LOCAL_ARCHIVE).unlink(missing_ok=True)
-    return {"branch": state["branch"], "revision": state["revision"]}
+    return {"branch": state["branch"], "revision": state["revision"], **pending.get("transfer", {})}
 
 
 def publish(args, root, remote):
