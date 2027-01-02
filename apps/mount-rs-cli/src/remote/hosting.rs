@@ -114,6 +114,8 @@ pub(super) struct WorkerConfig {
     /// Mount this workspace on the worker host without exporting a file RPC Drive.
     local_mountpoint: Option<PathBuf>,
     local_block_device: Option<PathBuf>,
+    #[serde(default)]
+    local_block_map: bool,
 }
 
 #[derive(Deserialize)]
@@ -547,6 +549,8 @@ struct LocalWorkspace {
     driver: Arc<dyn FsDriver>,
     #[cfg(target_os = "linux")]
     block_device: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    block_map: bool,
 }
 
 #[derive(Default)]
@@ -590,7 +594,8 @@ impl Hosted {
         for workspace in self.local_workspaces.drain(..) {
             #[cfg(target_os = "linux")]
             if let Some(device) = &workspace.block_device {
-                let volume = super::volume::Volume::open(workspace.driver).await?;
+                let volume =
+                    super::volume::Volume::open(workspace.driver, workspace.block_map).await?;
                 let mount = super::nbd::Mount::mount(volume, device, &workspace.mountpoint).await?;
                 self.block_workspace_mounts.push(mount);
                 self.block_workspace_mounts
@@ -1013,6 +1018,11 @@ impl Hosted {
                 "local_block_device requires a Linux local_mountpoint",
             ));
         }
+        if cfg.local_block_map && cfg.local_block_device.is_none() {
+            return Err(CliError::usage(
+                "local_block_map requires local_block_device",
+            ));
+        }
         if cfg.workspace && cfg.writeback.is_none() {
             return Err(CliError::usage(
                 "branch workspace requires bounded writeback",
@@ -1168,6 +1178,8 @@ impl Hosted {
                 driver: fs,
                 #[cfg(target_os = "linux")]
                 block_device: cfg.local_block_device.clone(),
+                #[cfg(target_os = "linux")]
+                block_map: cfg.local_block_map,
             });
             return Ok(());
         }

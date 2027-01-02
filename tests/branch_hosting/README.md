@@ -428,6 +428,11 @@ trials enforce fencing and verify that both commits survive a cache-free reopen.
 
 ### Git and database qualification over NBD
 
+Pass `--block-map` to `block_workspace.py` to qualify the demand-paged
+Linux block map. The gate checks backing bytes on a cold mount, Git
+integrity, file and directory sync, SQLite recovery in both journal modes,
+and isolation after staging a segment without publishing its root.
+
 On a disposable Linux system with a dedicated idle NBD device, run these
 fixtures as root in private mount and network namespaces with loopback enabled.
 Set `$device` to the idle device, such as `/dev/nbd0`.

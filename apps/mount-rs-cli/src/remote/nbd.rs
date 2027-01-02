@@ -29,6 +29,7 @@ const REQUEST_MAGIC: u32 = 0x2560_9513;
 const REPLY_MAGIC: u32 = 0x6744_6698;
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const BASE_WARM_BYTES: usize = 1024 * 1024;
+const EXT4_HEADER_BYTES: usize = 64 * 1024;
 const MAX_WARM_BYTES: usize = 16 * 1024 * 1024;
 const WARM_READ_BYTES: usize = 256 * 1024;
 
@@ -191,7 +192,7 @@ impl Drop for Device {
 
 async fn serve(mut socket: UnixStream, mut volume: Volume) -> io::Result<()> {
     let mut request = [0; 28];
-    let mut write_buffer = Vec::new();
+    let mut io_buffer = Vec::new();
     loop {
         if socket.read(&mut request[..1]).await? == 0 {
             return disconnected(&volume);
@@ -212,11 +213,23 @@ async fn serve(mut socket: UnixStream, mut volume: Volume) -> io::Result<()> {
         }
         let mut error = 0u32;
         match op {
-            0 => {}
+            0 => {
+                match volume.read(offset, count, &mut io_buffer).await {
+                    Ok(bytes) => {
+                        reply(&mut socket, &request, 0).await?;
+                        socket.write_all(bytes).await?;
+                    }
+                    Err(failure) => {
+                        reply(&mut socket, &request, failure.code.errno() as u32).await?;
+                        return Err(io::Error::other(failure));
+                    }
+                }
+                continue;
+            }
             1 => {
-                write_buffer.resize(count, 0);
-                socket.read_exact(&mut write_buffer).await?;
-                volume.write(offset, &write_buffer);
+                io_buffer.resize(count, 0);
+                socket.read_exact(&mut io_buffer).await?;
+                volume.write(offset, &io_buffer);
             }
             2 if offset == 0 && count == 0 => return disconnected(&volume),
             3 if offset == 0 && count == 0 => {
@@ -229,9 +242,6 @@ async fn serve(mut socket: UnixStream, mut volume: Volume) -> io::Result<()> {
             _ => error = libc::EINVAL as u32,
         }
         reply(&mut socket, &request, error).await?;
-        if op == 0 && error == 0 {
-            socket.write_all(volume.read(offset, count)).await?;
-        }
     }
 }
 
@@ -254,10 +264,10 @@ async fn reply(socket: &mut UnixStream, request: &[u8; 28], error: u32) -> io::R
 // stores several groups' tables together. The first descriptor block is
 // contiguous with the superblock even on filesystems with meta_bg.
 // https://www.kernel.org/doc/html/latest/filesystems/ext4/group_descr.html
-fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
+fn ext4_inode_tables(header: &[u8], volume_size: usize) -> Option<Vec<Range<usize>>> {
     const META_BG: u32 = 0x0010;
     const BIT_64: u32 = 0x0080;
-    let superblock = image.get(1024..2048)?;
+    let superblock = header.get(1024..2048)?;
     let u16_at = |offset| u16::from_le_bytes(superblock[offset..offset + 2].try_into().unwrap());
     let u32_at = |offset| u32::from_le_bytes(superblock[offset..offset + 4].try_into().unwrap());
     let incompatible = u32_at(0x60);
@@ -276,7 +286,7 @@ fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
         || blocks_per_group == 0
         || inode_count == 0
         || !(128..=block_size).contains(&inode_size)
-        || block_count > image.len() / block_size
+        || block_count > volume_size / block_size
     {
         return None;
     }
@@ -305,7 +315,7 @@ fn ext4_inode_tables(image: &[u8]) -> Option<Vec<Range<usize>>> {
     let table_blocks = inode_count.checked_mul(inode_size)?.div_ceil(block_size);
     let descriptors_start = (first_block + 1) * block_size;
     let descriptors_end = descriptors_start.checked_add(groups.checked_mul(descriptor_size)?)?;
-    let descriptors = image.get(descriptors_start..descriptors_end)?;
+    let descriptors = header.get(descriptors_start..descriptors_end)?;
     let mut ranges = Vec::new();
     for descriptor in descriptors.chunks_exact(descriptor_size) {
         if is_64_bit && descriptor[0x28..0x2c] != [0; 4] {
@@ -329,12 +339,23 @@ pub(super) struct Mount {
 
 impl Mount {
     pub(super) async fn mount(
-        volume: Volume,
+        mut volume: Volume,
         device_path: &Path,
         path: &Path,
     ) -> Result<Self, CliError> {
         let size = volume.len();
-        let mut warm_ranges = ext4_inode_tables(volume.read(0, size)).unwrap_or_default();
+        let tables = match volume.image() {
+            Some(image) => ext4_inode_tables(image, size),
+            None => {
+                let mut header = Vec::new();
+                let bytes = volume
+                    .read(0, size.min(EXT4_HEADER_BYTES), &mut header)
+                    .await
+                    .map_err(nbd_error)?;
+                ext4_inode_tables(bytes, size)
+            }
+        };
+        let mut warm_ranges = tables.unwrap_or_default();
         warm_ranges.push(0..size.min(BASE_WARM_BYTES));
         warm_ranges.sort_unstable_by_key(|range| range.start);
         let mut device = Device::start(device_path, volume)
@@ -360,6 +381,9 @@ impl Mount {
     pub(super) async fn warm(&mut self) -> Result<(), CliError> {
         let file = self.device.file.clone();
         let ranges = std::mem::take(&mut self.warm_ranges);
+        if ranges.is_empty() {
+            return Ok(());
+        }
         // Warm the block inode after ext4 has established its block size.
         tokio::task::spawn_blocking(move || {
             let mut buffer = vec![0; WARM_READ_BYTES];
@@ -435,12 +459,12 @@ mod tests {
         image[4096 + 64 + 8..4096 + 64 + 12].copy_from_slice(&8u32.to_le_bytes());
 
         assert_eq!(
-            ext4_inode_tables(&image),
+            ext4_inode_tables(&image[..8192], image.len()),
             Some(vec![20480..28672, 32768..40960])
         );
 
         image[4096 + 64 + 8..4096 + 64 + 12].copy_from_slice(&31u32.to_le_bytes());
-        assert_eq!(ext4_inode_tables(&image), None);
+        assert_eq!(ext4_inode_tables(&image, image.len()), None);
     }
 
     #[test]
@@ -460,19 +484,19 @@ mod tests {
             descriptor[8..12].copy_from_slice(&(table as u32).to_le_bytes());
         }
 
-        let ranges = ext4_inode_tables(&image).unwrap();
+        let ranges = ext4_inode_tables(&image, image.len()).unwrap();
         assert_eq!(ranges.len(), 64);
         assert_eq!(ranges[63], 255 * 4096..256 * 4096);
 
         // The descriptor for group 64 is in the next meta group.
         image[1028..1032].copy_from_slice(&260u32.to_le_bytes());
-        assert_eq!(ext4_inode_tables(&image), None);
+        assert_eq!(ext4_inode_tables(&image, image.len()), None);
 
         // After conversion from the legacy layout, both blocks can precede
         // the first meta group.
         image[1024 + 0x104..1024 + 0x108].copy_from_slice(&2u32.to_le_bytes());
         image[8192 + 8..8192 + 12].copy_from_slice(&259u32.to_le_bytes());
-        let ranges = ext4_inode_tables(&image).unwrap();
+        let ranges = ext4_inode_tables(&image, image.len()).unwrap();
         assert_eq!(ranges.len(), 65);
         assert_eq!(ranges[64], 259 * 4096..260 * 4096);
     }

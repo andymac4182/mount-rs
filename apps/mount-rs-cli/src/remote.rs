@@ -4,6 +4,8 @@ mod hosting;
 mod nbd;
 #[cfg(target_os = "linux")]
 mod volume;
+#[cfg(target_os = "linux")]
+mod volume_map;
 mod worker_status;
 use crate::{
     CliError,

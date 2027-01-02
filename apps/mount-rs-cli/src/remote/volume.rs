@@ -7,9 +7,9 @@ use std::io::{Read, Write};
 use std::sync::Arc;
 
 pub(super) const SECTOR: usize = 4096;
-const MAX_VOLUME: usize = 256 * 1024 * 1024;
-const BASE: &str = "/.mount-rs-volume-base";
-const JOURNAL: &str = "/.mount-rs-volume-log";
+pub(super) const MAX_VOLUME: usize = 256 * 1024 * 1024;
+pub(super) const BASE: &str = "/.mount-rs-volume-base";
+pub(super) const JOURNAL: &str = "/.mount-rs-volume-log";
 const HEADER: usize = 52;
 const MAX_INLINE_RECORD: usize = 96 * 1024;
 // Bound the additional namespace cost on long-lived writable branches.
@@ -24,11 +24,11 @@ fn journal_id(bytes: &[u8]) -> JournalId {
         .expect("SHA-256 produces a 32-byte digest")
 }
 
-fn invalid(message: &'static str) -> FsError {
+pub(super) fn invalid(message: &'static str) -> FsError {
     FsError::new(ErrorCode::Einval).with_message(message)
 }
 
-async fn read_file(fs: &dyn FsDriver, path: &str, limit: usize) -> Result<Vec<u8>> {
+pub(super) async fn read_file(fs: &dyn FsDriver, path: &str, limit: usize) -> Result<Vec<u8>> {
     let handle = fs.open(path, "r", 0).await?;
     let result = async {
         let size = usize::try_from(handle.stat().await?.size)
@@ -56,7 +56,72 @@ async fn read_file(fs: &dyn FsDriver, path: &str, limit: usize) -> Result<Vec<u8
     Ok(data)
 }
 
-pub(super) struct Volume {
+pub(super) enum Volume {
+    Journal(JournalVolume),
+    Map(Box<super::volume_map::MappedVolume>),
+}
+
+impl Volume {
+    pub(super) async fn open(fs: Arc<dyn FsDriver>, create_map: bool) -> Result<Self> {
+        if let Some(map) = super::volume_map::MappedVolume::open(fs.clone(), create_map).await? {
+            return Ok(Self::Map(Box::new(map)));
+        }
+        Ok(Self::Journal(JournalVolume::open(fs).await?))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Journal(volume) => volume.len(),
+            Self::Map(volume) => volume.len(),
+        }
+    }
+
+    pub(super) fn image(&self) -> Option<&[u8]> {
+        match self {
+            Self::Journal(volume) => Some(&volume.data),
+            Self::Map(_) => None,
+        }
+    }
+
+    pub(super) async fn read<'a>(
+        &'a mut self,
+        offset: usize,
+        count: usize,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<&'a [u8]> {
+        match self {
+            Self::Journal(volume) => Ok(volume.read(offset, count)),
+            Self::Map(volume) => {
+                buffer.resize(count, 0);
+                volume.read(offset, buffer).await?;
+                Ok(buffer)
+            }
+        }
+    }
+
+    pub(super) fn write(&mut self, offset: usize, bytes: &[u8]) {
+        match self {
+            Self::Journal(volume) => volume.write(offset, bytes),
+            Self::Map(volume) => volume.write(offset, bytes),
+        }
+    }
+
+    pub(super) fn is_dirty(&self) -> bool {
+        match self {
+            Self::Journal(volume) => volume.is_dirty(),
+            Self::Map(volume) => volume.is_dirty(),
+        }
+    }
+
+    pub(super) async fn flush(&mut self) -> Result<()> {
+        match self {
+            Self::Journal(volume) => volume.flush().await,
+            Self::Map(volume) => volume.flush().await,
+        }
+    }
+}
+
+pub(super) struct JournalVolume {
     fs: Arc<dyn FsDriver>,
     data: Vec<u8>,
     dirty: Vec<bool>,
@@ -66,7 +131,7 @@ pub(super) struct Volume {
     inline_writes: bool,
 }
 
-impl Volume {
+impl JournalVolume {
     pub(super) async fn open(fs: Arc<dyn FsDriver>) -> Result<Self> {
         let mut data = read_file(fs.as_ref(), BASE, MAX_VOLUME).await?;
         if data.is_empty() || !data.len().is_multiple_of(SECTOR) {
@@ -314,7 +379,7 @@ mod tests {
 
     #[test]
     fn unchanged_sector_writes_preserve_the_pending_dirty_set() {
-        let mut volume = Volume {
+        let mut volume = JournalVolume {
             fs: Arc::new(mount_rs_memfs::MemoryFs::empty()),
             data: vec![0; 3 * SECTOR],
             dirty: vec![false; 3],

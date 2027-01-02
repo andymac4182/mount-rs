@@ -574,9 +574,37 @@ writes. Existing inline records still require a compatible reader.
 Block workspace workers also use the larger initial send window by default
 when the coordinator connection is on loopback.
 
+#### Demand-paged copy-on-write block map
+
+Set `"local_block_map": true` on a Linux branch worker with
+`local_block_device` to initialize the map on a volume with an empty
+`/.mount-rs-volume-log`. Workers automatically reopen an existing block
+map, including writable forks. Existing sector-journal volumes keep
+their original format. To switch one of those volumes, prepare a new
+branch using a consistent ext4 image and an empty journal. Older workers
+reject mapped volumes.
+
+The base image stays immutable. The small root binds its identity and
+points to map pages. On a cold mount the worker reads the root, then
+fetches base windows or mapped sectors on demand. The worker warms a
+bounded set of ext4 metadata ranges to reduce later Git reads. A flush
+stages changed sectors and only the map pages that reference them.
+Compressible sectors are stored independently so a read can fetch and
+decode only the sectors it needs. The existing fenced sync barrier
+publishes the new root. A staged segment stays
+invisible until a published root references it. A fork shares the root,
+base and segment references from its published revision. The image size limit
+remains 256 MiB.
+
+The worker periodically removes fully superseded segments from the live
+branch. Retained revisions and forks keep their own references.
+Partially live segments remain intact. Files inside ext4 still use Git
+or an application-aware tool for merging.
+
 The [block workspace fixture](../tests/branch_hosting/block_workspace.py)
-checks cold forks and fsync on a disposable Linux host. It uses the image
-layout above and measures Git operations separately from setup and explicit
+checks cold forks and fsync on a disposable Linux host. Add `--block-map`
+to test lazy startup, an abandoned segment, and fork isolation. It uses the
+image layout above and measures Git operations separately from setup and explicit
 sync. Run it with `--git-operations --max-git-ratio 1.05` to enforce the
 5% median paired Git gate. Use `--files 2048` and `--files 16384` in
 separate runs. The fixture alternates which filesystem runs first.

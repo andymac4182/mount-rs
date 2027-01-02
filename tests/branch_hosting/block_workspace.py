@@ -65,13 +65,15 @@ def fsync(path, *, directory=False):
 
 
 @contextmanager
-def block_mount(cluster, branch, device, *, cached=True):
+def block_mount(cluster, branch, device, *, cached=True, block_map=False):
     point = cluster.path("nbd-workspace")
     point.mkdir()
     config = cluster.gateway("east", branch, cached=cached)
     worker = config["branch_workers"][0]
     worker["local_mountpoint"] = point
     worker["local_block_device"] = device
+    if block_map:
+        worker["local_block_map"] = True
     began = time.monotonic_ns()
     with cluster.serve("east", config) as gateway:
         assert os.path.ismount(point)
@@ -118,6 +120,8 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--device", required=True, type=Path)
     parser.add_argument("--trials", type=int, default=12)
+    parser.add_argument("--block-map", action="store_true",
+                        help="create and qualify a demand-paged copy-on-write block map")
     parser.add_argument("--files", type=int, default=2048)
     parser.add_argument("--ext4-layout", choices=("default", "distributed"), default="distributed")
     parser.add_argument("--max-checkout-ratio", type=float,
@@ -173,12 +177,22 @@ def main():
             shutil.rmtree(reference)
         prepare_volume(cluster, volume_bytes, ext4_layout=args.ext4_layout)
         names = [f"trial-{i}" for i in range(trials)]
-        for branch in names:
+        extra_branches = ["lazy-map"] if args.block_map else []
+        for branch in [*names, *extra_branches]:
             cluster.branch("fork", "main", branch)
             cluster.heads[branch] = cluster.branch("status", branch)["head"]
 
         sync_snapshots = []
         with cluster.serve("catalog", cluster.coordinator()):
+            if args.block_map:
+                with block_mount(cluster, "lazy-map", device, cached=False, block_map=True) as (
+                    lazy_gateway, target, _
+                ):
+                    assert (target / "lost+found").is_dir()
+                lazy_bytes = lazy_gateway.activity()[0]["activity"]["bytes_read"]
+                assert 0 < lazy_bytes < volume_bytes // 4, (lazy_bytes, volume_bytes)
+                print(json.dumps({"lazy_mount_backing_bytes": lazy_bytes, "volume_bytes": volume_bytes}),
+                      flush=True)
             for index, branch in enumerate(names):
                 mode_order = ("branch", "native") if index % 2 else ("native", "branch")
                 result = {"trial": index}
@@ -190,7 +204,7 @@ def main():
                         assert digest_tree(target / "tree", expected, files) == contents
                         shutil.rmtree(target)
                         continue
-                    with block_mount(cluster, branch, device) as (gateway, target, ready_ms):
+                    with block_mount(cluster, branch, device, block_map=args.block_map) as (gateway, target, ready_ms):
                         if index == 0:
                             _, exported = cluster.mount_config("east")
                             cluster.reject("mount-remote", exported)
@@ -222,12 +236,42 @@ def main():
                             fsync(folder, directory=True)
                             fork(cluster, branch, "after-directory-fsync")
                         assert not gateway.operations()
+                    activity = gateway.activity()[0]["activity"]
+                    result["branch"]["backing_read_bytes"] = activity["bytes_read"]
+                    result["branch"]["backing_write_bytes"] = activity["bytes_written"]
+                    result["branch"]["publications"] = activity["publications"]
                 for metric in result["native"]:
                     ratios.setdefault(metric.removesuffix("_ms"), []).append(
                         result["branch"][metric] / result["native"][metric])
                 print(json.dumps(result), flush=True)
 
+        if args.block_map:
+            # Simulate a durable segment whose publisher stopped before
+            # installing its root. The next flush may replace that segment.
+            source_branch = "after-file-fsync"
+            journal = "/.mount-rs-volume-log"
+            root_bytes = subprocess.check_output([binary, "branch", *cluster.repo_args, "cat",
+                                            source_branch, f"{journal}/map.root"])
+            assert root_bytes.startswith(b"MBM1")
+            generation = int.from_bytes(root_bytes[12:20], "big")
+            orphan = f"{journal}/{generation + 1:020}.map"
+            checked(binary, "branch", *cluster.repo_args, "put", source_branch, orphan,
+                    input=b"staged segment before owner loss", stdout=subprocess.DEVNULL)
+            cluster.branch("fork", source_branch, "bad-root")
+            cluster.heads["bad-root"] = cluster.branch("status", "bad-root")["head"]
+            damaged = root_bytes[:-1] + bytes([root_bytes[-1] ^ 1])
+            checked(binary, "branch", *cluster.repo_args, "put", "bad-root", f"{journal}/map.root",
+                    input=damaged, stdout=subprocess.DEVNULL)
+
         with cluster.serve("catalog", cluster.coordinator()):
+            if args.block_map:
+                bad_mount = cluster.path("bad-map")
+                bad_mount.mkdir()
+                bad = cluster.gateway("east", "bad-root", cached=False)
+                bad["branch_workers"][0].update(local_mountpoint=bad_mount, local_block_device=device)
+                failure = cluster.reject("serve-remote", bad)
+                assert "invalid block map root" in failure, failure
+                assert not os.path.ismount(bad_mount)
             cold_branches = [names[-1], *sync_snapshots, "sqlite-live", "after-file-fsync",
                              "after-directory-fsync"]
             for branch in cold_branches:
@@ -238,9 +282,17 @@ def main():
                         check_sqlite(target)
                     if branch == "after-file-fsync":
                         assert marker.read_bytes() == b"file sync marker"
+                        if args.block_map:
+                            marker.write_bytes(b"fork-only marker")
+                            fsync(marker)
                     elif branch == "after-directory-fsync":
                         assert marker.parent.is_dir() and not marker.exists()
                 print(json.dumps({"cold_branch": branch, "contents": True, "fsck": True}), flush=True)
+            if args.block_map:
+                with block_mount(cluster, "after-file-fsync", device, cached=False) as (_, target, _):
+                    assert (target / "marker-dir" / "marker").read_bytes() == b"fork-only marker"
+                print(json.dumps({"block_map": "pass", "fork_isolation": True, "abandoned_segment": True,
+                                  "sqlite_wal_and_rollback": True, "corrupt_root_rejected": True}), flush=True)
 
     median_ratios = {name: median(samples) for name, samples in ratios.items()}
     paired_ratio = median_ratios["checkout"]
